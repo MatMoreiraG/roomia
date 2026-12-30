@@ -1,4 +1,4 @@
-//! The chat view of a leader pane: a read-only mirror of the leader's Claude Code conversation,
+//! The chat view of a leader pane: a mirror of the leader's Claude Code conversation,
 //! read from the transcript the session's status line reported. The CLI keeps running in its
 //! terminal, hidden while chat is shown. Reads run on the background executor, only while a
 //! chat view is on screen.
@@ -11,23 +11,32 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement,
-    PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement, StrokeOptions, Styled, Task,
-    Window, canvas, div, point, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, LineCap, LineJoin,
+    ParentElement, PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement, StrokeOptions,
+    Styled, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
-use roomia_core::{chat::transcript::Unsupported, settings::LeaderViewMode};
+use roomia_core::{
+    chat::transcript::Unsupported,
+    leader_input::{State, Store, Submitted},
+    models::display_name,
+    settings::LeaderViewMode,
+};
 
 use super::{
     RoomiaApp, Tab, hsla,
+    terminal::words as terminal_words,
     widgets::{
         chat::{ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, report_scroll},
+        composer::{Composer, ComposerEvent},
         wrapped_tip,
     },
 };
 use crate::state::{
     Details,
     chat::ChatState,
+    chat_drafts::{ChatDrafts, DraftKey, SendId},
     leader_chat::{CHAT_PROGRAM, LEADER_JOB, TailRead, TranscriptTail, view_mode},
+    leader_status::MessageStage,
 };
 use crate::theme::Color;
 
@@ -53,6 +62,9 @@ struct Follow {
 pub(super) struct LeaderChats {
     /// The panes whose chat is on screen, by room.
     panes: HashMap<PathBuf, Follow>,
+    editors: HashMap<PathBuf, Entity<Composer>>,
+    drafts: ChatDrafts,
+    errors: HashMap<PathBuf, String>,
     /// The header button's choice, by room. It lasts until the app closes.
     chosen: HashMap<PathBuf, LeaderViewMode>,
     /// The transcript each pane's session last reported.
@@ -70,6 +82,10 @@ pub(super) struct LeaderChats {
 }
 
 impl LeaderChats {
+    pub(super) fn has_error(&self, room: &Path) -> bool {
+        self.errors.contains_key(room)
+    }
+
     /// Drops what belonged to the former session of the pane of `room`.
     pub(super) fn forget(&mut self, room: &Path) {
         self.panes.remove(room);
@@ -205,7 +221,9 @@ impl RoomiaApp {
     /// No chat view means nothing is read.
     pub(super) fn drive_leader_chats(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.leader_chats.window_width = f32::from(window.viewport_size().width);
-        if !self.sync_leader_chats() || self.leader_chats.running {
+        let visible = self.sync_leader_chats();
+        self.sync_leader_editors(window, cx);
+        if !visible || self.leader_chats.running {
             return;
         }
         self.leader_chats.running = true;
@@ -247,6 +265,173 @@ impl RoomiaApp {
                 }
             }
         }));
+    }
+
+    fn sync_leader_editors(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let chats = &mut self.leader_chats;
+        chats
+            .editors
+            .retain(|room, _| chats.panes.contains_key(room));
+        for room in chats.panes.keys() {
+            // The draft belongs to the room's leader tab across restarts. Only a submitted
+            // request binds to a particular provider session and launch generation.
+            let key = DraftKey::new(room, LEADER_JOB);
+            let pane = &self.leaders[room];
+            let status = pane.status.as_ref();
+            let disabled = if !pane.live() {
+                Some(words::stopped().to_owned())
+            } else if pane.wake_generation.is_none()
+                || status.and_then(|s| s.session_id()).is_none()
+            {
+                Some(
+                    pane.wake_unavailable
+                        .clone()
+                        .unwrap_or_else(|| terminal_words::message_no_session().to_owned()),
+                )
+            } else {
+                None
+            };
+            let queued = chats
+                .drafts
+                .has_in_flight(&key)
+                .then(|| words::queued().to_owned());
+            let editor = chats.editors.entry(room.clone()).or_insert_with(|| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
+                    editor.set_placeholder(words::placeholder(), cx);
+                    editor
+                });
+                let key = key.clone();
+                cx.subscribe(&editor, move |app, editor, event, cx| match event {
+                    ComposerEvent::Changed => {
+                        *app.leader_chats.drafts.composer_mut(&key) =
+                            editor.read(cx).state().clone();
+                    }
+                    ComposerEvent::Send(text) => app.send_leader_chat(key.clone(), text, cx),
+                })
+                .detach();
+                editor
+            });
+            editor.update(cx, |editor, cx| {
+                editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+                editor.set_status(
+                    Some(
+                        status
+                            .and_then(|s| s.model.as_deref())
+                            .map(display_name)
+                            .unwrap_or_else(|| pane.launch.account.clone()),
+                    ),
+                    status.and_then(|s| s.context).map(|usage| usage.percent),
+                    cx,
+                );
+                let draft = chats.drafts.draft_text(&key).unwrap_or_default();
+                if editor.text() != draft {
+                    editor.set_text(draft, window, cx);
+                }
+                if editor.state().disabled_reason() != disabled.as_deref() {
+                    editor.set_disabled(disabled, cx);
+                }
+                if editor.state().queued_label() != queued.as_deref() {
+                    editor.set_queued_label(queued, cx);
+                }
+            });
+        }
+    }
+
+    fn send_leader_chat(&mut self, key: DraftKey, text: &str, cx: &mut Context<Self>) {
+        let target = self.claude_target(key.room());
+        let chats = &mut self.leader_chats;
+        let Some(send) = chats.drafts.enqueue(&key, text) else {
+            return;
+        };
+        chats.errors.remove(key.room());
+        chats.drafts.mark_queued(&key, send.id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let store = Store::new(key.room());
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let target =
+                        target.ok_or_else(|| terminal_words::message_no_session().to_owned())?;
+                    let now = chrono::Utc::now();
+                    let id = format!("chat-{}-{}", now.timestamp_micros(), send.id.get());
+                    let request = match store
+                        .submit(&id, target.clone(), &send.text, now)
+                        .map_err(|e| e.to_string())?
+                    {
+                        Submitted::New(request) | Submitted::Duplicate(request) => request,
+                    };
+                    match request.state {
+                        State::Queued | State::Unavailable { .. } => Ok((target, request.id)),
+                        State::Ambiguous { reason } => Err(reason),
+                        _ => Err(terminal_words::message_busy().to_owned()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let result = result.and_then(|(target, id)| {
+                    if app.claude_target(key.room()).as_ref() != Some(&target) {
+                        return Err(terminal_words::message_no_session().to_owned());
+                    }
+                    app.deliver_to_claude(key.room(), &id, cx)
+                        .map_err(str::to_owned)?;
+                    let drafts = &mut app.leader_chats.drafts;
+                    drafts.set_operation_id(&key, send.id, id);
+                    drafts.mark_sending(&key, send.id);
+                    Ok(())
+                });
+                if let Err(reason) = result {
+                    app.restore_leader_message(&key, send.id, reason, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn restore_leader_message(
+        &mut self,
+        key: &DraftKey,
+        id: SendId,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let chats = &mut self.leader_chats;
+        chats.drafts.mark_failed(key, id, &reason);
+        chats.drafts.restore_to_composer(key, id);
+        chats.errors.insert(key.room.clone(), reason);
+        cx.notify();
+    }
+
+    pub(super) fn leader_chat_delivery(
+        &mut self,
+        room: &Path,
+        operation: &str,
+        stage: &MessageStage,
+        cx: &mut Context<Self>,
+    ) {
+        let key = DraftKey::new(room, LEADER_JOB);
+        let drafts = &mut self.leader_chats.drafts;
+        let Some(id) = drafts
+            .pending(&key)
+            .iter()
+            .find(|p| p.operation_id.as_deref() == Some(operation))
+            .map(|p| p.id)
+        else {
+            return;
+        };
+        match stage {
+            MessageStage::Sending | MessageStage::Held | MessageStage::Placed(_) => return,
+            MessageStage::Acknowledged => {
+                drafts.acknowledge(&key, id);
+            }
+            MessageStage::NotSent(_) | MessageStage::Unconfirmed => {
+                if let Some(reason) = terminal_words::message_stage(stage) {
+                    self.restore_leader_message(&key, id, reason, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Applies one read, unless its reader is gone. Returns whether the view changed.
@@ -337,14 +522,7 @@ impl RoomiaApp {
             .py(px(s.tiny))
             .border_b_1()
             .border_color(hsla(c.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .child(words::read_only()),
-            )
+            .child(div().flex_1())
             .child(hide_content_toggle(&ctx, follow.state.hide_content));
         let body = if follow.path.is_none() {
             note(words::waiting()).into_any_element()
@@ -363,7 +541,35 @@ impl RoomiaApp {
                 .overflow_hidden()
                 .child(bar)
                 .when(follow.truncated, |el| el.child(note(words::older_hidden())))
-                .child(body)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(body),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .mx_auto()
+                        .w(gpui::relative(0.96))
+                        .max_w(px((self.leader_chats.window_width * 0.62).clamp(660., 960.)))
+                        .mt(px(8.))
+                        .mb(px(s.pad))
+                        .when_some(self.leader_chats.errors.get(room), |el, reason| {
+                            el.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(reason.clone()),
+                            )
+                        })
+                        .child(self.leader_chats.editors.get(room)?.clone()),
+                )
                 .into_any_element(),
         )
     }
@@ -398,7 +604,6 @@ impl RoomiaApp {
                     cx.notify();
                 }
             }
-            // Nothing else is drawn in a read-only view.
             _ => {}
         }
     }
@@ -663,11 +868,14 @@ mod words {
         t("leader_chat.fallback", "Showing the terminal. {reason}.").replace("{reason}", reason)
     }
 
-    pub fn read_only() -> &'static str {
-        t(
-            "leader_chat.read_only",
-            "Read-only mirror. The CLI runs in its terminal: type and answer its prompts there.",
-        )
+    pub fn placeholder() -> &'static str {
+        t("leader_chat.placeholder", "Message the leader…")
+    }
+    pub fn queued() -> &'static str {
+        t("leader_chat.queued", "Queued")
+    }
+    pub fn stopped() -> &'static str {
+        t("leader_chat.stopped", "The leader has stopped.")
     }
     pub fn waiting() -> &'static str {
         t(

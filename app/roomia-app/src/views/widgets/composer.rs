@@ -185,6 +185,8 @@ pub struct Composer {
     placeholder: SharedString,
     send_tooltip: SharedString,
     hint: Option<SharedString>,
+    model: Option<String>,
+    context_percent: Option<i64>,
     scroll_y: f32,
     keep_cursor_visible: bool,
     is_selecting: bool,
@@ -209,6 +211,8 @@ impl Composer {
             placeholder: SharedString::from("Message…"),
             send_tooltip: SharedString::from("Send message · Enter"),
             hint: None,
+            model: None,
+            context_percent: None,
             scroll_y: 0.0,
             keep_cursor_visible: false,
             is_selecting: false,
@@ -217,9 +221,25 @@ impl Composer {
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
+        if Arc::ptr_eq(&self.theme, &theme) && self.fonts.ui == fonts.ui {
+            return;
+        }
         self.theme = theme;
         self.fonts = fonts;
         cx.notify();
+    }
+
+    pub fn set_status(
+        &mut self,
+        model: Option<String>,
+        percent: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model != model || self.context_percent != percent {
+            self.model = model;
+            self.context_percent = percent;
+            cx.notify();
+        }
     }
 
     pub fn set_placeholder(
@@ -1076,6 +1096,22 @@ impl Render for Composer {
             .flex()
             .items_center()
             .gap(px(s.small))
+            .when_some(self.model.clone(), |el, model| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .rounded(px(theme.radii.button))
+                        .bg(hsla(c.hover))
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.text))
+                        .child(model),
+                )
+            })
             .when_some(disabled_reason, |el, reason| {
                 el.child(
                     div()
@@ -1114,6 +1150,30 @@ impl Render for Composer {
                 })
             })
             .child(div().flex_1())
+            .when_some(self.context_percent, |el, percent| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(
+                            div()
+                                .w(px(s.leader_context_bar_width))
+                                .h(px(s.leader_context_bar_height))
+                                .bg(hsla(c.line_soft))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(percent.clamp(0, 100) as f32 / 100.0))
+                                        .bg(hsla(c.accent_2)),
+                                ),
+                        )
+                        .child(format!("{percent}%")),
+                )
+            })
             .child(send_button);
 
         div()

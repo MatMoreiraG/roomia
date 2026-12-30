@@ -110,7 +110,10 @@ impl ComposerState {
 
     /// True when the composer is enabled, has non-whitespace text, and is not mid-IME composition.
     pub fn can_send(&self) -> bool {
-        !self.is_disabled() && self.marked_range.is_none() && !self.text.trim().is_empty()
+        !self.is_disabled()
+            && self.queued_label.is_none()
+            && self.marked_range.is_none()
+            && !self.text.trim().is_empty()
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
