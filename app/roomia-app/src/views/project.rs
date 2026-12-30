@@ -13,8 +13,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Font, FontWeight,
-    HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem, IntoElement,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Font,
+    FontWeight, HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem, IntoElement,
     ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, RenderImage, Resource,
     ScrollStrategy, SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle,
     Window, canvas, div, img, point, prelude::*, px, relative, uniform_list,
@@ -132,6 +132,23 @@ pub(super) enum ProjectSource {
     Unavailable,
     Workspace(PathBuf),
 }
+
+/// Actions emitted by [`ProjectView`] that require the parent [`super::RoomiaApp`] (such as
+/// delivering a session-bound `leader_input` request to the room's running leader).
+pub(super) enum ProjectEvent {
+    SendCiFix {
+        room: PathBuf,
+        run_id: u64,
+        generation: u64,
+        prompt: String,
+    },
+    DismissCiFix {
+        room: PathBuf,
+        request_id: String,
+    },
+}
+
+impl EventEmitter<ProjectEvent> for ProjectView {}
 
 pub(super) struct ProjectView {
     source: ProjectSource,
@@ -358,6 +375,24 @@ impl ProjectView {
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    pub(super) fn ci_fix_is_current(&self, run_id: u64, generation: u64) -> bool {
+        self.ci.state.fix_is_current(run_id, generation)
+    }
+
+    pub(super) fn apply_ci_fix_state(
+        &mut self,
+        run_id: u64,
+        generation: u64,
+        next: crate::state::project_ci::FixStatus,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.ci.state.apply_fix_state(generation, run_id, next);
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     /// What the Project tab holds, for the memory log.

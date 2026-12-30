@@ -13,8 +13,8 @@ use crate::{
     state::{
         line_input::LineInput,
         project_ci::{
-            CiCheck, CiResult, CiRun, JobsStatus, LogStatus, ProjectCiState, RerunStatus,
-            RunsStatus, format_duration, parse_github_repository,
+            CiCheck, CiResult, CiRun, FixStatus, JobsStatus, LogStatus, ProjectCiState,
+            RerunStatus, RunsStatus, format_duration, parse_github_repository,
         },
         project_remote::RemoteRequest,
         project_repo::{ProjectRepoState, RepoBinding, RepoStatus},
@@ -363,6 +363,10 @@ impl ProjectCi {
             "up" => self.state.select_prev(),
             "down" => self.state.select_next(),
             "escape" => {
+                if matches!(self.state.fix_status(), FixStatus::Confirming { .. }) {
+                    self.cancel_fix(cx);
+                    return true;
+                }
                 if matches!(self.state.rerun_status(), RerunStatus::Confirming { .. }) {
                     self.cancel_rerun(cx);
                     return true;
@@ -733,6 +737,10 @@ impl ProjectCi {
             );
 
         let log_open = matches!(self.state.log_status(), LogStatus::Ready(_));
+        let fix_open = matches!(
+            self.state.fix_status(),
+            FixStatus::Confirming { run_id } if *run_id == run.id
+        );
         let jobs = self.state.jobs();
         let checks_body = match self.state.jobs_status() {
             JobsStatus::Idle | JobsStatus::Loading => {
@@ -768,7 +776,7 @@ impl ProjectCi {
                     .overflow_hidden()
                     .flex()
                     .flex_col();
-                if log_open {
+                if log_open || fix_open {
                     let natural = (jobs.len() as f32 * s.project_row_height + s.tiny * 2.0)
                         .max(s.project_row_height);
                     container
@@ -787,6 +795,7 @@ impl ProjectCi {
         };
 
         let log_section = self.render_log_section(theme, font, window, cx);
+        let fix_section = self.render_fix_section(theme, font, run, cx);
         let actions_bar = self.render_actions_bar(theme, run, cx);
 
         div()
@@ -802,6 +811,7 @@ impl ProjectCi {
             .child(subheader)
             .child(checks_body)
             .children(log_section)
+            .children(fix_section)
             .child(actions_bar)
     }
 
