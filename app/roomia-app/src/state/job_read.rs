@@ -112,16 +112,15 @@ struct ReplyRecord {
     plan: Option<serde_json::Value>,
 }
 
-/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
-/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
-/// thread that cannot be read in full is an error, never an empty queue.
-#[allow(dead_code)] // Consumed when the chat view wires the chair composer.
+/// [`reply_target_in`] for the room at `path`.
+#[cfg(test)]
 pub fn reply_target(path: &Path, job_id: &str) -> Result<chair_reply::Target, String> {
     reply_target_in(&open(path)?, job_id)
 }
 
-/// [`reply_target`] for an already opened [`Room`].
-#[allow(dead_code)]
+/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
+/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
+/// thread that cannot be read in full is an error, never an empty queue.
 pub fn reply_target_in(room: &Room, job_id: &str) -> Result<chair_reply::Target, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     // The view projects the status: a job whose process is gone is no longer running.

@@ -14,16 +14,18 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, ElementId, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, ease_in_out, point,
+    Animation, AnimationExt, AnyElement, AppContext, Context, ElementId, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, ease_in_out, point,
     prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
     jobs::Status,
+    models::display_name,
     registry::RoomPaths,
     room::Room,
+    thread::{Thread, ThreadId},
     view,
 };
 
@@ -31,15 +33,19 @@ use super::{
     RoomiaApp, Tab, hsla, motion,
     terminal::Closing,
     widgets::{
+        button,
         chat::{ChatCtx, ChatEvent, Emit, HeaderInfo, chat_body, chat_header, report_scroll},
         chat_links::LinkTarget,
+        composer::{Composer, ComposerEvent},
     },
 };
 use crate::state::{
     Details,
     chair_dock::KeptView,
+    chair_reply::{self, ChairReply, Outgoing, Target},
     chat::{ChatSession, ChatState, MASK, SessionReadError, Who},
-    job_read::{ChatTail, ReadOutcome, session_thread_in},
+    chat_drafts::{DraftKey, SendId},
+    job_read::{ChatTail, ReadOutcome, reply_target_in, session_thread_in},
 };
 
 /// Base beat of the live read, before the hardware throttling of `poll_every`.
@@ -65,6 +71,7 @@ struct Info {
     chair: String,
     agent: String,
     role: String,
+    model: Option<String>,
 }
 
 /// The job record as the chat needs it.
@@ -83,6 +90,8 @@ struct Loaded {
     error: Option<String>,
     meta: Result<Meta, String>,
     reply: Option<String>,
+    /// Where a reply goes; `None` when the job's record or thread cannot be read.
+    target: Option<Target>,
     /// The logs to read, the session's oldest job first.
     logs: Vec<Log>,
 }
@@ -98,6 +107,18 @@ struct Log {
 struct Follow {
     log: Log,
     tail: ChatTail,
+    /// The log was read to its end after the job finished.
+    drained: bool,
+}
+
+impl Follow {
+    fn new(agent: &str, log: Log) -> Self {
+        Self {
+            tail: ChatTail::new(agent, &log.job_id),
+            log,
+            drained: false,
+        }
+    }
 }
 
 /// What one beat of the live read found.
@@ -108,6 +129,10 @@ struct Beat {
     reset: Vec<String>,
     /// The record of the chat's own job.
     meta: Option<Meta>,
+    /// Where a reply goes now, read with the record of an open conversation.
+    target: Option<Target>,
+    /// The saved turns of the chat's own job, read with `target`.
+    thread: Option<Thread>,
     /// The chat's own job was finished and its log has been read to its end.
     own_done: bool,
     /// Every log of the session has been read to its end.
@@ -129,6 +154,14 @@ pub(super) struct ChatController {
     reply: Option<String>,
     /// Why the session could not be read; partial failures are kept in the state.
     error: Option<String>,
+    /// Where a reply goes, as last read.
+    target: Option<Target>,
+    /// The draft slot of the session `target` names.
+    draft: Option<DraftKey>,
+    /// The reply composer, only while the job takes replies.
+    editor: Option<Entity<Composer>>,
+    /// The next beat reads the job record too, to show a turn just sent.
+    check_now: bool,
     scroll: ScrollHandle,
     /// The view this conversation was left with, until the log is read and it can be scrolled.
     restore: Option<KeptView>,
@@ -144,6 +177,16 @@ pub(super) struct ChatController {
 }
 
 impl ChatController {
+    /// What the composer shows; `None` for a job that takes no reply.
+    fn composer_reply(&self) -> Option<ChairReply> {
+        composer_reply(self.target.as_ref())
+    }
+
+    /// Whether the job holds a conversation, so a later turn can make it run again.
+    fn conversation_open(&self) -> bool {
+        self.target.as_ref().is_some_and(in_conversation)
+    }
+
     /// Takes a read of the job record. Returns the job's status when it differs from the last
     /// read's.
     fn set_meta(&mut self, meta: &Meta) -> Option<Status> {
@@ -186,6 +229,28 @@ impl ChatController {
         let secs = (end - started).num_seconds().max(0) as u64;
         std::mem::replace(&mut self.elapsed_secs, secs) != secs
     }
+}
+
+fn composer_reply(target: Option<&Target>) -> Option<ChairReply> {
+    target
+        .map(|target| chair_reply::reply(&target.facts))
+        .filter(|reply| reply.composer)
+}
+
+fn in_conversation(target: &Target) -> bool {
+    target.facts.conversation.is_some()
+}
+
+/// The line over the composer: what sending does when the turn does not simply start now.
+fn composer_hint(reply: &ChairReply) -> Option<String> {
+    if let Some(limit) = reply.raises_limit {
+        return Some(text::raises_limit(limit));
+    }
+    reply.queued_label?;
+    Some(match reply.queued_turns {
+        0 => text::waits_for_agent().to_owned(),
+        waiting => text::waits_behind(waiting),
+    })
 }
 
 /// Whether a result for `(room, job_id, generation)` belongs to the chat that is open now.
@@ -275,6 +340,7 @@ fn read_meta(room: &Room, job_id: &str) -> Result<Meta, String> {
             chair: job.chair.map(text::chair).unwrap_or_default(),
             agent: job.agent.clone(),
             role: job.role.clone().unwrap_or_default(),
+            model: job.model.clone(),
         },
         started: job.started,
         finished: job.finished,
@@ -293,6 +359,7 @@ fn load(room_path: &Path, job_id: &str, reply_bytes: u64) -> Loaded {
                 error: None,
                 meta: Err(error),
                 reply: None,
+                target: None,
                 logs: Vec::new(),
             };
         }
@@ -336,6 +403,7 @@ fn load(room_path: &Path, job_id: &str, reply_bytes: u64) -> Loaded {
         error,
         meta,
         reply,
+        target: reply_target_in(&room, job_id).ok(),
         logs,
     }
 }
@@ -351,25 +419,52 @@ fn scope_events(items: &mut [ChatItem], job_id: &str) {
 }
 
 /// Blocking: one beat. Reads what was appended to each log still followed; with `check` also
-/// reads the job records. A finished job's log is read to its end, drained and let go.
-fn beat(follows: &Mutex<Vec<Follow>>, room_path: &Path, job_id: &str, check: bool) -> Beat {
+/// reads the job records. A finished job's log is read to its end, drained and let go, except the
+/// chat's own while its conversation is `open`: the next turn goes on in the same log.
+fn beat(
+    follows: &Mutex<Vec<Follow>>,
+    room_path: &Path,
+    job_id: &str,
+    check: bool,
+    open: bool,
+) -> Beat {
     let mut follows = follows.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut out = Beat::default();
     if check && let Ok(room) = crate::state::read::open_room(room_path, &RoomPaths::read()) {
         out.meta = read_meta(&room, job_id).ok();
-        for follow in follows.iter_mut().filter(|follow| !follow.log.finished) {
-            let status = if follow.log.job_id == job_id {
+        if open {
+            out.target = reply_target_in(&room, job_id).ok();
+            out.thread = ThreadId::new(job_id)
+                .and_then(|id| Thread::load(room.path(), &id))
+                .ok()
+                .flatten();
+        }
+        for follow in follows.iter_mut() {
+            let own = follow.log.job_id == job_id;
+            if follow.log.finished && !(own && open) {
+                continue;
+            }
+            let status = if own {
                 out.meta.as_ref().map(|meta| meta.status)
             } else {
                 read_meta(&room, &follow.log.job_id)
                     .ok()
                     .map(|meta| meta.status)
             };
-            follow.log.finished = status.is_some_and(finished_status);
+            if let Some(status) = status {
+                follow.log.finished = finished_status(status);
+            }
         }
     }
+    // The conversation as just read, so its last turn is not followed for one beat more.
+    let open = out.target.as_ref().map_or(open, in_conversation);
     follows.retain_mut(|follow| {
-        let Follow { log, tail } = follow;
+        let keep = open && follow.log.job_id == job_id;
+        // An idle conversation is only looked at together with its record.
+        if keep && follow.log.finished && follow.drained && !check {
+            return true;
+        }
+        let Follow { log, tail, drained } = follow;
         let mut read = ReadOutcome::default();
         // A finished job is read to the end; a running one gets a bounded number of reads.
         let reads = if log.finished {
@@ -388,6 +483,7 @@ fn beat(follows: &Mutex<Vec<Follow>>, room_path: &Path, job_id: &str, check: boo
         if log.finished {
             read.items.extend(tail.drain());
         }
+        *drained = log.finished;
         if log.job_id != job_id {
             scope_events(&mut read.items, &log.job_id);
         }
@@ -396,9 +492,11 @@ fn beat(follows: &Mutex<Vec<Follow>>, room_path: &Path, job_id: &str, check: boo
         }
         out.outcome.gap_before |= read.gap_before;
         out.outcome.items.append(&mut read.items);
-        !log.finished
+        !log.finished || keep
     });
-    out.own_done = !follows.iter().any(|follow| follow.log.job_id == job_id);
+    out.own_done = !follows
+        .iter()
+        .any(|follow| follow.log.job_id == job_id && !follow.drained);
     out.done = follows.is_empty();
     out
 }
@@ -756,6 +854,10 @@ impl RoomiaApp {
             status: None,
             reply: None,
             error: None,
+            target: None,
+            draft: None,
+            editor: None,
+            check_now: false,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             focus_pending: true,
@@ -846,17 +948,24 @@ impl RoomiaApp {
                     };
                     cx.background_executor().timer(every).await;
                 }
-                match this.read_with(cx, |app, _| app.chat_accepts(&room, &job_id, generation)) {
-                    Ok(true) => {}
-                    _ => return,
-                }
-                let check = beats.is_multiple_of(STATUS_EVERY);
+                let asked = this.update(cx, |app, _| {
+                    if !app.chat_accepts(&room, &job_id, generation) {
+                        return None;
+                    }
+                    let chat = app.chat.as_mut()?;
+                    let now = std::mem::take(&mut chat.check_now);
+                    Some((now, chat.conversation_open()))
+                });
+                let Ok(Some((now, open))) = asked else {
+                    return;
+                };
+                let check = now || beats.is_multiple_of(STATUS_EVERY);
                 beats += 1;
                 let result = {
                     let follows = follows.clone();
                     let (room, job_id) = (room.clone(), job_id.clone());
                     cx.background_executor()
-                        .spawn(async move { beat(&follows, &room, &job_id, check) })
+                        .spawn(async move { beat(&follows, &room, &job_id, check, open) })
                         .await
                 };
                 match this.update(cx, |app, cx| {
@@ -882,6 +991,9 @@ impl RoomiaApp {
         if !self.chat_accepts(room, job_id, generation) {
             return None;
         }
+        if let Some(target) = loaded.target {
+            self.set_chat_target(target);
+        }
         let chat = self.chat.as_mut()?;
         chat.state.set_session(loaded.session);
         chat.error = loaded.error;
@@ -894,10 +1006,7 @@ impl RoomiaApp {
                 let follows: Vec<Follow> = loaded
                     .logs
                     .into_iter()
-                    .map(|log| Follow {
-                        tail: ChatTail::new(&meta.info.agent, &log.job_id),
-                        log,
-                    })
+                    .map(|log| Follow::new(&meta.info.agent, log))
                     .collect();
                 if follows.is_empty() {
                     chat.restore_scroll();
@@ -928,10 +1037,16 @@ impl RoomiaApp {
         if !self.chat_accepts(room, job_id, generation) {
             return true;
         }
+        let retargeted = beat
+            .target
+            .is_some_and(|target| self.set_chat_target(target));
         let Some(chat) = self.chat.as_mut() else {
             return true;
         };
-        let mut changed = !beat.reset.is_empty();
+        let mut changed = retargeted || !beat.reset.is_empty();
+        if let Some(thread) = beat.thread {
+            changed |= chat.state.set_thread(thread);
+        }
         for job in &beat.reset {
             chat.state.forget_job(job);
         }
@@ -976,6 +1091,212 @@ impl RoomiaApp {
         {
             self.read_selected_room(cx);
         }
+    }
+
+    /// Takes a read of where replies go. Returns whether what the composer shows changed.
+    fn set_chat_target(&mut self, target: Target) -> bool {
+        let Some(chat) = self.chat.as_mut() else {
+            return false;
+        };
+        let before = (chat.composer_reply(), chat.draft.take());
+        chat.draft = Some(target.draft_key(&mut self.chair_replies.drafts, &chat.state.room));
+        self.chair_replies.note_progress(&chat.state.room, &target);
+        chat.target = Some(target);
+        let now = chat.composer_reply();
+        if before.0.is_some() && now.is_none() {
+            // The composer may have had the keyboard.
+            chat.focus_pending = true;
+        }
+        before != (now, chat.draft.clone())
+    }
+
+    /// Whether the reply composer has the keyboard.
+    pub(super) fn chair_composer_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.chat
+            .as_ref()
+            .and_then(|chat| chat.editor.as_ref())
+            .is_some_and(|editor| editor.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Matches the composer to the job: none for a job that takes no reply.
+    fn sync_chair_composer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        let Some(key) = chat
+            .draft
+            .clone()
+            .filter(|_| composer_reply(chat.target.as_ref()).is_some())
+        else {
+            chat.editor = None;
+            return;
+        };
+        let editor = chat.editor.get_or_insert_with(|| {
+            let editor = cx.new(|cx| {
+                let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
+                editor.set_placeholder(text::composer_placeholder(), cx);
+                editor
+            });
+            cx.subscribe(&editor, |app, editor, event, cx| {
+                app.chair_composer_event(&editor, event, cx);
+            })
+            .detach();
+            editor
+        });
+        let drafts = &self.chair_replies.drafts;
+        let draft = drafts.draft_text(&key).unwrap_or_default();
+        // The label also holds the next message back until this one has its receipt.
+        let sending = drafts
+            .has_in_flight(&key)
+            .then(|| text::sending().to_owned());
+        let model = chat.info.model.as_deref().map(display_name);
+        editor.update(cx, |editor, cx| {
+            editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+            editor.set_status(model, Default::default(), cx);
+            if editor.text() != draft {
+                editor.set_text(draft, window, cx);
+            }
+            if editor.state().queued_label() != sending.as_deref() {
+                editor.set_queued_label(sending, cx);
+            }
+        });
+    }
+
+    fn chair_composer_event(
+        &mut self,
+        editor: &Entity<Composer>,
+        event: &ComposerEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self
+            .chat
+            .as_ref()
+            .filter(|chat| chat.editor.as_ref() == Some(editor))
+        else {
+            return;
+        };
+        let (Some(key), Some(target)) = (chat.draft.clone(), chat.target.as_ref()) else {
+            return;
+        };
+        match event {
+            ComposerEvent::Changed => {
+                *self.chair_replies.drafts.composer_mut(&key) = editor.read(cx).state().clone();
+            }
+            ComposerEvent::Send(text) => {
+                let raise = chair_reply::reply(&target.facts).raises_limit.is_some();
+                let now = Utc::now().timestamp_micros();
+                let sent = self
+                    .chair_replies
+                    .start(&key, &target.job_id, text, raise, now);
+                if let Some((id, out)) = sent {
+                    // Before the next frame, so a second Enter finds the composer held.
+                    editor.update(cx, |editor, cx| {
+                        editor.set_queued_label(Some(text::sending().to_owned()), cx);
+                    });
+                    self.deliver_chair_turn(key, id, out, cx);
+                }
+            }
+        }
+    }
+
+    /// Sends the turn whose outcome is unknown again, as the same turn.
+    fn retry_chair_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        let (Some(key), Some(target)) = (chat.draft.clone(), chat.target.as_ref()) else {
+            return;
+        };
+        let raise = chair_reply::reply(&target.facts).raises_limit.is_some();
+        if let Some((id, out)) = self.chair_replies.retry(&key, &target.job_id, raise) {
+            self.deliver_chair_turn(key, id, out, cx);
+        }
+    }
+
+    fn deliver_chair_turn(
+        &mut self,
+        key: DraftKey,
+        id: SendId,
+        out: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        let binary = self.roomia.clone();
+        cx.spawn(async move |this, cx| {
+            let job_id = out.job_id.clone();
+            let room = key.room.clone();
+            let delivery = cx
+                .background_executor()
+                .spawn(async move { chair_reply::deliver(binary, &room, &out) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let saved = app.chair_replies.settle(&key, id, &job_id, delivery);
+                if let Some(chat) = app.chat.as_mut()
+                    && chat.state.key() == (key.room(), job_id.as_str())
+                {
+                    chat.check_now = true;
+                    if saved {
+                        chat.state.follow();
+                        chat.scroll.scroll_to_bottom();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The composer with what the person should know before sending, and what went wrong with
+    /// the last message. `None` for a job that takes no reply and has no such message.
+    fn chair_composer(&self, chat: &ChatController, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let (room, job_id) = chat.state.key();
+        let unconfirmed = chat
+            .draft
+            .as_ref()
+            .and_then(|key| self.chair_replies.unconfirmed(key, job_id))
+            .and_then(|send| send.status.error_reason())
+            .map(text::unconfirmed);
+        let problem = self.chair_replies.problem(room, job_id).map(str::to_owned);
+        let hint = chat.composer_reply().as_ref().and_then(composer_hint);
+        if chat.editor.is_none() && unconfirmed.is_none() && problem.is_none() {
+            return None;
+        }
+        let line = |text: String, color| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(SharedString::from(text))
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .px(px(s.pad))
+                .pt(px(s.pad_small))
+                .pb(px(s.pad))
+                .children(problem.map(|text| div().flex().child(line(text, c.warn))))
+                .children(unconfirmed.map(|text| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .child(line(text, c.warn))
+                        .child(
+                            button(theme, "chair-send-again", text::send_again(), false)
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_chair_turn(cx))),
+                        )
+                }))
+                .children(hint.map(|text| div().flex().child(line(text, c.muted))))
+                .children(chat.editor.clone())
+                .into_any_element(),
+        )
     }
 
     fn chat_toast(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1094,13 +1415,17 @@ impl RoomiaApp {
         }
     }
 
-    /// Moves the keyboard to the chat when it asked for it. Returns whether a chat is open.
+    /// Moves the keyboard to the chat when it asked for it; the composer keeps it when it has
+    /// it. Returns whether a chat is open.
     pub(super) fn focus_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let typing = self.chair_composer_focused(window, cx);
         let Some(chat) = self.chat.as_mut() else {
             return false;
         };
         chat.focus_pending = false;
-        chat.focus.focus(window, cx);
+        if !typing {
+            chat.focus.focus(window, cx);
+        }
         true
     }
 
@@ -1111,6 +1436,7 @@ impl RoomiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.sync_chair_composer(window, cx);
         if self.chat.as_ref().is_some_and(|chat| chat.focus_pending) {
             self.focus_chat(window, cx);
         }
@@ -1188,6 +1514,7 @@ impl RoomiaApp {
                 }),
             )
             .child(chat_body(&ctx, &chat.state, &chat.scroll))
+            .children(self.chair_composer(chat, cx))
             .children(chat.toast.as_ref().map(|(_, text)| {
                 div()
                     .absolute()
@@ -1273,6 +1600,56 @@ mod text {
         };
         text.replace("{count}", &count.to_string())
             .replace("{thread_id}", thread_id)
+    }
+
+    pub fn composer_placeholder() -> &'static str {
+        t("chat.composer_placeholder", "Message the agent…")
+    }
+
+    pub fn sending() -> &'static str {
+        t("chat.sending", "Sending…")
+    }
+
+    pub fn waits_for_agent() -> &'static str {
+        t(
+            "chat.waits_for_agent",
+            "The agent is working. Your message waits until it finishes.",
+        )
+    }
+
+    pub fn waits_behind(waiting: usize) -> String {
+        let text = if waiting == 1 {
+            t(
+                "chat.waits_behind_one",
+                "{count} message is waiting. Yours goes after it.",
+            )
+        } else {
+            t(
+                "chat.waits_behind_many",
+                "{count} messages are waiting. Yours goes after them.",
+            )
+        };
+        text.replace("{count}", &waiting.to_string())
+    }
+
+    pub fn raises_limit(limit: u32) -> String {
+        t(
+            "chat.raises_limit",
+            "This conversation reached its limit of {limit} round trips. Sending a message raises the limit.",
+        )
+        .replace("{limit}", &limit.to_string())
+    }
+
+    pub fn unconfirmed(reason: &str) -> String {
+        t(
+            "chat.unconfirmed",
+            "It is not known whether your last message was saved: {reason}",
+        )
+        .replace("{reason}", reason)
+    }
+
+    pub fn send_again() -> &'static str {
+        t("chat.send_again", "Send again")
     }
 
     pub fn log_truncated() -> &'static str {
@@ -1539,12 +1916,9 @@ mod tests {
         let follows = loaded
             .logs
             .into_iter()
-            .map(|log| Follow {
-                tail: ChatTail::new("codex", &log.job_id),
-                log,
-            })
+            .map(|log| Follow::new("codex", log))
             .collect();
-        let read = beat(&Mutex::new(follows), &room, "j0001", true);
+        let read = beat(&Mutex::new(follows), &room, "j0001", true, false);
         assert!(read.done && read.own_done);
         let mut state = ChatState::new(&room, "j0001", "chairs");
         state.set_session(loaded.session);
@@ -1566,6 +1940,112 @@ mod tests {
         // Both job ids stay resolvable, so a mention of an earlier job opens it.
         assert!(state.timeline().link_tasks().contains("j0001"));
         assert!(state.timeline().link_tasks().contains("j0002"));
+    }
+
+    /// Writes job `j0002` of [`session_room`] with `extra` fields.
+    fn write_job(room: &Path, status: &str, extra: &str) {
+        std::fs::write(
+            room.join("jobs/j0002.json"),
+            format!(
+                r#"{{"id":"j0002","status":"{status}","agent":"codex","account":"work",
+                   "task":"Task j0002","started":"2026-12-01T10:02:00Z",
+                   "finished":"2026-12-01T10:02:30Z","pid":0,"session":"s1"{extra}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    const CONVERSATION: &str =
+        r#","chair":1,"conversation":{"round_trips":1,"limit":4,"on_limit":"cancel"}"#;
+
+    #[test]
+    fn only_a_job_that_takes_a_turn_gets_a_composer() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = session_room(dir.path());
+        let shown = |status: &str, extra: &str| {
+            write_job(&room, status, extra);
+            composer_reply(load(&room, "j0002", 1024).target.as_ref())
+        };
+        let open = shown("done", CONVERSATION).unwrap();
+        assert_eq!(composer_hint(&open), None);
+        // One call, no conversation: nothing is offered, whatever the job's end.
+        assert_eq!(shown("done", r#","chair":1"#), None);
+        assert_eq!(shown("failed", r#","chair":1"#), None);
+        // Neither a job that writes, nor a freed chair, nor a conversation that is over.
+        let writes = format!(r#"{CONVERSATION},"access":{{"edit":["src"]}}"#);
+        assert_eq!(shown("done", &writes), None);
+        let freed = format!(r#"{CONVERSATION},"chair_freed":"2026-12-01T10:03:00Z""#);
+        assert_eq!(shown("done", &freed), None);
+        let full = CONVERSATION.replace(r#""round_trips":1"#, r#""round_trips":4"#);
+        assert_eq!(shown("done", &full), None);
+        let asks = full.replace("cancel", "ask");
+        let hint = composer_hint(&shown("done", &asks).unwrap()).unwrap();
+        assert!(hint.contains("limit of 4"), "{hint}");
+        // The first job of the session holds no conversation of its own.
+        assert_eq!(
+            composer_reply(load(&room, "j0001", 1024).target.as_ref()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_open_conversation_is_followed_into_its_next_turn() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = session_room(dir.path());
+        write_job(&room, "done", CONVERSATION);
+        let loaded = load(&room, "j0002", 1024);
+        assert!(in_conversation(loaded.target.as_ref().unwrap()));
+        let follows = Mutex::new(
+            loaded
+                .logs
+                .into_iter()
+                .map(|log| Follow::new("codex", log))
+                .collect(),
+        );
+        let first = beat(&follows, &room, "j0002", true, true);
+        assert!(first.own_done && !first.done);
+        assert!(first.thread.is_none());
+
+        let turn = NewTurn {
+            operation: OperationId::new("op").unwrap(),
+            author: Author::Person,
+            text: "and now?".into(),
+            state: DeliveryState::Queued,
+            strict: false,
+            job: Some("j0002".into()),
+        };
+        Thread::append(&room, &ThreadId::new("j0002").unwrap(), turn, Utc::now()).unwrap();
+        let log = room.join("jobs/j0002.log");
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        text.push_str(
+            "\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_9\",\"type\":\"agent_message\",\"text\":\"next\"}}\n",
+        );
+        std::fs::write(&log, text).unwrap();
+        // Between two reads of the record an idle conversation costs nothing.
+        assert!(
+            beat(&follows, &room, "j0002", false, true)
+                .outcome
+                .items
+                .is_empty()
+        );
+        let next = beat(&follows, &room, "j0002", true, true);
+        assert_eq!(next.outcome.items.len(), 1);
+        assert_eq!(next.target.unwrap().facts.queued_turns, 1);
+
+        let mut state = ChatState::new(&room, "j0002", "chairs");
+        state.set_session(loaded.session);
+        let thread = next.thread.unwrap();
+        assert!(state.set_thread(thread.clone()));
+        assert!(!state.set_thread(thread));
+        assert!(state.display_items().iter().any(
+            |item| matches!(&item.kind, ChatKind::LeaderMessage { text } if text == "and now?")
+        ));
+
+        // The conversation ended: the log is let go.
+        write_job(&room, "done", r#","chair":1"#);
+        assert!(beat(&follows, &room, "j0002", true, true).done);
     }
 
     #[test]

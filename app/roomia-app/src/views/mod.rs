@@ -367,6 +367,8 @@ pub struct RoomiaApp {
     chat_generation: u64,
     /// The small readers of the busy chairs on screen (`views::chat`).
     previews: chat::PreviewStore,
+    /// What was typed in the chair chats and sent from them (`views::chat`).
+    chair_replies: crate::state::chair_reply::Replies,
     /// The chat views of the leader panes (`views::leader_chat`).
     leader_chats: leader_chat::LeaderChats,
     /// The Planning views of the leader panes (`views::meeting`).
@@ -662,6 +664,7 @@ impl RoomiaApp {
             chat: None,
             chat_generation: 0,
             previews: chat::PreviewStore::default(),
+            chair_replies: crate::state::chair_reply::Replies::default(),
             leader_chats: leader_chat::LeaderChats::default(),
             meetings: meeting::MeetingViews::default(),
             jobs_scroll: UniformListScrollHandle::new(),
