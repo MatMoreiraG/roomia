@@ -265,7 +265,7 @@
 "ci.log_search_clear" = "Clear"
 "ci.log_search_placeholder" = "Search log…"
 "ci.log_truncated" = "Truncated at 256 KB"
-"ci.no_github_remote" = "This project has no github.com remote."
+"ci.no_github_remote" = "This project has no GitHub remote."
 "ci.refresh" = "Refresh"
 "ci.refreshing" = "Refreshing…"
 "ci.rerun_all" = "Re-run all"
