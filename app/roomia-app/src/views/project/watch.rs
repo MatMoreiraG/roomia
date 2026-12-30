@@ -6,6 +6,41 @@ use std::{
 };
 
 impl ProjectView {
+    /// Polls live repository metadata independently of the active Project sub-tab, tagging every
+    /// read with `ProjectRepoState`'s request generation so stale results are dropped.
+    pub(super) fn watch_repo(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(request) = this.update(cx, |view, _| view.repo.begin_refresh()) else {
+                    break;
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                let workspace = request.workspace().to_path_buf();
+                let result = cx
+                    .background_spawn(async move {
+                        if !workspace.is_dir() {
+                            return Err(words::workspace_unavailable().to_owned());
+                        }
+                        roomia_core::project_git::repo_state(&workspace)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await;
+                let Ok(every) = this.update(cx, |view, cx| {
+                    let outcome = view.repo.apply_result(&request, result);
+                    if outcome.changed() {
+                        cx.notify();
+                    }
+                    view.every
+                }) else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
     pub(super) fn watch(root: PathBuf, file_cap: usize, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let root = Arc::new(root);
@@ -198,7 +233,6 @@ impl GitFolder {
 pub(super) struct ProjectRead {
     pub(super) index: Arc<PathIndex>,
     head: Option<String>,
-    pub(super) git_label: Option<String>,
     pub(super) took: Duration,
 }
 
@@ -209,7 +243,7 @@ impl ProjectRead {
             return Err(words::workspace_unavailable().into());
         }
         let mut head = None;
-        let (index, git_label) = if let Some(repo) = repo {
+        let index = if let Some(repo) = repo {
             let paths = git(
                 root,
                 &[
@@ -265,14 +299,13 @@ impl ProjectRead {
             paths.retain(|path| !removed.contains(path.as_str()));
             let mut index = PathIndex::new(paths, cap);
             index.apply_status(&changes);
-            (index, Some(git_label(&status, changes.len())))
+            index
         } else {
-            (project_tree::walk_dir(root, cap), None)
+            project_tree::walk_dir(root, cap)
         };
         Ok(Self {
             index: Arc::new(index),
             head,
-            git_label,
             took: start.elapsed(),
         })
     }
@@ -529,36 +562,6 @@ fn read_history(
     commits
 }
 
-fn git_label(status: &[u8], changes: usize) -> String {
-    let mut branch = None;
-    let mut oid = None;
-    for record in status
-        .split(|byte| *byte == 0)
-        .take_while(|record| record.starts_with(b"#"))
-    {
-        if let Some(head) = record.strip_prefix(b"# branch.head ")
-            && head != b"(detached)"
-        {
-            branch = Some(String::from_utf8_lossy(head));
-        }
-        if let Some(head) = record.strip_prefix(b"# branch.oid ")
-            && let Some(short) = head
-                .get(..7)
-                .filter(|sha| sha.iter().all(u8::is_ascii_hexdigit))
-        {
-            oid = Some(String::from_utf8_lossy(short));
-        }
-    }
-    let changed = (changes > 0).then(|| words::changed_count(changes));
-    branch
-        .iter()
-        .map(|value| value.as_ref())
-        .chain(oid.iter().map(|value| value.as_ref()))
-        .chain(changed.as_deref())
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +632,6 @@ mod tests {
         assert_eq!(names, [".gitignore", "new.txt", "tracked.txt"]);
         assert_eq!(read.index.change("new.txt"), Some(Change::Untracked));
         assert_eq!(read.index.change("tracked.txt"), Some(Change::Added));
-        assert_eq!(read.git_label.as_deref(), Some("main · 4 changed"));
 
         let untracked = repo.path().join("untracked");
         fs::create_dir(&untracked).unwrap();
