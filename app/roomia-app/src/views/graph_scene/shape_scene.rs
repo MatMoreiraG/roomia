@@ -159,7 +159,7 @@ impl SceneCache {
                 buffer,
                 &projection,
                 &graph.visible_mask,
-                PointBudget::from_budget(budget),
+                PointBudget::from_budget(budget).fitted(&projection),
             )
         };
         let projected_notes = points.notes.len();

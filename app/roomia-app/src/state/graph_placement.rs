@@ -10,14 +10,15 @@
 //! - an empty vault (zero folders, zero notes) still renders the complete [`BASE_REGIONS`]-section
 //!   shape (8 Brain lobes, 8 World continents + sea, or 8 Galaxy arms);
 //! - adding, removing, filtering or reordering notes within existing folders never moves any
-//!   remaining note's 3D position;
+//!   remaining note's 3D position, except that a Brain sized by population
+//!   ([`RegionMap::spread_over`]) is redrawn when a region's share of the notes crosses a step;
 //! - switching between Brain, World and Galaxy preserves every folder's and note's region index.
 
 use std::collections::{BTreeMap, HashMap};
 
 use super::graph_shape::{
     ANATOMY_NAMES, BASE_REGIONS, CONTINENT_NAMES, GraphShape, MAX_REGIONS, ShapeCloud, Vec3,
-    identity_hash,
+    identity_hash, surface_shares,
 };
 
 /// Known vault folders in canonical display order, matching `state::memory::FOLDERS`.
@@ -95,6 +96,8 @@ pub struct RegionMap {
     /// Lookup from every known folder key (including overflow beyond [`MAX_REGIONS`]) to its
     /// region index in `0..cloud_region_count()`.
     by_key: HashMap<String, usize>,
+    /// Each region's part of the Brain's surface ([`surface_shares`]), or empty for the lobes.
+    shares: Vec<u16>,
 }
 
 impl RegionMap {
@@ -142,7 +145,27 @@ impl RegionMap {
             }
         }
 
-        Self { slots, by_key }
+        Self {
+            slots,
+            by_key,
+            shares: Vec::new(),
+        }
+    }
+
+    /// This map with the Brain's surface divided by how many of `notes` each region holds, so a
+    /// dense folder spreads over more of it. Pass the whole vault: the sizes stay with the map,
+    /// so showing part of it moves nothing.
+    pub fn spread_over(mut self, notes: &[NoteSpec]) -> Self {
+        let mut populations = vec![0; self.cloud_region_count()];
+        for note in notes {
+            populations[self.resolve_folder(&note.folder)] += 1;
+        }
+        self.shares = surface_shares(&populations);
+        self
+    }
+
+    fn cloud(&self, shape: GraphShape) -> ShapeCloud {
+        ShapeCloud::build_shared(shape, self.cloud_region_count(), &self.shares)
     }
 
     /// True when the vault has no folders (empty vault).
@@ -199,7 +222,7 @@ impl RegionMap {
     /// Places `notes` onto `shape` using this fixed region map without altering region slots.
     pub fn place(&self, shape: GraphShape, notes: &[NoteSpec]) -> ShapePlacement {
         let region_count = self.cloud_region_count();
-        let cloud = ShapeCloud::build(shape, region_count);
+        let cloud = self.cloud(shape);
         // Registered folders are members even when `notes` holds none of theirs.
         let mut tallies = vec![BTreeMap::<&str, usize>::new(); region_count];
         for (key, &region) in &self.by_key {
@@ -321,8 +344,7 @@ impl ShapePlacement {
         if shape == self.shape {
             return self.clone();
         }
-        let region_count = self.region_map.cloud_region_count();
-        let cloud = ShapeCloud::build(shape, region_count);
+        let cloud = self.region_map.cloud(shape);
         let members = self.regions.iter().map(|r| r.members.clone()).collect();
         let notes: Vec<PlacedNote> = self
             .notes
@@ -405,7 +427,12 @@ fn build_placed_regions(
         .into_iter()
         .enumerate()
         .map(|(index, members)| {
-            let place = place_name(shape, index, region_count);
+            // A region sized by its notes is not a lobe, so it has no anatomical name.
+            let place = if shape == GraphShape::Brain && !region_map.shares.is_empty() {
+                format!("Region {}", index + 1)
+            } else {
+                place_name(shape, index, region_count)
+            };
             let slot = region_map.slots().get(index);
             let folder_key = slot.map(|s| s.key.clone());
             let label = slot.map_or_else(|| place.clone(), |s| s.label.clone());
@@ -747,6 +774,30 @@ mod tests {
             assert_ne!(brain.notes[i].position, world.notes[i].position);
             assert_ne!(world.notes[i].position, galaxy.notes[i].position);
         }
+    }
+
+    #[test]
+    fn a_dense_folder_spreads_over_the_brain_and_keeps_its_places() {
+        let notes: Vec<NoteSpec> = (0..2000)
+            .map(|i| {
+                let folder = if i < 1900 { "modules" } else { "files" };
+                NoteSpec::new(format!("{folder}/{i}.md"), folder)
+            })
+            .collect();
+        let map = RegionMap::build(sample_folders(8)).spread_over(&notes);
+        let brain = map.place(GraphShape::Brain, &notes);
+        let total: usize = brain.cloud.regions.iter().map(Vec::len).sum();
+        assert!(brain.cloud.regions[0].len() > total * 3 / 4);
+        assert!(brain.cloud.regions.iter().all(|dots| !dots.is_empty()));
+        assert_eq!(brain.regions[0].place, "Region 1");
+
+        // Showing part of the vault moves nothing, and the shapes round-trip.
+        let part = map.place(GraphShape::Brain, &notes[..1]);
+        assert_eq!(part.notes[0], brain.notes[0]);
+        let back = brain
+            .with_shape(GraphShape::World)
+            .with_shape(GraphShape::Brain);
+        assert_eq!(back, brain);
     }
 
     #[test]

@@ -210,7 +210,8 @@ impl ShapeBuffer {
                 NoteSpec::new(path, folder)
             })
             .collect();
-        let placement = Arc::new(RegionMap::build(folder_specs).place(shape, &note_specs));
+        let region_map = RegionMap::build(folder_specs).spread_over(&note_specs);
+        let placement = Arc::new(region_map.place(shape, &note_specs));
         let (decorative, region_dot_ranges) = build_decorative(&placement);
         let notes: Vec<NotePoint> = placement
             .notes

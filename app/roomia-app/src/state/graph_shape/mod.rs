@@ -40,6 +40,10 @@ const GALAXY_DOTS: usize = 3200;
 /// Radius of the [`GraphShape::World`] sphere.
 const GLOBE_RADIUS: f32 = 0.98;
 
+/// Steps a vault's notes are counted in when sizing the Brain's regions. A region's patch changes
+/// only when its share of the notes crosses a step, so most edits move no note.
+const SURFACE_STEPS: usize = 40;
+
 const BRAIN_W: usize = 600;
 const BRAIN_H: usize = 460;
 const WORLD_W: usize = 1440;
@@ -101,6 +105,17 @@ impl ShapeCloud {
             GraphShape::Brain => build_brain(count),
             GraphShape::World => build_world(count),
             GraphShape::Galaxy => build_galaxy(count),
+        }
+    }
+
+    /// [`Self::build`], except that a Brain given `shares` (one per region, from
+    /// [`surface_shares`]) divides its surface in those proportions instead of by lobe. The
+    /// outline and the hemispheres are the same either way.
+    pub fn build_shared(shape: GraphShape, region_count: usize, shares: &[u16]) -> Self {
+        if shape == GraphShape::Brain && !shares.is_empty() {
+            brain_cloud(spread_regions(brain_base(), shares))
+        } else {
+            Self::build(shape, region_count)
         }
     }
 
@@ -288,9 +303,55 @@ fn widest_axis(pts: &[Vec3], axes: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// Each region's part of the Brain's surface for `populations` notes per region: proportional to
+/// its notes, with one step more so that a small folder still has a patch. Empty for a vault
+/// without notes, which keeps the anatomical lobes.
+pub fn surface_shares(populations: &[usize]) -> Vec<u16> {
+    let total: usize = populations.iter().sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    populations
+        .iter()
+        .map(|&notes| 1 + ((notes * SURFACE_STEPS + total / 2) / total) as u16)
+        .collect()
+}
+
+/// Cuts the whole Brain surface into one compact patch per share, in region order.
+fn spread_regions(base: &[Vec<Vec3>; BASE_REGIONS], shares: &[u16]) -> Vec<Vec<Vec3>> {
+    let mut dots: Vec<Vec3> = base.iter().flatten().copied().collect();
+    let mut parts = vec![Vec::new(); shares.len()];
+    bisect(&mut dots, shares, &mut parts);
+    parts
+}
+
+/// Halves the shares by weight and the dots across their widest side in the same ratio, until
+/// each share has its own patch. `shares` are positive and as many as `parts`.
+fn bisect(dots: &mut [Vec3], shares: &[u16], parts: &mut [Vec<Vec3>]) {
+    if let [part] = parts {
+        *part = dots.to_vec();
+        return;
+    }
+    let total: usize = shares.iter().map(|&share| usize::from(share)).sum();
+    let (mut split, mut left) = (1, usize::from(shares[0]));
+    while split + 1 < shares.len() && 2 * left + usize::from(shares[split]) <= total {
+        left += usize::from(shares[split]);
+        split += 1;
+    }
+    let axis = widest_axis(dots, 2);
+    dots.sort_by(|a, b| a[axis].total_cmp(&b[axis]));
+    let (near, far) = dots.split_at_mut(dots.len() * left / total);
+    let (first, rest) = parts.split_at_mut(split);
+    bisect(near, &shares[..split], first);
+    bisect(far, &shares[split..], rest);
+}
+
 fn build_brain(region_count: usize) -> ShapeCloud {
-    let base = brain_base();
-    let grouped = partition_regions(base, region_count, 2);
+    brain_cloud(partition_regions(brain_base(), region_count, 2))
+}
+
+/// The Brain with `grouped` as its regions, each mirrored onto both hemispheres.
+fn brain_cloud(grouped: Vec<Vec<Vec3>>) -> ShapeCloud {
     let regions: Vec<Vec<Vec3>> = grouped
         .into_iter()
         .enumerate()
@@ -908,6 +969,57 @@ mod tests {
         let raw_count = raw.iter().filter(|&&b| b).count();
         let carved_count = carved.iter().filter(|&&b| b).count();
         assert!(carved_count > 0 && carved_count < raw_count);
+    }
+
+    #[test]
+    fn surface_shares_follow_the_notes_in_coarse_steps() {
+        assert!(surface_shares(&[0; BASE_REGIONS]).is_empty());
+        assert_eq!(surface_shares(&[0, 3, 1]), [1, 31, 11]);
+        assert_eq!(
+            surface_shares(&[3000, 500, 500]),
+            surface_shares(&[3001, 500, 500])
+        );
+    }
+
+    #[test]
+    fn a_shared_brain_gives_dense_regions_more_of_the_same_surface() {
+        let lobes = ShapeCloud::build(GraphShape::Brain, BASE_REGIONS);
+        let mut populations = [2; MAX_REGIONS];
+        populations[10] = 3000;
+        let shares = surface_shares(&populations);
+        let cloud = ShapeCloud::build_shared(GraphShape::Brain, MAX_REGIONS, &shares);
+        assert_eq!(cloud.region_count(), MAX_REGIONS);
+
+        // The same dots, so the same silhouette.
+        let sorted = |cloud: &ShapeCloud| {
+            let mut dots: Vec<[u32; 3]> = cloud
+                .regions
+                .iter()
+                .flatten()
+                .map(|p| p.map(f32::to_bits))
+                .collect();
+            dots.sort_unstable();
+            dots
+        };
+        assert_eq!(sorted(&cloud), sorted(&lobes));
+
+        let total = sorted(&cloud).len() as f32;
+        let weight: u16 = shares.iter().sum();
+        for (dots, &share) in cloud.regions.iter().zip(&shares) {
+            let expected = total * f32::from(share) / f32::from(weight);
+            assert!((dots.len() as f32 - expected).abs() < 16.0);
+            let left = dots.iter().filter(|p| p[2] < 0.0).count();
+            let right = dots.iter().filter(|p| p[2] > 0.0).count();
+            assert_eq!((left, right), (dots.len() / 2, dots.len() / 2));
+        }
+        assert!(cloud.regions[10].len() as f32 > total * 0.5);
+
+        for shape in [GraphShape::World, GraphShape::Galaxy] {
+            assert_eq!(
+                ShapeCloud::build_shared(shape, MAX_REGIONS, &shares),
+                ShapeCloud::build(shape, MAX_REGIONS)
+            );
+        }
     }
 
     #[test]
