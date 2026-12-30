@@ -14,6 +14,7 @@ use roomia_core::{
             RecordClass, Speaker, Unsupported, classify_line, read_transcript_file, speaker,
         },
     },
+    leader_input::Delivery,
     settings::LeaderViewMode,
 };
 
@@ -32,15 +33,34 @@ const READS_PER_CALL: usize = 4;
 /// The job id of the items: a leader's conversation belongs to no job.
 pub const LEADER_JOB: &str = "leader";
 
+/// What the app can do with a leader of one program. Each is verified on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The chat view can mirror the conversation.
+    pub reads_transcript: bool,
+    pub delivery: Option<Delivery>,
+    /// The app can change the model of the running session.
+    pub selects_model: bool,
+}
+
+pub fn capabilities(program: &str) -> Capabilities {
+    Capabilities {
+        reads_transcript: program == CHAT_PROGRAM,
+        delivery: Delivery::of(program),
+        // No program has a verified way yet.
+        selects_model: false,
+    }
+}
+
 /// The view a pane shows: the header button's choice, else the room's `[leader] view`, else the
-/// general `leader.view`. Other programs than Claude Code always show the terminal.
+/// general `leader.view`. A program whose transcript cannot be read always shows the terminal.
 pub fn view_mode(
     program: &str,
     button: Option<LeaderViewMode>,
     room: Option<LeaderViewMode>,
     general: &str,
 ) -> LeaderViewMode {
-    if program != CHAT_PROGRAM {
+    if !capabilities(program).reads_transcript {
         return LeaderViewMode::Terminal;
     }
     button
@@ -445,6 +465,18 @@ mod tests {
         assert_eq!(view_mode("claude", Some(Chat), Some(Terminal), "x"), Chat);
         assert_eq!(view_mode("claude", None, None, "unknown"), Terminal);
         assert_eq!(view_mode("codex", Some(Chat), Some(Chat), "chat"), Terminal);
+    }
+
+    #[test]
+    fn reading_delivery_and_model_selection_are_separate() {
+        let claude = capabilities("claude");
+        assert!(claude.reads_transcript && !claude.selects_model);
+        assert_eq!(claude.delivery, Some(Delivery::Terminal));
+        // Codex can be sent to although its conversation cannot be read.
+        let codex = capabilities("codex");
+        assert!(!codex.reads_transcript && !codex.selects_model);
+        assert_eq!(codex.delivery, Some(Delivery::CodexQueue));
+        assert_eq!(capabilities("gemini").delivery, None);
     }
 
     #[test]
