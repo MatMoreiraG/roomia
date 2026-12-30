@@ -49,11 +49,55 @@ impl RoomiaApp {
                     .child(line(words::refresh_needs_setup().into()))
                     .child(self.vault_buttons(Some(setup), cx));
             }
-            NoteRefresh::Planned { plan, .. } => {
+            NoteRefresh::Planned {
+                plan, selection, ..
+            } => {
+                let selection = *selection;
                 let notes = plan.notes();
+                let empty_selection = !selection.empty && !selection.stale;
                 card = card
-                    .child(self.vault_count(words::empty_notes(), notes - plan.refresh.min(notes)))
-                    .child(self.vault_count(words::outdated_notes(), plan.refresh));
+                    .child(
+                        self.vault_category(
+                            "memory-refresh-empty",
+                            words::empty_notes(),
+                            notes - plan.refresh.min(notes),
+                            selection.empty,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_note_refresh(
+                                GardenSelection {
+                                    empty: !selection.empty,
+                                    ..selection
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        self.vault_category(
+                            "memory-refresh-stale",
+                            words::outdated_notes(),
+                            plan.refresh,
+                            selection.stale,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_note_refresh(
+                                GardenSelection {
+                                    stale: !selection.stale,
+                                    ..selection
+                                },
+                                cx,
+                            );
+                        })),
+                    );
+                if empty_selection {
+                    let start = button(&theme, "memory-refresh-run", words::start_writing(), false)
+                        .text_color(hsla(c.faint));
+                    return card
+                        .child(faint(words::select_category().into()))
+                        .child(self.vault_buttons(Some(start), cx))
+                        .into_any_element();
+                }
                 if state.nothing_to_refresh() {
                     return card
                         .child(line(words::nothing_to_refresh().into()))
@@ -239,6 +283,13 @@ impl RoomiaApp {
                 .detach();
         }
         cx.notify();
+    }
+
+    /// Recomputes the garden plan for the categories chosen in the dialog.
+    fn select_note_refresh(&mut self, selection: GardenSelection, cx: &mut Context<Self>) {
+        if self.memory.note_refresh.set_selection(selection) {
+            self.plan_note_refresh(false, selection, cx);
+        }
     }
 
     /// A click on "Update notes": opens the dialog and computes the plan on a background

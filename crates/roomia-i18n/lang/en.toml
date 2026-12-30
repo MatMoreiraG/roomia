@@ -507,6 +507,7 @@
 "memory.saving" = "Saving…"
 "memory.search_notes_placeholder" = "Search notes"
 "memory.searching_bodies" = "Searching note bodies…"
+"memory.select_category" = "Select at least one category."
 "memory.select_or_create" = "Select a note or create a new one."
 "memory.select_room_before_creating" = "Select a room before creating a note."
 "memory.stale_anchor_lost" = "anchor lost: the code it points to is gone"
