@@ -15,13 +15,92 @@ const WAVE_DELAY: f64 = 0.17;
 const COLUMNS: usize = 5;
 const CARD_HEIGHT: f32 = 97.0;
 const CARD_GAP: f32 = 10.0;
+/// A tile narrower than this is compact: the model takes its own line under the status, and
+/// the moving bars and the tick give their room to the role.
+const COMPACT_BELOW: f32 = 200.0;
+const COMPACT_HEIGHT: f32 = 108.0;
+/// The mockup's gap under `max-width: 1160px`.
+const COMPACT_GAP: f32 = 6.0;
+/// A window no taller than this (the mockup's short dock) shows two rows before it scrolls.
+const SHORT_WINDOW: f32 = 830.0;
 const CARD_RADIUS: f32 = 9.0;
 const CARD_GLYPH: f32 = 19.0;
 /// How far a card rises under the pointer, and how long that takes.
 const HOVER_LIFT: f32 = 2.0;
 const HOVER_MS: f32 = 180.0;
 
+/// How the chair tiles fit the room they have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    columns: usize,
+    /// Rows shown before the tiles scroll.
+    rows: usize,
+    compact: bool,
+    height: f32,
+    gap: f32,
+}
+
+/// The fit of tiles no narrower than `min_tile` in a grid `width` wide. Both measures are zero
+/// before the first frame, which draws the mockup's full size.
+fn fit(width: f32, window_height: f32, min_tile: f32) -> Fit {
+    let mut fit = Fit {
+        columns: COLUMNS,
+        rows: 4,
+        compact: false,
+        height: CARD_HEIGHT,
+        gap: CARD_GAP,
+    };
+    if window_height > 0.0 && window_height <= SHORT_WINDOW {
+        fit.rows = 2;
+    }
+    if width <= 0.0 {
+        return fit;
+    }
+    let columns = ((width + COMPACT_GAP) / (min_tile + COMPACT_GAP)) as usize;
+    fit.columns = columns.clamp(1, COLUMNS);
+    let tile = (width - (fit.columns - 1) as f32 * CARD_GAP) / fit.columns as f32;
+    if tile < COMPACT_BELOW {
+        fit.compact = true;
+        fit.height = COMPACT_HEIGHT;
+        fit.gap = COMPACT_GAP;
+    }
+    fit
+}
+
 impl RoomiaApp {
+    fn chairs_fit(&self) -> Fit {
+        let motion = self.center.motion.borrow();
+        fit(
+            motion.chairs_width,
+            motion.chairs_window_height,
+            self.theme.sizes.chair_min_width,
+        )
+    }
+
+    /// Records the size the tiles have to fit, and draws again when that changes their fit.
+    fn chairs_probe(&self) -> impl IntoElement + use<> {
+        let state = self.center.motion.clone();
+        let min_tile = self.theme.sizes.chair_min_width;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(window.viewport_size().height);
+                let mut state = state.borrow_mut();
+                let before = fit(state.chairs_width, state.chairs_window_height, min_tile);
+                state.chairs_width = width;
+                state.chairs_window_height = height;
+                if fit(width, height, min_tile) != before {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     /// `toggle` raises the chairs; it ends the card's head.
     pub(super) fn chairs_strip(
         &self,
@@ -65,6 +144,11 @@ impl RoomiaApp {
                     .iter()
                     .filter(|chair| chair.room != details.room);
                 let tile_count = details.chairs.len() + foreign.clone().count();
+                let fit = self.chairs_fit();
+                let rows = tile_count.div_ceil(fit.columns).clamp(1, fit.rows);
+                let grid_height = HOVER_LIFT
+                    + s.chair_tiles_height(rows, fit.height)
+                    + (rows - 1) as f32 * (fit.gap - s.icon_gap);
                 let body = if tile_count == 0 {
                     self.chairs_note(words::no_chairs_configured())
                 } else {
@@ -75,16 +159,18 @@ impl RoomiaApp {
                         )))
                         .w_full()
                         .min_w_0()
+                        // Its own limit, so that more rows than fit scroll.
+                        .max_h(px(grid_height))
                         .overflow_y_scroll()
                         // Room for the card that rises under the pointer.
                         .pt(px(HOVER_LIFT))
                         .child(
                             div()
                                 .grid()
-                                .grid_cols(COLUMNS as u16)
+                                .grid_cols(fit.columns as u16)
                                 .flex_none()
                                 .min_w_0()
-                                .gap(px(CARD_GAP))
+                                .gap(px(fit.gap))
                                 .children(details.chairs.iter().enumerate().map(
                                     |(index, chair)| {
                                         self.chair(
@@ -101,10 +187,15 @@ impl RoomiaApp {
                         )
                         .into_any_element()
                 };
-                let rows = tile_count.div_ceil(COLUMNS);
-                let mut body_height = HOVER_LIFT
-                    + s.chair_tiles_height(rows, CARD_HEIGHT)
-                    + (rows.clamp(1, 4) - 1) as f32 * (CARD_GAP - s.icon_gap);
+                let body = div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(self.chairs_probe())
+                    .child(body)
+                    .into_any_element();
+                let mut body_height = grid_height;
                 let body = match details.load_error.as_deref() {
                     Some(error) => {
                         let error_height = s.free_chair_height() * 2.0;
@@ -177,13 +268,14 @@ impl RoomiaApp {
             .hover(&key, moving.then_some(HOVER_MS));
         let (arrival, arriving) = self.center.motion.borrow().card_arrival(index);
         let scale = 0.8 + 0.2 * arrival;
+        let height = self.chairs_fit().height;
         let lift = if moving { HOVER_LIFT * hover } else { 0.0 };
-        let top = 0.65 * CARD_HEIGHT * (1.0 - arrival) + CARD_HEIGHT * (1.0 - scale) * 0.5 - lift;
+        let top = 0.65 * height * (1.0 - arrival) + height * (1.0 - scale) * 0.5 - lift;
         div()
             .id(SharedString::from(format!("card-{key}")))
             .relative()
             .min_w_0()
-            .h(px(CARD_HEIGHT))
+            .h(px(height))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.center
                     .motion
@@ -197,7 +289,7 @@ impl RoomiaApp {
                     .top(px(top))
                     .left(gpui::relative((1.0 - scale) * 0.5))
                     .w(gpui::relative(scale))
-                    .h(px(CARD_HEIGHT * scale))
+                    .h(px(height * scale))
                     .flex()
                     .flex_col()
                     .opacity(arrival.clamp(0.0, 1.0))
@@ -213,6 +305,12 @@ impl RoomiaApp {
         let c = &theme.colors;
         let mix = super::motion::mix;
         let lower = mix(c.raised, c.base, 0.4);
+        // The mockup's padding of a narrow or short dock.
+        let (top, side, bottom) = if self.chairs_fit().compact {
+            (9.0, 10.0, 9.0)
+        } else {
+            (12.0, 14.0, 10.0)
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -220,9 +318,9 @@ impl RoomiaApp {
             .flex_col()
             .justify_between()
             .gap(px(4.0))
-            .pt(px(12.0))
-            .px(px(14.0))
-            .pb(px(10.0))
+            .pt(px(top))
+            .px(px(side))
+            .pb(px(bottom))
             .rounded(px(CARD_RADIUS))
             .overflow_hidden()
             .bg(linear_gradient(
@@ -494,6 +592,7 @@ impl RoomiaApp {
                 clip_words(&plain(&line), chars)
             })
         };
+        let compact = self.chairs_fit().compact;
         // Bars that move while the job is worked on or merged; a tick once it is done.
         let mark = match job.state {
             JobState::Working | JobState::Merging => {
@@ -509,7 +608,8 @@ impl RoomiaApp {
                     .into_any_element(),
             ),
             _ => None,
-        };
+        }
+        .filter(|_| !compact);
         // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
         let x = action.filter(|_| !asking && !running).map(|action| {
             let (id, state) = (job.id.clone(), job.state);
@@ -627,6 +727,31 @@ impl RoomiaApp {
                     },
                 ),
         );
+        let has_model = model.is_some() || effort.is_some();
+        // What is working: beside the status, or on its own line in a compact tile.
+        let model_line = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(hsla(c.muted))
+                .when_some(model.clone(), |el, model| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(model),
+                    )
+                })
+                .when_some(effort.clone(), |el, effort| {
+                    el.child(div().flex_none().child(effort))
+                })
+        };
+        let second = (compact && has_model && notice.is_none()).then(|| line().child(model_line()));
         let state = line().text_size(px(11.5));
         let state = match notice {
             Some(notice) => state
@@ -659,31 +784,12 @@ impl RoomiaApp {
                                 .child(status),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .text_color(hsla(c.muted))
-                        .when_some(model, |el, model| {
-                            el.child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(model),
-                            )
-                        })
-                        .when_some(effort, |el, effort| {
-                            el.child(div().flex_none().child(effort))
-                        }),
-                )
+                .when(!compact, |el| el.child(model_line()))
                 .child(
                     div()
                         .flex_none()
+                        // Compact tiles have no model between the status and the clock.
+                        .when(compact, |el| el.ml_auto())
                         .text_size(px(11.0))
                         .text_color(hsla(if over { c.warn } else { c.muted }))
                         .child(if finished {
@@ -699,7 +805,7 @@ impl RoomiaApp {
             .group(chair_group)
             .child(name)
             .when(asking, |el| el.child(self.chair_question(room, job, cx)))
-            .when(!asking, |el| el.child(task).child(state))
+            .when(!asking, |el| el.child(task).child(state).children(second))
             .when_some(x, |el, x| el.child(x))
             .when_some(progress, |el, fraction| {
                 el.child(
@@ -915,6 +1021,19 @@ fn chairs_meta(
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+
+    #[test]
+    fn tiles_take_fewer_columns_and_two_model_lines_when_narrow() {
+        // Before the first frame, and with room to spare: the mockup's tiles.
+        let full = fit(0.0, 0.0, 174.0);
+        assert_eq!((full.columns, full.rows, full.compact), (COLUMNS, 4, false));
+        let wide = fit(1114.0, 900.0, 174.0);
+        assert_eq!((wide.columns, wide.compact), (COLUMNS, false));
+        // The center of an 860x590 window.
+        let small = fit(558.0, 590.0, 174.0);
+        assert_eq!((small.columns, small.rows, small.compact), (3, 2, true));
+        assert_eq!(fit(100.0, 590.0, 174.0).columns, 1);
+    }
 
     #[test]
     fn chairs_title_names_how_many_chairs_are_testing() {
