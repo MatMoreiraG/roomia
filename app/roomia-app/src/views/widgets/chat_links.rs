@@ -642,7 +642,7 @@ mod tests {
     fn rejects_absolute_escaping_home_windows_and_url_paths() {
         let ctx = LinkContext::with_tasks(["vc6dn"]);
         let input = concat!(
-            "Never follow /etc/passwd, /home/mat/a.rs:10, ",
+            "Never follow /etc/passwd, /home/me/a.rs:10, ",
             "../secret.rs, ./../secret.rs, a/../../secret.rs, a/../b.rs, ",
             "~/notes.md, ~root/.bashrc, ",
             r"C:\Windows\win.ini, C:/Users/me/a.rs, \\server\share\a.rs, \root\a.rs, ",
