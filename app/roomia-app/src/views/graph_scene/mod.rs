@@ -79,6 +79,9 @@ mod shape_pick;
 // Not drawn yet: the shape renderer that uses it is a later step.
 #[allow(dead_code)]
 mod shape_points;
+// Not drawn yet: the shape renderer that uses it is a later step.
+#[allow(dead_code)]
+mod streets;
 #[cfg(test)]
 mod tests;
 mod timing;
