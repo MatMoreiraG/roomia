@@ -112,7 +112,7 @@ impl RoomiaApp {
             }
             for block in &program.blocks {
                 rows.push(
-                    self.quota_block(rows.len(), &program.name, block, density)
+                    self.quota_block(rows.len(), block, density)
                         .into_any_element(),
                 );
             }
@@ -286,12 +286,12 @@ impl RoomiaApp {
     fn quota_block(
         &self,
         index: usize,
-        program: &str,
         block: &QuotaBlock,
         density: QuotaDensity,
     ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
+        let provider = block.provider.as_str();
         let (body, credits, reset) =
             match &block.status {
                 QuotaStatus::Error(error) => (
@@ -319,7 +319,7 @@ impl RoomiaApp {
                             let mut items = windows
                                 .iter()
                                 .enumerate()
-                                .map(|(i, window)| self.quota_window(i, program, window, density));
+                                .map(|(i, window)| self.quota_window(i, provider, window, density));
                             while let Some(first) = items.next() {
                                 let pair = div().flex().gap(px(9.)).child(first);
                                 pairs.push(match items.next() {
@@ -338,7 +338,7 @@ impl RoomiaApp {
                                 .flex()
                                 .flex_col()
                                 .children(windows.iter().enumerate().map(|(i, window)| {
-                                    self.quota_window(i, program, window, density)
+                                    self.quota_window(i, provider, window, density)
                                 }))
                                 .into_any_element()
                         };
@@ -350,6 +350,58 @@ impl RoomiaApp {
                 }
             };
         let title = capitalize(&block.title);
+        let header = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .whitespace_normal()
+            .child(
+                div()
+                    .id("quota-name")
+                    .max_w_full()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .tooltip(tip(
+                        title.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(title),
+            )
+            .when_some(plan_label::plan_label(&block.account, None), |el, plan| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .text_color(hsla(c.faint))
+                        .child(format!("· {plan}")),
+                )
+            })
+            .when_some(credits, |el, credits| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .text_color(hsla(c.muted))
+                        .child(credits.clone()),
+                )
+            })
+            .when_some(reset, |el, reset| {
+                el.child(
+                    div()
+                        .ml_auto()
+                        .max_w_full()
+                        .min_w_0()
+                        .font(self.tabular())
+                        .text_size(px(11.5))
+                        .text_color(hsla(c.faint))
+                        .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
+                )
+            });
         div()
             .id(("quota-account", index))
             .flex()
@@ -361,54 +413,10 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
-                    .whitespace_nowrap()
-                    .child(self.quota_mark(&block.title, program))
-                    .child(
-                        div()
-                            .id("quota-name")
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(c.ink))
-                            .tooltip(tip(
-                                title.clone().into(),
-                                theme.clone(),
-                                self.fonts.ui.clone(),
-                            ))
-                            .child(title),
-                    )
-                    .when_some(plan_label::plan_label(&block.title, None), |el, plan| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_color(hsla(c.faint))
-                                .child(format!("· {plan}")),
-                        )
-                    })
-                    .when_some(credits, |el, credits| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(hsla(c.muted))
-                                .child(credits.clone()),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when_some(reset, |el, reset| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .font(self.tabular())
-                                .text_size(px(11.5))
-                                .text_color(hsla(c.faint))
-                                .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
-                        )
-                    }),
+                    .child(self.quota_mark(&block.account, provider))
+                    .child(header),
             )
             .child(body)
     }
@@ -521,20 +529,20 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .whitespace_nowrap()
+                    .whitespace_normal()
                     .child(self.quota_mark(&program.name, &program.name))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
+                            .flex_none()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(c.ink))
                             .child("OpenCode"),
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .ml_auto()
+                            .min_w_0()
+                            .text_right()
                             .text_size(px(11.))
                             .text_color(hsla(c.muted))
                             .child(text::available_of(available, program.blocks.len())),
@@ -597,14 +605,7 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
             ))
             .child(glyph(mark, 13., 2.5, status))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(name),
-            )
+            .child(div().flex_1().min_w_0().whitespace_normal().child(name))
     }
 }
 
