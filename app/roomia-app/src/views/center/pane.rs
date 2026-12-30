@@ -186,7 +186,13 @@ impl RoomiaApp {
             .items_center()
             .gap(px(s.icon_gap))
             .when(split, |el| el.capture_any_mouse_down(focus_header))
-            .child(tint_dot(&theme, tint, running))
+            // The mockup's `.session .dot`: a crisp ring in place of the shared dot's glow.
+            .child(tint_dot(&theme, tint, running).when(running, |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10)))
+                        .spread_radius(px(3.)),
+                ])
+            }))
             .child(
                 div()
                     .when(split, |el| {
@@ -335,10 +341,11 @@ impl RoomiaApp {
             })
             .text_size(px(s.text_small))
             .child(head_content)
-            .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
-                el.child(self.leader_view_button(selected, program, cx))
-            })
-            .child(self.planning_view_button(selected, cx))
+            .child(self.leader_view_button(
+                selected,
+                terminal.map(|pane| pane.program.as_str()),
+                cx,
+            ))
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(
