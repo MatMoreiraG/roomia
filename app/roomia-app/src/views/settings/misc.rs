@@ -313,7 +313,11 @@ impl SettingsWindow {
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.muted))
                 .font(self.fonts.mono.clone())
-                .child(row.value.clone())
+                .child(
+                    row.role
+                        .as_ref()
+                        .map_or_else(|| row.value.clone(), |menu| menu.shown_label()),
+                )
                 .into_any_element()
         };
         let reset = (row.editable && row.resettable).then(|| {
