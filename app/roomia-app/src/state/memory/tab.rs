@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::line_input::LineInput;
 
 /// Per-person file in the roomia config folder remembering the chosen 3D graph shape.
 const GRAPH_SHAPE_FILE: &str = "graph-shape.toml";
@@ -105,6 +106,72 @@ pub struct Editor {
     pub is_new: bool,
 }
 
+/// Whether core takes a comment on the note at `path`: an agent or the leader wrote it, and it
+/// is in a folder comments may change (`Vault::change_note` refuses the rest).
+pub fn can_comment(path: &str, writer: Option<&str>) -> bool {
+    matches!(
+        path.split_once('/'),
+        Some(("knowledge" | "decisions" | "open", _))
+    ) && writer.is_some_and(|writer| writer != "roomia")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentStatus {
+    Editing,
+    Saving,
+    /// The text now in the note.
+    Saved(String),
+    /// Why it was not saved; the draft is kept.
+    Failed(String),
+}
+
+/// The comment being written on one note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteComment {
+    /// The note the draft belongs to, whichever note is selected by the time it is saved.
+    pub path: String,
+    pub input: LineInput,
+    pub status: CommentStatus,
+}
+
+impl NoteComment {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            input: LineInput::default(),
+            status: CommentStatus::Editing,
+        }
+    }
+
+    pub fn saving(&self) -> bool {
+        self.status == CommentStatus::Saving
+    }
+
+    /// The text to save, unless it is blank or a save is in flight.
+    pub fn submit(&mut self) -> Option<String> {
+        let text = self.input.text().trim().to_owned();
+        if self.saving() || text.is_empty() {
+            return None;
+        }
+        self.status = CommentStatus::Saving;
+        Some(text)
+    }
+
+    fn finish(&mut self, result: Result<(), String>) {
+        if !self.saving() {
+            return;
+        }
+        self.status = match result {
+            Ok(()) => {
+                let saved = self.input.text().trim().to_owned();
+                self.input = LineInput::default();
+                CommentStatus::Saved(saved)
+            }
+            Err(error) => CommentStatus::Failed(error),
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultResultKind {
     Rebuild,
@@ -165,6 +232,8 @@ pub struct MemoryTab {
     graph_indices: Vec<usize>,
     pub editor: Option<Editor>,
     pub saving: bool,
+    /// The comment box of the note view. Not persisted.
+    pub comment: Option<NoteComment>,
     /// Vault folder for "Open folder as vault" help, after the Obsidian button found the vault
     /// unknown or its config unreadable. Not persisted.
     pub obsidian_help: Option<PathBuf>,
@@ -286,6 +355,7 @@ impl Default for MemoryTab {
             graph_indices: Vec::new(),
             editor: None,
             saving: false,
+            comment: None,
             obsidian_help: None,
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
@@ -402,6 +472,7 @@ impl MemoryTab {
         self.graph_indices.clear();
         self.editor = None;
         self.saving = false;
+        self.comment = None;
         self.page_rebuild.clear();
         self.note_refresh.clear();
         self.note_review.clear();
@@ -1239,6 +1310,24 @@ impl MemoryTab {
         self.snapshot
             .as_deref()
             .is_some_and(|snapshot| matches!(snapshot, Ok(snapshot) if snapshot.obsidian_installed))
+    }
+
+    /// Opens the comment box on the note at `path`, keeping an unsaved draft for it. A save in
+    /// flight keeps the box it came from.
+    pub fn open_comment(&mut self, path: &str) {
+        let keep = self.comment.as_ref().is_some_and(|comment| {
+            comment.saving()
+                || (comment.path == path && !matches!(comment.status, CommentStatus::Saved(_)))
+        });
+        if !keep {
+            self.comment = Some(NoteComment::new(path));
+        }
+    }
+
+    pub fn finish_comment(&mut self, path: &str, result: Result<(), String>) {
+        if let Some(comment) = self.comment.as_mut().filter(|comment| comment.path == path) {
+            comment.finish(result);
+        }
     }
 
     pub fn begin_edit(&mut self, path: String, text: String, is_new: bool) {
