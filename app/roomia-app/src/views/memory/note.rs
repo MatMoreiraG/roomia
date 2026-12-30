@@ -74,17 +74,34 @@ impl RoomiaApp {
                 )),
             );
         }
-        let body = linked_body(
+        let mut reader_theme = (*theme).clone();
+        reader_theme.colors.accent_2 = c.blue;
+        reader_theme.colors.text = c.muted;
+        let mut body = linked_body(
             &loaded.blocks,
             &Reader {
                 links,
                 notes: self.memory.notes(),
-                theme: &theme,
+                theme: &reader_theme,
                 mono: &self.fonts.mono,
                 code_links: page && self.tabs().contains(&super::Tab::Project),
             },
             cx,
         );
+        let size = s.text + 2.;
+        let fonts = cx.text_system();
+        let ch = fonts.layout_width(fonts.resolve_font(&self.fonts.ui), px(size), '0');
+        if let Some(article) = body.downcast_mut::<gpui::Div>() {
+            article.text_style().line_height = Some(px(size * 1.8).into());
+        }
+        let body = div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .max_w(ch * 72.)
+            .mt(px(8.))
+            .mb(px(18.))
+            .child(body);
         let linked_from = if backlinks.is_empty() {
             div()
                 .text_size(px(s.text_small))
@@ -94,18 +111,23 @@ impl RoomiaApp {
         } else {
             div()
                 .flex()
-                .flex_col()
-                .gap(px(s.tiny))
+                .flex_wrap()
                 .children(backlinks.iter().filter_map(|&index| {
                     self.memory.notes().get(index).map(|backlink| {
                         let path = backlink.path.clone();
                         div()
                             .id(SharedString::from(format!("backlink-{path}")))
                             .flex_none()
-                            .cursor_pointer()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.accent_2))
-                            .hover(|style| style.text_color(hsla(c.text)))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .rounded(px(theme.radii.button))
+                            .text_size(px(14.))
+                            .map(|el| pressable(el, &theme, theme.radii.button))
+                            .text_color(hsla(c.blue))
+                            .child(icon(Icon::Memory, 15., c.blue))
                             .child(note_title(backlink))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.open_link(&path);
@@ -123,11 +145,9 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(s.pad * 2.0))
-            .py(px(s.pad))
+            .p(px(21.))
             .flex()
             .flex_col()
-            .gap(px(s.pad_small))
             .child(
                 div()
                     .flex_none()
@@ -145,13 +165,27 @@ impl RoomiaApp {
                             ),
                         )
                     })
+                    .flex_wrap()
+                    .child(icon(Icon::Folder, 16., c.text))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).child(format!(
+                        "{} / {}",
+                        selected.path.rsplit_once('/').map_or("", |(dir, _)| dir),
+                        words::view_notes()
+                    )))
+                    .child(actions)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(s.text_title))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(note_title(selected)),
+                        button(
+                            &theme,
+                            "memory-show-graph",
+                            roomia_i18n::t("memory.show_graph", "Show in graph"),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.memory.set_view(MemoryView::Graph);
+                            this.memory.graph.focus_on_entry =
+                                this.memory.selected_path().map(str::to_owned);
+                            cx.notify();
+                        })),
                     ),
             )
             .when(
@@ -191,7 +225,15 @@ impl RoomiaApp {
                     )
                 },
             )
-            .child(actions)
+            .child(
+                div()
+                    .flex_none()
+                    .mt(px(20.))
+                    .mb(px(8.))
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(note_title(selected)),
+            )
             .child(
                 div()
                     .flex_none()
@@ -208,12 +250,10 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex_none()
-                    .pt(px(s.pad_small))
-                    .border_t_1()
-                    .border_color(hsla(c.line))
-                    .text_size(px(s.text_small))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.muted))
+                    .mt(px(24.))
+                    .mb(px(10.))
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
                     .child(words::linked_from()),
             )
             .child(linked_from);

@@ -12,15 +12,27 @@ impl RoomiaApp {
             .relative()
             .flex_none()
             .child(
-                button(
-                    &self.theme,
-                    "memory-vault-actions",
-                    words::vault_actions(),
-                    open,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
-                })),
+                self.memory_button("memory-vault-actions", open)
+                    .child(words::vault_actions())
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            |bounds, _, window, _| {
+                                let mut path = gpui::PathBuilder::stroke(px(1.));
+                                let at = |x, y| bounds.origin + gpui::point(px(x), px(y));
+                                path.move_to(at(3.25, 5.));
+                                path.line_to(at(6.5, 8.25));
+                                path.line_to(at(9.75, 5.));
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, window.text_style().color);
+                                }
+                            },
+                        )
+                        .size(px(13.)),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
+                    })),
             )
             .when(self.memory.note_refresh.is_running(), |el| {
                 el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
@@ -53,10 +65,14 @@ impl RoomiaApp {
         let rebuild = &self.memory.page_rebuild;
         let refresh = &self.memory.note_refresh;
         let review = &self.memory.note_review;
-        self.note_card("memory-vault-actions-menu")
+        crate::views::widgets::menu_surface(&self.theme)
+            .id("memory-vault-actions-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .right_0()
+            .mt(px(4.))
+            .occlude()
             .w(px(260.))
-            .px_0()
-            .py(px(self.theme.sizes.tiny))
             .gap_0()
             .child(
                 self.vault_action_row(
@@ -109,15 +125,16 @@ impl RoomiaApp {
         label: &'static str,
         enabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let s = &self.theme.sizes;
         let c = &self.theme.colors;
         div()
             .id(id)
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .text_size(px(s.text_label))
+            .px(px(9.))
+            .py(px(6.))
+            .rounded(px(self.theme.radii.button))
+            .text_color(hsla(c.muted))
+            .text_size(px(13.))
             .when(enabled, |el| {
-                el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                pressable(el, &self.theme, self.theme.radii.button)
             })
             .when(!enabled, |el| el.text_color(hsla(c.faint)))
             .child(label)
@@ -181,7 +198,8 @@ impl RoomiaApp {
         title: &'static str,
         about: &'static str,
     ) -> gpui::Stateful<gpui::Div> {
-        modal_card(&self.theme, NOTE_REFRESH_CARD_WIDTH)
+        modal_card(&self.theme, 510.)
+            .max_w(gpui::relative(0.85))
             .id(id)
             .max_h(gpui::relative(0.9))
             .overflow_y_scroll()
@@ -189,7 +207,15 @@ impl RoomiaApp {
             // A click inside the card must not reach the backdrop.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(modal_title(&self.theme, title))
-            .child(div().child(about))
+            .child(
+                div()
+                    .mt(px(10.))
+                    .mb(px(14.))
+                    .text_size(px(14.))
+                    .line_height(px(22.4))
+                    .text_color(hsla(self.theme.colors.muted))
+                    .child(about),
+            )
     }
 
     /// One selectable category row of a dialog: a checkbox, its label, and its count.
@@ -200,16 +226,16 @@ impl RoomiaApp {
         count: usize,
         checked: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let s = &self.theme.sizes;
         let c = &self.theme.colors;
         div()
             .id(id)
             .flex()
             .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.tiny))
-            .py(px(s.tiny))
-            .rounded(px(self.theme.radii.row))
+            .gap(px(8.))
+            .py(px(11.))
+            .text_size(px(13.))
+            .border_b_1()
+            .border_color(hsla(c.line))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
             .child(check_box(&self.theme, Some(checked)))
