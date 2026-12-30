@@ -368,6 +368,14 @@ impl RoomiaApp {
             window.blur(cx);
             return;
         }
+        // The chat view gives the keyboard to its composer.
+        if self.shown_tab() == Tab::Leader
+            && let Some(room) = self.shell.selected()
+            && self.shows_leader_chat(room)
+            && self.focus_leader_composer(room, window, cx)
+        {
+            return;
+        }
         // The chat or planning view draws no terminal, so keys must not reach the one behind it.
         if self.shown_tab() == Tab::Leader
             && self
