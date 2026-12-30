@@ -4,10 +4,16 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    path::Path,
     time::Duration,
 };
 
 use roomia_core::github;
+
+use super::{
+    project_remote::{RemoteResolver, RemoteResult},
+    project_repo::ProjectRepoState,
+};
 
 /// How many issues one refresh asks GitHub for.
 pub const LIMIT: usize = 300;
@@ -264,6 +270,524 @@ pub fn categories(issues: &[Issue]) -> Vec<String> {
 
 /// What to say when the repository has no remote on GitHub.
 pub const NOT_ON_GITHUB: &str = "This project is not on GitHub: it has no GitHub remote.";
+
+/// Generation-tagged GitHub repository target bound to one [`RemoteResolver`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundTarget {
+    resolver: RemoteResolver,
+    repository: String,
+    target_gen: u64,
+}
+
+impl BoundTarget {
+    pub fn root(&self) -> &Path {
+        self.resolver.root()
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    #[cfg(test)]
+    pub fn target_generation(&self) -> u64 {
+        self.target_gen
+    }
+}
+
+/// Generation token for one in-flight [`RemoteResolver::resolve`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolveToken {
+    resolver: RemoteResolver,
+    resolve_gen: u64,
+    target_gen: u64,
+}
+
+impl ResolveToken {
+    pub fn resolver(&self) -> &RemoteResolver {
+        &self.resolver
+    }
+}
+
+/// Result of applying a resolved GitHub remote to [`RemoteSession`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveOutcome {
+    /// Superseded by a room/binding switch or a newer resolve call.
+    Stale,
+    /// Resolved to the same repository already bound in this session.
+    Same(BoundTarget),
+    /// Bound to a repository for the first time or after a remote change.
+    Changed(BoundTarget),
+    /// No GitHub remote is available or remote resolution failed.
+    Unavailable(String),
+}
+
+/// Result of re-verifying the live Git remote right before mutating GitHub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteTargetCheck {
+    /// The live Git remote still resolves to the bound repository.
+    Matches,
+    /// The live Git remote now points at a different GitHub repository.
+    Changed { expected: String, actual: String },
+    /// The repository no longer has a GitHub remote.
+    NoGithubRemote,
+    /// Reading or resolving the remote failed.
+    ResolveFailed(String),
+}
+
+/// Re-resolves `target`'s Git remote before executing a GitHub write so a remote change on
+/// disk can never mutate an earlier repository.
+pub fn verify_write_target(
+    target: &BoundTarget,
+    git: impl FnOnce(&Path, &[&str]) -> Result<Vec<u8>, String>,
+) -> WriteTargetCheck {
+    match target.resolver.resolve(git) {
+        Ok(Some(actual)) if actual == target.repository => WriteTargetCheck::Matches,
+        Ok(Some(actual)) => WriteTargetCheck::Changed {
+            expected: target.repository.clone(),
+            actual,
+        },
+        Ok(None) => WriteTargetCheck::NoGithubRemote,
+        Err(error) => WriteTargetCheck::ResolveFailed(error),
+    }
+}
+
+/// Unified repository-binding and remote-resolution session shared by Project GitHub tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteSession {
+    resolver: Option<RemoteResolver>,
+    repository: Option<String>,
+    remote_error: Option<String>,
+    /// Bumped whenever the resolver changes, resets, or resolves to a different or unavailable
+    /// repository so ABA switches (`A -> B -> A`) still reject earlier replies.
+    target_gen: u64,
+    /// Bumped on every resolve start, cancellation, or reset.
+    resolve_gen: u64,
+}
+
+impl RemoteSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_binding(&self) -> bool {
+        self.resolver.is_some()
+    }
+
+    pub fn repository(&self) -> Option<&str> {
+        self.repository.as_deref()
+    }
+
+    pub fn remote_error(&self) -> Option<&str> {
+        self.remote_error.as_deref()
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn set_remote_error(&mut self, error: Option<String>) {
+        self.remote_error = error;
+    }
+
+    /// Synchronizes with `repo`'s current [`RemoteResolver`]. Returns `true` when the
+    /// repository identity or tracking remote changed, clearing the resolved target and
+    /// invalidating all earlier tokens.
+    pub fn sync(&mut self, repo: &ProjectRepoState) -> bool {
+        let next = RemoteResolver::new(repo);
+        if self.resolver == next {
+            return false;
+        }
+        self.resolver = next;
+        self.repository = None;
+        self.remote_error = None;
+        self.target_gen = self.target_gen.wrapping_add(1);
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+        true
+    }
+
+    /// Clears resolver, repository, and error, invalidating every earlier token.
+    pub fn reset(&mut self) {
+        self.resolver = None;
+        self.repository = None;
+        self.remote_error = None;
+        self.target_gen = self.target_gen.wrapping_add(1);
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+    }
+
+    /// Drops the resolved repository after detecting a remote change while keeping the binding.
+    pub fn invalidate_repository(&mut self, error: Option<String>) {
+        self.repository = None;
+        self.remote_error = error;
+        self.target_gen = self.target_gen.wrapping_add(1);
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+    }
+
+    /// Invalidates any in-flight remote resolution without discarding an already bound target.
+    pub fn cancel_resolve(&mut self) {
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+    }
+
+    /// Starts resolving the GitHub remote for `repo`'s current [`RemoteResolver`].
+    pub fn begin_resolve(&mut self, repo: &ProjectRepoState) -> Option<ResolveToken> {
+        let resolver = RemoteResolver::new(repo)?;
+        if self.resolver.as_ref() != Some(&resolver) {
+            self.resolver = Some(resolver.clone());
+            self.repository = None;
+            self.target_gen = self.target_gen.wrapping_add(1);
+        }
+        self.remote_error = None;
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+        Some(ResolveToken {
+            resolver,
+            resolve_gen: self.resolve_gen,
+            target_gen: self.target_gen,
+        })
+    }
+
+    /// Applies a resolved remote result. Stale replies (room switch, upstream change, or
+    /// superseded resolve) are dropped without modifying state.
+    pub fn apply_resolve(
+        &mut self,
+        repo: &ProjectRepoState,
+        token: &ResolveToken,
+        resolved: Result<Option<String>, String>,
+        no_github_message: &str,
+    ) -> ResolveOutcome {
+        if token.resolve_gen != self.resolve_gen
+            || token.target_gen != self.target_gen
+            || !token.resolver.is_current(repo)
+            || self.resolver.as_ref() != Some(&token.resolver)
+        {
+            return ResolveOutcome::Stale;
+        }
+        match resolved {
+            Ok(Some(repository)) => {
+                self.remote_error = None;
+                if self.repository.as_deref() == Some(repository.as_str()) {
+                    ResolveOutcome::Same(BoundTarget {
+                        resolver: token.resolver.clone(),
+                        repository,
+                        target_gen: self.target_gen,
+                    })
+                } else {
+                    self.target_gen = self.target_gen.wrapping_add(1);
+                    self.repository = Some(repository.clone());
+                    ResolveOutcome::Changed(BoundTarget {
+                        resolver: token.resolver.clone(),
+                        repository,
+                        target_gen: self.target_gen,
+                    })
+                }
+            }
+            Ok(None) => {
+                self.target_gen = self.target_gen.wrapping_add(1);
+                self.repository = None;
+                self.remote_error = Some(no_github_message.to_owned());
+                ResolveOutcome::Unavailable(no_github_message.to_owned())
+            }
+            Err(error) => {
+                self.target_gen = self.target_gen.wrapping_add(1);
+                self.repository = None;
+                self.remote_error = Some(error.clone());
+                ResolveOutcome::Unavailable(error)
+            }
+        }
+    }
+
+    /// Returns the currently bound target only when it still matches `repo`.
+    pub fn current_target(&self, repo: &ProjectRepoState) -> Option<BoundTarget> {
+        let resolver = self.resolver.as_ref()?;
+        if !resolver.is_current(repo) {
+            return None;
+        }
+        let repository = self.repository.as_ref()?.clone();
+        Some(BoundTarget {
+            resolver: resolver.clone(),
+            repository,
+            target_gen: self.target_gen,
+        })
+    }
+
+    /// Checks that `target` is still the active repository target for `repo`.
+    pub fn is_current_target(&self, repo: &ProjectRepoState, target: &BoundTarget) -> bool {
+        self.target_gen == target.target_gen
+            && self.resolver.as_ref() == Some(&target.resolver)
+            && self.repository.as_deref() == Some(target.repository.as_str())
+            && target.resolver.is_current(repo)
+    }
+
+    /// Unwraps `result` only when both `target` and `repo` are still current.
+    pub fn accept_result<T>(
+        &self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        result: RemoteResult<T>,
+    ) -> Option<Result<T, String>> {
+        if !self.is_current_target(repo, target) {
+            return None;
+        }
+        result.into_current(repo, &target.repository)
+    }
+}
+
+/// Snapshot of one issues list refresh for the active repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuesSnapshot {
+    pub issues: Vec<Issue>,
+    pub cited: Cited,
+    pub categories: Vec<String>,
+    pub git_error: Option<String>,
+}
+
+/// Generation-guarded pure state for the Project tab's Issues sub-tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectIssuesState {
+    remote: RemoteSession,
+    data: Option<IssuesSnapshot>,
+    list_error: Option<String>,
+    list_gen: u64,
+    filters: Filters,
+    visible: Vec<usize>,
+    selected: Option<u64>,
+    detail: Option<Result<Detail, String>>,
+    detail_gen: u64,
+}
+
+impl ProjectIssuesState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Synchronizes with `repo`'s current [`RemoteResolver`]. Clears loaded issues, selection,
+    /// detail, and errors whenever the repository identity or tracking remote changes.
+    pub fn sync_repo(&mut self, repo: &ProjectRepoState) -> bool {
+        if !self.remote.sync(repo) {
+            return false;
+        }
+        self.clear_repository_data();
+        true
+    }
+
+    /// Cancels in-flight remote, list, and detail replies (e.g. when hiding the sub-tab).
+    pub fn cancel_in_flight(&mut self) {
+        self.remote.cancel_resolve();
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+    }
+
+    /// Clears repository data and invalidates the bound target after detecting a remote change.
+    pub fn invalidate_for_remote_change(&mut self, error: String) {
+        self.remote.invalidate_repository(Some(error));
+        self.clear_repository_data();
+    }
+
+    fn clear_repository_data(&mut self) {
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.data = None;
+        self.list_error = None;
+        self.visible.clear();
+        self.selected = None;
+        self.detail = None;
+    }
+
+    pub fn repository(&self) -> Option<&str> {
+        self.remote.repository()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.remote.remote_error().or(self.list_error.as_deref())
+    }
+
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.list_error = error;
+    }
+
+    pub fn data(&self) -> Option<&IssuesSnapshot> {
+        self.data.as_ref()
+    }
+
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    pub fn filters(&self) -> &Filters {
+        &self.filters
+    }
+
+    pub fn filters_mut(&mut self) -> &mut Filters {
+        &mut self.filters
+    }
+
+    pub fn apply_filters(&mut self) {
+        self.visible = self.data.as_ref().map_or_else(Vec::new, |data| {
+            self.filters.apply(&data.issues, &data.cited)
+        });
+    }
+
+    pub fn selected(&self) -> Option<u64> {
+        self.selected
+    }
+
+    pub fn detail(&self) -> Option<&Result<Detail, String>> {
+        self.detail.as_ref()
+    }
+
+    pub fn set_detail_error(&mut self, error: String) {
+        self.detail = Some(Err(error));
+    }
+
+    pub fn current_target(&self, repo: &ProjectRepoState) -> Option<BoundTarget> {
+        self.remote.current_target(repo)
+    }
+
+    pub fn is_current_target(&self, repo: &ProjectRepoState, target: &BoundTarget) -> bool {
+        self.remote.is_current_target(repo, target)
+    }
+
+    pub fn accept_result<T>(
+        &self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        result: RemoteResult<T>,
+    ) -> Option<Result<T, String>> {
+        self.remote.accept_result(repo, target, result)
+    }
+
+    pub fn begin_resolve(&mut self, repo: &ProjectRepoState) -> Option<ResolveToken> {
+        self.sync_repo(repo);
+        self.list_error = None;
+        self.remote.begin_resolve(repo)
+    }
+
+    pub fn apply_resolve(
+        &mut self,
+        repo: &ProjectRepoState,
+        token: &ResolveToken,
+        resolved: Result<Option<String>, String>,
+    ) -> ResolveOutcome {
+        let outcome = self
+            .remote
+            .apply_resolve(repo, token, resolved, NOT_ON_GITHUB);
+        if matches!(
+            outcome,
+            ResolveOutcome::Changed(_) | ResolveOutcome::Unavailable(_)
+        ) {
+            self.clear_repository_data();
+        }
+        outcome
+    }
+
+    pub fn begin_list_load(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+    ) -> Option<u64> {
+        if !self.remote.is_current_target(repo, target) {
+            return None;
+        }
+        self.list_gen = self.list_gen.wrapping_add(1);
+        Some(self.list_gen)
+    }
+
+    /// Applies an issues list reply if both `generation` and `target` are still current.
+    /// Returns `None` when stale, `Some(true)` on success, and `Some(false)` on failure.
+    pub fn apply_list(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        generation: u64,
+        result: RemoteResult<Vec<github::Issue>>,
+        cited: Result<Cited, String>,
+    ) -> Option<bool> {
+        if generation != self.list_gen {
+            return None;
+        }
+        let result = self.remote.accept_result(repo, target, result)?;
+        match result {
+            Ok(raw_issues) => {
+                let issues = from_github_issues(raw_issues);
+                let (cited, git_error) = match cited {
+                    Ok(cited) => (cited, None),
+                    Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
+                };
+                let data = IssuesSnapshot {
+                    categories: categories(&issues),
+                    issues,
+                    cited,
+                    git_error,
+                };
+                if self
+                    .filters
+                    .category
+                    .as_ref()
+                    .is_some_and(|label| !data.categories.contains(label))
+                {
+                    self.filters.category = None;
+                }
+                self.selected = self
+                    .selected
+                    .filter(|number| data.issues.iter().any(|issue| issue.number == *number));
+                self.data = Some(data);
+                self.list_error = None;
+                self.apply_filters();
+                Some(true)
+            }
+            Err(error) => {
+                self.list_error = Some(error);
+                Some(false)
+            }
+        }
+    }
+
+    pub fn select_issue(&mut self, number: u64) -> bool {
+        if self.selected == Some(number) && !matches!(self.detail, Some(Err(_))) {
+            return false;
+        }
+        self.selected = Some(number);
+        self.detail = None;
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        true
+    }
+
+    pub fn preselect_created(&mut self, number: u64) {
+        self.selected = Some(number);
+        self.detail = None;
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+    }
+
+    pub fn close_detail(&mut self) {
+        self.selected = None;
+        self.detail = None;
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+    }
+
+    pub fn begin_detail_load(
+        &mut self,
+        repo: &ProjectRepoState,
+    ) -> Option<(BoundTarget, u64, u64)> {
+        let number = self.selected?;
+        let target = self.remote.current_target(repo)?;
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        Some((target, number, self.detail_gen))
+    }
+
+    /// Applies an issue detail reply if `generation`, `number`, and `target` are still current.
+    /// Returns `None` when stale, `Some(true)` on success, and `Some(false)` on failure.
+    pub fn apply_detail(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        generation: u64,
+        number: u64,
+        result: RemoteResult<github::IssueDetail>,
+    ) -> Option<bool> {
+        if generation != self.detail_gen || self.selected != Some(number) {
+            return None;
+        }
+        let result = self.remote.accept_result(repo, target, result)?;
+        let ok = result.is_ok();
+        self.detail = Some(result.map(from_github_detail));
+        Some(ok)
+    }
+}
 
 /// The remote name of an upstream tracking ref like `origin/main`.
 pub fn remote_name(upstream: &str) -> Option<&str> {
@@ -740,5 +1264,277 @@ mod tests {
             RemoteTarget::NotOnGithub
         );
         assert_eq!(remote_target("", None), RemoteTarget::NotOnGithub);
+    }
+
+    fn refresh_repo(repo: &mut ProjectRepoState, root: &str, upstream: Option<&str>) {
+        let req = repo.begin_refresh().unwrap();
+        repo.apply_result(
+            &req,
+            Ok(roomia_core::project_git::RepoState {
+                root: root.into(),
+                head: roomia_core::project_git::HeadState::Branch {
+                    name: "main".into(),
+                },
+                head_oid: None,
+                upstream: upstream.map(|name| roomia_core::project_git::Upstream {
+                    name: name.to_owned(),
+                    ahead: 0,
+                    behind: 0,
+                    gone: false,
+                }),
+                empty: false,
+            }),
+        );
+    }
+
+    fn ready_repo(workspace: &str, root: &str, upstream: Option<&str>) -> ProjectRepoState {
+        let mut repo = ProjectRepoState::new();
+        repo.set_workspace(Some(workspace.into()));
+        refresh_repo(&mut repo, root, upstream);
+        repo
+    }
+
+    #[test]
+    fn remote_session_drops_stale_resolve_and_results_across_room_and_remote_changes() {
+        let mut repo = ready_repo("/room-a", "/room-a", Some("origin/main"));
+        let mut session = RemoteSession::new();
+        let token_old = session.begin_resolve(&repo).unwrap();
+        let token_current = session.begin_resolve(&repo).unwrap();
+
+        // Superseded resolve token is rejected.
+        assert_eq!(
+            session.apply_resolve(
+                &repo,
+                &token_old,
+                Ok(Some("me/stale".to_owned())),
+                NOT_ON_GITHUB
+            ),
+            ResolveOutcome::Stale
+        );
+
+        let ResolveOutcome::Changed(target_a) = session.apply_resolve(
+            &repo,
+            &token_current,
+            Ok(Some("me/fork".to_owned())),
+            NOT_ON_GITHUB,
+        ) else {
+            panic!("expected Changed");
+        };
+        assert_eq!(target_a.repository(), "me/fork");
+        let stale_reply = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| Ok("from-fork"));
+
+        // Switching upstream remote and back (ABA) invalidates the earlier target generation.
+        refresh_repo(&mut repo, "/room-a", Some("upstream/main"));
+        assert!(session.sync(&repo));
+        assert_eq!(session.current_target(&repo), None);
+        assert_eq!(session.accept_result(&repo, &target_a, stale_reply), None);
+
+        let late_after_aba = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| Ok("late-aba"));
+        refresh_repo(&mut repo, "/room-a", Some("origin/main"));
+        assert!(session.sync(&repo));
+        let token_back = session.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_back) = session.apply_resolve(
+            &repo,
+            &token_back,
+            Ok(Some("me/fork".to_owned())),
+            NOT_ON_GITHUB,
+        ) else {
+            panic!("expected Changed after ABA");
+        };
+        assert_ne!(
+            target_back.target_generation(),
+            target_a.target_generation()
+        );
+        assert_eq!(
+            session.accept_result(&repo, &target_a, late_after_aba),
+            None
+        );
+
+        // Switching rooms invalidates an in-flight resolve for the previous room.
+        let token_room_a = session.begin_resolve(&repo).unwrap();
+        repo.set_workspace(Some("/room-b".into()));
+        refresh_repo(&mut repo, "/room-b", Some("origin/main"));
+        assert_eq!(
+            session.apply_resolve(
+                &repo,
+                &token_room_a,
+                Ok(Some("me/fork".to_owned())),
+                NOT_ON_GITHUB
+            ),
+            ResolveOutcome::Stale
+        );
+    }
+
+    #[test]
+    fn issues_state_clears_data_and_drops_stale_replies_on_remote_change() {
+        let mut repo = ready_repo("/work", "/work", Some("origin/main"));
+        let mut state = ProjectIssuesState::new();
+
+        // Bind to me/fork and load one issue plus its detail.
+        let token1 = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_fork) =
+            state.apply_resolve(&repo, &token1, Ok(Some("me/fork".to_owned())))
+        else {
+            panic!("expected Changed");
+        };
+        let list_gen_fork = state.begin_list_load(&repo, &target_fork).unwrap();
+        let fork_list = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_issue(
+                    7,
+                    "Fork issue",
+                    "OPEN",
+                    "2026-03-01T10:00:00Z",
+                    None,
+                    &[],
+                )])
+            });
+        assert_eq!(
+            state.apply_list(
+                &repo,
+                &target_fork,
+                list_gen_fork,
+                fork_list,
+                Ok(Cited::default())
+            ),
+            Some(true)
+        );
+        assert!(state.select_issue(7));
+        let (detail_target, detail_num, detail_gen_fork) = state.begin_detail_load(&repo).unwrap();
+        assert_eq!(detail_num, 7);
+
+        // Prepare a late list and detail reply from me/fork.
+        let late_fork_list = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_issue(
+                    99,
+                    "Stale fork issue",
+                    "OPEN",
+                    "2026-03-02T10:00:00Z",
+                    None,
+                    &[],
+                )])
+            });
+        let late_fork_detail = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(github::IssueDetail {
+                    issue: raw_issue(7, "Fork issue", "OPEN", "2026-03-01T10:00:00Z", None, &[]),
+                    body: "Stale body".to_owned(),
+                    comments: Vec::new(),
+                })
+            });
+
+        // Remote URL changes on disk (same upstream name origin/main) to org/project.
+        let token2 = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_org) =
+            state.apply_resolve(&repo, &token2, Ok(Some("org/project".to_owned())))
+        else {
+            panic!("expected Changed on remote URL switch");
+        };
+        assert_eq!(state.repository(), Some("org/project"));
+        assert!(state.data().is_none());
+        assert_eq!(state.selected(), None);
+        assert!(state.detail().is_none());
+
+        // Late replies from me/fork are dropped.
+        assert_eq!(
+            state.apply_list(
+                &repo,
+                &target_fork,
+                list_gen_fork,
+                late_fork_list,
+                Ok(Cited::default())
+            ),
+            None
+        );
+        assert_eq!(
+            state.apply_detail(&repo, &detail_target, detail_gen_fork, 7, late_fork_detail),
+            None
+        );
+        assert!(state.data().is_none());
+
+        // Load org/project, then remove GitHub remote: old issues must disappear.
+        let list_gen_org = state.begin_list_load(&repo, &target_org).unwrap();
+        let org_list = super::super::project_remote::RemoteRequest::new(&repo, "org/project")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_issue(
+                    1,
+                    "Org issue",
+                    "OPEN",
+                    "2026-03-03T10:00:00Z",
+                    None,
+                    &[],
+                )])
+            });
+        assert_eq!(
+            state.apply_list(
+                &repo,
+                &target_org,
+                list_gen_org,
+                org_list,
+                Ok(Cited::default())
+            ),
+            Some(true)
+        );
+        assert_eq!(state.data().unwrap().issues[0].title, "Org issue");
+
+        let token3 = state.begin_resolve(&repo).unwrap();
+        assert_eq!(
+            state.apply_resolve(&repo, &token3, Ok(None)),
+            ResolveOutcome::Unavailable(NOT_ON_GITHUB.to_owned())
+        );
+        assert!(state.data().is_none());
+        assert_eq!(state.repository(), None);
+        assert_eq!(state.error(), Some(NOT_ON_GITHUB));
+
+        // Upstream remote change also clears everything cleanly.
+        refresh_repo(&mut repo, "/work", Some("upstream/main"));
+        assert!(state.sync_repo(&repo));
+        assert_eq!(state.error(), None);
+    }
+
+    #[test]
+    fn verify_write_target_blocks_mutation_when_remote_changed_or_removed() {
+        let repo = ready_repo("/work", "/work", Some("origin/main"));
+        let mut state = ProjectIssuesState::new();
+        let token = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target) =
+            state.apply_resolve(&repo, &token, Ok(Some("me/fork".to_owned())))
+        else {
+            panic!("expected Changed");
+        };
+
+        assert_eq!(
+            verify_write_target(&target, |_, _| {
+                Ok(b"origin https://github.com/me/fork.git (fetch)\n".to_vec())
+            }),
+            WriteTargetCheck::Matches
+        );
+        assert_eq!(
+            verify_write_target(&target, |_, _| {
+                Ok(b"origin https://github.com/org/other.git (fetch)\n".to_vec())
+            }),
+            WriteTargetCheck::Changed {
+                expected: "me/fork".to_owned(),
+                actual: "org/other".to_owned(),
+            }
+        );
+        assert_eq!(
+            verify_write_target(&target, |_, _| Ok(Vec::new())),
+            WriteTargetCheck::NoGithubRemote
+        );
+
+        state.invalidate_for_remote_change("Remote changed".to_owned());
+        assert_eq!(state.repository(), None);
+        assert_eq!(state.error(), Some("Remote changed"));
+        assert!(!state.is_current_target(&repo, &target));
     }
 }
