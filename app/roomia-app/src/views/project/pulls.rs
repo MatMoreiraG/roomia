@@ -14,9 +14,9 @@ use std::{
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, IntoElement, Keystroke,
     ListHorizontalSizingBehavior, ParentElement, ScrollHandle, ScrollStrategy, SharedString,
-    Styled, Task, UniformListScrollHandle, div, prelude::*, px, relative, uniform_list,
+    Styled, Task, UniformListScrollHandle, Window, div, prelude::*, px, relative, uniform_list,
 };
-use roomia_core::github::Github;
+use roomia_core::github::{self, Github};
 
 use super::{
     ProjectSource, ProjectView,
@@ -24,6 +24,9 @@ use super::{
     commits::no_ligatures,
     file_view::Code,
     git,
+    pull_actions::{
+        NewPullForm, PullActionKind, PullActions, revalidate_pull_action, words as action_words,
+    },
     pull_threads::PullThreads,
     words,
 };
@@ -292,10 +295,12 @@ pub(super) struct ProjectPrs {
     files_scroll: ScrollHandle,
     diff_scroll: UniformListScrollHandle,
     conversation_scroll: ScrollHandle,
+    pub(super) new_form: NewPullForm,
+    pub(super) actions: PullActions,
 }
 
-impl Default for ProjectPrs {
-    fn default() -> Self {
+impl ProjectPrs {
+    pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self {
             root: None,
             binding: None,
@@ -315,11 +320,11 @@ impl Default for ProjectPrs {
             files_scroll: ScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             conversation_scroll: ScrollHandle::new(),
+            new_form: NewPullForm::new(cx),
+            actions: PullActions::new(cx),
         }
     }
-}
 
-impl ProjectPrs {
     #[cfg(feature = "snapshots")]
     pub(super) fn set_offline_notice(&mut self, notice: &str) {
         self.remote_task = None;
@@ -352,6 +357,8 @@ impl ProjectPrs {
             self.state.reset();
             self.parsed_diff = None;
             self.threads = None;
+            self.new_form.reset();
+            self.actions.reset();
             self.list_scroll = UniformListScrollHandle::new();
             self.checks_scroll = ScrollHandle::new();
             self.files_scroll = ScrollHandle::new();
@@ -447,6 +454,7 @@ impl ProjectPrs {
         self.diff_task = None;
         self.parsed_diff = None;
         self.threads = None;
+        self.actions.blur_comment();
         self.list_scroll = UniformListScrollHandle::new();
         self.diff_scroll = UniformListScrollHandle::new();
         if self.repository.is_some() {
@@ -481,6 +489,10 @@ impl ProjectPrs {
                 if let Some(result) = remote_result.into_current(&view.repo, current_repo)
                     && view.prs.state.apply_list(generation, result)
                 {
+                    if matches!(view.prs.state.list_status(), ListStatus::Ready) {
+                        view.prs.new_form.refreshed();
+                        view.prs.actions.refreshed_all();
+                    }
                     if let Some((number, detail_gen)) = view.prs.state.ensure_detail_load() {
                         view.prs.load_detail(&view.repo, number, detail_gen, cx);
                     }
@@ -530,6 +542,12 @@ impl ProjectPrs {
                 if let Some(result) = remote_result.into_current(&view.repo, current_repo)
                     && view.prs.state.apply_detail(generation, number, result)
                 {
+                    if let DetailState::Ready(detail) = view.prs.state.detail() {
+                        let oid = detail.pull.head_oid.clone();
+                        let is_open =
+                            matches!(detail.pull.state, PullState::Open | PullState::Draft);
+                        view.prs.actions.refreshed(number, Some(&oid), is_open);
+                    }
                     view.prs.sync_selected_file_diff(&view.repo, cx);
                     cx.notify();
                 }
@@ -649,6 +667,7 @@ impl ProjectPrs {
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
+        self.actions.blur_comment();
         if let Some((number, generation)) = self.state.select_index(index) {
             self.diff_task = None;
             self.parsed_diff = None;
@@ -695,7 +714,207 @@ impl ProjectPrs {
         cx.notify();
     }
 
-    /// Up, Down, Page Up, and Page Down move the PR selection and expand pagination at the end.
+    pub(super) fn open_new_form(
+        &mut self,
+        repo: &ProjectRepoState,
+        window: &mut Window,
+        cx: &mut Context<ProjectView>,
+    ) {
+        self.actions.blur_comment();
+        let default_head = repo
+            .state()
+            .and_then(|state| state.branch())
+            .map(str::to_owned);
+        let default_base = self
+            .state
+            .visible_pulls()
+            .first()
+            .map(|pr| pr.base_ref.as_str())
+            .filter(|base| !base.is_empty())
+            .unwrap_or("main")
+            .to_owned();
+        self.new_form
+            .open(default_head.as_deref(), &default_base, window, cx);
+    }
+
+    pub(super) fn submit_new_pull(
+        &mut self,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.new_form
+                .set_error(labels::no_github_remote().to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.new_form.set_error(error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(params) = self.new_form.begin_create() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move {
+                    request.run(|gh| {
+                        gh.create_pull(&params.base, &params.head, &params.title, &params.body)
+                            .map(|created| created.number)
+                    })
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(current_repo) = view.prs.repository.as_deref() else {
+                    return;
+                };
+                let Some(result) = remote.into_current(&view.repo, current_repo) else {
+                    return;
+                };
+                if let Some(number) = view.prs.new_form.finish_create(result) {
+                    if view.prs.state.filter() == PullFilterState::Closed {
+                        view.prs.state.set_filter(PullFilterState::Open);
+                    }
+                    if let Some((num, detail_gen)) = view.prs.state.select_number(number) {
+                        view.prs.load_detail(&view.repo, num, detail_gen, cx);
+                    }
+                }
+                view.prs.refresh_list(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.new_form.set_task(task);
+        cx.notify();
+    }
+
+    pub(super) fn submit_comment(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.actions
+                .set_comment_error(number, labels::no_github_remote().to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions.set_comment_error(number, error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(body) = self.actions.begin_comment(number) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.comment_pull(number, &body)) })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(current_repo) = view.prs.repository.as_deref() else {
+                    return;
+                };
+                let Some(result) = remote.into_current(&view.repo, current_repo) else {
+                    return;
+                };
+                view.prs.actions.finish_comment(number, result);
+                if view.prs.state.selected_number() == Some(number)
+                    && let Some((num, detail_gen)) = view.prs.state.reload_selected_detail()
+                {
+                    view.prs.load_detail(&view.repo, num, detail_gen, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_pull_action(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            if let Some((kind, _)) = self.actions.begin_confirmed_action(number) {
+                self.actions
+                    .finish_action(number, kind, Err(labels::no_github_remote().to_owned()));
+            }
+            cx.notify();
+            return;
+        };
+        let Some((kind, expected_sha)) = self.actions.begin_confirmed_action(number) else {
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions
+                    .finish_action(number, kind, Err(error.to_owned()));
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move {
+                    request.run(|gh| {
+                        let fresh = gh.view_pull(number)?;
+                        let options = match kind {
+                            PullActionKind::Close => None,
+                            PullActionKind::Merge | PullActionKind::Squash => {
+                                Some(gh.merge_options()?)
+                            }
+                        };
+                        if let Err(reason) =
+                            revalidate_pull_action(&fresh, &expected_sha, kind, options.as_ref())
+                        {
+                            anyhow::bail!("{reason}");
+                        }
+                        match kind {
+                            PullActionKind::Close => gh.close_pull(number),
+                            PullActionKind::Merge => {
+                                gh.merge_pull(number, &expected_sha, github::MergeMethod::Merge)?;
+                                Ok(())
+                            }
+                            PullActionKind::Squash => {
+                                gh.merge_pull(number, &expected_sha, github::MergeMethod::Squash)?;
+                                Ok(())
+                            }
+                        }
+                    })
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(current_repo) = view.prs.repository.as_deref() else {
+                    return;
+                };
+                let Some(result) = remote.into_current(&view.repo, current_repo) else {
+                    return;
+                };
+                view.prs.actions.finish_action(number, kind, result);
+                view.prs.refresh(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    /// Escape closes the new-PR modal or active confirmation; Up, Down, Page Up, and Page Down
+    /// move the PR selection and expand pagination at the end.
     pub(super) fn key(
         &mut self,
         stroke: &Keystroke,
@@ -704,6 +923,25 @@ impl ProjectPrs {
         cx: &mut Context<ProjectView>,
     ) -> bool {
         if stroke.modifiers.modified() {
+            return false;
+        }
+        if stroke.key == "escape" {
+            if self.new_form.is_open() {
+                if self.new_form.close() {
+                    cx.notify();
+                    return true;
+                }
+                return false;
+            }
+            if let Some(number) = self.state.selected_number()
+                && self.actions.cancel_confirm(number)
+            {
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if self.new_form.is_open() {
             return false;
         }
         let load = match stroke.key.as_str() {
@@ -744,7 +982,13 @@ impl ProjectPrs {
                 .child(text)
         };
         let warning = |text: String| message(text.into()).text_color(hsla(c.warn));
-        let pane = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        let pane = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col();
 
         match &view.source {
             ProjectSource::NoRoom => return pane.child(message(words::select_room().into())),
@@ -774,9 +1018,11 @@ impl ProjectPrs {
             return pane.child(warning(error.clone()));
         }
 
+        let modal = self.new_form.render(theme, self.repository.is_some(), cx);
+
         let visible = self.state.visible_pulls();
         if visible.is_empty() {
-            return match self.state.list_status() {
+            let empty_pane = match self.state.list_status() {
                 ListStatus::Idle | ListStatus::Loading => {
                     pane.child(message(labels::loading().into()))
                 }
@@ -805,6 +1051,7 @@ impl ProjectPrs {
                 ),
                 ListStatus::Ready => pane.child(message(labels::empty().into())),
             };
+            return empty_pane.children(modal);
         }
 
         let inline_error = match self.state.list_status() {
@@ -886,6 +1133,7 @@ impl ProjectPrs {
                 .child(list_pane)
                 .child(detail_pane),
         )
+        .children(modal)
     }
 
     fn render_toolbar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
@@ -985,6 +1233,17 @@ impl ProjectPrs {
                             view.focus(window, cx);
                             view.prs.refresh(&view.repo, cx);
                         })),
+                    )
+                    .child(
+                        button(theme, "pulls-new", action_words::new_pull(), false)
+                            .when(self.repository.is_none(), |el| {
+                                el.cursor_default().opacity(theme.opacity.stopped)
+                            })
+                            .when(self.repository.is_some(), |el| {
+                                el.on_click(cx.listener(|view, _, window, cx| {
+                                    view.prs.open_new_form(&view.repo, window, cx);
+                                }))
+                            }),
                     ),
             )
     }
@@ -1145,6 +1404,13 @@ impl ProjectPrs {
             },
         };
 
+        let actions_bar = match self.state.detail() {
+            DetailState::Ready(detail) => {
+                Some(self.actions.render(theme, detail, self.repository.is_some(), cx))
+            }
+            DetailState::Idle | DetailState::Loading { .. } | DetailState::Failed { .. } => None,
+        };
+
         div()
             .flex_1()
             .min_w_0()
@@ -1157,6 +1423,7 @@ impl ProjectPrs {
             .font_features(features)
             .child(header)
             .child(body)
+            .children(actions_bar)
     }
 
     fn render_detail_header(

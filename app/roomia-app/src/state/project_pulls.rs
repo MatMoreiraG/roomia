@@ -656,11 +656,22 @@ impl ProjectPullsState {
         match result {
             Ok(raw) => {
                 let data = PullDetailData::from_github(raw);
+                let head_changed = match &self.detail {
+                    DetailState::Ready(prev) if prev.pull.number == number => {
+                        prev.pull.head_oid != data.pull.head_oid
+                    }
+                    _ => false,
+                };
+                if head_changed {
+                    self.diff_gen = self.diff_gen.wrapping_add(1);
+                    self.diff = DiffState::Idle;
+                }
                 self.check_cache.insert(number, data.check_summary);
                 if let Some(row) = self.pulls.iter_mut().find(|pr| pr.number == number) {
                     row.checks = Some(data.check_summary);
                     row.state = data.pull.state;
                     row.title = data.pull.title.clone();
+                    row.head_oid = data.pull.head_oid.clone();
                 }
                 let keep_file = self
                     .selected_file
@@ -803,13 +814,19 @@ fn bound_diff_text(section: &str, max_bytes: usize) -> DiffText {
     }
 }
 
+/// Normalizes a real repository-relative file path without stripping leading `a/` or `b/`
+/// directories that are part of the file path itself.
 fn normalize_diff_path(path: &str) -> &str {
     let trimmed = path.trim();
-    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed)
+    trimmed.strip_prefix("./").unwrap_or(trimmed)
+}
+
+/// Strips a single expected git diff prefix (`a/` or `b/`) from a diff header path, then
+/// normalizes any leading `./`.
+fn strip_diff_prefix<'a>(path: &'a str, prefix: &str) -> &'a str {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(prefix).unwrap_or(trimmed);
+    normalize_diff_path(stripped)
 }
 
 fn unquote_git_path(raw: &str) -> String {
@@ -885,7 +902,8 @@ fn section_matches_path(section: &str, target: &str) -> bool {
     let mut lines = section.lines();
     if let Some(first) = lines.next()
         && let Some((old_path, new_path)) = parse_diff_git_header(first)
-        && (normalize_diff_path(&new_path) == target || normalize_diff_path(&old_path) == target)
+        && (strip_diff_prefix(&new_path, "b/") == target
+            || strip_diff_prefix(&old_path, "a/") == target)
     {
         return true;
     }
@@ -893,11 +911,22 @@ fn section_matches_path(section: &str, target: &str) -> bool {
         if line.starts_with("@@") {
             break;
         }
-        for prefix in ["+++ ", "--- ", "rename to ", "rename from "] {
+        for (prefix, diff_prefix) in [
+            ("+++ ", Some("b/")),
+            ("--- ", Some("a/")),
+            ("rename to ", None),
+            ("rename from ", None),
+        ] {
             if let Some(rest) = line.strip_prefix(prefix) {
                 let cleaned = unquote_git_path(rest.split('\t').next().unwrap_or(rest));
-                if cleaned != "/dev/null" && normalize_diff_path(&cleaned) == target {
-                    return true;
+                if cleaned != "/dev/null" {
+                    let normalized = match diff_prefix {
+                        Some(dp) => strip_diff_prefix(&cleaned, dp),
+                        None => normalize_diff_path(&cleaned),
+                    };
+                    if normalized == target {
+                        return true;
+                    }
                 }
             }
         }
@@ -1142,5 +1171,41 @@ mod tests {
         let missing = extract_file_diff(full, "nope.rs", 4096);
         assert!(!missing.truncated);
         assert!(missing.text.is_empty());
+    }
+
+    #[test]
+    fn extract_file_diff_preserves_real_a_and_b_directory_prefixes() {
+        let full = concat!(
+            "diff --git a/foo.rs b/foo.rs\n",
+            "--- a/foo.rs\n",
+            "+++ b/foo.rs\n",
+            "@@ -1 +1 @@\n",
+            "-root\n",
+            "+root2\n",
+            "diff --git a/a/foo.rs b/a/foo.rs\n",
+            "--- a/a/foo.rs\n",
+            "+++ b/a/foo.rs\n",
+            "@@ -1 +1 @@\n",
+            "-in_a\n",
+            "+in_a2\n",
+            "diff --git a/b/bar.rs b/b/bar.rs\n",
+            "--- a/b/bar.rs\n",
+            "+++ b/b/bar.rs\n",
+            "@@ -1 +1 @@\n",
+            "-in_b\n",
+            "+in_b2\n",
+        );
+
+        let root_foo = extract_file_diff(full, "foo.rs", 4096);
+        assert!(root_foo.text.contains("+root2"));
+        assert!(!root_foo.text.contains("+in_a2"));
+
+        let in_a = extract_file_diff(full, "a/foo.rs", 4096);
+        assert!(in_a.text.contains("+in_a2"));
+        assert!(!in_a.text.contains("+root2"));
+
+        let in_b = extract_file_diff(full, "b/bar.rs", 4096);
+        assert!(in_b.text.contains("+in_b2"));
+        assert!(!in_b.text.contains("+in_a2"));
     }
 }
