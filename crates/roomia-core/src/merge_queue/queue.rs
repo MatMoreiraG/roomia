@@ -111,8 +111,7 @@ pub(super) struct Entry {
     pub(super) blamed: Option<Blamed>,
 }
 
-/// Why a job was taken out of a failed batch. Its own test run, after the other jobs', decides
-/// whether it failed.
+/// Why a job was taken out of a failed batch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Blamed {
     /// The other jobs of the batch.
@@ -121,6 +120,11 @@ pub(super) struct Blamed {
     pub(super) after: Vec<String>,
     /// What pointed at the job.
     pub(super) why: String,
+    /// The failed test run of the batch, which the job's agent fixes at once (#339). `None` when
+    /// the room has no fix rounds (`[check]`): the job's own test run, after the other jobs',
+    /// then decides whether it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) run: Option<CheckRun>,
 }
 
 impl Blamed {

@@ -853,7 +853,7 @@ fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
             running.start_tests(&three.candidate)?;
             let record = fs::read(batch::path(&three.queue))?;
             let last = fs::read(&three.entries[2])?;
-            running.split(Some((0, "the failing test x".into())))?;
+            running.split(Some((0, "the failing test x".into())), None)?;
             if interrupted {
                 fs::write(batch::path(&three.queue), record)?;
                 fs::write(&three.entries[2], last)?;
@@ -911,6 +911,7 @@ fn the_prompt_of_a_job_taken_out_of_a_batch_names_the_batch() -> Result<()> {
                 batch: vec!["r8abc".into(), "r9abc".into()],
                 after: Vec::new(),
                 why: "the failing test x".into(),
+                run: None,
             });
             true
         })?;

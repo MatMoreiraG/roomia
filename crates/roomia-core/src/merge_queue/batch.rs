@@ -226,7 +226,14 @@ impl Record {
             })?;
             if back && let Ok(room) = member.open_room(queue) {
                 let log = MergeLog::new(&room, &member.id);
-                let next = if alone {
+                // Its own process may have taken it out of the queue for the fix already.
+                let repair = mark
+                    .blamed
+                    .as_ref()
+                    .is_some_and(|blamed| blamed.run.is_some());
+                let next = if repair {
+                    "until its agent is asked to fix that failure".to_owned()
+                } else if alone {
                     "to be merged alone".to_owned()
                 } else {
                     let with: Vec<&str> = self
@@ -248,8 +255,10 @@ impl Record {
                         "could not note on the job that it merges alone: {error:#}"
                     ));
                 }
-                // A job without a record has no phase.
-                let _ = jobs.set_phase(&member.id, "queued");
+                if !repair {
+                    // A job without a record has no phase.
+                    let _ = jobs.set_phase(&member.id, "queued");
+                }
             }
         }
         Ok(())
@@ -599,12 +608,17 @@ impl<'a> Batch<'a> {
     }
 
     /// Ends a batch whose tests failed. The member `culprit` names, by its position and with
-    /// what points at it, is tested by itself behind the others, which stay together. Without
+    /// what points at it, leaves the others, which stay together: with `failed`, the failed
+    /// run, its agent fixes that at once, else it is tested by itself behind them. Without
     /// a name the first half stays together and so does the second. A job left by itself
     /// merges alone, so every split leads to smaller test runs. When this fails or the
     /// process dies in it, the record is still there and [`recover`] lets each job merge
-    /// alone.
-    pub(super) fn split(self, culprit: Option<(usize, String)>) -> Result<()> {
+    /// alone; a job already marked for its fix still gets that.
+    pub(super) fn split(
+        self,
+        culprit: Option<(usize, String)>,
+        failed: Option<CheckRun>,
+    ) -> Result<()> {
         self.ensure_stage(Stage::Testing)?;
         let members = &self.record.members;
         let named = culprit.as_ref().map(|(index, _)| *index);
@@ -637,6 +651,7 @@ impl<'a> Batch<'a> {
                 batch: others().map(|member| member.id.clone()).collect(),
                 after: others().map(|member| member.entry.clone()).collect(),
                 why,
+                run: failed,
             });
         }
         let why = "the tests of the batch with this job failed";

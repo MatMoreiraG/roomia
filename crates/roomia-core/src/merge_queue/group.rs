@@ -188,9 +188,9 @@ pub(super) enum Batched {
 
 /// Tests the first entry together with those behind it that fit and lands them as one merge
 /// commit (#350). When the tests fail, the entries say what follows: the job the failure points to
-/// is tested by itself after the others, which stay together; without such a job the batch is cut
-/// in half. After any other end each job merges alone. An error means the queue could not be put
-/// in order again.
+/// goes to its agent for a fix round (#339), or without `[check]` is tested by itself after the
+/// others, which stay together; without such a job the batch is cut in half. After any other end
+/// each job merges alone. An error means the queue could not be put in order again.
 pub(super) fn run_batch(
     queue: &Queue,
     turn: &Turn,
@@ -244,7 +244,14 @@ pub(super) fn run_batch(
                 stop_note()
             ));
             let culprit = name_culprit(step, &run);
-            running.split(culprit).inspect_err(|error| {
+            let failed = policy
+                .check
+                .enabled
+                .then(|| {
+                    check::from_outcome(&run, policy.check.error_lines, policy.merge.test_timeout)
+                })
+                .filter(|run| matches!(run, CheckRun::Failed { .. }));
+            running.split(culprit, failed).inspect_err(|error| {
                 step.line(format!(
                     "the runner stops: could not put the jobs of the batch back: {error:#}{}",
                     stop_note()

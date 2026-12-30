@@ -131,10 +131,54 @@ pub(crate) enum ParentState {
     },
 }
 
+/// The fix round a job goes to after a failed test run (#339). It is saved before the job leaves
+/// the merge queue or waits for its agent, and goes once a round has ended, so neither a crash nor
+/// a wait for quota loses it. On a blocked job it means that the process merging it stopped.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Repair {
+    /// The sealed commit that failed.
+    pub(crate) head: String,
+    pub(crate) run: CheckRun,
+    /// What the agent reads about the merge batch that named the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+    /// The run was that of a batch, so the job has not failed by itself yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) batch: bool,
+    /// The rounds before the one under way, which does not count if a usage limit stops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rounds: Option<Rounds>,
+    /// The agents that reached their usage limit, and until when.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) limited: BTreeMap<String, DateTime<Utc>>,
+    /// What happened to the edits of a round that a usage limit stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stopped: Option<String>,
+    /// The agent that did the work, once another one goes on with it. That one starts without a
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handed_from: Option<String>,
+}
+
+impl Repair {
+    pub(crate) fn new(head: &str, run: CheckRun, note: Option<String>, batch: bool) -> Self {
+        Self {
+            head: head.to_owned(),
+            run,
+            note,
+            batch,
+            rounds: None,
+            limited: BTreeMap::new(),
+            stopped: None,
+            handed_from: None,
+        }
+    }
+}
+
 /// The review decision a detached `job-run` process was started to carry out (#326).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReviewWork {
-    /// Run the approved commit through the merge queue.
+    /// Run the approved commit through the merge queue, or go on with an interrupted fix round.
     Merge,
     /// Resume the author with this note.
     Revision(String),
