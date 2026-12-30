@@ -603,16 +603,18 @@ mod tests {
     #[test]
     fn a_head_that_was_not_written_is_written_by_the_next_flush() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("log");
-        let mut writer = open(&dir);
+        let dir = tmp.path();
+        let mut writer = open(dir);
         write(&mut writer, 1);
-        let gone = tmp.path().join("gone");
-        fs::rename(&dir, &gone).unwrap();
+        // The next head cannot replace a directory.
+        let head = head_path(dir, "hello");
+        fs::remove_file(&head).unwrap();
+        fs::create_dir_all(head.join("x")).unwrap();
         assert!(writer.flush().is_err());
         assert_eq!(writer.pending(), 0);
-        fs::rename(&gone, &dir).unwrap();
+        fs::remove_dir_all(&head).unwrap();
         writer.close().unwrap();
-        assert_eq!(verify(&dir, "hello").unwrap().notes, []);
+        assert_eq!(verify(dir, "hello").unwrap().notes, []);
     }
 
     #[test]
