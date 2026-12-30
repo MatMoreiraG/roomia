@@ -331,12 +331,8 @@ pub(super) fn theme_reveal(
     } else {
         1.0
     };
-    let (base, bar, sidebar) = (old.colors.base, old.colors.bar, old.colors.sidebar);
-    let sidebar_width = if sidebar_open {
-        now.sizes.sidebar_width
-    } else {
-        0.0
-    };
+    let (base, sidebar) = (old.colors.base, old.colors.sidebar);
+    let sizes = now.sizes.clone();
     let bar_height = now.sizes.top_bar_height;
     let right = now.layout.sidebar_side == Side::Right;
     let paint = overlay(move |area, window| {
@@ -344,8 +340,9 @@ pub(super) fn theme_reveal(
         let hole = placed(area.origin, &reveal_shape(style, q, w, h));
         paint_outside(window, area, &hole, base.fade(alpha));
         let top = Bounds::new(area.origin, size(area.size.width, px(bar_height)));
-        paint_outside(window, top, &hole, bar.fade(alpha));
-        if sidebar_width > 0.0 {
+        paint_outside(window, top, &hole, sidebar.fade(alpha));
+        if sidebar_open {
+            let sidebar_width = sizes.sidebar_width_at(f32::from(window.viewport_size().width));
             let x = if right { w - sidebar_width } else { 0.0 };
             let side = Bounds::new(
                 area.origin + point(px(x), px(0.0)),
