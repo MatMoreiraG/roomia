@@ -1151,12 +1151,6 @@ impl PullActionMap {
             }
         }
     }
-
-    fn refreshed_all(&mut self) {
-        for entry in self.0.values_mut() {
-            entry.stale = false;
-        }
-    }
 }
 
 /// Controller for general PR comments and confirmed close/merge/squash actions.
@@ -1227,10 +1221,6 @@ impl PullActions {
 
     pub(super) fn refreshed(&mut self, number: u64, fresh_head_oid: Option<&str>, is_open: bool) {
         self.map.refreshed(number, fresh_head_oid, is_open);
-    }
-
-    pub(super) fn refreshed_all(&mut self) {
-        self.map.refreshed_all();
     }
 
     fn key_comment(
@@ -1675,6 +1665,8 @@ mod tests {
         assert!(!map.finish_comment(42, Err("timeout".into())));
         assert_eq!(map.0[&42].comment.text(), "Looks solid");
         // Must refresh before retrying.
+        assert_eq!(map.begin_comment(42), None);
+        map.refreshed(43, Some(SHA_B), true);
         assert_eq!(map.begin_comment(42), None);
 
         map.refreshed(42, Some(SHA_A), true);

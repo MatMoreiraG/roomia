@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -61,6 +61,7 @@ const PATHS_MAX_HEIGHT: f32 = 96.0;
 const PREVIEW_DIFF_HEIGHT: f32 = 240.0;
 /// Poll interval for `leader_input` delivery status and leader reply.
 const DRAFT_POLL: Duration = Duration::from_secs(1);
+const DRAFT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const UNTRUSTED_BEGIN: &str = "=== BEGIN UNTRUSTED REPOSITORY CONTENT ===";
 const UNTRUSTED_END: &str = "=== END UNTRUSTED REPOSITORY CONTENT ===";
@@ -182,6 +183,12 @@ pub(super) mod labels {
         t(
             "changes.draft_sending",
             "Sending selected changes to the leader…",
+        )
+    }
+    pub fn timed_out() -> &'static str {
+        t(
+            "changes.draft_timed_out",
+            "The leader did not return a commit message in time.",
         )
     }
     pub fn try_again() -> &'static str {
@@ -1078,6 +1085,16 @@ fn is_bidi_override(ch: char) -> bool {
     )
 }
 
+fn draft_wait_failure(leader_live: bool, elapsed: Duration) -> Option<&'static str> {
+    if !leader_live {
+        Some(labels::no_running())
+    } else if elapsed >= DRAFT_TIMEOUT {
+        Some(labels::timed_out())
+    } else {
+        None
+    }
+}
+
 impl RoomiaApp {
     fn update_commit_draft(
         &mut self,
@@ -1182,10 +1199,9 @@ impl RoomiaApp {
                     app.deliver_to_claude(&room, &submitted_id, cx)?;
                     Ok::<bool, &'static str>(true)
                 });
-                match delivered {
-                    Ok(Ok(true)) => {}
-                    Ok(Ok(false)) | Err(_) => return,
-                    Ok(Err(reason)) => {
+                if !matches!(delivered, Ok(Ok(true))) {
+                    // A duplicate can belong to an earlier delivery.
+                    if submitted_id == request_id {
                         let dismiss_room = room.clone();
                         let dismiss_id = submitted_id.clone();
                         cx.background_executor()
@@ -1194,6 +1210,8 @@ impl RoomiaApp {
                                     memory_read::dismiss_leader_pick(&dismiss_room, &dismiss_id);
                             })
                             .detach();
+                    }
+                    if let Ok(Err(reason)) = delivered {
                         let _ = this.update(cx, |app, cx| {
                             app.update_commit_draft(
                                 generation,
@@ -1204,8 +1222,8 @@ impl RoomiaApp {
                                 cx,
                             );
                         });
-                        return;
                     }
+                    return;
                 }
                 Self::poll_commit_message(this, cx, room, generation, submitted_id, watch).await;
             })
@@ -1242,6 +1260,14 @@ impl RoomiaApp {
                         )?;
                         let delivered =
                             memory_read::deliver_codex_pick(&deliver_room, &req.id, &target)
+                                .inspect_err(|_| {
+                                    if req.id == deliver_id {
+                                        let _ = memory_read::dismiss_leader_pick(
+                                            &deliver_room,
+                                            &req.id,
+                                        );
+                                    }
+                                })
                                 .map_err(|error| error.to_string())?;
                         Ok::<_, String>((delivered, watch))
                     })
@@ -1318,6 +1344,7 @@ impl RoomiaApp {
         request_id: String,
         mut watch: LeaderReplyWatch,
     ) {
+        let started = Instant::now();
         loop {
             cx.background_executor().timer(DRAFT_POLL).await;
             let still_current = this.update(cx, |app, cx| {
@@ -1390,10 +1417,24 @@ impl RoomiaApp {
                     ),
                 },
             };
-            let updated = this.update(cx, |app, cx| {
-                app.update_commit_draft(generation, next_update, cx)
+            let keep_going = this.update(cx, |app, cx| {
+                if !finished
+                    && let Some(reason) =
+                        draft_wait_failure(app.leader_state(&room) == Some(true), started.elapsed())
+                {
+                    app.update_commit_draft(
+                        generation,
+                        DraftUpdate::Failed {
+                            request_id: Some(request_id.clone()),
+                            reason: reason.to_owned(),
+                        },
+                        cx,
+                    );
+                    return false;
+                }
+                app.update_commit_draft(generation, next_update, cx) && !finished
             });
-            if finished || !matches!(updated, Ok(true)) {
+            if !matches!(keep_going, Ok(true)) {
                 return;
             }
         }
@@ -1403,6 +1444,19 @@ impl RoomiaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_wait_ends_when_the_leader_exits_or_the_deadline_passes() {
+        assert_eq!(
+            draft_wait_failure(false, Duration::ZERO),
+            Some(labels::no_running())
+        );
+        assert_eq!(draft_wait_failure(true, DRAFT_TIMEOUT - DRAFT_POLL), None);
+        assert_eq!(
+            draft_wait_failure(true, DRAFT_TIMEOUT),
+            Some(labels::timed_out())
+        );
+    }
 
     #[test]
     fn prompt_marks_untrusted_content_and_bounds_size() {

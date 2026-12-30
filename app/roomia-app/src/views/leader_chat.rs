@@ -367,14 +367,17 @@ impl RoomiaApp {
                     // A send cut short by an app exit is ambiguous, not busy for ever.
                     store.expire(now).map_err(|e| (e.to_string(), None))?;
                     let id = format!("chat-{}-{}", now.timestamp_micros(), send.id.get());
-                    let request = match store
+                    let (request, is_new) = match store
                         .submit(&id, target.clone(), &send.text, now)
                         .map_err(|e| (e.to_string(), None))?
                     {
-                        Submitted::New(request) | Submitted::Duplicate(request) => request,
+                        Submitted::New(request) => (request, true),
+                        Submitted::Duplicate(request) => (request, false),
                     };
                     match request.state {
-                        State::Queued | State::Unavailable { .. } => Ok((target, request.id)),
+                        State::Queued | State::Unavailable { .. } => {
+                            Ok((target, request.id, is_new))
+                        }
                         State::Ambiguous { reason } => Err((
                             terminal_words::message_stage(&MessageStage::Unconfirmed)
                                 .unwrap_or(reason),
@@ -385,12 +388,24 @@ impl RoomiaApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let result = result.and_then(|(target, id)| {
-                    if app.claude_target(key.room()).as_ref() != Some(&target) {
-                        return Err((terminal_words::message_no_session().to_owned(), None));
+                let result = result.and_then(|(target, id, is_new)| {
+                    let delivered = if app.claude_target(key.room()).as_ref() == Some(&target) {
+                        app.deliver_to_claude(key.room(), &id, cx)
+                    } else {
+                        Err(terminal_words::message_no_session())
+                    };
+                    if let Err(reason) = delivered {
+                        // A duplicate can belong to an earlier delivery.
+                        if is_new {
+                            let store = Store::new(key.room());
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = store.dismiss(&id, chrono::Utc::now());
+                                })
+                                .detach();
+                        }
+                        return Err((reason.to_owned(), None));
                     }
-                    app.deliver_to_claude(key.room(), &id, cx)
-                        .map_err(|e| (e.to_owned(), None))?;
                     let drafts = &mut app.leader_chats.drafts;
                     drafts.set_operation_id(&key, send.id, id);
                     drafts.mark_sending(&key, send.id);
