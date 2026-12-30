@@ -129,13 +129,22 @@ fn by_agent_with(
 
 /// The tab bar text, or `None` when no free agent ran a job.
 pub fn label(by_agent: &[(String, u64)]) -> Option<String> {
+    label_parts(by_agent).map(|(free, amount, tokens)| format!("{free}{amount}{tokens}"))
+}
+
+/// The tab bar text split for styling: `free `, the amount in bold, ` tokens`.
+pub fn label_parts(by_agent: &[(String, u64)]) -> Option<(String, String, String)> {
     if by_agent.is_empty() {
         return None;
     }
     let total = by_agent
         .iter()
         .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
-    Some(format!("free {} tokens", abbreviate_tokens(total)))
+    Some((
+        "free ".to_owned(),
+        abbreviate_tokens(total),
+        " tokens".to_owned(),
+    ))
 }
 
 /// One `agent: tokens` line per agent, for the hover text.
