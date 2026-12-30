@@ -109,6 +109,11 @@ pub(super) struct ProjectChanges {
 }
 
 impl ProjectChanges {
+    #[cfg(feature = "snapshots")]
+    pub(super) fn is_ready(&self) -> bool {
+        self.read_task.is_none()
+    }
+
     pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self {
             root: None,

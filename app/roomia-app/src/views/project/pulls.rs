@@ -320,6 +320,15 @@ impl Default for ProjectPrs {
 }
 
 impl ProjectPrs {
+    #[cfg(feature = "snapshots")]
+    pub(super) fn set_offline_notice(&mut self, notice: &str) {
+        self.remote_task = None;
+        self.list_task = None;
+        self.detail_task = None;
+        self.diff_task = None;
+        self.remote_error = Some(notice.to_owned());
+    }
+
     /// Synchronizes the PRs sub-tab with the active workspace, repository binding, and visibility.
     /// Changing workspace or repository binding drops stale state and tasks.
     pub(super) fn sync(

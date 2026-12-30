@@ -101,6 +101,11 @@ impl Default for ProjectCommits {
 }
 
 impl ProjectCommits {
+    #[cfg(feature = "snapshots")]
+    pub(super) fn is_ready(&self) -> bool {
+        self.list_task.is_none() && self.attribution_task.is_none() && !self.state.is_loading()
+    }
+
     /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
     /// Opening the sub-tab reads the history again; another workspace starts over.
     pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {

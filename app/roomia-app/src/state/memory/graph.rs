@@ -234,6 +234,13 @@ pub fn screen_radius(world: f32, zoom: f32) -> f32 {
 }
 
 impl GraphState {
+    #[cfg(feature = "snapshots")]
+    pub fn has_shape_buffer(&self, shape: GraphShape) -> bool {
+        self.shape_buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.shape == shape)
+    }
+
     /// Builds the graph of `notes` and applies it, all on the calling thread. The app prepares
     /// graphs in the background ([`GraphJob`]); this is for tests and small fixtures.
     #[cfg(test)]
