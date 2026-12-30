@@ -1159,6 +1159,7 @@
 "memory.outdated_notes" = "Notas escritas a atualizar"
 "memory.never_checked" = "Nunca verificadas"
 "memory.changed_since_check" = "Mudaram desde a última verificação"
+"memory.select_category" = "Selecione pelo menos uma categoria."
 "memory.free" = "Grátis"
 "memory.start_rebuild" = "Reconstruir"
 "memory.start_writing" = "Começar a escrever"
