@@ -1305,6 +1305,7 @@ fn list_scroll_metrics(list: &ListState) -> (f32, bool) {
 }
 
 impl ChatViewport {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         room: PathBuf,
         job_id: String,

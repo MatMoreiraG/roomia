@@ -350,6 +350,7 @@ mod tests {
     use super::bulletin_visible_range;
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)] // A reversed range is one of the cases.
     fn visible_range_clamps_to_entry_count() {
         assert_eq!(bulletin_visible_range(0..5, 0), 0..0);
         assert_eq!(bulletin_visible_range(3..8, 0), 0..0);
