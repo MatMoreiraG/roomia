@@ -437,6 +437,7 @@ fn fork_job(fx: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
     fork_job_with(fx, id, pending, &|pending| Ok(fx.process(id, pending)))
 }
 
+#[cfg(unix)]
 fn fork_job_with(
     fx: &Fixture,
     id: &str,
