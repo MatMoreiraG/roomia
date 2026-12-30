@@ -31,11 +31,11 @@ use crate::{
         dropdown::Dropdown,
         line_input::{self, LineInput, Outcome},
         project_issues::{
-            self, Cited, Detail, Filters, Issue, IssueState, LIMIT, RemoteTarget, Work, categories,
-            day, from_github_detail, from_github_issues, remote_name, remote_target,
+            self, Cited, Detail, Filters, Issue, IssueState, LIMIT, Work, categories, day,
+            from_github_detail, from_github_issues,
         },
-        project_remote::RemoteRequest,
-        project_repo::{ProjectRepoState, RepoBinding},
+        project_remote::{RemoteRequest, RemoteResolver},
+        project_repo::ProjectRepoState,
     },
     theme::Theme,
 };
@@ -160,47 +160,6 @@ fn read_cited(root: &Path) -> Result<Cited, String> {
     Ok(Cited::read(&String::from_utf8_lossy(&log), &on_main))
 }
 
-fn resolve_with_gh(root: &Path) -> Result<Option<String>, String> {
-    github::Github::resolve_repository(root)
-        .map(Some)
-        .map_err(|error| {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return "Install GitHub CLI (gh) on PATH and run gh auth login.".to_owned();
-            }
-            format!("{error}. Check gh auth status and repository access.")
-        })
-}
-
-/// Resolves the GitHub target (`OWNER/REPO` or `HOST/OWNER/REPO`) from the repository's configured
-/// Git remotes, using `gh` for custom GitHub Enterprise hosts and dotless SSH host aliases.
-fn read_github_repository(
-    root: &Path,
-    preferred_remote: Option<&str>,
-) -> Result<Option<String>, String> {
-    let Ok(remotes) = git(root, &["remote", "-v"]) else {
-        return resolve_with_gh(root);
-    };
-    match remote_target(&String::from_utf8_lossy(&remotes), preferred_remote) {
-        RemoteTarget::Repository(repo) => Ok(Some(repo)),
-        RemoteTarget::SshAlias => resolve_with_gh(root),
-        RemoteTarget::CheckHosts(candidates) => {
-            let mut checked = HashSet::new();
-            for candidate in candidates {
-                if checked.insert(candidate.host.clone())
-                    && github::Github::auth_status_host(&candidate.host)
-                {
-                    return Ok(Some(candidate.repository));
-                }
-            }
-            Ok(None)
-        }
-        RemoteTarget::NotOnGithub => Ok(None),
-    }
-}
-
 /// What one refresh read.
 struct Snapshot {
     issues: Vec<Issue>,
@@ -248,7 +207,7 @@ impl Choice {
 
 pub(super) struct ProjectIssues {
     root: Option<PathBuf>,
-    binding: Option<RepoBinding>,
+    binding: Option<RemoteResolver>,
     repository: Option<String>,
     /// True while the sub-tab is on screen and waiting for `ProjectRepoState` to finish loading.
     waiting_for_repo: bool,
@@ -349,7 +308,7 @@ impl ProjectIssues {
                 IssueActions::new(cx),
             );
         }
-        let next_binding = repo.binding();
+        let next_binding = RemoteResolver::new(repo);
         let binding_changed = self.binding != next_binding;
         if binding_changed {
             self.binding = next_binding;
@@ -358,7 +317,7 @@ impl ProjectIssues {
             self.detail_task = None;
             self.form.reset();
             self.actions.reset();
-            if self.binding.is_none() && !repo.is_loading() {
+            if !repo.is_loading() {
                 self.data = None;
                 self.read_at = None;
                 self.visible.clear();
@@ -390,28 +349,22 @@ impl ProjectIssues {
         if self.loading.is_some() {
             return;
         }
-        let Some(binding) = repo.binding() else {
+        let Some(resolver) = RemoteResolver::new(repo) else {
             if let Err(error) = RemoteRequest::new(repo, "") {
                 self.error = Some(error.to_owned());
                 cx.notify();
             }
             return;
         };
-        let root = binding.root().to_path_buf();
-        let preferred_remote = repo
-            .upstream()
-            .and_then(|upstream| remote_name(&upstream.name))
-            .map(str::to_owned);
+        let root = resolver.root().to_path_buf();
         self.loading = Some(cx.spawn(async move |this, cx| {
+            let request = resolver.clone();
             let resolved = cx
-                .background_spawn({
-                    let root = root.clone();
-                    async move { read_github_repository(&root, preferred_remote.as_deref()) }
-                })
+                .background_spawn(async move { request.resolve(git) })
                 .await;
             let request = this
                 .update(cx, |view, cx| {
-                    if !view.repo.is_current_binding(&binding) {
+                    if !resolver.is_current(&view.repo) {
                         return None;
                     }
                     let repository = match resolved {
