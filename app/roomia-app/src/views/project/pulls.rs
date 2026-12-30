@@ -21,7 +21,6 @@ use roomia_core::github::{self, Github};
 use super::{
     ProjectSource, ProjectView,
     commit_detail::{ParsedDiff, parse_diff, render_diff_rows, render_truncated_banner},
-    commits::no_ligatures,
     file_view::Code,
     git,
     pull_actions::{
@@ -42,7 +41,7 @@ use crate::{
         project_repo::{ProjectRepoState, RepoBinding, RepoStatus},
     },
     theme::{Color, Theme},
-    views::widgets::{Icon, button, hsla, icon, pill, tint_dot},
+    views::widgets::{Icon, button, hsla, icon, no_ligatures, pill, tint_dot},
 };
 
 /// Rows moved by Page Up and Page Down.

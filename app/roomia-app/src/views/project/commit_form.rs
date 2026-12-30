@@ -30,7 +30,6 @@ use super::{
     ProjectView,
     commit_detail::{ParsedDiff, parse_diff, render_diff_rows, render_truncated_banner},
     commit_message::{self, CommitDraft, DraftUpdate},
-    commits::no_ligatures,
     file_view::Code,
 };
 use crate::{
@@ -42,7 +41,9 @@ use crate::{
         project_file,
     },
     theme::Theme,
-    views::widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title},
+    views::widgets::{
+        button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, no_ligatures,
+    },
 };
 
 /// Minimum height of the multiline commit message box.

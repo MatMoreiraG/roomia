@@ -6,7 +6,7 @@
 use std::{collections::HashMap, ops::Range, path::Path, path::PathBuf};
 
 use chrono::Utc;
-use gpui::{FontFeatures, Keystroke};
+use gpui::Keystroke;
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
     project_git::{self, CommitDetail, CommitPage, DiffText, RepoState},
@@ -26,7 +26,7 @@ use crate::{
         },
     },
     theme::Theme,
-    views::widgets::{agent_icon, wrapped_tip},
+    views::widgets::{agent_icon, no_ligatures, wrapped_tip},
 };
 
 /// Rows moved by Page Up and Page Down.
@@ -592,15 +592,6 @@ impl ProjectCommits {
             })
             .collect()
     }
-}
-
-/// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
-pub(super) fn no_ligatures() -> FontFeatures {
-    FontFeatures(Arc::new(vec![
-        ("calt".into(), 0),
-        ("liga".into(), 0),
-        ("clig".into(), 0),
-    ]))
 }
 
 /// The agent or tool behind a commit, when it was not written directly by the owner.
