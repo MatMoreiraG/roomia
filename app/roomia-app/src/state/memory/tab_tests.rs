@@ -742,3 +742,38 @@ fn a_rebuild_for_a_room_that_was_left_is_dropped() {
     assert!(tab.notes().is_empty());
     assert_eq!(tab.graph.len(), 0);
 }
+
+#[test]
+fn graph_shape_persists_across_restarts_and_room_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph-shape.toml");
+    let mut tab = MemoryTab::with_shape_path(path.clone());
+    assert_eq!(tab.graph_shape(), GraphShape::Brain);
+
+    let room_a = Path::new("/tmp/room-a");
+    tab.show_room(room_a);
+    assert!(tab.set_snapshot(room_a, Ok(snapshot(synthetic_notes(6, 1)))));
+    tab.settle_graph();
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::Brain);
+
+    let job = tab
+        .set_graph_shape(GraphShape::World)
+        .expect("switch job created");
+    assert_eq!(tab.graph_shape(), GraphShape::World);
+    assert!(tab.apply_shape_switch(job.run()).is_some());
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::World);
+
+    // Switching rooms keeps the chosen shape and builds the next room's buffer for it.
+    let room_b = Path::new("/tmp/room-b");
+    tab.show_room(room_b);
+    assert_eq!(tab.graph_shape(), GraphShape::World);
+    assert_eq!(tab.graph.shape(), GraphShape::World);
+    assert!(tab.set_snapshot(room_b, Ok(snapshot(synthetic_notes(4, 1)))));
+    tab.settle_graph();
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::World);
+
+    // Reloading from disk remembers the chosen shape.
+    let reloaded = MemoryTab::with_shape_path(path);
+    assert_eq!(reloaded.graph_shape(), GraphShape::World);
+    assert_eq!(reloaded.graph.shape(), GraphShape::World);
+}
