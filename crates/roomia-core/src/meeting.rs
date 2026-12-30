@@ -15,10 +15,12 @@
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
 pub mod checks;
+pub mod conclude;
 pub mod events;
 pub mod hands;
 pub mod minutes;
 pub mod permissions;
+pub mod plan;
 pub mod priority;
 pub mod proposal;
 pub mod rounds;
@@ -454,6 +456,9 @@ impl Meeting {
         self.running_since = None;
         self.incomplete = incomplete;
         self.status = Status::Concluded;
+        if self.minutes.is_empty() {
+            self.minutes = self.generate_minutes();
+        }
         Ok(())
     }
 
@@ -469,12 +474,19 @@ impl Meeting {
             "the plan is already approved"
         );
         check_limits(limits)?;
+        if self.has_generated_minutes() {
+            self.minutes.clear();
+        }
         self.setup.limits = limits;
         self.plan = None;
         self.incomplete = false;
         self.status = Status::Running;
         self.running_since = Some(now);
         Ok(())
+    }
+
+    fn has_generated_minutes(&self) -> bool {
+        !self.minutes.is_empty() && self.minutes == self.generate_minutes()
     }
 
     pub fn set_minutes(&mut self, minutes: &str) -> Result<()> {
@@ -493,7 +505,11 @@ impl Meeting {
             "the plan is already approved"
         );
         ensure!(!decision.trim().is_empty(), "the plan has no decision");
-        self.plan_version = self.plan_version.saturating_add(1);
+        let generated = self.has_generated_minutes();
+        self.plan_version = self
+            .plan_version
+            .checked_add(1)
+            .context("plan version exhausted")?;
         self.plan = Some(ProposedPlan {
             version: self.plan_version,
             decision: decision.to_owned(),
@@ -501,6 +517,9 @@ impl Meeting {
             approval: Approval::Pending,
             answered: None,
         });
+        if generated {
+            self.minutes = self.generate_minutes();
+        }
         Ok(self.plan_version)
     }
 
@@ -515,6 +534,7 @@ impl Meeting {
         ensure!(actor == Actor::Person, "only the person answers the plan");
         self.expect(&[Status::Concluded], "answer the plan")?;
         ensure!(!self.incomplete, "the last round ended early");
+        let generated = self.has_generated_minutes();
         let plan = self.plan.as_mut().context("no plan was proposed")?;
         ensure!(plan.version == version, "the plan changed; read it again");
         ensure!(
@@ -523,6 +543,9 @@ impl Meeting {
         );
         plan.approval = answer(approve);
         plan.answered = Some(now);
+        if generated {
+            self.minutes = self.generate_minutes();
+        }
         Ok(())
     }
 
@@ -531,6 +554,7 @@ impl Meeting {
             &[Status::Draft, Status::Proposed, Status::Concluded],
             "archive",
         )?;
+        ensure!(!self.incomplete, "resume the incomplete meeting first");
         self.status = Status::Archived;
         Ok(())
     }
