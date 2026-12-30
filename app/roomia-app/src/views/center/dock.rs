@@ -634,9 +634,13 @@ impl RoomiaApp {
             .rounded(px(theme.radii.chair))
             .border_1()
             .border_color(hsla(if current { c.accent_2 } else { c.line_soft }))
-            .bg(hsla(if current { c.hover } else { c.raised }))
+            // The mockup's `.raised button.current`: a wash behind the chair and ink for its name.
+            .bg(hsla(if current { c.wash } else { c.raised }))
             .cursor_pointer()
             .hover(|style| style.border_color(hsla(c.accent_2)))
+            .when(!current, |el| {
+                el.hover(|style| style.bg(hsla(c.quiet)))
+            })
             .child(
                 div()
                     .flex()
@@ -650,6 +654,7 @@ impl RoomiaApp {
                             .truncate()
                             .text_size(px(s.text_label))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .when(current, |el| el.text_color(hsla(self.ink())))
                             .child(name),
                     ),
             )
