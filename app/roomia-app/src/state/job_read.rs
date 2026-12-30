@@ -24,7 +24,7 @@ use roomia_core::{
 };
 
 use super::{
-    chat::ChatTurn,
+    chat::{ChatSession, ChatTurn, SessionReadError},
     jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
     merge::Diff,
 };
@@ -36,17 +36,59 @@ fn open(path: &Path) -> Result<Room, String> {
     super::read::open_room(path, &RoomPaths::read())
 }
 
-/// Blocking session read for rich chat. A missing or unreadable part list
-/// must not cost the session its task, revisions or other turns.
+/// Blocking read of one exact session: every job of the session (oldest first, later jobs
+/// included) with its prompt provenance, every saved durable thread named by those jobs,
+/// and explicit partial-read errors. Missing rooms, missing or unreadable selected jobs,
+/// and corrupt thread files fail explicitly.
 #[allow(dead_code)]
-pub fn chat_history(room: &Room, job_id: &str) -> anyhow::Result<Vec<ChatTurn>> {
-    Ok(view::session_history(room, job_id)?
-        .into_iter()
-        .map(|entry| ChatTurn {
-            provenance: entry.prompt_provenance(room).ok().flatten(),
-            entry,
-        })
-        .collect())
+pub fn session_thread(path: &Path, job_id: &str) -> Result<ChatSession, String> {
+    let room = open(path)?;
+    session_thread_in(&room, job_id)
+}
+
+/// [`session_thread`] for an already opened [`Room`].
+#[allow(dead_code)]
+pub fn session_thread_in(room: &Room, job_id: &str) -> Result<ChatSession, String> {
+    read_session_thread(room, job_id, |entry| entry.prompt_provenance(room))
+}
+
+fn read_session_thread(
+    room: &Room,
+    job_id: &str,
+    mut provenance: impl FnMut(
+        &view::HistoryEntry,
+    ) -> anyhow::Result<Option<roomia_core::chat::PromptProvenance>>,
+) -> Result<ChatSession, String> {
+    let session = view::session_thread(room, job_id).map_err(|error| format!("{error:#}"))?;
+    let mut errors = Vec::new();
+    let mut turns = Vec::with_capacity(session.jobs.len());
+    for entry in session.jobs {
+        let provenance = match provenance(&entry) {
+            Ok(parts) => parts,
+            Err(error) => {
+                errors.push(SessionReadError::Provenance {
+                    job_id: entry.job_id.clone(),
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        };
+        turns.push(ChatTurn { entry, provenance });
+    }
+    for thread in &session.threads {
+        let unreadable = thread.unreadable();
+        if unreadable > 0 {
+            errors.push(SessionReadError::UnreadableTurns {
+                thread_id: thread.id.to_string(),
+                count: unreadable,
+            });
+        }
+    }
+    Ok(ChatSession {
+        turns,
+        threads: session.threads,
+        errors,
+    })
 }
 
 /// Every job of the room, newest first.
@@ -634,13 +676,13 @@ mod tests {
         fs::write(jobs.join("old.log"), "{}").unwrap();
 
         let opened = open(&room).unwrap();
-        assert!(
-            chat_history(&opened, "old").unwrap()[0]
-                .provenance
-                .is_none()
-        );
-        let turns = chat_history(&opened, "new").unwrap();
-        let parts = turns[0].provenance.as_ref().unwrap();
+        let old_session = session_thread_in(&opened, "old").unwrap();
+        assert!(old_session.turns[0].provenance.is_none());
+        assert!(old_session.threads.is_empty());
+        assert!(old_session.errors.is_empty());
+        let new_session = session_thread_in(&opened, "new").unwrap();
+        assert!(!new_session.is_partial());
+        let parts = new_session.turns[0].provenance.as_ref().unwrap();
         assert_eq!(parts.caller.len(), 2);
         assert_eq!(parts.additions.len(), 3);
         assert_eq!(parts.additions[1].name, "unknown");
@@ -746,6 +788,250 @@ mod tests {
             fs::write(jobs.join("job.json"), record(bad)).unwrap();
             assert!(detail(&room, "job", 256 * 1024).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn session_thread_keeps_later_jobs_durable_turns_and_provenance_for_exact_session() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        let write_job = |id: &str,
+                         account: &str,
+                         session: Option<&str>,
+                         minute: u8,
+                         parts: &str| {
+            let session = match session {
+                Some(s) => format!("{s:?}"),
+                None => "null".into(),
+            };
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"{account}",
+                       "task":"Task {id}","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":{session}{parts}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_job(
+            "j0001",
+            "work",
+            Some("s1"),
+            1,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":10},{"name":"worktree","author":"roomia","start":10,"end":30}]"#,
+        );
+        write_job("j0002", "other", Some("s1"), 2, "");
+        write_job(
+            "j0003",
+            "work",
+            Some("s1"),
+            3,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":12},{"name":"vault_draft","author":"vault","start":12,"end":40}]"#,
+        );
+        write_job("j0004", "work", None, 4, "");
+
+        let append = |id: &str, op: &str, author: Author, text: &str, state: DeliveryState| {
+            Thread::append(
+                &room,
+                &ThreadId::new(id).unwrap(),
+                NewTurn {
+                    operation: OperationId::new(op).unwrap(),
+                    author,
+                    text: text.into(),
+                    state,
+                    strict: false,
+                    job: Some(id.into()),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        };
+        append(
+            "j0001",
+            "op-1",
+            Author::Person,
+            "first reply",
+            DeliveryState::Completed,
+        );
+        append(
+            "j0001",
+            "op-2",
+            Author::Agent,
+            "agent answer",
+            DeliveryState::Completed,
+        );
+        append(
+            "j0002",
+            "op-other",
+            Author::Person,
+            "wrong account",
+            DeliveryState::Queued,
+        );
+        append(
+            "j0003",
+            "op-3",
+            Author::Leader,
+            "later turn",
+            DeliveryState::Queued,
+        );
+        append(
+            "j0004",
+            "op-4",
+            Author::Roomia,
+            "solo turn",
+            DeliveryState::Completed,
+        );
+
+        // Selecting the earlier job includes the later job of the same exact session, both
+        // provenance records and only their durable threads.
+        for selector in ["j0001", "j0003"] {
+            let found = session_thread(&room, selector).unwrap();
+            assert!(!found.is_partial());
+            assert!(found.errors.is_empty());
+            let job_ids: Vec<&str> = found
+                .turns
+                .iter()
+                .map(|t| t.entry.job_id.as_str())
+                .collect();
+            assert_eq!(job_ids, ["j0001", "j0003"]);
+            assert_eq!(
+                found.turns[0].provenance.as_ref().unwrap().additions[0].name,
+                "worktree"
+            );
+            assert_eq!(
+                found.turns[1].provenance.as_ref().unwrap().additions[0].name,
+                "vault_draft"
+            );
+            let thread_ids: Vec<&str> = found.threads.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(thread_ids, ["j0001", "j0003"]);
+            let texts: Vec<(&str, &Author, &str)> = found
+                .durable_turns()
+                .map(|(thread, turn)| (thread.id.as_str(), &turn.author, turn.text.as_str()))
+                .collect();
+            assert_eq!(
+                texts,
+                [
+                    ("j0001", &Author::Person, "first reply"),
+                    ("j0001", &Author::Agent, "agent answer"),
+                    ("j0003", &Author::Leader, "later turn"),
+                ]
+            );
+        }
+
+        // A job with no session reads only itself and its own thread.
+        let solo = session_thread(&room, "j0004").unwrap();
+        assert!(!solo.is_partial());
+        assert_eq!(solo.turns.len(), 1);
+        assert_eq!(solo.turns[0].entry.job_id, "j0004");
+        assert!(solo.turns[0].provenance.is_none());
+        assert_eq!(solo.threads.len(), 1);
+        assert_eq!(solo.threads[0].turns[0].text, "solo turn");
+    }
+
+    #[test]
+    fn session_thread_reports_partial_reads_and_corrupt_files_explicitly() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        for (id, minute, parts) in [
+            ("j0001", 1u8, ""),
+            (
+                "j0002",
+                2u8,
+                r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":8},{"name":"worktree","author":"roomia","start":8,"end":20}]"#,
+            ),
+        ] {
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"work",
+                       "task":"Task {id}","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":"s1"{parts}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        Thread::append(
+            &room,
+            &ThreadId::new("j0001").unwrap(),
+            NewTurn {
+                operation: OperationId::new("op-1").unwrap(),
+                author: Author::Person,
+                text: "good turn".into(),
+                state: DeliveryState::Completed,
+                strict: false,
+                job: Some("j0001".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+        // Inject an unreadable turn into j0001's saved thread alongside the valid one.
+        let thread_path = room.join("threads/j0001/thread.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&thread_path).unwrap()).unwrap();
+        saved["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"broken": true}));
+        fs::write(&thread_path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+        // Partial read: readable turns and later jobs stay intact, and unreadable turns are
+        // reported as an explicit error.
+        let partial = session_thread(&room, "j0001").unwrap();
+        assert!(partial.is_partial());
+        assert_eq!(partial.turns.len(), 2);
+        assert_eq!(partial.threads.len(), 1);
+        assert_eq!(partial.threads[0].turns.len(), 1);
+        assert_eq!(partial.threads[0].turns[0].text, "good turn");
+        assert_eq!(
+            partial.errors,
+            vec![SessionReadError::UnreadableTurns {
+                thread_id: "j0001".into(),
+                count: 1,
+            }]
+        );
+
+        // Provenance failure for one job is reported explicitly without dropping the rest.
+        let opened = open(&room).unwrap();
+        let with_prov_err = read_session_thread(&opened, "j0001", |entry| {
+            if entry.job_id == "j0001" {
+                anyhow::bail!("corrupt prompt_parts");
+            }
+            entry.prompt_provenance(&opened)
+        })
+        .unwrap();
+        assert!(with_prov_err.is_partial());
+        assert!(with_prov_err.turns[0].provenance.is_none());
+        assert!(with_prov_err.turns[1].provenance.is_some());
+        assert_eq!(
+            with_prov_err.errors,
+            vec![
+                SessionReadError::Provenance {
+                    job_id: "j0001".into(),
+                    error: "corrupt prompt_parts".into(),
+                },
+                SessionReadError::UnreadableTurns {
+                    thread_id: "j0001".into(),
+                    count: 1,
+                },
+            ]
+        );
+
+        // Corrupt thread JSON fails the session read explicitly instead of defaulting to empty.
+        let broken_thread = room.join("threads/j0002");
+        fs::create_dir_all(&broken_thread).unwrap();
+        fs::write(broken_thread.join("thread.json"), "{not json").unwrap();
+        assert!(session_thread(&room, "j0001").is_err());
+
+        // Missing job and missing room fail explicitly.
+        assert!(session_thread(&room, "missing").is_err());
+        assert!(session_thread(&dir.path().join("gone"), "j0001").is_err());
     }
 
     #[test]
