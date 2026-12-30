@@ -5,11 +5,13 @@
 
 use std::{
     collections::HashSet,
+    fmt,
     path::{Path, PathBuf},
 };
 
 use roomia_core::{
     chat::{ChatItem, ChatKind, CommandStatus, FileOp, PromptProvenance},
+    thread::{Thread, Turn},
     view::{HistoryEntry, PromptPartView},
 };
 
@@ -116,6 +118,63 @@ pub struct ChatTurn {
     pub provenance: Option<PromptProvenance>,
 }
 
+/// A partial failure while reading one exact session: readable jobs, turns and provenance
+/// stay available, and each incomplete part is reported explicitly instead of dropped.
+#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionReadError {
+    /// One or more saved turns in a durable thread file could not be parsed.
+    UnreadableTurns { thread_id: String, count: usize },
+    /// Prompt provenance could not be read for one job in the session.
+    Provenance { job_id: String, error: String },
+}
+
+impl fmt::Display for SessionReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnreadableTurns { thread_id, count } => {
+                let word = if *count == 1 { "turn" } else { "turns" };
+                write!(f, "thread {thread_id} has {count} unreadable {word}")
+            }
+            Self::Provenance { job_id, error } => {
+                write!(
+                    f,
+                    "could not read prompt provenance for job {job_id}: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionReadError {}
+
+/// Everything read for one exact session: every job (oldest first, including later jobs)
+/// with its prompt provenance, every saved durable thread named by those jobs, and any
+/// explicit partial-read errors.
+#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChatSession {
+    pub turns: Vec<ChatTurn>,
+    pub threads: Vec<Thread>,
+    pub errors: Vec<SessionReadError>,
+}
+
+impl ChatSession {
+    /// True when part of the session could not be read.
+    #[allow(dead_code)]
+    pub fn is_partial(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    /// Every readable durable turn across the session's saved threads, in thread and turn order.
+    #[allow(dead_code)]
+    pub fn durable_turns(&self) -> impl Iterator<Item = (&Thread, &Turn)> {
+        self.threads
+            .iter()
+            .flat_map(|thread| thread.turns.iter().map(move |turn| (thread, turn)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatAuthor {
     You,
@@ -220,8 +279,12 @@ pub struct ChatState {
     had_activity: bool,
     /// Items read from the log, capped by `retain_items`.
     items: Vec<ChatItem>,
-    /// Jobs of the session: tasks and revisions.
+    /// Jobs of the session: tasks, revisions and prompt provenance.
     history: Vec<ChatTurn>,
+    /// Saved durable threads named by the jobs of the exact session.
+    threads: Vec<Thread>,
+    /// Explicit partial-read errors from the last exact-session read.
+    session_errors: Vec<SessionReadError>,
     expanded: HashSet<String>,
 }
 
@@ -249,6 +312,8 @@ impl ChatState {
             had_activity: false,
             items: Vec::new(),
             history: Vec::new(),
+            threads: Vec::new(),
+            session_errors: Vec::new(),
             expanded: HashSet::new(),
         }
     }
@@ -402,6 +467,34 @@ impl ChatState {
 
     pub fn set_turns(&mut self, turns: Vec<ChatTurn>) {
         self.history = turns;
+        self.threads.clear();
+        self.session_errors.clear();
+    }
+
+    /// Replaces the session's job history, durable threads and partial-read errors together.
+    #[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+    pub fn set_session(&mut self, session: ChatSession) {
+        self.history = session.turns;
+        self.threads = session.threads;
+        self.session_errors = session.errors;
+    }
+
+    /// Every job of the exact session, oldest first, including later jobs and provenance.
+    #[allow(dead_code)]
+    pub fn session_turns(&self) -> &[ChatTurn] {
+        &self.history
+    }
+
+    /// Saved durable threads of the exact session, in job order.
+    #[allow(dead_code)]
+    pub fn threads(&self) -> &[Thread] {
+        &self.threads
+    }
+
+    /// Explicit partial-read errors from the last exact-session read.
+    #[allow(dead_code)]
+    pub fn session_errors(&self) -> &[SessionReadError] {
+        &self.session_errors
     }
 
     /// The view reports its scroll position; `at_bottom` tells whether it shows the end.
@@ -1386,6 +1479,107 @@ mod tests {
             &s.display_items()[0].kind,
             ChatKind::AgentMessage { text, .. } if text == "secret reply"
         ));
+    }
+
+    #[test]
+    fn set_session_preserves_later_jobs_durable_turns_provenance_and_errors() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let thread_id = ThreadId::new("j1").unwrap();
+        Thread::append(
+            dir.path(),
+            &thread_id,
+            NewTurn {
+                operation: OperationId::new("op-1").unwrap(),
+                author: Author::Person,
+                text: "follow up".into(),
+                state: DeliveryState::Completed,
+                strict: false,
+                job: Some("j1".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        let thread = Thread::load(dir.path(), &thread_id).unwrap().unwrap();
+
+        let part = PromptPartView {
+            name: "worktree".into(),
+            author: "roomia".into(),
+            bytes: 42,
+        };
+        let mut turns: Vec<ChatTurn> = history()
+            .into_iter()
+            .map(|entry| ChatTurn {
+                provenance: (entry.job_id == "j1").then(|| PromptProvenance {
+                    caller: vec![],
+                    additions: vec![part.clone()],
+                }),
+                entry,
+            })
+            .collect();
+        turns.push(ChatTurn {
+            entry: HistoryEntry {
+                job_id: "j2".into(),
+                task: "later task".into(),
+                log_path: "/log2".into(),
+                started: Utc::now(),
+                finished: None,
+                usage: Usage::default(),
+                revisions: vec![],
+            },
+            provenance: None,
+        });
+        let errors = vec![
+            SessionReadError::UnreadableTurns {
+                thread_id: "j1".into(),
+                count: 1,
+            },
+            SessionReadError::Provenance {
+                job_id: "j2".into(),
+                error: "missing record".into(),
+            },
+        ];
+        let session = ChatSession {
+            turns: turns.clone(),
+            threads: vec![thread.clone()],
+            errors: errors.clone(),
+        };
+        assert!(session.is_partial());
+        let durable: Vec<_> = session.durable_turns().collect();
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].0.id, thread_id);
+        assert_eq!(durable[0].1.text, "follow up");
+        assert_eq!(errors[0].to_string(), "thread j1 has 1 unreadable turn");
+        assert_eq!(
+            errors[1].to_string(),
+            "could not read prompt provenance for job j2: missing record"
+        );
+
+        let mut s = state();
+        s.set_session(session);
+        assert_eq!(s.session_turns(), turns.as_slice());
+        assert_eq!(s.threads(), std::slice::from_ref(&thread));
+        assert_eq!(s.session_errors(), errors.as_slice());
+        assert!(s.authored_items().iter().any(|row| {
+            matches!(
+                row,
+                AuthoredItem::Item(ChatItem {
+                    job_id,
+                    kind: ChatKind::LeaderMessage { text },
+                    ..
+                }) if job_id == "j2" && text == "later task"
+            )
+        }));
+        assert!(s.authored_items().contains(&AuthoredItem::Additions {
+            job_id: "j1".into(),
+            parts: Some(vec![part]),
+        }));
+
+        // Replacing turns directly clears stale threads and partial-read errors.
+        s.set_turns(Vec::new());
+        assert!(s.threads().is_empty());
+        assert!(s.session_errors().is_empty());
     }
 
     #[test]
