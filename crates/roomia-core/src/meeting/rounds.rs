@@ -58,7 +58,8 @@ impl Meeting {
                 EventKind::Speaker {
                     speaker: Speaker::Guest(seat),
                     ..
-                } => {
+                }
+                | EventKind::Skip { seat, .. } => {
                     spoken.push(seat);
                     if finish == Some(Phase::Guest(seat)) {
                         finish = None;
@@ -122,6 +123,31 @@ impl Meeting {
         })
     }
 
+    /// Pass over the guest with the floor, whose call failed or brought no reply. This uses up
+    /// the turn, also the extra one of an admitted hand; the next round calls the guest again.
+    pub fn skip_guest(
+        &mut self,
+        id: &str,
+        seat: u8,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let reason = reason.trim();
+        let kind = EventKind::Skip {
+            seat,
+            reason: reason.to_owned(),
+        };
+        self.record_once(id, kind, now, |meeting| {
+            ensure!(!reason.is_empty(), "a skipped guest needs a reason");
+            let phase = meeting.phase();
+            ensure!(
+                phase == Some(Phase::Guest(seat)),
+                "guest {seat} does not have the floor: the round is at {phase:?}"
+            );
+            Ok(())
+        })
+    }
+
     /// The guest who spoke last asks to go on. Call it in the same [`Meeting::update`] as their
     /// [`Meeting::speak`], or the next guest may already have been called.
     pub fn request_finish(&mut self, id: &str, seat: u8, now: DateTime<Utc>) -> Result<u64> {
@@ -140,7 +166,7 @@ impl Meeting {
                         speaker: Speaker::Guest(seat),
                         ..
                     } => Some(Some(seat)),
-                    EventKind::Finish { .. } => Some(None),
+                    EventKind::Finish { .. } | EventKind::Skip { .. } => Some(None),
                     _ => None,
                 })
                 .flatten();
@@ -345,6 +371,31 @@ mod tests {
         meeting.answer_finish(Actor::Leader, "no", 1, false, now())?;
         assert!(meeting.request_finish("r3", 1, now()).is_err());
         assert_eq!(meeting.phase(), Some(Phase::Complete));
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_guest_loses_only_the_turn_it_had() -> Result<()> {
+        let mut meeting = running(Limits::default())?;
+        assert!(meeting.skip_guest("s", 2, "No reply", now()).is_err());
+        say(&mut meeting, "l", Speaker::Leader)?;
+        assert!(meeting.skip_guest("s", 1, "No reply", now()).is_err());
+        assert!(meeting.skip_guest("s", 2, " ", now()).is_err());
+        let sequence = meeting.skip_guest("s", 2, "No reply", now())?;
+        assert_eq!(meeting.skip_guest("s", 2, "No reply", now())?, sequence);
+        assert_eq!(meeting.phase(), Some(Phase::Guest(1)));
+        assert!(say(&mut meeting, "late", Speaker::Guest(2)).is_err());
+
+        say(&mut meeting, "a", Speaker::Guest(1))?;
+        meeting.request_finish("r", 1, now())?;
+        meeting.answer_finish(Actor::Leader, "ok", 1, true, now())?;
+        meeting.skip_guest("s1", 1, "No reply", now())?;
+        assert!(meeting.request_finish("r1", 1, now()).is_err());
+        assert_eq!(meeting.phase(), Some(Phase::Complete));
+
+        meeting.open_round(Actor::Leader, 2, now())?;
+        say(&mut meeting, "l2", Speaker::Leader)?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
         Ok(())
     }
 

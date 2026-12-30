@@ -63,12 +63,7 @@ pub(super) fn request_command(room: &Room, meeting: &str) -> Result<String> {
 
 pub(super) fn return_command(room: &Room, meeting: &str, request: &str) -> Result<String> {
     let from = calling_leader(room)?;
-    let mut reply = String::new();
-    io::stdin()
-        .take(MAX_TEXT_BYTES as u64 + 1)
-        .read_to_string(&mut reply)
-        .context("reading the proposal from stdin")?;
-    ensure!(reply.len() <= MAX_TEXT_BYTES, "the proposal is too long");
+    let reply = read_answer()?;
     let stored = store_reply(room.path(), meeting, request, &from, Utc::now(), || {
         read_proposal(room, &reply)
     })?;
@@ -76,6 +71,17 @@ pub(super) fn return_command(room: &Room, meeting: &str, request: &str) -> Resul
         "Stored {} suggested guest(s) on meeting {meeting}. The person reviews them and starts it.",
         stored.setup().guests.len()
     ))
+}
+
+/// The leader's answer to a request, from stdin.
+pub(super) fn read_answer() -> Result<String> {
+    let mut answer = String::new();
+    io::stdin()
+        .take(MAX_TEXT_BYTES as u64 + 1)
+        .read_to_string(&mut answer)
+        .context("reading the answer from stdin")?;
+    ensure!(answer.len() <= MAX_TEXT_BYTES, "the answer is too long");
+    Ok(answer)
 }
 
 fn id_prefix(meeting: &str) -> String {
@@ -106,13 +112,39 @@ fn request_text(room: &Path, meeting: &Meeting, id: &str) -> String {
     )
 }
 
-/// The newest proposal request of `meeting`.
-fn newest(store: &Store, meeting: &str) -> Result<Option<Request>> {
-    let prefix = id_prefix(meeting);
+/// The newest request whose id starts with `prefix`.
+pub(super) fn newest(store: &Store, prefix: &str) -> Result<Option<Request>> {
     Ok(store
         .requests()?
         .into_iter()
-        .rfind(|request| request.id.starts_with(&prefix)))
+        .rfind(|request| request.id.starts_with(prefix)))
+}
+
+/// The newest request under `prefix`, while it is for the session `live` and still has the text
+/// that `text` gives for its id. Otherwise stores a new one, `{prefix}N`, which replaces it.
+pub(super) fn store_request(
+    store: &Store,
+    prefix: &str,
+    live: &Target,
+    text: impl Fn(&str) -> String,
+    now: DateTime<Utc>,
+) -> Result<Request> {
+    store.expire(now)?;
+    let mut number = 1;
+    if let Some(last) = newest(store, prefix)? {
+        if !last.dismissed && last.target.same_session(live) && last.text == text(&last.id) {
+            return Ok(last);
+        }
+        let suffix = last.id.rsplit('.').next().unwrap_or_default();
+        number += suffix.parse::<u64>().context("unreadable request id")?;
+        if matches!(last.state, State::Queued | State::Unavailable { .. }) {
+            store.dismiss(&last.id, now)?;
+        }
+    }
+    let id = format!("{prefix}{number}");
+    match store.submit(&id, live.clone(), &text(&id), now)? {
+        Submitted::New(request) | Submitted::Duplicate(request) => Ok(request),
+    }
 }
 
 /// Sends the request for `meeting` to the leader session `live`. Asking again for an unchanged
@@ -137,30 +169,8 @@ fn request(
     ensure!(!draft.topic().is_empty(), "the meeting has no topic");
 
     let store = Store::new(room);
-    store.expire(now)?;
-    let last = newest(&store, meeting)?;
-    let kept = last.as_ref().filter(|last| {
-        !last.dismissed
-            && last.target.same_session(live)
-            && last.text == request_text(room, &draft, &last.id)
-    });
-    let stored = if let Some(kept) = kept {
-        kept.clone()
-    } else {
-        let mut number = 1;
-        if let Some(last) = &last {
-            let suffix = last.id.rsplit('.').next().unwrap_or_default();
-            number += suffix.parse::<u64>().context("unreadable request id")?;
-            if matches!(last.state, State::Queued | State::Unavailable { .. }) {
-                store.dismiss(&last.id, now)?;
-            }
-        }
-        let id = format!("{}{number}", id_prefix(meeting));
-        let text = request_text(room, &draft, &id);
-        match store.submit(&id, live.clone(), &text, now)? {
-            Submitted::New(request) | Submitted::Duplicate(request) => request,
-        }
-    };
+    let text = |id: &str| request_text(room, &draft, id);
+    let stored = store_request(&store, &id_prefix(meeting), live, text, now)?;
     let waiting = matches!(stored.state, State::Queued | State::Unavailable { .. });
     if waiting && live.program == "codex" {
         return Ok(deliver(&store, &stored.id, live)?);
@@ -170,7 +180,7 @@ fn request(
 
 /// Refuses an answer to a request that `draft` no longer waits for.
 fn check_current(store: &Store, room: &Path, draft: &Meeting, id: &str) -> Result<Request> {
-    let request = newest(store, draft.id())?
+    let request = newest(store, &id_prefix(draft.id()))?
         .filter(|newest| newest.id == id)
         .with_context(|| format!("{id} is not the current request of meeting {}", draft.id()))?;
     ensure!(!request.dismissed, "request {id} was withdrawn");
@@ -204,7 +214,7 @@ fn store_reply(
 }
 
 /// The registered leader session of the room, once a running leader is seen to have it.
-fn live_leader(room: &Room) -> Result<Target> {
+pub(super) fn live_leader(room: &Room) -> Result<Target> {
     let registry = Registry::load(room.path())?;
     let registration = registry.active(LEADER_RECIPIENT).context(
         "no leader of this room can receive messages; start one in the Roomia app and send it a first message",
@@ -235,10 +245,10 @@ fn live_leader(room: &Room) -> Result<Target> {
 }
 
 /// The leader session this command runs in.
-fn calling_leader(room: &Room) -> Result<Target> {
+pub(super) fn calling_leader(room: &Room) -> Result<Target> {
     ensure!(
         env::var_os("ROOMIA_JOB").is_none(),
-        "only the leader returns a proposal"
+        "only the leader answers a request"
     );
     let run = env::var(leaders::RUN_VAR)
         .ok()
