@@ -162,7 +162,7 @@ impl Job {
             provisional: None,
             merge_retried: false,
             merge_alone: false,
-            meeting_guest: false,
+            meeting_guest: config.meeting_guest,
             stop: None,
             work: None,
             from_saved: None,

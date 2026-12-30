@@ -278,7 +278,7 @@ pub(crate) fn fix_failed_merge(room: &Room, job: &str, prompt: &str) -> Result<T
 }
 
 pub(super) fn call_role(room: &Room, adapter: &str, config: &Config) -> Result<Resolved> {
-    let role = Settings::load(room.path())?.resolve_adapter_role(
+    let mut role = Settings::load(room.path())?.resolve_adapter_role(
         room,
         &roles::Policy::load(room)?,
         config.agent(adapter),
@@ -289,6 +289,7 @@ pub(super) fn call_role(room: &Room, adapter: &str, config: &Config) -> Result<R
     if let Some(reason) = crate::contract::role_refusal(adapter, role.role) {
         bail!("{reason}");
     }
+    config.restrict_role(adapter, &mut role)?;
     Ok(role)
 }
 
@@ -754,6 +755,134 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(file)?, "sk-fake-saved\n");
+        Ok(())
+    }
+
+    /// What the agent of a guest's call gets: no shell, and a sandbox that keeps the room
+    /// read-only also when the account turns its own off.
+    fn assert_guest_restrictions(
+        room: &Room,
+        config: &Config,
+        role: &Resolved,
+        resume: Option<&str>,
+    ) {
+        use crate::platform::{SandboxMode, effective_sandbox_mode};
+        assert_eq!(role.role, roles::Role::Contributor);
+        assert!(role.capabilities.shell.is_empty());
+        assert!(!role.capabilities.room_writes);
+        assert!(!role.room_writable());
+        assert_eq!(
+            effective_sandbox_mode(Some(role), SandboxMode::Off),
+            SandboxMode::Required
+        );
+        let session = crate::adapter::SessionRun {
+            resume: resume.map(str::to_owned),
+            ..Default::default()
+        };
+        let cmd = crate::adapters::Codex(config.clone()).headless_cmd(
+            room,
+            &session,
+            "prompt",
+            Some(role),
+        );
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+        assert!(
+            args.iter().any(|arg| arg == "features.shell_tool=false"),
+            "{args:?}"
+        );
+        assert_eq!(args.iter().any(|arg| arg == "resume"), resume.is_some());
+    }
+
+    #[test]
+    fn a_meeting_guest_keeps_its_restrictions_on_first_and_resumed_attempts() -> Result<()> {
+        for read_only in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let room = Room::init(temp.path())?;
+            let jobs = Jobs::new(&room);
+            let first = Config {
+                home: temp.path().to_path_buf(),
+                role: Some("junior".into()),
+                worktree: Some(false),
+                meeting_guest: true,
+                read_only,
+                ..Config::default()
+            };
+            let scope = if read_only {
+                roles::EditScope::ReadOnly
+            } else {
+                roles::EditScope::Workspace
+            };
+            call(
+                "codex",
+                &room,
+                &first,
+                "Speak",
+                |room, config, role, _, _| {
+                    assert_guest_restrictions(room, config, role, None);
+                    assert_eq!(role.capabilities.scope(), scope);
+                    turn(Some("sess-1"), Some("First reply"), Usage::default())
+                },
+            )?;
+            let id = room
+                .costs()?
+                .into_iter()
+                .next()
+                .and_then(|entry| entry.job)
+                .context("first job id")?;
+
+            // The guest's next turn in its conversation.
+            let (_, next) = conversation_call(&room, &jobs, &id, "sess-1")?;
+            assert!(next.meeting_guest && next.read_only);
+            let role = call_role(&room, "codex", &next)?;
+            assert_guest_restrictions(&room, &next, &role, Some("sess-1"));
+            assert_eq!(role.capabilities.scope(), roles::EditScope::ReadOnly);
+
+            // A review revision, a merge fix and a merge conflict resume the job this way.
+            let (agent, author) = jobs.conflict_author(&id)?;
+            let (_, again) =
+                checkout_call_config(&room, &agent, author, Continue::Job(id.clone()))?;
+            assert!(again.meeting_guest);
+            let role = call_role(&room, "codex", &again)?;
+            assert_guest_restrictions(&room, &again, &role, Some("sess-1"));
+            assert_eq!(role.capabilities.scope(), roles::EditScope::Workspace);
+        }
+        Ok(())
+    }
+
+    // Senior is on by default only on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_meeting_guest_is_refused_where_its_restrictions_cannot_be_enforced() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        for (adapter, reason) in [
+            ("cursor", "cannot turn its shell off"),
+            ("devin", "cannot turn its shell off"),
+            ("codex", "at most the junior role"),
+        ] {
+            let mut config = Config {
+                home: temp.path().to_path_buf(),
+                role: Some("senior".into()),
+                role_approved: true,
+                worktree: Some(false),
+                ..Config::default()
+            };
+            // Any other call may have this role.
+            call_role(&room, adapter, &config)?;
+            config.meeting_guest = true;
+            let first = call(adapter, &room, &config, "Speak", |_, _, _, _, _| {
+                panic!("{adapter} ran as a meeting guest")
+            })
+            .err()
+            .context("the first attempt was not refused")?;
+            let resumed = call_role(&room, adapter, &config)
+                .err()
+                .context("the resumed attempt was not refused")?;
+            for error in [first, resumed] {
+                let error = format!("{error:#}");
+                assert!(error.contains(reason), "{adapter}: {error}");
+            }
+        }
         Ok(())
     }
 
