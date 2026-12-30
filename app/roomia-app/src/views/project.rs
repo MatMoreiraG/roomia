@@ -42,6 +42,7 @@ mod ci_actions;
 mod ci_log;
 mod claims;
 mod commit_detail;
+mod commit_form;
 mod commits;
 mod file_view;
 mod header;
@@ -229,7 +230,7 @@ impl ProjectView {
             code: Code::new(&theme, cx),
             preview: ProjectPreview::default(),
             sub: ProjectSub::default(),
-            changes: Default::default(),
+            changes: changes::ProjectChanges::new(cx),
             prs: Default::default(),
             ci: ci::ProjectCi::new(cx),
             commits: Default::default(),
@@ -565,7 +566,7 @@ impl Render for ProjectView {
             ProjectSub::Files => None,
             ProjectSub::Changes => Some(
                 self.changes
-                    .render(&theme, &self.code, &self.source, cx)
+                    .render(&theme, &self.code, &self.source, window, cx)
                     .into_any_element(),
             ),
             ProjectSub::Issues => Some(

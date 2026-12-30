@@ -12,6 +12,7 @@ use roomia_core::project_git::{self, DiffText, FileStatus};
 
 use super::{
     change_diff::{ChangeDiffPane, ChangeKey},
+    commit_form::CommitForm,
     *,
 };
 use crate::{
@@ -103,10 +104,12 @@ pub(super) struct ProjectChanges {
     read_task: Option<Task<()>>,
     /// The selected change's staged or working-copy diff pane.
     diff: ChangeDiffPane,
+    /// Commit message box, preview modal, and guarded commit flow.
+    pub(super) commit: CommitForm,
 }
 
-impl Default for ProjectChanges {
-    fn default() -> Self {
+impl ProjectChanges {
+    pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self {
             root: None,
             shown: false,
@@ -116,11 +119,9 @@ impl Default for ProjectChanges {
             scroll: UniformListScrollHandle::new(),
             read_task: None,
             diff: ChangeDiffPane::default(),
+            commit: CommitForm::new(cx),
         }
     }
-}
-
-impl ProjectChanges {
     /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
     /// Opening the sub-tab refreshes changes; another workspace starts over.
     pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
@@ -132,6 +133,7 @@ impl ProjectChanges {
             self.error = None;
             self.read_task = None;
             self.diff.reset();
+            self.commit.reset();
             self.scroll = UniformListScrollHandle::new();
         }
         let on_screen = shown && root.is_some();
@@ -140,13 +142,14 @@ impl ProjectChanges {
         if !on_screen {
             self.read_task = None;
             self.diff.cancel_tasks();
+            self.commit.on_hide();
         } else if opened {
             self.refresh(cx);
         }
     }
 
     /// Reads working-tree changes off-thread. Starting a new refresh supersedes any earlier read.
-    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
+    pub(super) fn refresh(&mut self, cx: &mut Context<ProjectView>) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -228,9 +231,27 @@ impl ProjectChanges {
         }
     }
 
+    pub(super) fn start_commit_preview(
+        &mut self,
+        room_dir: PathBuf,
+        cx: &mut Context<ProjectView>,
+    ) {
+        self.commit.start_preview(&self.state, room_dir, cx);
+    }
+
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     /// Up/Down/Home/End/PageUp/PageDown move the highlight; Space toggles the highlighted row's
-    /// checkbox; Escape clears the highlight.
+    /// checkbox; Escape clears the highlight (or closes the commit preview modal).
     pub(super) fn key(&mut self, stroke: &Keystroke, cx: &mut Context<ProjectView>) -> bool {
+        if self.commit.is_modal_open() {
+            if !stroke.modifiers.modified() && stroke.key == "escape" {
+                self.commit.close_modal(cx);
+            }
+            return true;
+        }
         if stroke.modifiers.modified() {
             return false;
         }
@@ -279,6 +300,7 @@ impl ProjectChanges {
         theme: &Arc<Theme>,
         code: &Code,
         source: &ProjectSource,
+        window: &Window,
         cx: &mut Context<ProjectView>,
     ) -> Div {
         let s = &theme.sizes;
@@ -352,16 +374,19 @@ impl ProjectChanges {
                     .clone()
                     .map(|error| message(error.into()).text_color(hsla(c.warn))),
             )
-            .child(body);
+            .child(body)
+            .children(self.commit.render_form(theme, &self.state, window, cx));
 
-        pane.child(self.summary_bar(theme, cx)).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(list_pane)
-                .children(diff_pane),
-        )
+        pane.child(self.summary_bar(theme, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(list_pane)
+                    .children(diff_pane),
+            )
+            .children(self.commit.render_modal(theme, code, cx))
     }
 
     fn summary_bar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
