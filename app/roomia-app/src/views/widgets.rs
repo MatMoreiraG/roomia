@@ -876,11 +876,24 @@ pub fn button(
 
 /// An on/off switch: a pill track with a knob, the accent when on.
 pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<Div> {
+    toggle_enabled(theme, id, on, true)
+}
+
+/// A [`toggle`] that can be disabled: faded, with a plain cursor and no hover change.
+/// GPUI takes one hover style per element, so it is chosen here and not added by the caller.
+pub fn toggle_enabled(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
     use gpui::InteractiveElement;
     let c = &theme.colors;
     let s = &theme.sizes;
     let height = s.button * 0.75;
     let knob = height - 2.0 * s.tiny;
+    let border = if on { c.accent_2 } else { c.line };
+    let hover_border = if enabled { c.accent_2 } else { border };
     div()
         .id(id)
         .flex_none()
@@ -891,11 +904,17 @@ pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::
         .items_center()
         .when(on, |el| el.justify_end())
         .rounded(px(height * 0.5))
-        .cursor_pointer()
+        .map(|el| {
+            if enabled {
+                el.cursor_pointer()
+            } else {
+                el.cursor_default().opacity(theme.opacity.disabled)
+            }
+        })
         .bg(hsla(if on { c.accent } else { c.raised }))
         .border_1()
-        .border_color(hsla(if on { c.accent_2 } else { c.line }))
-        .hover(|style| style.border_color(hsla(c.accent_2)))
+        .border_color(hsla(border))
+        .hover(|style| style.border_color(hsla(hover_border)))
         .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
         .child(div().size(px(knob - 2.0)).rounded_full().bg(hsla(if on {
             c.text
