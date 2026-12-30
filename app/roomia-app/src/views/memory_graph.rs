@@ -37,9 +37,6 @@ use crate::state::{
 };
 use crate::theme::{Color, Theme};
 
-/// Space kept free around the card's map, in pixels.
-const CARD_MARGIN: f32 = 5.0;
-
 /// User-facing strings for the Memory graph view and sidebar preview, routed through
 /// `roomia_i18n::t`.
 mod words {
@@ -631,7 +628,7 @@ impl RoomiaApp {
                             .absolute()
                             .right(px(s.pad_small))
                             .bottom(px(s.pad_small))
-                            .child(globe::globe(c.accent, globe_lands)),
+                            .child(globe::globe(c.muted, globe_lands)),
                     )
                     .child(status)
                     .child(tools)
@@ -677,10 +674,15 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar card: a globe with the biome map's continents on it (`graph_map`), in each
-    /// land's colour. There is no physics; the globe turns only while animations are allowed
-    /// (see `motion`) and stands still otherwise. The land is cached by the map's key.
-    pub(super) fn vault_preview_graph(&self) -> AnyElement {
+    /// The sidebar's globe: the biome map's folders (`graph_map`) as stippled lands, each in
+    /// its colour. There is no physics; the globe turns only while animations are allowed (see
+    /// `motion`) and stands still otherwise, or while a land is `hot`. The painted dots are
+    /// left in `hits` for the pointer.
+    pub(super) fn vault_preview_graph(
+        &self,
+        hot: Option<usize>,
+        hits: Rc<RefCell<Vec<globe::Hit>>>,
+    ) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let graph = &self.memory.graph;
@@ -709,19 +711,41 @@ impl RoomiaApp {
         });
         let land_colors = c.land_colors(map.regions.iter().map(|region| region.name.as_str()));
         let lands = globe::lands_of(&map, |land| land_colors.get(land));
-        let globe_color = c.accent;
-        canvas(
+        let muted = c.muted;
+        let label = hot.and_then(|hot| lands.get(hot)).map(|land| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(6.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(9.))
+                        .bg(hsla(c.raised))
+                        .text_color(hsla(c.text))
+                        .whitespace_nowrap()
+                        .child(land.label.clone()),
+                )
+        });
+        let painted = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let r = (f32::from(bounds.size.width.min(bounds.size.height)) * 0.5 - CARD_MARGIN)
-                    .max(8.0);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    globe::paint(window, bounds.center(), r, globe_color, &lands);
+                    *hits.borrow_mut() = globe::paint(window, bounds, muted, &lands, hot);
                 });
             },
         )
-        .size_full()
-        .into_any_element()
+        .size_full();
+        div()
+            .size_full()
+            .relative()
+            .child(painted)
+            .children(label)
+            .into_any_element()
     }
 
     /// Builds the graph's Map level once per layout: the notes sorted into regions and each
