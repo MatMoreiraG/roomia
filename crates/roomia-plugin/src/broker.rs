@@ -627,8 +627,8 @@ struct Broker {
     logged_grants: BTreeSet<Capability>,
     /// The grants the running process knows of. One missing from disk was revoked since.
     consents: BTreeSet<Capability>,
-    /// Whether the running process answered the load. Before that, bwrap itself may have failed.
-    loaded: bool,
+    /// Whether the running process answered at all. Before that, bwrap itself may have failed.
+    answered: bool,
 }
 
 impl Broker {
@@ -973,17 +973,17 @@ impl Broker {
         send(output, &request)?;
         loop {
             let response = receive(input).map_err(|error| match error.downcast_ref::<Crash>() {
-                // No plugin code has run yet, so this is not the plugin's fault.
-                Some(crash) if loading && !crash.died => anyhow::anyhow!(
+                // The first answer ever, so no plugin code had a part in it.
+                Some(crash) if loading && !self.answered && !crash.died => anyhow::anyhow!(
                     "roomia-plugin-host answered in a way this Roomia does not know. Install both \
                      from the same version ({error:#})"
                 ),
                 _ => error,
             })?;
+            self.answered = true;
             match response {
                 Response::Import(call) => self.import(call, output)?,
                 Response::Loaded(reply) if loading => {
-                    self.loaded = true;
                     return reply.map_err(|failure| host_failure(failure.error));
                 }
                 Response::Called(reply) if !loading => {
@@ -1003,7 +1003,7 @@ impl Broker {
     ) -> Result<()> {
         // A restarted runtime starts with no timers and has not answered yet.
         self.timers.clear();
-        self.loaded = false;
+        self.answered = false;
         let mut effective = self.effective()?;
         self.consents = self.common.consents();
         let declared = CAPABILITIES
@@ -1321,7 +1321,7 @@ fn run_process(
     let mut sandbox_failed = false;
     if let Some(stderr) = stderr {
         // Not the plugin's fault: bwrap could not set the sandbox up, and will not next time.
-        sandbox_failed = !broker.loaded && stderr.starts_with("bwrap:");
+        sandbox_failed = !broker.answered && stderr.starts_with("bwrap:");
         if !status.success() {
             let message = format!("plugin sandbox or host failed: {stderr}");
             session = match session {
@@ -1415,7 +1415,7 @@ fn run_session(
         timers: BTreeMap::new(),
         logged_grants: BTreeSet::new(),
         consents: BTreeSet::new(),
-        loaded: false,
+        answered: false,
     };
     let launch = |broker: &mut Broker| {
         let load = crate::market::client::revocations_for;
@@ -1555,7 +1555,7 @@ mod tests {
             timers: BTreeMap::new(),
             logged_grants: BTreeSet::new(),
             consents: BTreeSet::new(),
-            loaded: false,
+            answered: false,
         }
     }
 
@@ -2226,6 +2226,18 @@ mod tests {
         assert_eq!(grant_count(dir.path()), 2);
         broker.log.close().unwrap();
         assert_eq!(records(dir.path())[0].kind, Kind::Refuse);
+
+        // Once it answered in a way this version knows, a broken frame is a crash.
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = self::broker(dir.path());
+        let mut frames = Vec::new();
+        write_frame(&mut frames, &Response::Import(Import::TimerClear(1))).unwrap();
+        frames.extend([1, 0, 0, 0, 0xff]);
+        fs::write(dir.path().join("replies"), frames).unwrap();
+        let (_, starts) = supervised(&mut broker, dir.path(), "cat replies\ncat > /dev/null");
+        assert_eq!(starts, 1 + MAX_RESTARTS);
+        assert_eq!(grant_count(dir.path()), 0);
+        broker.log.close().unwrap();
     }
 
     fn revoked_index(dir: &Path) -> Revocations {

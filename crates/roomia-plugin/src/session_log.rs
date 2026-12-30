@@ -100,10 +100,10 @@ impl Merged {
         let (calls, failed) = self.calls.entry(entry.call).or_default();
         *calls += 1;
         *failed += u64::from(entry.result != "ok");
-        self.bytes_in += entry.bytes_in;
-        self.bytes_out += entry.bytes_out;
-        self.micros += entry.micros;
-        // The runtime reports the fuel, so it can be any number.
+        // The runtime reports some of these, so they can be any number.
+        self.bytes_in = self.bytes_in.saturating_add(entry.bytes_in);
+        self.bytes_out = self.bytes_out.saturating_add(entry.bytes_out);
+        self.micros = self.micros.saturating_add(entry.micros);
         self.fuel = self.fuel.saturating_add(entry.fuel);
     }
 

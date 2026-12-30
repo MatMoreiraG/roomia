@@ -688,7 +688,8 @@ refusal is one record. The broker writes it; the runtime process cannot.
   counts them by function, with the failed ones in `result` (`session_log.rs`). Grants, loads,
   failed exports and every `net.fetch` that reaches the network are never merged. A session keeps
   256 refusals, then one that says the rest was dropped. A plugin that never stops calling still
-  writes about 45 MB a day, and old segments are never deleted.
+  writes about 45 MB a day, and 100 MB more with `net.fetch` at its limit of 60 a minute. Old
+  segments are never deleted.
 - A refusal that comes before the broker opens the log leaves no record: an ID, manifest or
   revocation that the CLI or the app already refuses.
 
