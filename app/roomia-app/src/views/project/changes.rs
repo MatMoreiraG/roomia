@@ -10,7 +10,7 @@ use std::{
 use gpui::Keystroke;
 use roomia_core::project_git::{self, DiffText, FileStatus};
 
-use super::{change_diff::ChangeDiffPane, commit_form::CommitForm, *};
+use super::{change_diff::ChangeDiffPane, commit_form::CommitForm, header::toolbar, *};
 use crate::{
     state::project_changes::{
         self as state, ChangeKey, ChangeKind, ChangeListItem, ChangeRow, ChangeSection,
@@ -434,6 +434,8 @@ impl ProjectChanges {
         let stats = (self.state.loaded() || has_rows).then(|| {
             div()
                 .flex()
+                .flex_wrap()
+                .min_w_0()
                 .items_center()
                 .gap(px(s.icon_gap))
                 .text_size(px(s.text_small))
@@ -463,30 +465,17 @@ impl ProjectChanges {
                 })
         });
 
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.page_pad))
-            .pt(px(s.page_pad))
-            .child(
+        toolbar(theme)
+            .child(select_all.flex_none())
+            .children(stats.map(|el| {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))
                     .min_w_0()
-                    .child(select_all)
-                    .children(stats.map(|el| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.pad_small))
-                            .child(sep())
-                            .child(el)
-                    })),
-            )
+                    .child(sep())
+                    .child(el)
+            }))
             .child(
                 button(
                     theme,
@@ -498,6 +487,7 @@ impl ProjectChanges {
                     },
                     false,
                 )
+                .ml_auto()
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus(window, cx);
                     view.changes.refresh(cx);
