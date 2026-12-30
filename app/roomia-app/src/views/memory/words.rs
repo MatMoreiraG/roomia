@@ -102,6 +102,9 @@ pub fn never_checked() -> &'static str {
 pub fn changed_since_check() -> &'static str {
     t("memory.changed_since_check", "Changed since the last check")
 }
+pub fn select_category() -> &'static str {
+    t("memory.select_category", "Select at least one category.")
+}
 pub fn free() -> &'static str {
     t("memory.free", "Free")
 }
