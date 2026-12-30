@@ -68,6 +68,100 @@ impl ResumeRefusal {
 }
 
 impl Config {
+    /// A finished job supplies a session to a new call. A job holding a conversation
+    /// must instead go through the turn queue and its round-trip checks.
+    pub fn finished_session(
+        &self,
+        room: &Room,
+        adapter: &str,
+        job: &str,
+        expected: Option<&str>,
+        fresh: bool,
+    ) -> Result<String> {
+        let jobs = Jobs::new(room);
+        // `resume_eligibility` refuses another account, in the words of the other refusals.
+        let saved = jobs.session_job_with_costs(job, Some(self.agent(adapter)), &room.costs()?)?;
+        let record = jobs.status(Some(&format!("id {}", saved.id)))?;
+        let status: crate::jobs::Status = serde_json::from_value(record["status"].clone())?;
+        anyhow::ensure!(!status.pending(), "{} is still pending", saved.label);
+        anyhow::ensure!(
+            record["conversation"].is_null(),
+            "{} holds an open conversation; use --conversation --continue {}",
+            saved.label,
+            saved.id
+        );
+        anyhow::ensure!(
+            record["session"].as_str() == Some(&saved.session)
+                && expected.is_none_or(|target| target == saved.session),
+            "the session of job {} changed since the reply was planned",
+            saved.id
+        );
+        // Session IDs can coincide across logins. Check the selected job itself as
+        // well as the latest use of the session in resume_eligibility.
+        let (_, original) = jobs.conflict_author(&saved.id)?;
+        let recorded_role = original
+            .role
+            .as_deref()
+            .context("the job has no recorded role")?;
+        // A reply that names no expected shell runs a senior job as junior. A job that was cut
+        // off may go on with that lesser access; a finished one keeps its exact role.
+        let lowered = status != crate::jobs::Status::Done
+            && roles::current_name(recorded_role) == roles::Role::Operator.name()
+            && self.role.as_deref() == Some(roles::Role::Contributor.name());
+        let required_role = (!lowered).then_some(recorded_role);
+        let refusal = if original.worker_login() != self.worker_login() {
+            ResumeRefusal::OtherWorkerLogin
+        } else {
+            match self.resume_eligibility(room, adapter, Some(&saved), required_role)? {
+                Ok(()) => return Ok(saved.session),
+                Err(refusal) => refusal,
+            }
+        };
+        if let Some(limit) = refusal.context_limit() {
+            anyhow::ensure!(fresh, "{}", limit.refusal());
+            return Ok(saved.session);
+        }
+        if refusal.other_role() {
+            bail!(
+                "{} ran as {recorded_role}, and this reply would run as {}, or that role cannot \
+                 continue a session; name the job's role, and for senior pass expected_shell or shell_free",
+                saved.label,
+                self.role.as_deref().unwrap_or("the default role")
+            );
+        }
+        bail!("{}", session_refusal(refusal, &saved.id, adapter))
+    }
+
+    /// A cached worker login can expire or change while a turn waits for a chair.
+    pub fn recheck_worker_login(&self, room: &Room, instance: &Instance) -> Result<()> {
+        let adapter = instance.adapter().name();
+        if !crate::worker_folders::supports(adapter) {
+            return Ok(());
+        }
+        use crate::instances::{LoginCheck, LoginState};
+        let account = crate::worker_folders::login_account(adapter, self.config_dir.as_deref());
+        let current = if let Some(account) = account {
+            let dir = crate::worker_folders::login_dir(&account)?;
+            match instance.adapter().login_state_in(
+                &dir,
+                &room.workspace(),
+                LoginCheck::ForceRefresh,
+            ) {
+                LoginState::LoggedIn => Some(roomia_platform::fs::canonicalize(&dir)?),
+                LoginState::LoggedOut => None,
+                LoginState::Unknown => bail!("cannot verify the worker login of {account}"),
+            }
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            current.as_deref() == self.worker_login(),
+            "the worker login of {} changed since the turn was planned",
+            instance.name()
+        );
+        Ok(())
+    }
+
     /// Read-only preflight for an exact recorded session. Pass None for a missing
     /// session or an unrecorded legacy role. Storage and policy errors propagate
     /// separately from a refusal. This cannot probe the provider's session store.
@@ -345,6 +439,9 @@ fn conversation_call(
     {
         bail!("{}", session_refusal(refusal, job, adapter));
     }
+    if config.worker_login().is_some() {
+        config.recheck_worker_login(room, &instance)?;
+    }
     Ok((instance, config))
 }
 
@@ -506,6 +603,47 @@ mod tests {
     use std::env;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn a_newer_job_with_the_same_session_cannot_replace_the_selected_worker_login() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config {
+            role: Some("junior".into()),
+            ..Config::default()
+        };
+        let finish = |config: &Config| {
+            jobs.run_sync(
+                "codex",
+                config,
+                "First task",
+                |id| Ok(json!({"id": id, "text": "Done", "session_id": "same-id"})),
+                Value::clone,
+            )
+        };
+        let first = finish(&Config {
+            worker: Some(crate::worker_folders::WorkerCall::login_only(
+                temp.path().join("worker"),
+            )),
+            ..config.clone()
+        })?;
+        let second = finish(&config)?;
+        let id = first["id"].as_str().context("first job")?;
+        let error = config
+            .finished_session(&room, "codex", id, Some("same-id"), true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("another login folder"),
+            "{error}"
+        );
+        let id = second["id"].as_str().context("second job")?;
+        assert_eq!(
+            config.finished_session(&room, "codex", id, Some("same-id"), false)?,
+            "same-id"
+        );
+        Ok(())
+    }
 
     #[test]
     fn resume_checks_the_recorded_identity() -> Result<()> {

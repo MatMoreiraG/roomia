@@ -115,6 +115,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
                 options.worker.is_none(),
                 "a conversation keeps the worker folder it started with; drop worker"
             );
+            // Pin the open job before an approval wait. A chair can be reused in the meantime.
+            let selector = cx.jobs.resolve_job_id(&selector)?;
+            let record = cx.jobs.status(Some(&format!("id {selector}")))?;
+            ensure!(
+                name == "auto" || record["agent"] == name,
+                "the conversation belongs to {}, expected {name}",
+                record["agent"]
+            );
             if options.dry_run {
                 return cx.jobs.conversation_turn_check(&selector);
             }
@@ -134,7 +142,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     let mut started = false;
     let (kind, row) = match menu_step(&cx, name, &options)? {
         MenuStep::Reply(menu) => return Ok(menu),
-        MenuStep::Run => return run_call(&cx, name, &mut options, &mut started),
+        MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started),
         MenuStep::Start(kind, row) => (kind, row),
     };
     // The pick goes the normal way, as a call that names the row's agent, model and effort.
@@ -142,7 +150,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     options.model = Some(row.model.clone());
     options.effort.clone_from(&row.effort);
     options.exact = true;
-    let error = match run_call(&cx, &row.agent, &mut options, &mut started) {
+    let error = match run_call(&mut cx, &row.agent, &mut options, &mut started) {
         Err(error) if !started => error,
         result => return result,
     };
@@ -160,7 +168,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
 
 /// The call once its model is settled. `started` is set just before a job is.
 fn run_call(
-    cx: &CallContext,
+    cx: &mut CallContext,
     name: &str,
     options: &mut Options<'_>,
     started: &mut bool,
@@ -204,8 +212,8 @@ fn run_call(
     inherit_access(cx, options);
     inherit_model(cx, options);
     let planned = plan_attempts(cx, &agents, options, &budgets, quota_mode, &mut dry)?;
-    // A background reply gets its receipt before the agent runs, so the session it names must be
-    // one this attempt can resume. A caller that waits keeps the older checks.
+    // Both modes pin the finished session during planning. Check it again before a
+    // background receipt, then revalidate at dispatch after any wait for a chair.
     if planned.background
         && let Some(Continue::Job(id)) = &options.continuation
         && let Some(attempt) = planned.attempts.first()

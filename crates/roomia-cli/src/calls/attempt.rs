@@ -1,6 +1,22 @@
 use super::*;
 
+/// A named job reply is bound to the session and approvals checked at submission.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct ReplyTarget {
+    pub(super) session: String,
+    pub(super) fresh: bool,
+    pub(super) context_override: bool,
+    pub(super) explicit_timeout: bool,
+    pub(super) explicit_model: bool,
+    pub(super) explicit_effort: bool,
+    pub(super) allow_unknown_model: bool,
+    pub(super) packet: bool,
+    pub(super) role_card: bool,
+    pub(super) caps_card: bool,
+}
+
 pub(super) struct Attempt {
+    pub(super) reply: Option<ReplyTarget>,
     pub(super) agent: Agent,
     pub(super) config: Config,
     pub(super) account_dir: Option<PathBuf>,
@@ -17,6 +33,7 @@ impl Attempt {
     pub(super) fn to_json(&self) -> Value {
         json!({
             "agent": self.agent.name(),
+            "reply": self.reply,
             "role": self.config.role,
             "model": self.config.model,
             "args": self.config.args,
@@ -52,6 +69,7 @@ impl Attempt {
             .context("missing job timeout nanoseconds")?;
         ensure!(nanos < 1_000_000_000, "invalid job timeout nanoseconds");
         Ok(Self {
+            reply: serde_json::from_value(value["reply"].clone())?,
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             limit_only: value["limit_only"] == true,
             model_warning: value["model_warning"].as_str().map(str::to_owned),
@@ -104,9 +122,7 @@ impl Attempt {
         })
     }
 
-    /// Refuse a background reply to `job` unless this attempt can resume that job's recorded
-    /// session. Nobody waits for the reply, so a call that would start another session is
-    /// refused before the receipt. `fresh` accepts a new session only over `max_context`.
+    /// The receipt check also verifies the session pinned when the call was planned.
     pub(super) fn check_reply(
         &self,
         room: &Room,
@@ -114,39 +130,48 @@ impl Attempt {
         job: &str,
         fresh: bool,
     ) -> Result<()> {
-        let adapter = self.agent.name();
         let saved =
             jobs.session_job_with_costs(job, Some(self.instance_name()), &room.cost_history()?)?;
-        let record = jobs.status(Some(&format!("id {}", saved.id)))?;
-        let recorded_role = record["role"].as_str();
-        let Err(refusal) =
-            self.config
-                .resume_eligibility(room, adapter, Some(&saved), recorded_role)?
-        else {
+        let target = self
+            .reply
+            .as_ref()
+            .context("missing recorded reply target")?;
+        ensure!(
+            saved.session == target.session,
+            "the session of job {job} changed"
+        );
+        self.config
+            .finished_session(room, self.agent.name(), job, Some(&target.session), fresh)?;
+        Ok(())
+    }
+
+    /// A queued reply must still address the same finished session when its chair
+    /// becomes available. Only an explicit fresh request can accept a context reset.
+    pub(super) fn recheck_reply(
+        &mut self,
+        room: &Room,
+        settings: &Settings,
+        instance: &Instance,
+        task: &str,
+        id: &str,
+    ) -> Result<()> {
+        let Continue::Job(job) = &self.config.sessions.continuation else {
             return Ok(());
         };
-        let label = &saved.label;
-        if let Some(limit) = refusal.context_limit() {
-            ensure!(fresh, "{}", limit.refusal());
-            return Ok(());
+        let target = self
+            .reply
+            .as_ref()
+            .context("missing recorded reply target")?;
+        let adapter = self.agent.name();
+        let current = settings.call_sessions(instance.name(), &RoomPolicy::load(room.path())?);
+        if !target.context_override {
+            self.config.sessions.max_context = current.max_context;
         }
-        let why = if refusal.session_gone() {
-            format!("{label} has no session")
-        } else if refusal.other_account() {
-            format!("{label} belongs to a different account")
-        } else if refusal.other_worker_login() {
-            format!("the session of {label} was saved under another login folder of its account")
-        } else if refusal.other_role() {
-            format!(
-                "{label} ran as {}, and this reply would run as {}, or that role cannot continue \
-                 a session; name the job's role, and for senior pass expected_shell or shell_free",
-                recorded_role.unwrap_or("an unrecorded role"),
-                self.config.role.as_deref().unwrap_or("the default role"),
-            )
-        } else {
-            format!("{adapter} cannot resume a headless session")
-        };
-        anyhow::bail!("{why}. No job was started; make a new call to start a new session.")
+        self.config.sessions.on_max_context = current.on_max_context;
+        self.config.recheck_worker_login(room, instance)?;
+        self.config
+            .finished_session(room, adapter, job, Some(&target.session), target.fresh)?;
+        recheck_reply_policy(room, instance, &self.config, target, task, id)
     }
 
     pub(super) fn estimate_warning(&self, policy: &roles::Policy) -> Option<String> {
@@ -353,6 +378,7 @@ mod tests {
         let mut config = agent;
         config.effort = Some(choices.effort("codex", None, "senior", Effort::Max, "max")?);
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -384,6 +410,7 @@ mod tests {
         );
         assert!(!config.prompt.report);
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -450,6 +477,7 @@ mod tests {
             &GeneralSettings::default(),
         );
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -614,7 +642,7 @@ reply_lines = 6
     }
 
     #[test]
-    fn a_background_reply_needs_the_exact_recorded_session() -> Result<()> {
+    fn a_reply_needs_the_exact_recorded_session() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
@@ -644,6 +672,7 @@ reply_lines = 6
             Ok(reply["id"].as_str().context("job id")?.to_owned())
         };
         let attempt = |config| Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -651,12 +680,35 @@ reply_lines = 6
             model_warning: None,
         };
         let refusal = |attempt: &Attempt, job: &str| {
-            let error = attempt.check_reply(&room, &jobs, job, false).unwrap_err();
+            let error = attempt
+                .config
+                .finished_session(&room, "codex", job, None, false)
+                .unwrap_err();
             format!("{error:#}")
         };
         let job = finished(role, Some("session-1"))?;
         let same = attempt(config(role));
-        same.check_reply(&room, &jobs, &job, false)?;
+        assert_eq!(
+            same.config
+                .finished_session(&room, "codex", &job, None, false)?,
+            "session-1"
+        );
+        let mut planned = attempt(config(role));
+        planned.config.sessions.continuation = Continue::Job(job.clone());
+        planned.reply = Some(ReplyTarget {
+            session: "session-1".into(),
+            ..ReplyTarget::default()
+        });
+        let restored = Attempt::from_json(&planned.to_json())?;
+        restored.check_reply(&room, &jobs, &job, false)?;
+        let path = room.path().join("jobs").join(format!("{job}.json"));
+        let mut changed: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        changed["session"] = "replacement".into();
+        fs::write(&path, serde_json::to_vec(&changed)?)?;
+        let error = restored.check_reply(&room, &jobs, &job, true).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        changed["session"] = "session-1".into();
+        fs::write(&path, serde_json::to_vec(&changed)?)?;
 
         // A newer job with a session never stands in for one that kept none.
         let silent = finished(role, None)?;
@@ -683,6 +735,66 @@ reply_lines = 6
         let changed = if role == "senior" { "junior" } else { "senior" };
         let text = refusal(&same, &finished(changed, Some("session-3"))?);
         assert!(text.contains(&format!("ran as {changed}")), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn plain_continue_and_conversation_turns_have_distinct_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
+        let room = Room::init(dir.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let config = Config {
+            role: Some("junior".into()),
+            read_only: true,
+            ..Config::default()
+        };
+        let reply = jobs.run_sync_with(
+            "codex",
+            &config,
+            "First task",
+            |id| Ok(json!({"id": id, "text": "Done", "session_id": "session-1"})),
+            Value::clone,
+            Submission::default(),
+        )?;
+        let id = reply["id"].as_str().context("job id")?;
+        let preview = |conversation, background| {
+            call(
+                &room,
+                "auto",
+                "Go on",
+                Options {
+                    continuation: Some(Continue::Job(id.into())),
+                    conversation,
+                    background: Some(background),
+                    dry_run: true,
+                    read_only: true,
+                    access: Some(roomia_core::access::JobAccess {
+                        read: vec![".".into()],
+                        ..Default::default()
+                    }),
+                    ..Options::default()
+                },
+            )
+        };
+        for background in [false, true] {
+            let result = preview(false, background)?;
+            assert_eq!(result["would_start"], true, "{result}");
+            assert_eq!(result["agent"], "codex");
+        }
+        assert!(
+            preview(true, false)
+                .unwrap_err()
+                .to_string()
+                .contains("holds no conversation")
+        );
+        jobs.hold_conversation(id, 2, ConversationOnLimit::Ask)?;
+        let turn = preview(true, false)?;
+        assert_eq!(turn["id"], id);
+        assert_eq!(turn["conversation"]["round_trips"], 1);
+        let plain = preview(false, false)?;
+        assert_eq!(plain["would_start"], false, "{plain}");
+        assert!(plain["refusals"].to_string().contains("open conversation"));
         Ok(())
     }
 }

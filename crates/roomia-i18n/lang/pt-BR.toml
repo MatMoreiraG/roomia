@@ -1538,7 +1538,6 @@
 # Room state
 "room_state.available" = "Disponível"
 "room_state.available_tokens_today" = "Disponível · {tokens} tokens hoje"
-"room_state.free_tier" = "Plano gratuito"
 "room_state.handoff" = "Encaminhando"
 "room_state.last_try_failed_tokens_today" = "Última tentativa falhou · {tokens} tokens hoje"
 "room_state.merging" = "Integrando"

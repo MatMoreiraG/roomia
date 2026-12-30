@@ -228,14 +228,9 @@ pub(super) fn execute(
     let mut failures = Vec::new();
     let mut limit_hit = false;
     let mut attempts = attempts.into_iter().peekable();
-    while let Some(Attempt {
-        agent,
-        mut config,
-        account_dir,
-        model_warning,
-        ..
-    }) = attempts.next()
-    {
+    while let Some(mut attempt) = attempts.next() {
+        let agent = attempt.agent;
+        let config = &mut attempt.config;
         let instance = Instance::resolve(room, &settings, config.agent(agent.name()))?;
         let mut current = Config::default();
         instance.configure(&mut current);
@@ -244,27 +239,29 @@ pub(super) fn execute(
             instance.adapter() == agent
                 && config.account == current.account
                 && (legacy_plan || config.config_dir == current.config_dir)
-                && account_dir
+                && attempt
+                    .account_dir
                     .as_ref()
                     .is_none_or(|dir| Some(dir) == current.account_dir(agent.name()).as_ref()),
             "agent {} changed since the job was queued; submit the job again",
             instance.name()
         );
-        instance.configure(&mut config);
+        instance.configure(config);
         let name = instance.name();
-        if let Some(warning) = &model_warning {
+        if let Some(warning) = &attempt.model_warning {
             Jobs::new(room).append_warning(id, warning.clone())?;
         }
         if background {
             jobs::check_cancelled()?;
         }
-        let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
-        let available = dispatch_quota(room, &settings, &instance, &config, mcp, auto);
+        let chair = Jobs::new(room).attempt(id, agent.name(), config)?;
+        let available = dispatch_quota(room, &settings, &instance, config, mcp, auto);
         let (result, retry_safe) = match available {
             Ok(()) => {
-                instance.bind_login(&mut config)?;
+                instance.bind_login(config)?;
                 config.hidden_account_dirs.extend(settings.config_dirs());
-                let adapter = agent.adapter(config.clone());
+                attempt.recheck_reply(room, &settings, &instance, task, id)?;
+                let adapter = agent.adapter(attempt.config.clone());
                 let result = adapter.call(room, task);
                 let retry_safe = result
                     .as_ref()
@@ -321,8 +318,8 @@ pub(super) fn execute(
             let summary: String = turn.text.chars().take(200).collect();
             room.append_minutes(&format!("{name} did: {first_line}"), &summary)?;
         }
-        let mut result = turn.result(agent.name(), &config);
-        if let Some(warning) = model_warning {
+        let mut result = turn.result(agent.name(), &attempt.config);
+        if let Some(warning) = attempt.model_warning {
             append_warning(&mut result, warning);
         }
         result["id"] = id.into();
@@ -343,6 +340,7 @@ mod tests {
 
     fn attempt(agent: Agent, instance: Option<&str>) -> Attempt {
         Attempt {
+            reply: None,
             agent,
             config: Config {
                 instance: instance.map(str::to_owned),
@@ -470,6 +468,60 @@ mod tests {
                     "read -r a; read -r b; read -r c\nprintf '%s\\n' '{reply}'"
                 ));
                 check().unwrap();
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_reply_cannot_use_a_reason_in_place_of_a_new_approval() {
+        crate::with_test_home(
+            "calls::runner::tests::a_queued_reply_cannot_use_a_reason_in_place_of_a_new_approval",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "codex").unwrap();
+                let config = Config {
+                    role: Some("junior".into()),
+                    timeout: Duration::from_secs(7200),
+                    read_only: true,
+                    ..Config::default()
+                };
+                let submission = Submission {
+                    access: Some(roomia_core::access::JobAccess {
+                        read: vec![".".into()],
+                        ..Default::default()
+                    }),
+                    above_default_reasons: BTreeMap::from([("caps".into(), "Long review".into())]),
+                    ..Submission::default()
+                };
+                let jobs = Jobs::new(&room);
+                let result = jobs
+                    .run_sync_with(
+                        "codex",
+                        &config,
+                        "Review",
+                        |id| Ok(json!({"id": id, "text": "Done", "session_id": "session-1"})),
+                        Value::clone,
+                        submission,
+                    )
+                    .unwrap();
+                let id = result["id"].as_str().unwrap();
+                let mut target = ReplyTarget {
+                    session: "session-1".into(),
+                    explicit_timeout: true,
+                    ..ReplyTarget::default()
+                };
+                let check = |target: &ReplyTarget| {
+                    recheck_reply_policy(&room, &instance, &config, target, "Review", id)
+                };
+                let error = check(&target).unwrap_err();
+                assert!(
+                    error.to_string().contains("caps now needs approval"),
+                    "{error:#}"
+                );
+                target.caps_card = true;
+                check(&target).unwrap();
             },
         );
     }

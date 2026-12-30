@@ -266,6 +266,12 @@ pub(super) fn plan_attempts(
                 None => anyhow::bail!(refusal),
             }
         }
+        // A completed chair takes a new call with its own approvals. The separate
+        // conversation path never plans an attempt here.
+        let role_card = grant.as_ref().is_some_and(|grant| grant.above.is_some())
+            && needs_card(modes.role, options.role_reason.as_deref());
+        let caps_card =
+            caps_above.is_some() && needs_card(modes.caps, options.caps_reason.as_deref());
         let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
             instance.quota_for_call(
                 room.path(),
@@ -310,7 +316,7 @@ pub(super) fn plan_attempts(
         };
         // Asked last, so the user is not asked about a call that something else refuses.
         if let Some(ceiling) = grant.above {
-            if needs_card(modes.role, options.role_reason.as_deref()) {
+            if role_card {
                 approve_role(
                     room,
                     instance,
@@ -324,7 +330,7 @@ pub(super) fn plan_attempts(
             config.role_approved = true;
         }
         if let Some(above) = &caps_above
-            && needs_card(modes.caps, options.caps_reason.as_deref())
+            && caps_card
         {
             approve_caps(room, instance, above, task, options, dry.as_mut())?;
         }
@@ -352,7 +358,34 @@ pub(super) fn plan_attempts(
             background |= policy.background(mode, config.hard_timeout);
             total = total.saturating_add(config.hard_timeout);
         }
+        let mut reply = None;
+        if let Some(Continue::Job(job)) = &options.continuation {
+            match config.finished_session(
+                room,
+                adapter,
+                job,
+                cx.reply_session.as_deref(),
+                options.fresh,
+            ) {
+                Ok(session) => {
+                    reply = Some(ReplyTarget {
+                        session,
+                        fresh: options.fresh,
+                        context_override: options.max_context.is_some() || options.preset.is_some(),
+                        explicit_timeout: options.timeout.is_some(),
+                        explicit_model: options.model.is_some(),
+                        explicit_effort: requested_effort.is_some(),
+                        allow_unknown_model: options.allow_unknown_model,
+                        packet: options.packet,
+                        role_card,
+                        caps_card,
+                    })
+                }
+                Err(error) => DryRun::refuse_or_fail(dry, error)?,
+            }
+        }
         attempts.push(Attempt {
+            reply,
             agent: instance.adapter(),
             account_dir: config.account_dir(instance.adapter().name()),
             config,
@@ -369,6 +402,96 @@ pub(super) fn plan_attempts(
         shell: primary_shell,
         above_reasons,
     })
+}
+
+/// Reapply the current policy to this call's own approvals. The runner cannot ask
+/// for another decision, and a written reason alone cannot satisfy a new card.
+pub(super) fn recheck_reply_policy(
+    room: &Room,
+    instance: &Instance,
+    config: &Config,
+    target: &ReplyTarget,
+    task: &str,
+    id: &str,
+) -> Result<()> {
+    let jobs = Jobs::new(room);
+    let record = jobs.status(Some(&format!("id {id}")))?;
+    let mut options = Options {
+        access: jobs.declared_access(id),
+        allow_unknown_model: target.allow_unknown_model,
+        packet: target.packet,
+        ..Options::default()
+    };
+    let name = instance.name();
+    let account = instance.account_name();
+    let cx = CallContext::load(room, Settings::load(room.path())?, name, task, &options)?;
+    let general = cx
+        .settings_file
+        .as_ref()
+        .map(|file| file.settings().clone())
+        .unwrap_or_default();
+    options.approvals = general.approvals.clone();
+    let model = config.model.as_deref();
+    let effort = config.effort.map(Effort::name);
+    if let CallVerdict::Refuse { reason } = model_verdict(&general, account, model, effort) {
+        anyhow::bail!(reason);
+    }
+    check_model_permissions(
+        &general,
+        account,
+        model.filter(|_| target.explicit_model),
+        effort.filter(|_| target.explicit_effort),
+        record["model_reason"].as_str(),
+    )?;
+    let mut checked = config.clone();
+    let (_, grant) = authorize_attempt(
+        &cx,
+        instance,
+        0,
+        &mut checked,
+        &options,
+        config.role.as_deref(),
+        &mut None,
+    )?
+    .context("reply refused")?;
+    let grant = grant.context("missing role grant for reply")?;
+    let caps = timeout_above_role_limit(
+        grant.role.name(),
+        cx.roles.of(grant.role).max_time,
+        target.explicit_timeout.then_some(config.timeout),
+    );
+    let modes = general.above_modes(name, account);
+    if let Some(reason) = refused_above(name, modes, Some(&grant), caps.as_ref()) {
+        anyhow::bail!(reason);
+    }
+    for (above, mode, card, kind, key) in [
+        (
+            grant.above.is_some(),
+            modes.role,
+            target.role_card,
+            call_approval::Kind::Role,
+            "role",
+        ),
+        (
+            caps.is_some(),
+            modes.caps,
+            target.caps_card,
+            call_approval::Kind::Caps,
+            "caps",
+        ),
+    ] {
+        if above && needs_card(mode, record["above_default_reasons"][key].as_str()) {
+            ensure!(
+                card,
+                "{name}: {key} now needs approval; submit the reply again"
+            );
+            settled(&options, account, kind, None)?;
+        }
+    }
+    if config.quota_approved {
+        settled(&options, account, call_approval::Kind::QuotaAsk, None)?;
+    }
+    Ok(())
 }
 
 /// The refusal of a `continue` naming a job whose session is over `max_context`, unless the call
@@ -585,6 +708,7 @@ mod tests {
             policy: RoomPolicy::load(room.path())?,
             roles: roles::Policy::load(room)?,
             jobs: Jobs::new(room),
+            reply_session: None,
             test_request: None,
             detached: false,
             strict: false,
