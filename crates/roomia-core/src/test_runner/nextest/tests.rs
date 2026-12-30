@@ -3,8 +3,7 @@ use super::*;
 
 /// Printed by cargo-nextest 0.9.155 for a workspace with one test of every outcome, with the
 /// options of [`Steps::nextest_script`].
-const EVERY_OUTCOME: &str = "\
-   Compiling alpha v0.1.0 (/work/alpha)
+const EVERY_OUTCOME: &str = "   Compiling alpha v0.1.0 (/work/alpha)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
 \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
  Nextest run ID 61052194-28b0-4c9d-b30c-30b0abc53651 with nextest profile: roomia-gate

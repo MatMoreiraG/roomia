@@ -634,7 +634,8 @@ fn a_batch_that_fails_its_tests_is_tried_again_one_job_at_a_time() -> Result<()>
 
 /// Sets a `cargo test` that adds the files of the commit it tests, as one line, to the
 /// returned file, then runs the shell lines `check`. There `broken FILE` ends the run with a
-/// compile error in that file.
+/// compile error in that file. It has no cargo-nextest: the question for its version fails and is
+/// not a run.
 fn fake_cargo(fx: &Fixture, check: &str) -> Result<PathBuf> {
     let runs = fx.dir.join("runs");
     let bin = fx.dir.join("bin");
@@ -643,7 +644,8 @@ fn fake_cargo(fx: &Fixture, check: &str) -> Result<PathBuf> {
     fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\necho * >> '{}'\nbroken() {{\nprintf '%s\\n' \
+            "#!/bin/sh\n[ \"$*\" = 'nextest --version' ] && exit 101\n\
+                 echo * >> '{}'\nbroken() {{\nprintf '%s\\n' \
                  'error[E0425]: cannot find value `x` in this scope' \" --> $1:1:1\" \
                  'error: could not compile `calc` (lib) due to 1 previous error'\nexit 101\n}}\n\
                  {check}\nexit 0\n",
