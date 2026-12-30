@@ -609,3 +609,41 @@ fn graph_state_swaps_shape_buffers_and_keeps_adjacency_and_filtering_on_switch()
         graph.shape_buffer().expect("stale switch ignored")
     ));
 }
+
+#[test]
+fn graph_state_keeps_camera_state_per_shape_and_preserves_viewport() {
+    let mut graph = GraphState::default();
+    graph.camera.viewport = [1000.0, 600.0];
+    graph.camera.center = [120.0, -45.0];
+    graph.camera.zoom = 2.5;
+    graph.camera.follow = false;
+
+    assert!(graph.set_shape(GraphShape::World));
+    assert_eq!(graph.shape(), GraphShape::World);
+    assert_eq!(graph.camera.center, [0.0, 0.0]);
+    assert_eq!(graph.camera.zoom, 1.0);
+    assert_eq!(graph.camera.viewport, [1000.0, 600.0]);
+
+    graph.camera.center = [-30.0, 80.0];
+    graph.camera.zoom = 1.75;
+    graph.camera.viewport = [1280.0, 720.0];
+
+    assert!(graph.set_shape(GraphShape::Galaxy));
+    assert_eq!(graph.camera.center, [0.0, 0.0]);
+    assert_eq!(graph.camera.zoom, 1.0);
+    assert_eq!(graph.camera.viewport, [1280.0, 720.0]);
+
+    assert!(graph.set_shape(GraphShape::Brain));
+    assert_eq!(graph.camera.center, [120.0, -45.0]);
+    assert_eq!(graph.camera.zoom, 2.5);
+    assert_eq!(graph.camera.viewport, [1280.0, 720.0]);
+
+    assert!(graph.set_shape(GraphShape::World));
+    assert_eq!(graph.camera.center, [-30.0, 80.0]);
+    assert_eq!(graph.camera.zoom, 1.75);
+    assert_eq!(
+        graph.camera_for_shape(GraphShape::Brain).center,
+        [120.0, -45.0]
+    );
+    assert!(!graph.set_shape(GraphShape::World));
+}

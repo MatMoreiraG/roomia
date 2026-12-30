@@ -13,8 +13,9 @@ use std::{
 
 use gpui::{
     AnyElement, ContentMask, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    ScrollEvent, Styled, canvas, div, prelude::*, px,
+    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathStyle, Pixels, Point, ScrollEvent, StrokeOptions, Styled, canvas, div, point,
+    prelude::*, px,
 };
 
 use super::{
@@ -27,11 +28,12 @@ use crate::state::graph_camera::{ZOOM_MAX, ZOOM_MIN};
 use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
-use crate::state::graph_prepare::CardLimits;
+use crate::state::graph_prepare::{CardLimits, ShapeSwitchJob};
+use crate::state::graph_shape::GraphShape;
 use crate::state::map_level::{Level, MapLevel, MapNote, map_input};
 use crate::state::{
     graph_sim::Vec2,
-    memory::{Drag, GraphState, MemoryView, Snapshot, Viewport},
+    memory::{Drag, GRAPH_SHAPES, GraphState, MemoryView, Snapshot, Viewport},
 };
 use crate::theme::{Color, Theme};
 
@@ -93,6 +95,15 @@ mod words {
     }
     pub fn sessions() -> &'static str {
         t("memory_graph.sessions", "Sessions:")
+    }
+    pub fn shape_brain() -> &'static str {
+        t("memory_graph.shape_brain", "Brain")
+    }
+    pub fn shape_world() -> &'static str {
+        t("memory_graph.shape_world", "World")
+    }
+    pub fn shape_galaxy() -> &'static str {
+        t("memory_graph.shape_galaxy", "Galaxy")
     }
     pub fn bulletin() -> &'static str {
         t("memory_graph.bulletin", "Bulletin")
@@ -176,6 +187,9 @@ impl RoomiaApp {
             self.prepare_map_level();
             wants_frame
         } else {
+            if let Some(job) = self.memory.take_shape_switch_job() {
+                self.spawn_shape_switch(job, cx);
+            }
             self.memory.graph.advance_shape(Instant::now())
         };
         let graph_state = &self.memory.graph;
@@ -370,6 +384,7 @@ impl RoomiaApp {
             .map()
             .map(|map| globe::lands_of(map, |land| land_colors.get(land)))
             .unwrap_or_default();
+        let active_shape = self.memory.graph_shape();
         let filter_bar = div()
             .flex_none()
             .flex()
@@ -382,6 +397,48 @@ impl RoomiaApp {
             .border_color(hsla(c.line))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
+            // Brain, World and Galaxy segmented selector (3D graph only).
+            .when(!flat, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(theme.radii.button))
+                        .bg(hsla(c.raised))
+                        .children(GRAPH_SHAPES.into_iter().map(|shape| {
+                            let active = active_shape == shape;
+                            let (bg, fg) = if active {
+                                (c.hover, c.text)
+                            } else {
+                                (c.raised.alpha(0.0), c.faint)
+                            };
+                            div()
+                                .id(shape_id(shape))
+                                .flex()
+                                .items_center()
+                                .gap(px(s.tiny))
+                                .px(px(s.pad_small))
+                                .py(px(2.0))
+                                .rounded(px(theme.radii.button))
+                                .cursor_pointer()
+                                .bg(hsla(bg))
+                                .text_color(hsla(fg))
+                                .when(!active, |el| {
+                                    el.hover(|style| style.bg(hsla(c.hover.alpha(0.6))))
+                                })
+                                .child(shape_icon(shape, fg))
+                                .child(shape_label(shape))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(job) = this.memory.set_graph_shape(shape) {
+                                        this.spawn_shape_switch(job, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
             // Session age selector: none / 3d / 7d / 30d / all.
             .child(
                 div()
@@ -936,6 +993,150 @@ impl RoomiaApp {
         }
         cx.notify();
     }
+
+    /// Re-projects the current vault onto the chosen 3D shape off the UI thread and swaps the
+    /// buffer in on completion, dropping the retired buffer off the UI thread.
+    fn spawn_shape_switch(&mut self, job: ShapeSwitchJob, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move { job.run() })
+                .await;
+            let retired = this.update(cx, |app, cx| {
+                let retired = app.memory.apply_shape_switch(built);
+                cx.notify();
+                retired
+            });
+            if let Ok(Some(retired)) = retired {
+                cx.background_executor()
+                    .spawn(async move { drop(retired) })
+                    .detach();
+            }
+        })
+        .detach();
+    }
+}
+
+fn shape_label(shape: GraphShape) -> &'static str {
+    match shape {
+        GraphShape::Brain => words::shape_brain(),
+        GraphShape::World => words::shape_world(),
+        GraphShape::Galaxy => words::shape_galaxy(),
+    }
+}
+
+fn shape_id(shape: GraphShape) -> &'static str {
+    match shape {
+        GraphShape::Brain => "memory-graph-shape-brain",
+        GraphShape::World => "memory-graph-shape-world",
+        GraphShape::Galaxy => "memory-graph-shape-galaxy",
+    }
+}
+
+/// Small 13px stroked glyph for the Brain, World and Galaxy selector buttons.
+fn shape_icon(shape: GraphShape, color: Color) -> AnyElement {
+    let color = hsla(color);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let s = f32::from(bounds.size.width.min(bounds.size.height));
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * s / 14.0), px(y * s / 14.0));
+            let width = 1.25 * s / 14.0;
+            let mut path =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.0,
+                }));
+            let poly = |p: &mut PathBuilder, pts: &[(f32, f32)]| {
+                p.move_to(o(pts[0].0, pts[0].1));
+                for &(x, y) in &pts[1..] {
+                    p.line_to(o(x, y));
+                }
+            };
+            match shape {
+                GraphShape::Brain => {
+                    // Left and right hemisphere contours with a central fissure.
+                    poly(
+                        &mut path,
+                        &[
+                            (7.0, 2.4),
+                            (4.5, 2.4),
+                            (2.8, 4.0),
+                            (2.5, 6.2),
+                            (3.3, 8.2),
+                            (2.8, 10.2),
+                            (4.5, 11.6),
+                            (7.0, 11.4),
+                        ],
+                    );
+                    poly(
+                        &mut path,
+                        &[
+                            (7.0, 2.4),
+                            (9.5, 2.4),
+                            (11.2, 4.0),
+                            (11.5, 6.2),
+                            (10.7, 8.2),
+                            (11.2, 10.2),
+                            (9.5, 11.6),
+                            (7.0, 11.4),
+                        ],
+                    );
+                    poly(&mut path, &[(7.0, 2.4), (7.0, 11.4)]);
+                }
+                GraphShape::World => {
+                    let ring: Vec<(f32, f32)> = (0..=16)
+                        .map(|step| {
+                            let angle = step as f32 * std::f32::consts::TAU / 16.0;
+                            (7.0 + 5.0 * angle.cos(), 7.0 + 5.0 * angle.sin())
+                        })
+                        .collect();
+                    poly(&mut path, &ring);
+                    poly(&mut path, &[(2.0, 7.0), (12.0, 7.0)]);
+                    let meridian: Vec<(f32, f32)> = (0..=12)
+                        .map(|step| {
+                            let angle = step as f32 * std::f32::consts::TAU / 12.0;
+                            (7.0 + 2.3 * angle.cos(), 7.0 + 5.0 * angle.sin())
+                        })
+                        .collect();
+                    poly(&mut path, &meridian);
+                }
+                GraphShape::Galaxy => {
+                    // Two opposing spiral arms around the core.
+                    poly(
+                        &mut path,
+                        &[
+                            (2.4, 4.2),
+                            (5.0, 2.4),
+                            (8.8, 2.8),
+                            (10.6, 5.2),
+                            (9.2, 7.2),
+                            (7.0, 7.0),
+                        ],
+                    );
+                    poly(
+                        &mut path,
+                        &[
+                            (11.6, 9.8),
+                            (9.0, 11.6),
+                            (5.2, 11.2),
+                            (3.4, 8.8),
+                            (4.8, 6.8),
+                            (7.0, 7.0),
+                        ],
+                    );
+                }
+            }
+            if let Ok(built) = path.build() {
+                window.paint_path(built, color);
+            }
+        },
+    )
+    .size(px(13.0))
+    .flex_none()
+    .into_any_element()
 }
 
 /// `ROOMIA_GRAPH_2D=1`: the graph view draws the 2D graph instead of the 3D shape. Read once.
