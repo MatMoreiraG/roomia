@@ -11,15 +11,14 @@ pub(crate) enum WaitUntil {
 
 #[derive(Subcommand)]
 pub(crate) enum JobsAction {
-    /// Reply to a job thread by adding a turn. Returns immediately with a receipt; the turn is
-    /// submitted in the background.
+    /// Submit a turn to a job's open conversation in the background. Prints a receipt on success.
     Reply {
         /// Thread id (job id) to reply to.
         thread: String,
         /// Message text to send.
         #[arg(allow_hyphen_values = true)]
         message: String,
-        /// Operation id for idempotent retries. Generated from the message when omitted.
+        /// Operation id to reuse when retrying the same send. A fresh id is generated if omitted.
         #[arg(long, value_name = "ID")]
         operation: Option<String>,
         /// Author of the turn: person, leader, agent, or roomia.
