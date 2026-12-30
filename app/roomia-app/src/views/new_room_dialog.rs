@@ -20,7 +20,7 @@ use roomia_core::{
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla, modal_backdrop, modal_card, modal_title, tint_dot},
+    widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, tint_dot},
 };
 use crate::state::{
     line_input::{self, LineInput, Outcome},
@@ -824,12 +824,8 @@ impl RoomiaApp {
             .children(refused_naming)
             .children(refused_failure)
             .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .flex_wrap()
+                modal_buttons(theme)
                     .items_center()
-                    .gap(px(s.pad_small))
                     .child(div().flex_1())
                     .child(
                         button(theme, "new-room-refused-cancel", text::cancel(), false)
@@ -857,12 +853,8 @@ impl RoomiaApp {
             .children(tests)
             .children(profile_failure)
             .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .flex_wrap()
+                modal_buttons(theme)
                     .items_center()
-                    .gap(px(s.pad_small))
                     .child(
                         button(
                             theme,
@@ -898,12 +890,8 @@ impl RoomiaApp {
                     .child(question),
             )
             .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .flex_wrap()
+                modal_buttons(theme)
                     .items_center()
-                    .gap(px(s.pad_small))
                     .child(div().flex_1())
                     .child(
                         button(theme, "new-room-trust-cancel", text::cancel(), false)

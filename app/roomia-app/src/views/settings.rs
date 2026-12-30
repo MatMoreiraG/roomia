@@ -326,8 +326,14 @@ impl Render for SettingsWindow {
             .text_color(hsla(theme.colors.text))
             .child(self.page_view(window, cx))
             .children(self.menu_backdrop(cx))
-            .children(self.senior_modal(cx))
-            .children(self.untrust_modal(cx))
+            .children(
+                self.senior_modal(cx)
+                    .map(|dialog| super::widgets::dialog_layer(&theme, "senior-enter", dialog)),
+            )
+            .children(
+                self.untrust_modal(cx)
+                    .map(|dialog| super::widgets::dialog_layer(&theme, "untrust-enter", dialog)),
+            )
     }
 }
 
