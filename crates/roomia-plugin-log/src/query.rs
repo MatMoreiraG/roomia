@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
-use crate::files::{HeadState, LogError, check_id, io_err, read_head, read_segments, split_lines};
+use crate::files::{LogError, check_id, io_err, read_segments, split_lines};
 use crate::record::Record;
-use crate::verify::{VerifyReport, verify_segments};
+use crate::verify::{Status, VerifyReport, verify, verify_segments};
 
 /// `--since TIME` and `--call NAME`. `call` matches the exact name, or every function of an
 /// interface when it names only the interface (`net` matches `net.fetch`).
@@ -51,8 +51,10 @@ pub struct Shown {
 pub fn show(dir: &Path, id: &str, filter: &Filter) -> Result<Shown, LogError> {
     check_id(id)?;
     let segs = read_segments(dir, id)?;
-    if segs.is_empty() && read_head(dir, id)? == HeadState::Missing {
-        return Err(LogError::NotFound(id.to_string()));
+    if segs.is_empty()
+        && let Status::Broken { seq, reason } = verify(dir, id)?.status
+    {
+        return Err(LogError::Broken { seq, reason });
     }
     let mut shown = Shown {
         records: Vec::new(),
