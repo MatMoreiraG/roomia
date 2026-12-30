@@ -44,6 +44,10 @@ mod words {
     pub fn testing() -> &'static str {
         t("room_state.testing", "testing")
     }
+    pub fn provider_tokens(tokens: u64) -> String {
+        t("room_state.provider_tokens", "{tokens} tokens today")
+            .replace("{tokens}", &tokens.to_string())
+    }
     pub fn quota_unavailable() -> &'static str {
         t("room_state.quota_unavailable", "Quota unavailable")
     }
@@ -361,6 +365,9 @@ fn busy_chairs(chairs: &[Chair]) -> usize {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaRow {
+    /// The account ID used by the refresh command, before display names are applied.
+    pub account_id: String,
+    pub detail: Option<String>,
     /// The name shown, which a `[names]` entry may have changed (`copilot` shown as `work`).
     pub account: String,
     /// The program, from the account's real agent name: what the rows are grouped by.
@@ -389,6 +396,8 @@ pub struct QuotaWindow {
     pub used_percent: Option<f32>,
     pub label: String,
     pub reset: Option<String>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub stale: bool,
     pub credits: Option<String>,
     pub age: Option<String>,
     /// From this usage a leader's call waits for the user's approval in this app.
@@ -441,6 +450,17 @@ impl QuotaRow {
         let quota = &account.quota;
         if let Some(allowance) = &account.free_allowance {
             return Some(Self {
+                account_id: quota.agent.clone(),
+                detail: match allowance {
+                    FreeAllowance::Until(until) if *until > now.to_utc() => Some(
+                        until
+                            .with_timezone(&now.timezone())
+                            .format("%Y-%m-%d %H:%M %:z")
+                            .to_string(),
+                    ),
+                    FreeAllowance::Unreadable(error) => Some(error.clone()),
+                    _ => None,
+                },
                 account: "Zen".into(),
                 program: "opencode".into(),
                 status: QuotaStatus::opencode(allowance, now),
@@ -484,14 +504,17 @@ impl QuotaRow {
             .providers
             .iter()
             .map(|provider| {
-                Self::provider(
+                let mut row = Self::provider(
                     &provider.name,
                     provider.class,
                     &provider.state,
                     provider.tokens,
                     provider.last_try_failed,
                     now,
-                )
+                );
+                row.account_id = account.quota.agent.clone();
+                row.detail = Some(words::provider_tokens(provider.tokens));
+                row
             })
             .collect()
     }
@@ -528,6 +551,8 @@ impl QuotaRow {
             }
         };
         Self {
+            account_id: "opencode".into(),
+            detail: None,
             account: format!("{shown} · {class}"),
             program: "opencode".into(),
             status: QuotaStatus::Availability(Availability { available, text }),
@@ -536,6 +561,8 @@ impl QuotaRow {
 
     fn of(account: &AccountQuota, status: QuotaStatus) -> Self {
         Self {
+            account_id: account.quota.agent.clone(),
+            detail: account.quota.error.clone(),
             account: account.account.clone(),
             program: program_of(&account.quota.agent).to_owned(),
             status,
@@ -684,6 +711,8 @@ impl QuotaWindow {
             used_percent,
             label,
             reset,
+            resets_at: window.resets_at,
+            stale: window.display_stale(now.to_utc()),
             credits: window
                 .credits
                 .map(|credits| words::quota_credits(credits.used, credits.cap)),
@@ -732,6 +761,8 @@ pub struct QuotaProgram {
 /// An account, or one model pool of an account, with its windows or its error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaBlock {
+    pub account_id: String,
+    pub detail: Option<String>,
     /// The provider behind this account (`agy`, `claude`, `codex`, `opencode`...).
     pub provider: String,
     /// The account name, without any model pool suffix (`agy`, `claude2`, `work`, `Zen`...).
@@ -783,14 +814,31 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     let mut sorted: Vec<&QuotaRow> = rows.iter().collect();
     sorted.sort_by(|a, b| {
         let follows_zen = |row: &QuotaRow| row.program == "opencode" && row.account != "Zen";
-        (&a.program, follows_zen(a), &a.account).cmp(&(&b.program, follows_zen(b), &b.account))
+        fn owner(row: &QuotaRow) -> &str {
+            if row.program == "opencode" {
+                row.account_id.as_str()
+            } else {
+                ""
+            }
+        }
+        (&a.program, owner(a), follows_zen(a), &a.account).cmp(&(
+            &b.program,
+            owner(b),
+            follows_zen(b),
+            &b.account,
+        ))
     });
     let mut programs: Vec<QuotaProgram> = Vec::new();
     for row in &sorted {
         let program = row.program.as_str();
         let blocks = row_blocks(row);
         match programs.last_mut() {
-            Some(last) if last.name == program => last.blocks.extend(blocks),
+            Some(last)
+                if last.name == program
+                    && (program != "opencode" || last.blocks[0].account_id == row.account_id) =>
+            {
+                last.blocks.extend(blocks)
+            }
             _ => programs.push(QuotaProgram {
                 name: program.to_owned(),
                 boxed: false,
@@ -810,6 +858,8 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
 fn row_blocks(row: &QuotaRow) -> Vec<QuotaBlock> {
     let QuotaStatus::Windows(windows) = &row.status else {
         return vec![QuotaBlock {
+            account_id: row.account_id.clone(),
+            detail: row.detail.clone(),
             provider: row.program.clone(),
             account: row.account.clone(),
             pool: None,
@@ -830,6 +880,8 @@ fn row_blocks(row: &QuotaRow) -> Vec<QuotaBlock> {
     }
     if families.is_empty() {
         return vec![QuotaBlock {
+            account_id: row.account_id.clone(),
+            detail: row.detail.clone(),
             provider: row.program.clone(),
             account: row.account.clone(),
             pool: None,
@@ -843,6 +895,8 @@ fn row_blocks(row: &QuotaRow) -> Vec<QuotaBlock> {
         .map(|(pool, group)| {
             let title = block_title(&row.account, pool.as_deref());
             QuotaBlock {
+                account_id: row.account_id.clone(),
+                detail: row.detail.clone(),
                 provider: row.program.clone(),
                 account: row.account.clone(),
                 pool,
@@ -1256,6 +1310,8 @@ mod tests {
             used_percent: Some(40.0),
             label: "40%".into(),
             reset: None,
+            resets_at: None,
+            stale: false,
             credits: None,
             age: Some(age.into()),
             ask: None,
@@ -1263,12 +1319,16 @@ mod tests {
             level: QuotaLevel::Good,
         };
         a.quotas.push(QuotaRow {
+            account_id: "work".into(),
+            detail: None,
             account: "work".into(),
             program: "codex".into(),
             status: QuotaStatus::Windows(vec![window("1m ago")]),
         });
         a.quota_age_seconds = Some(60);
         b.quotas.push(QuotaRow {
+            account_id: "work".into(),
+            detail: None,
             account: "work".into(),
             program: "codex".into(),
             status: QuotaStatus::Windows(vec![window("2m ago")]),
@@ -1731,6 +1791,19 @@ mod tests {
     }
 
     #[test]
+    fn quota_details_retain_the_reset_and_use_the_display_stale_threshold() {
+        let now = Utc::now();
+        let mut window = quota_window(Reading::Estimate(42.0));
+        window.resets_at = Some(now + TimeDelta::days(7));
+        window.read_at = Some(now - roomia_core::quota::DISPLAY_STALE);
+        let view = QuotaWindow::from_window(&window, None, &now);
+        assert_eq!(view.resets_at, window.resets_at);
+        assert!(!view.stale);
+        let later = QuotaWindow::from_window(&window, None, &(now + TimeDelta::seconds(1)));
+        assert!(later.stale);
+    }
+
+    #[test]
     fn quota_resets_use_the_local_day_and_clock() {
         let now = DateTime::parse_from_rfc3339("2026-12-02T20:00:00-05:00").unwrap();
         let mut window = quota_window(Reading::Exact(42.0));
@@ -2055,6 +2128,8 @@ mod tests {
         let mut rows: Vec<QuotaRow> = ["local", "devin", "cursor", "copilot"]
             .into_iter()
             .map(|account| QuotaRow {
+                account_id: account.into(),
+                detail: None,
                 account: account.into(),
                 program: account.into(),
                 status: status("Available"),
@@ -2070,6 +2145,8 @@ mod tests {
         let error = QuotaStatus::Error("No login".into());
         let with_error = vec![
             QuotaRow {
+                account_id: "codex".into(),
+                detail: None,
                 account: "codex".into(),
                 program: "codex".into(),
                 status: error.clone(),
@@ -2108,6 +2185,18 @@ mod tests {
                 assert_eq!(block.status, status);
             }
         }
+    }
+
+    #[test]
+    fn opencode_keeps_each_accounts_providers_together() {
+        let now = Utc::now();
+        let zen = QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now).unwrap();
+        let mut second = zen.clone();
+        second.account_id = "opencode2".into();
+        let groups = group_quotas(&[zen, second]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].blocks[0].account_id, "opencode");
+        assert_eq!(groups[1].blocks[0].account_id, "opencode2");
     }
 
     #[test]
@@ -2275,6 +2364,8 @@ mod tests {
 
     fn windows_row(account: &str, names: &[&str]) -> QuotaRow {
         QuotaRow {
+            account_id: account.into(),
+            detail: None,
             account: account.into(),
             program: program_of(account).to_owned(),
             status: QuotaStatus::Windows(
