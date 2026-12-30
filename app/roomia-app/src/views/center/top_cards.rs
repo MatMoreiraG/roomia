@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     state::merge::QueueState,
-    views::widgets::{Effect, menu_card},
+    views::widgets::{Effect, MenuCard, menu_card, pressable},
 };
 
 /// The entries under test or landing, by id.
@@ -187,7 +187,133 @@ fn merge_path(
     .flex_none()
 }
 
+/// What the badge and the merge path watch for an advance, per room.
+fn merge_seen(details: &RoomDetails) -> Option<(SharedString, usize, Heads)> {
+    let merge = &details.merge;
+    if merge.error.is_some() {
+        return None;
+    }
+    let heads = merge
+        .entries
+        .iter()
+        .filter(|entry| entry.state.is_head())
+        .map(|entry| (entry.id.clone(), entry.state.clone()))
+        .collect::<Vec<_>>();
+    let key = SharedString::from(format!("merge-advance-{}", details.room.display()));
+    Some((key, merge.queued(), heads))
+}
+
 impl RoomiaApp {
+    /// The compact Merge queue entry for the Jobs History toolbar: uses the same count badge and
+    /// advance state as the Leader bar, and toggles the same queue dropdown.
+    pub(in crate::views) fn history_merge_queue_entry(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let merge = &details.merge;
+        let seen = merge_seen(details);
+        let has_items = merge.has_items();
+        let open = self.dropdown.open() == Some(TopCard::MergeQueue);
+        // Show the summary line inline when the queue is unreadable, or when there are items
+        // outside the queued count (landed outside) so an interactive `0` stays explained.
+        let note = if merge.error.is_some() {
+            Some((merge.line(), c.bad))
+        } else if has_items && merge.queued() == 0 {
+            Some((merge.line(), c.muted))
+        } else {
+            None
+        };
+        Some(
+            div()
+                .id("history-merge-queue")
+                .flex_none()
+                .h(px(s.button + s.small))
+                .px(px(s.pad_small))
+                .flex()
+                .items_center()
+                .gap(px(s.small + s.tiny))
+                .whitespace_nowrap()
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(if open {
+                    c.accent
+                } else if has_items {
+                    c.line
+                } else {
+                    c.line_soft
+                }))
+                .text_size(px(s.text_label))
+                .when(has_items, |el| pressable(el, &theme, theme.radii.button))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(has_items, |el| {
+                            el.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(c.text))
+                        })
+                        .when(!has_items, |el| el.text_color(hsla(c.faint)))
+                        .child(words::merge_queue()),
+                )
+                .when_some(seen, |el, (key, count, heads)| {
+                    el.child(count_badge(&theme, key, count, heads))
+                })
+                .when_some(note, |el, (text, color)| {
+                    el.child(
+                        div()
+                            .max_w(px(220.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(color))
+                            .child(text),
+                    )
+                })
+                .when(has_items, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(if open { "▴" } else { "▾" }),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_dropdown(TopCard::MergeQueue, has_items, window, cx)
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The Merge queue dropdown, when open, positioned under a `relative` toolbar such as Jobs
+    /// History.
+    pub(in crate::views) fn merge_queue_dropdown(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.dropdown.open() != Some(TopCard::MergeQueue) {
+            return None;
+        }
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        let inset = px(self.theme.sizes.pad + self.theme.sizes.small);
+        Some(
+            deferred(
+                self.top_menu(TopCard::MergeQueue, details, cx)
+                    .left(inset)
+                    .right(inset),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     /// A top bar: one line over a bottom line, and its dropdown under it while open.
     pub(super) fn top_card(&self, which: TopCard, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -211,17 +337,9 @@ impl RoomiaApp {
             .filter(|_| which == TopCard::MergeQueue)
             .map(|details| &details.merge)
             .filter(|merge| merge.error.is_none());
-        // What the badge and the path watch for an advance, per room.
-        let seen = merge.zip(details).map(|(merge, details)| {
-            let heads = merge
-                .entries
-                .iter()
-                .filter(|entry| entry.state.is_head())
-                .map(|entry| (entry.id.clone(), entry.state.clone()))
-                .collect::<Vec<_>>();
-            let key = SharedString::from(format!("merge-advance-{}", details.room.display()));
-            (key, merge.queued(), heads)
-        });
+        let seen = details
+            .filter(|_| which == TopCard::MergeQueue)
+            .and_then(merge_seen);
         let branch = merge.and_then(|merge| merge.branch.clone());
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
@@ -422,12 +540,7 @@ impl RoomiaApp {
     }
 
     /// The open dropdown, under its card and as wide as it.
-    fn top_menu(
-        &self,
-        which: TopCard,
-        details: &RoomDetails,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn top_menu(&self, which: TopCard, details: &RoomDetails, cx: &mut Context<Self>) -> MenuCard {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -471,7 +584,6 @@ impl RoomiaApp {
                 el.child(caption(error).text_color(hsla(c.bad)))
             })
             .when_some(foot, |el, foot| el.child(caption(foot)))
-            .into_any_element()
     }
 
     /// Closes the queue list and shows the job in the Jobs tab's panel.
@@ -479,6 +591,9 @@ impl RoomiaApp {
         self.show_tab(super::Tab::Jobs, cx);
         if self.jobs.open() != Some(id) {
             self.toggle_job(id, cx);
+        } else {
+            self.close_job_diff(cx);
+            cx.notify();
         }
     }
 
