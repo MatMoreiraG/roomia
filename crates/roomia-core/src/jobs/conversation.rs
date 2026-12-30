@@ -374,6 +374,9 @@ mod tests {
         check: impl FnOnce() -> Result<()>,
     ) -> Result<(Job, bool)> {
         let jobs = Jobs::new(room);
+        // `submit_conversation_turn` opens the log before the runner starts; the runner only
+        // appends to it.
+        roomia_platform::fs::open_private_append(&jobs.path(id, "log")?, true)?;
         let mut called = false;
         jobs.run(id, |_, _| {
             crate::adapter::run_conversation_turn_with(
