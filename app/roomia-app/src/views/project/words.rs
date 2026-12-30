@@ -194,6 +194,27 @@ pub fn workspace_unavailable() -> &'static str {
 pub fn could_not_run_git(error: &str) -> String {
     t("project.could_not_run_git", "Could not run git: {error}").replace("{error}", error)
 }
-pub fn changed_count(count: usize) -> String {
-    t("project.changed_count", "{count} changed").replace("{count}", &count.to_string())
+pub fn repo_ahead(count: u64) -> String {
+    t("project.repo_ahead", "↑{count}").replace("{count}", &count.to_string())
+}
+pub fn repo_behind(count: u64) -> String {
+    t("project.repo_behind", "↓{count}").replace("{count}", &count.to_string())
+}
+pub fn repo_detached() -> &'static str {
+    t("project.repo_detached", "Detached HEAD")
+}
+pub fn repo_empty() -> &'static str {
+    t("project.repo_empty", "No commits")
+}
+pub fn repo_loading() -> &'static str {
+    t("project.repo_loading", "Reading repository…")
+}
+pub fn repo_not_git() -> &'static str {
+    t("project.repo_not_git", "Not a Git repository")
+}
+pub fn repo_unavailable() -> &'static str {
+    t("project.repo_unavailable", "Repository unavailable")
+}
+pub fn repo_upstream_gone() -> &'static str {
+    t("project.repo_upstream_gone", "upstream gone")
 }
