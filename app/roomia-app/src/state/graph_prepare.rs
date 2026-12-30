@@ -307,13 +307,10 @@ impl ShapeBuffer {
         &'a self,
         visible_mask: &'a [bool],
     ) -> impl Iterator<Item = &'a NotePoint> + 'a {
-        self.notes_by_importance.iter().filter_map(move |&node| {
-            visible_mask
-                .get(node)
-                .copied()
-                .unwrap_or(true)
-                .then(|| &self.notes[node])
-        })
+        self.notes_by_importance
+            .iter()
+            .filter(|&&node| visible_mask.get(node).copied().unwrap_or(true))
+            .map(|&node| &self.notes[node])
     }
 
     /// Number of visible notes under `visible_mask`.
@@ -402,6 +399,7 @@ pub struct PreparedGraph {
 impl PreparedGraph {
     /// The graph of `notes` (already filtered); `indices[i]` is where `notes[i]` sits in the
     /// snapshot it was taken from. `map_seed` is the vault's (`Snapshot::map_seed`).
+    #[allow(dead_code)] // the app builds with a shape; tests use this
     pub fn build(
         notes: &[impl GraphFacts],
         critical: &[String],

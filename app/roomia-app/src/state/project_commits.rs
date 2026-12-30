@@ -3,6 +3,9 @@
 //! [`roomia_core::project_git`] and [`roomia_core::attribution`]. No GPUI types and no I/O: the
 //! view runs git off-thread and feeds pages, details, and repository snapshots back here.
 
+// Parts of this module are not wired into the views yet.
+#![allow(dead_code)]
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,

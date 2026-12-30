@@ -325,7 +325,8 @@ impl ProjectChanges {
             .rows
             .iter()
             .zip(self.checked.iter().copied())
-            .filter_map(|(row, is_checked)| is_checked.then(|| row.key()))
+            .filter(|&(_row, is_checked)| is_checked)
+            .map(|(row, _is_checked)| row.key())
             .collect();
 
         let mut rows = Vec::with_capacity(

@@ -114,9 +114,9 @@ impl RegionMap {
             let default = default_label(&folder.key);
             let is_custom = !folder.label.is_empty() && folder.label != default;
             let entry = unique.entry(folder.key).or_default();
-            if is_custom && (entry.is_empty() || *entry == default) {
-                *entry = folder.label;
-            } else if entry.is_empty() && !folder.label.is_empty() {
+            if (is_custom && (entry.is_empty() || *entry == default))
+                || (entry.is_empty() && !folder.label.is_empty())
+            {
                 *entry = folder.label;
             }
         }

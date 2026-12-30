@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(ff.head_oid.as_deref(), Some(remote_head.as_str()));
         assert_eq!(git(&fixture.project, &["rev-parse", "HEAD"])?, remote_head);
         assert_eq!(
-            fs::read_to_string(fixture.project.join("base.txt"))?,
+            fs::read_to_string(fixture.project.join("base.txt"))?.replace("\r\n", "\n"),
             "updated\n"
         );
         Ok(())

@@ -8,6 +8,9 @@
 //! selection, copy/cut/paste, `Shift+Enter` for a new line, and `Enter` to send (emitting
 //! [`ComposerEvent::Send`]). Pure editing state lives in [`crate::state::composer`].
 
+// Parts of this module are not wired into the views yet.
+#![allow(dead_code)]
+
 use std::{ops::Range, sync::Arc};
 
 use gpui::{
@@ -16,9 +19,9 @@ use gpui::{
     Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
     KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled,
-    TextAlign, TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
+    TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use super::{Fonts, Icon, hsla, icon, pill, tip};
@@ -409,12 +412,7 @@ impl Composer {
         self.is_selecting = false;
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.last_layout.as_ref() else {
             return;
         };
@@ -651,6 +649,7 @@ fn build_text_runs(
 }
 
 /// Shapes `text` (or `placeholder` when empty) into paragraphs with cumulative vertical offsets.
+#[allow(clippy::too_many_arguments)]
 fn shape_paragraphs(
     text: &str,
     placeholder: &SharedString,
@@ -760,7 +759,7 @@ impl Element for ComposerTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -1149,7 +1148,7 @@ impl Render for Composer {
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                    .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+                    .on_scroll(cx.listener(Self::on_scroll_wheel))
                     .child(ComposerTextElement {
                         composer: cx.entity(),
                     }),

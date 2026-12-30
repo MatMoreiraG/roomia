@@ -443,6 +443,7 @@ impl ProjectPullsState {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn set_max_diff_bytes(&mut self, bytes: usize) {
         self.max_diff_bytes = bytes;
     }

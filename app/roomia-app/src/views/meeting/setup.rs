@@ -800,6 +800,7 @@ impl RoomiaApp {
             .when_some(menu, |el, card| el.child(card))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn setup_model_selector(
         &self,
         room: &Path,

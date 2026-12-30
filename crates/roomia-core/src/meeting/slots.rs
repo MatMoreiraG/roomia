@@ -272,7 +272,7 @@ mod tests {
         fs::write(&path, b"{")?;
         let draft = Meeting::create(room, "A", "Topic", Utc::now())?;
         let rooms = Rooms::load(room)?;
-        assert_eq!(rooms.unreadable, [path.clone()]);
+        assert_eq!(rooms.unreadable, std::slice::from_ref(&path));
         assert_eq!(rooms.drafts, [draft]);
         assert!(rooms.slots.is_empty());
         assert!(Rooms::configure(room, &names).is_err());
