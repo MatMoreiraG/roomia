@@ -37,12 +37,51 @@ static CARGO_PASS_AFTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|should)\s+pass\b|\bneeds\s+to\s+pass\b").unwrap());
 static NEGATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
+static QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""[^"\n]*"|“[^”\n]*”|`[^`\n]*`"#).unwrap());
+/// Words that show a quoted span is content to write or explain, such as a guide, message or error.
+static QUOTE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:says?|said|saying|reads?|quotes?|quoted|example|message|text|guide|error|output|heading|title|docs?|documentation|comment|label|string|line)\b",
+    )
+    .unwrap()
+});
+/// Words that address the agent before a quote, which keep the quoted span a request.
+static QUOTE_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|use|then|and|must|should|please|keep|kick|tell|ask|try)\b",
+    )
+    .unwrap()
+});
+
+/// Blank out quoted spans that the sentence introduces as content (`Write a guide that says: "Run
+/// the tests."`), keeping byte offsets so the matches below still index the same text. A quote
+/// after a request verb or with no framing word stays, so `Tell the agent: "Run the tests."` is
+/// still refused.
+fn mask_quoted_content(line: &str) -> String {
+    let spans: Vec<_> = QUOTED
+        .find_iter(line)
+        .filter(|quote| {
+            let before = &line[..quote.start()];
+            // The sentence that holds the quote starts after the last sentence end before it.
+            let sentence = before.rsplit(['.', '!', '?', ';']).next().unwrap_or(before);
+            QUOTE_FRAME.is_match(sentence) && !QUOTE_DIRECTIVE.is_match(sentence)
+        })
+        .map(|quote| quote.range())
+        .collect();
+    let mut masked = line.to_owned();
+    for span in spans {
+        masked.replace_range(span.clone(), &" ".repeat(span.len()));
+    }
+    masked
+}
 
 /// Return the first task line asking the agent to run or pass tests, run clippy, or report test counts.
+/// Quoted text that a guide, message or error is said to contain is content and is not a request.
 pub fn asks_to_run_tests(task: &str) -> Option<String> {
     task.lines().map(str::trim).find_map(|line| {
         // Match through common Markdown formatting while keeping the original line for the error.
-        let plain = line.replace(['`', '*'], "");
+        let plain = mask_quoted_content(line).replace(['`', '*'], "");
         SENTENCE_END
             .split(&plain)
             .any(|sentence| {
@@ -172,6 +211,35 @@ mod tests {
             "Do not run cargo test.",
         ] {
             assert_eq!(asks_to_run_tests(task), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn accepts_quoted_content_that_a_guide_or_message_contains() {
+        for line in [
+            "Write a guide that says: \"Run the tests before you commit.\"",
+            "Write the error message the guide shows: \"Run cargo test --workspace to see the failures.\"",
+            "Add a guide line that reads “Run cargo clippy for lints.”",
+            "The guide says: `cargo test -p roomia-i18n` checks a translation.",
+            "Write the error text: \"cargo test failed, run cargo test again.\"",
+            "Document the example: \"Run the test suite.\"",
+        ] {
+            assert_eq!(asks_to_run_tests(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn still_refuses_quoted_requests_addressed_to_the_agent() {
+        for line in [
+            "Tell the agent: \"Run the tests.\"",
+            "Write a guide that says: \"Do not run the tests.\" Then run cargo clippy.",
+            "Guide: run \"cargo test\" to check.",
+            "Write a guide and say \"Run the tests.\"",
+            "Tell the agent the guide says \"run cargo test\".",
+            "Run \"cargo test --workspace\".",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
         }
     }
 
