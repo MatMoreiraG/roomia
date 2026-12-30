@@ -177,9 +177,17 @@ pub(super) fn recover(
     {
         return Ok(());
     }
+    // A reboot stops every queue process. That says nothing about this job, so it costs it no
+    // recovery.
+    let rebooted = jobs::from_earlier_boot(entry.boot);
     log.line(format!(
-        "the queue process {} died with this entry in state {}; recovering",
+        "the queue process {} {} with this entry in state {}; recovering",
         entry.pid,
+        if rebooted {
+            "was stopped by a reboot"
+        } else {
+            "died"
+        },
         entry.state.as_str()
     ));
     let record = |mut outcome: MergeOutcome| {
@@ -299,7 +307,7 @@ pub(super) fn recover(
     }
 
     let mut pending = match PendingMerge::load(&room, &id) {
-        Ok(pending) if entry.recovered < MAX_RECOVERIES => pending,
+        Ok(pending) if rebooted || entry.recovered < MAX_RECOVERIES => pending,
         Ok(pending) => {
             let mut outcome = MergeOutcome::new(
                 MergeState::Blocked,
@@ -328,14 +336,14 @@ pub(super) fn recover(
         }
     };
 
-    // Run it again once, now owned by this process.
+    // Run it again, now owned by this process.
     let pid = process::id();
     let birth = jobs::process_birth(pid);
     entry.room = EntryRoom::for_room(&room)?;
     entry.pid = pid;
     entry.birth = birth;
     entry.boot = jobs::current_boot();
-    entry.recovered += 1;
+    entry.recovered += u32::from(!rebooted);
     entry.state = EntryState::Queued;
     entry.candidate = None;
     entry.tested_parent = None;
@@ -349,7 +357,10 @@ pub(super) fn recover(
         id: &id,
         own: false,
     };
-    let outcome = run_entry(Step {
+    // `run_entry` asks the review rule about an earlier conflict resolution only after a counted
+    // recovery, so after a reboot it is asked here.
+    let recheck = rebooted && entry.resolution.is_some();
+    let mut step = Step {
         room: &room,
         pending: &mut pending,
         log: &log,
@@ -359,7 +370,17 @@ pub(super) fn recover(
         entry,
         partners: Vec::new(),
         resolve: &adapter::resolve_merge_conflict,
-    });
+    };
+    let review = if recheck {
+        step.adopt_head(&jobs, &jobs.declared_paths(&id), true)
+    } else {
+        Ok(None)
+    };
+    let outcome = match review {
+        Ok(None) => run_entry(step),
+        Ok(Some(review)) => Ok(review),
+        Err(error) => Err(error),
+    };
     // A retry can start while this run is under way and waits behind it. Recording a failure
     // here would close the job as blocked, and it would stay so after the retry lands it.
     let landed = outcome.as_ref().is_ok_and(|done| done.state.landed());

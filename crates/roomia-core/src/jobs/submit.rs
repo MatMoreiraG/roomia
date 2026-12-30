@@ -182,6 +182,8 @@ pub struct Submission {
     /// The leader waits for this job in the submitting process and can do nothing else
     /// meanwhile (#359): a wait for a chair that only the leader can free ends with an error.
     pub leader_waits: bool,
+    /// The call is a turn of a meeting guest (#319).
+    pub meeting_guest: bool,
 }
 
 pub(super) struct PlanLink {
@@ -473,6 +475,7 @@ impl Jobs {
             provisional: None,
             merge_retried: false,
             merge_alone: false,
+            meeting_guest: false,
             stop: None,
             work: None,
             from_saved: None,
@@ -549,6 +552,7 @@ impl Jobs {
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
         job.conversation = submission.conversation;
+        job.meeting_guest |= submission.meeting_guest;
         job.leader_call = submission.leader_waits.then(this_process);
         job.role_downgraded = submission.shell.role_downgraded;
         job.shell_undeclared = submission.shell.shell_undeclared;
