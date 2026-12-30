@@ -706,6 +706,14 @@ pub struct MergePolicy {
     /// When set, adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` unless already set. At least 1.
     #[serde(default)]
     pub gate_test_threads: Option<usize>,
+    /// `[merge] keep_awake`: the process that holds the merge queue's turn holds off idle sleep
+    /// (#339).
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+}
+
+fn default_keep_awake() -> bool {
+    true
 }
 
 fn default_max_parallel_gates() -> usize {
@@ -743,6 +751,7 @@ impl Default for MergePolicy {
             batch: false,
             max_parallel_gates: default_max_parallel_gates(),
             gate_test_threads: None,
+            keep_awake: default_keep_awake(),
         }
     }
 }
@@ -785,6 +794,7 @@ impl MergePolicy {
             policy.max_parallel_gates > 0,
             "[merge].max_parallel_gates must be at least 1 (it counts gates running at once, including the integration checkout)"
         );
+        policy.keep_awake = field(table, "keep_awake")?.unwrap_or(policy.keep_awake);
         policy.gate_test_threads = field(table, "gate_test_threads")?;
         if let Some(threads) = policy.gate_test_threads {
             ensure!(threads > 0, "[merge].gate_test_threads must be at least 1");
@@ -1666,6 +1676,14 @@ hide = [
         assert!(policy.tests.env.is_empty());
         assert!(policy.tests.folders.is_empty());
         assert!(policy.worktrees());
+        Ok(())
+    }
+
+    #[test]
+    fn keep_awake_is_on_unless_turned_off() -> Result<()> {
+        assert!(RoomPolicy::parse("")?.merge.keep_awake);
+        let off = RoomPolicy::parse("[merge]\nkeep_awake = false")?;
+        assert!(!off.merge.keep_awake);
         Ok(())
     }
 
