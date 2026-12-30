@@ -30,6 +30,7 @@ use roomia_core::{
 use serde::Deserialize;
 
 use super::{
+    checks,
     guest::{self, quote, remark},
     propose::{calling_leader, live_leader, newest, read_answer, store_request},
 };
@@ -100,7 +101,7 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
                 .as_ref()
                 .is_some_and(|caller| caller.same_session(&live));
             if own {
-                let request = ask(room.path(), meeting, &live, Utc::now(), hand_over)?;
+                let request = ask_leader(room.path(), meeting, &live, Utc::now(), hand_over)?;
                 return Ok(ControlFlow::Break(request.text));
             }
             ensure!(
@@ -110,7 +111,7 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
                 meeting.id()
             );
             let deliver = leader_input::codex::deliver;
-            let request = ask(room.path(), meeting, &live, Utc::now(), deliver)?;
+            let request = ask_leader(room.path(), meeting, &live, Utc::now(), deliver)?;
             if let State::Unavailable { reason } = &request.state {
                 bail!("{}: the leader was not asked: {reason}", request.id);
             }
@@ -170,8 +171,10 @@ fn conduct(
             return Ok(None);
         };
         match step {
-            // Without time left no guest speaks, and the leader concludes.
-            NextAction::Planned(Phase::Guest(seat)) if !meeting.time_is_up(Utc::now()) => {
+            // Without time left or with a pending command request no guest speaks; the leader acts.
+            NextAction::Planned(Phase::Guest(seat))
+                if !meeting.time_is_up(Utc::now()) && !meeting.has_pending_checks() =>
+            {
                 if let Err(error) = call(seat) {
                     eprintln!("Guest {seat}: {error:#}");
                     skip(room, id, seat, &error)?;
@@ -193,7 +196,10 @@ fn skip(room: &Path, id: &str, seat: u8, error: &anyhow::Error) -> Result<()> {
     let now = Utc::now();
     Meeting::update(room, id, now, |meeting| {
         let floor = NextAction::Planned(Phase::Guest(seat));
-        if meeting.next_step() == Some(floor) && !meeting.time_is_up(now) {
+        if meeting.next_step() == Some(floor)
+            && !meeting.time_is_up(now)
+            && !meeting.has_pending_checks()
+        {
             let event = format!("skip.{seat}.{}", last_sequence(meeting));
             meeting.skip_guest(&event, seat, &reason, now)?;
         }
@@ -202,12 +208,31 @@ fn skip(room: &Path, id: &str, seat: u8, error: &anyhow::Error) -> Result<()> {
     Ok(())
 }
 
-fn last_sequence(meeting: &Meeting) -> u64 {
+pub(super) fn last_sequence(meeting: &Meeting) -> u64 {
     meeting.events().last().map_or(0, |event| event.sequence)
 }
 
 fn id_prefix(meeting: &Meeting) -> String {
     format!("conduct.{}.{}.", meeting.id(), last_sequence(meeting))
+}
+
+fn needs_check(meeting: &Meeting, now: DateTime<Utc>) -> bool {
+    !meeting.has_pending_priority() && !meeting.time_is_up(now) && meeting.has_pending_checks()
+}
+
+/// Routes a pending command check to the leader first, or asks for the next meeting decision.
+fn ask_leader(
+    room: &Path,
+    meeting: &Meeting,
+    live: &Target,
+    now: DateTime<Utc>,
+    deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
+) -> Result<Request> {
+    if needs_check(meeting, now) {
+        checks::ask(room, meeting, live, now, deliver)
+    } else {
+        ask(room, meeting, live, now, deliver)
+    }
 }
 
 /// Puts the decision that `meeting` waits for to the leader session `live`. Asking again for the
@@ -229,7 +254,11 @@ fn ask(
 }
 
 /// The delivery to the session that runs this command, which reads its output.
-fn hand_over(store: &Store, id: &str, live: &Target) -> Result<Request, leader_input::Error> {
+pub(super) fn hand_over(
+    store: &Store,
+    id: &str,
+    live: &Target,
+) -> Result<Request, leader_input::Error> {
     store.begin(id, live, Utc::now())?;
     store.finish(id, Outcome::Acknowledged, Utc::now())
 }
@@ -385,7 +414,7 @@ fn said(meeting: &Meeting) -> String {
 }
 
 /// At most about `max` bytes of `text`, marked when something is left out.
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
@@ -832,6 +861,118 @@ mod tests {
         let text = question(room, &id)?.text;
         assert!(text.len() < leader_input::MAX_TEXT_BYTES);
         assert!(text.contains("Earlier entries are left out") && text.contains("> 8é"));
+        Ok(())
+    }
+
+    #[test]
+    fn guest_command_request_routes_to_leader_before_next_guest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let mut called = Vec::new();
+        let mut leader_steps = Vec::new();
+        let call = |seat| {
+            called.push(seat);
+            reply(room, &id, seat, &format!("Point of {seat}."))?;
+            if seat == 1 {
+                Meeting::update(room, &id, Utc::now(), |meeting| {
+                    meeting.request_check("chk-1", 1, "git status --short", Utc::now())
+                })?;
+            }
+            Ok(())
+        };
+        let mut decisions = [
+            r#"{"message": "Open."}"#,
+            r#"{"message": "Done.", "next": "conclude"}"#,
+        ]
+        .into_iter();
+        let stopped = conduct(room, &id, call, |meeting| {
+            let request = ask_leader(room, meeting, &leader("s"), Utc::now(), hand_over)?;
+            if request.id.starts_with("check.") {
+                // Guest 2 must not be called before the leader reports the check result.
+                assert_eq!(called, [1]);
+                assert!(request.text.contains("Request ID: chk-1"));
+                assert!(request.text.contains("> git status --short"));
+                leader_steps.push("check");
+                let report = checks::CheckReport {
+                    request_id: "chk-1".into(),
+                    output: "M src/lib.rs\n".into(),
+                    exit_code: Some(0),
+                };
+                checks::store_result(room, &id, &request.id, &leader("s"), &report, Utc::now())?;
+            } else {
+                leader_steps.push("decide");
+                let answer = decisions.next().context("unexpected decision")?;
+                decide(room, &id, &request.id, answer)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(stopped, None);
+        assert_eq!(called, [1, 2]);
+        assert_eq!(leader_steps, ["decide", "check", "decide"]);
+        let meeting = Meeting::load(room, &id)?;
+        assert_eq!(meeting.status(), Status::Concluded);
+        assert!(!meeting.has_pending_checks());
+        let recorded = meeting
+            .check_result_for("chk-1")
+            .context("missing result")?;
+        assert_eq!(recorded.output, "M src/lib.rs\n");
+        assert_eq!(recorded.exit_code, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn priority_remark_preempts_pending_check_then_check_routes_to_leader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let mut called = Vec::new();
+        let mut leader_steps = Vec::new();
+        let call = |seat| {
+            called.push(seat);
+            reply(room, &id, seat, &format!("Point of {seat}."))?;
+            if seat == 1 {
+                Meeting::update(room, &id, Utc::now(), |meeting| {
+                    meeting.request_check("chk-1", 1, "cargo check", Utc::now())?;
+                    meeting.record_priority_input(Actor::Person, "p1", "Hold on.", Utc::now())?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        let mut decisions = [
+            r#"{"message": "Open."}"#,
+            r#"{"message": "Noted."}"#,
+            r#"{"message": "Done.", "next": "conclude"}"#,
+        ]
+        .into_iter();
+        let stopped = conduct(room, &id, call, |meeting| {
+            let request = ask_leader(room, meeting, &leader("s"), Utc::now(), hand_over)?;
+            if request.id.starts_with("check.") {
+                assert_eq!(called, [1]);
+                leader_steps.push("check");
+                let report = checks::CheckReport {
+                    request_id: "chk-1".into(),
+                    output: "Declined by leader.".into(),
+                    exit_code: None,
+                };
+                checks::store_result(room, &id, &request.id, &leader("s"), &report, Utc::now())?;
+            } else {
+                leader_steps.push("decide");
+                let answer = decisions.next().context("unexpected decision")?;
+                decide(room, &id, &request.id, answer)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(stopped, None);
+        assert_eq!(called, [1, 2]);
+        assert_eq!(leader_steps, ["decide", "decide", "check", "decide"]);
+        let meeting = Meeting::load(room, &id)?;
+        let recorded = meeting
+            .check_result_for("chk-1")
+            .context("missing result")?;
+        assert_eq!(recorded.output, "Declined by leader.");
+        assert_eq!(recorded.exit_code, None);
         Ok(())
     }
 }
