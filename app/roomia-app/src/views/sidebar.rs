@@ -4,20 +4,20 @@
 mod logo;
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
-    time::Duration,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
 use super::{
-    RoomiaApp,
+    MOTION_FRAME, RoomiaApp,
     center::RoomPaneDrag,
+    globe,
     new_room_dialog::Dialog,
-    widgets::{
-        Icon, button, card, card_head, disabled, focus_ring, hsla, icon, menu_surface, pressable,
-        tip,
-    },
+    widgets::{Icon, button, disabled, focus_ring, hsla, icon, menu_surface, pressable, tip},
 };
 use crate::{
     state::{
@@ -27,14 +27,129 @@ use crate::{
         new_room,
         room_usage::{usage_by_room, usage_line},
     },
-    theme::Side,
+    theme::{Color, Side},
 };
 use chrono::{TimeDelta, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, deferred,
-    div, ease_in_out, prelude::*, px, uniform_list,
+    LineCap, LineJoin, MouseButton, MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions,
+    PathStyle, SharedString, StrokeOptions, Styled, Task, Window, canvas, deferred, div,
+    ease_in_out, fill, point, prelude::*, px, relative, size, uniform_list,
 };
+
+/// The mockup's measures for the sidebar.
+const GAP: f32 = 14.0;
+const SIDE_HEAD: f32 = 39.0;
+const ROOM_ROW: f32 = 31.0;
+const ROW_RADIUS: f32 = 6.5;
+const BRAND_BUTTON: f32 = 26.0;
+/// One rise or fall of the selected room's bars.
+const WAVE_PERIOD: Duration = Duration::from_millis(1250);
+/// The height from which the mockup gives Quota a little less and the vault a little more.
+const TALL_WINDOW: f32 = 950.0;
+
+/// The mockup's line icons that `widgets` has none of, on its 24 by 24 grid.
+#[derive(Clone, Copy)]
+pub(super) enum Glyph {
+    Search,
+    Check,
+    Clock,
+    Cross,
+    Right,
+    Refresh,
+    Gauge,
+    Globe,
+    Arrow,
+    Folder,
+}
+
+pub(super) fn glyph(glyph: Glyph, side: f32, stroke: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let k = side / 24.0;
+            let at = |x: f32, y: f32| bounds.origin + point(px(x * k), px(y * k));
+            let width = stroke * k;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            let poly = |p: &mut PathBuilder, points: &[(f32, f32)]| {
+                p.move_to(at(points[0].0, points[0].1));
+                for &(x, y) in &points[1..] {
+                    p.line_to(at(x, y));
+                }
+            };
+            let arc = |p: &mut PathBuilder, r: f32, large: bool, sweep: bool, x: f32, y: f32| {
+                p.arc_to(point(px(r * k), px(r * k)), px(0.), large, sweep, at(x, y));
+            };
+            let circle = |p: &mut PathBuilder, x: f32, y: f32, r: f32| {
+                p.move_to(at(x + r, y));
+                arc(p, r, false, true, x - r, y);
+                arc(p, r, false, true, x + r, y);
+            };
+            match glyph {
+                Glyph::Search => {
+                    circle(&mut p, 10., 10., 7.);
+                    poly(&mut p, &[(15., 15.), (21., 21.)]);
+                }
+                Glyph::Check => poly(&mut p, &[(4., 12.), (9., 17.), (20., 6.)]),
+                Glyph::Clock => {
+                    circle(&mut p, 12., 12., 9.);
+                    poly(&mut p, &[(12., 6.), (12., 12.), (16., 14.)]);
+                }
+                Glyph::Cross => {
+                    poly(&mut p, &[(6., 6.), (18., 18.)]);
+                    poly(&mut p, &[(6., 18.), (18., 6.)]);
+                }
+                Glyph::Right => poly(&mut p, &[(9., 6.), (15., 12.), (9., 18.)]),
+                Glyph::Refresh => {
+                    poly(&mut p, &[(21., 4.), (21., 10.), (15., 10.)]);
+                    p.move_to(at(20., 9.));
+                    arc(&mut p, 8.5, true, false, 20., 16.);
+                }
+                Glyph::Gauge => {
+                    p.move_to(at(4., 19.));
+                    arc(&mut p, 10., true, true, 20., 19.);
+                    poly(&mut p, &[(12., 15.), (17., 9.)]);
+                    circle(&mut p, 12., 15., 1.);
+                }
+                Glyph::Globe => {
+                    circle(&mut p, 12., 12., 10.);
+                    poly(&mut p, &[(2., 12.), (22., 12.)]);
+                    p.move_to(at(12., 2.));
+                    p.curve_to(at(12., 22.), at(3., 12.));
+                    p.curve_to(at(12., 2.), at(21., 12.));
+                }
+                Glyph::Arrow => {
+                    poly(&mut p, &[(5., 19.), (19., 5.)]);
+                    poly(&mut p, &[(6., 5.), (19., 5.), (19., 18.)]);
+                }
+                Glyph::Folder => poly(
+                    &mut p,
+                    &[
+                        (3., 5.),
+                        (10., 5.),
+                        (12., 7.),
+                        (21., 7.),
+                        (21., 19.),
+                        (3., 19.),
+                        (3., 5.),
+                    ],
+                ),
+            }
+            if let Ok(path) = p.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(side))
+    .flex_none()
+}
 
 /// What the folder picker found.
 enum Picked {
@@ -64,6 +179,10 @@ pub(super) struct SidebarState {
     pub(super) new_room: Option<super::new_room_dialog::Dialog>,
     /// The rooms filter, always shown at the top of the room list.
     filter: LineInput,
+    /// The land of the vault globe under the pointer.
+    globe_hot: Option<usize>,
+    /// Where the vault globe's land dots were last painted.
+    globe_hits: Rc<RefCell<Vec<globe::Hit>>>,
     /// The room menu (right click on a room) while it is open.
     pub(super) room_menu: Option<super::room_menu::RoomMenu>,
     /// The room menu's Rename dialog while it is open.
@@ -273,21 +392,17 @@ impl RoomiaApp {
         let c = &theme.colors;
         div()
             .id(id)
-            .size(px(theme.sizes.button))
-            .rounded(px(theme.radii.button))
+            .size(px(BRAND_BUTTON))
+            .rounded(px(ROW_RADIUS))
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .when(active, |el| el.bg(hsla(c.raised)))
-            .when(!active, |el| pressable(el, theme, theme.radii.button))
+            .when(!active, |el| pressable(el, theme, ROW_RADIUS))
             .tooltip(tip(label.into(), theme.clone(), self.fonts.ui.clone()))
-            .child(icon(
-                glyph,
-                theme.sizes.icon,
-                if active { c.text } else { c.faint },
-            ))
+            .child(icon(glyph, 16.0, if active { c.text } else { c.muted }))
     }
 
     /// The header's Settings button; lit while the Settings window is open.
@@ -378,26 +493,32 @@ impl RoomiaApp {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.pad_small))
-            .pl(px(s.pad + s.tiny))
-            .pr(px(s.pad_small))
+            .gap(px(1.))
+            .pl(px(GAP))
+            .pr(px(10.))
             .child(logo::logo(s.sidebar_logo, theme.icon_colors()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .flex()
+                    .ml(px(8.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(s.sidebar_title))
+                    .text_color(hsla(c.ink))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("roomia"),
+                    // GPUI has no letter spacing: each letter is pulled 0.55px onto the last.
+                    .children("roomia".chars().map(|letter| {
+                        div().flex_none().mr(px(-0.55)).child(letter.to_string())
+                    })),
             )
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(s.tiny))
+                    .gap(px(1.))
                     .child(rooms_button)
                     .child(
                         self.head_button("open-accounts", Icon::Lock, text::accounts(), false)
@@ -433,31 +554,37 @@ impl RoomiaApp {
                 .id("rooms-filter")
                 .track_focus(&self.sidebar_filter_focus)
                 .flex_none()
-                .h(px(s.button + s.small))
-                .mx(px(s.pad + s.small))
-                .mb(px(s.small))
-                .px(px(s.pad_small))
+                .h(px(32.))
+                .mx(px(GAP))
+                .mt(px(GAP))
+                .mb(px(4.))
+                .px(px(10.))
                 .flex()
                 .items_center()
-                .gap(px(s.tiny))
-                .rounded(px(theme.radii.button))
+                .rounded(px(7.))
                 .border_1()
                 .border_color(hsla(c.line))
                 .when(focused, |el| el.shadow(vec![focus_ring(&theme)]))
+                .bg(hsla(c.quiet))
+                .child(
+                    div()
+                        .mr(px(7.))
+                        .child(glyph(Glyph::Search, 15., 1.7, c.muted)),
+                )
                 .cursor_text()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(s.text_small))
+                .text_size(px(13.))
                 .text_color(hsla(c.text))
                 .child(before)
                 .when(focused, |el| {
-                    el.child(div().w(px(1.)).h(px(s.text_small)).bg(hsla(c.accent_2)))
+                    el.child(div().w(px(1.)).h(px(13.)).bg(hsla(c.accent_2)))
                 })
                 .child(after)
                 .when(empty, |el| {
                     el.child(
                         div()
-                            .text_color(hsla(c.faint))
+                            .text_color(hsla(c.faint.mix(c.text, 0.78)))
                             .child(text::filter_placeholder()),
                     )
                 })
@@ -497,17 +624,24 @@ impl RoomiaApp {
         let label = div()
             .flex()
             .flex_none()
-            .justify_between()
-            .px(px(s.pad + s.small))
-            .pt(px(s.pad_small + s.tiny))
-            .pb(px(s.small))
-            .text_size(px(s.text_small))
-            .text_color(hsla(c.faint))
-            .child(text::rooms())
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(SIDE_HEAD))
+            .px(px(GAP))
+            .text_size(px(13.))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(text::rooms()),
+            )
             .child(
                 div()
                     .flex()
                     .gap(px(s.small))
+                    .text_size(px(12.))
+                    .text_color(hsla(c.muted))
                     .child(summary)
                     .when(missing > 0 && show_missing, |el| {
                         el.child(missing_action(text::hide()))
@@ -520,12 +654,11 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .gap_x(px(s.small))
-                .px(px(s.pad + s.small))
-                .py(px(s.pad_small))
-                .border_t_1()
-                .border_color(hsla(c.line))
-                .text_size(px(s.text_small))
+                .px(px(GAP))
+                .py(px(5.))
+                .text_size(px(11.5))
                 .text_color(hsla(c.faint))
+                .child(glyph(Glyph::Folder, 13., 1.7, c.faint))
                 // One line at any width: the text gives way (ellipsis), "Show" keeps its size.
                 .child(
                     div()
@@ -548,7 +681,7 @@ impl RoomiaApp {
         } else {
             s.quota_line_height
         };
-        let min_rows_height = px(2.0 * (s.row_height + usage_height + s.tiny));
+        let min_rows_height = px(2.0 * (ROOM_ROW + usage_height));
         let rows: AnyElement = if let Some(error) = self.shell.index_error() {
             div()
                 .flex_1()
@@ -591,8 +724,8 @@ impl RoomiaApp {
             .track_scroll(&self.list_scroll)
             .flex_1()
             .min_h(min_rows_height)
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
+            // The list reaches 5px into the section's padding.
+            .px(px(GAP - 5.))
             .into_any_element()
         };
 
@@ -600,13 +733,13 @@ impl RoomiaApp {
         let arrow = div()
             .id("sidebar-memory-mode")
             .flex_none()
-            .size(px(s.button))
-            .rounded(px(theme.radii.button))
+            .size(px(24.))
+            .rounded(px(ROW_RADIUS))
             .flex()
             .items_center()
             .justify_center()
             .text_color(hsla(c.faint))
-            .map(|el| pressable(el, &theme, theme.radii.button))
+            .map(|el| pressable(el, &theme, ROW_RADIUS))
             .child("›")
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // The arrow switches the mode; it must not also open the Memory tab.
@@ -626,41 +759,97 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text::vault_no_room())
                 .into_any_element(),
-            VaultPreview::Graph => self.vault_preview_graph(),
-            VaultPreview::LastNote => self.vault_preview_last_note(cx),
-        };
-        let memory = card(
-            &theme,
-            c.neutral,
-            card_head(&theme, text::room_vault(), mode.label()).child(arrow),
-            div()
+            VaultPreview::Graph => self.vault_preview_graph(
+                self.sidebar_state.globe_hot,
+                self.sidebar_state.globe_hits.clone(),
+            ),
+            VaultPreview::LastNote => div()
                 .size_full()
-                .rounded(px(theme.radii.button))
-                .overflow_hidden()
-                .child(preview),
-        )
-        .id("sidebar-memory")
-        .flex_none()
-        .h(px(s.memory_card_height))
-        .m(px(s.pad_small))
-        // Same distance from the window's bottom edge as the chairs strip in the center,
-        // so the two cards end on one line.
-        .mb(px(s.bottom_edge()))
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.tab = super::Tab::Memory;
-            this.read_memory(cx);
-            cx.notify();
-        }));
+                .px(px(GAP))
+                .child(self.vault_preview_last_note(cx))
+                .into_any_element(),
+        };
+        let tall = f32::from(window.viewport_size().height) >= TALL_WINDOW;
+        let (quota_share, vault_share) = if tall { (0.34, 0.24) } else { (0.35, 0.22) };
+        let open_graph = div()
+            .id("sidebar-open-graph")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .p(px(4.))
+            .rounded(px(ROW_RADIUS))
+            .text_size(px(12.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(hsla(c.muted))
+            .map(|el| pressable(el, &theme, ROW_RADIUS))
+            .child(mode.label())
+            .child(glyph(Glyph::Arrow, 13., 1.7, c.muted))
+            .on_click(cx.listener(|this, _, _, cx| this.open_vault(None, cx)));
+        let memory = div()
+            .id("sidebar-memory")
+            .h(relative(vault_share))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_h(px(SIDE_HEAD))
+                    .px(px(GAP))
+                    .text_size(px(13.))
+                    .child(glyph(Glyph::Globe, 16., 1.7, c.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
+                            .child(text::room_vault()),
+                    )
+                    .child(open_graph)
+                    .child(arrow),
+            )
+            .child(
+                div()
+                    .id("sidebar-world")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(preview)
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        let hot = globe::land_at(
+                            &this.sidebar_state.globe_hits.borrow(),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        );
+                        this.hover_globe(hot, cx);
+                    }))
+                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                        if !inside {
+                            this.hover_globe(None, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_vault(this.sidebar_state.globe_hot, cx)
+                    })),
+            );
 
         let quota = theme.layout.quota_card.then(|| {
-            self.quota_card(cx)
-                .flex_initial()
-                .h(px(s.quota_card_height))
-                .min_h(px(s.quota_card_min_height.min(s.quota_card_height)))
-                .max_h(gpui::relative(s.quota_max_height_fraction))
-                .mx(px(s.pad_small))
-                .mt(px(s.pad_small))
+            self.quota_section(tall, cx)
+                .h(relative(quota_share))
+                .min_h_0()
+                .border_t_1()
+                .border_color(hsla(c.line))
         });
         let inner = div()
             .w(px(width))
@@ -668,51 +857,60 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .child(head)
-            .child(filter_row)
-            .child(label)
-            .when_some(self.sidebar_state.creation_error.clone(), |el, error| {
-                // The whole error, wrapped and scrollable, until it is dismissed.
-                el.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_start()
-                        .gap(px(s.pad_small))
-                        .px(px(s.pad + s.small))
-                        .pb(px(s.small))
-                        .text_size(px(s.text_small))
-                        .child(
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .pb(px(8.))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
+                    .child(filter_row)
+                    .child(label)
+                    .when_some(self.sidebar_state.creation_error.clone(), |el, error| {
+                        // The whole error, wrapped and scrollable, until it is dismissed.
+                        el.child(
                             div()
-                                .id("new-room-error")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h(px(s.sidebar_width))
-                                .overflow_y_scroll()
-                                .text_color(hsla(c.bad))
-                                .child(error),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-new-room-error")
                                 .flex_none()
-                                .cursor_pointer()
-                                .text_color(hsla(c.faint))
-                                .hover(|style| style.text_color(hsla(c.text)))
-                                .tooltip(tip(
-                                    SharedString::from(text::dismiss_error()),
-                                    theme.clone(),
-                                    self.fonts.ui.clone(),
-                                ))
-                                .child("×")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_state.creation_error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .child(rows)
-            .children(footer)
+                                .flex()
+                                .items_start()
+                                .gap(px(s.pad_small))
+                                .px(px(s.pad + s.small))
+                                .pb(px(s.small))
+                                .text_size(px(s.text_small))
+                                .child(
+                                    div()
+                                        .id("new-room-error")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_h(px(s.sidebar_width))
+                                        .overflow_y_scroll()
+                                        .text_color(hsla(c.bad))
+                                        .child(error),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-new-room-error")
+                                        .flex_none()
+                                        .cursor_pointer()
+                                        .text_color(hsla(c.faint))
+                                        .hover(|style| style.text_color(hsla(c.text)))
+                                        .tooltip(tip(
+                                            SharedString::from(text::dismiss_error()),
+                                            theme.clone(),
+                                            self.fonts.ui.clone(),
+                                        ))
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_state.creation_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(rows)
+                    .children(footer),
+            )
             .children(quota)
             .child(memory);
 
@@ -754,6 +952,73 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    fn hover_globe(&mut self, hot: Option<usize>, cx: &mut Context<Self>) {
+        if self.sidebar_state.globe_hot != hot {
+            self.sidebar_state.globe_hot = hot;
+            cx.notify();
+        }
+    }
+
+    /// Opens the Memory tab, in the graph's region `land` when a land was clicked.
+    fn open_vault(&mut self, land: Option<usize>, cx: &mut Context<Self>) {
+        self.tab = super::Tab::Memory;
+        self.read_memory(cx);
+        if let Some(id) = land.and_then(|land| u8::try_from(land).ok()) {
+            self.memory.graph.open_region(id);
+        }
+        cx.notify();
+    }
+
+    /// The 24px of bars on the selected room while it runs. Each bar grows and shrinks a little
+    /// after the one before it, only where repeating animations may run.
+    fn room_wave(&self, color: Color) -> impl IntoElement {
+        let period = WAVE_PERIOD.as_secs_f32();
+        let frame = self.motion_frame.clone();
+        let moving = super::motion::pulsing();
+        let color = hsla(color);
+        canvas(
+            |_, window, cx| {
+                let start = window.use_keyed_state("room-wave", cx, |_, _| Instant::now());
+                *start.read(cx)
+            },
+            move |bounds, start, window, _| {
+                if !bounds.intersects(&window.content_mask().bounds) {
+                    return;
+                }
+                let now = Instant::now();
+                let elapsed = now.duration_since(start).as_secs_f32();
+                for bar in 0..8 {
+                    let i = bar as f32;
+                    let shape = (i * 1.74 + 1.0).sin() * (i * 0.28 + 1.0).cos();
+                    let mut tall = 3.0 + 14.0 * shape.abs();
+                    if moving {
+                        // There and back: low for a quarter, full from seven tenths on.
+                        let cycle = ((elapsed + i * 0.17) / period) % 2.0;
+                        let t = if cycle < 1.0 { cycle } else { 2.0 - cycle };
+                        let rise = ((t - 0.25) / 0.45).clamp(0.0, 1.0);
+                        tall *= 0.45 + 0.55 * ease_in_out(rise);
+                    }
+                    window.paint_quad(
+                        fill(
+                            gpui::Bounds {
+                                origin: bounds.origin + point(px(i * 3.0), px(10.0 - tall / 2.0)),
+                                size: size(px(1.65), px(tall)),
+                            },
+                            color,
+                        )
+                        .corner_radii(px(0.8)),
+                    );
+                }
+                if moving && window.is_visible() {
+                    frame.painted(now + MOTION_FRAME);
+                }
+            },
+        )
+        .w(px(24.))
+        .h(px(20.))
+        .flex_none()
+    }
+
     fn room_rows(
         &mut self,
         range: Range<usize>,
@@ -775,7 +1040,6 @@ impl RoomiaApp {
                 // A leader running in this window counts as running too.
                 let lead = self.leader_state(&row.path);
                 let running = row.running || lead == Some(true);
-                let text = if running { c.text } else { c.faint };
                 let usage = self
                     .sidebar_state
                     .usage
@@ -788,20 +1052,15 @@ impl RoomiaApp {
                 .into();
                 let path = row.path.clone();
                 let dot = div()
-                    .size(px(s.status_dot))
                     .rounded_full()
                     .flex_none()
-                    .when(running, |el| {
-                        el.bg(hsla(c.good)).shadow(vec![
-                            gpui::BoxShadow::new(
-                                px(0.),
-                                px(0.),
-                                hsla(c.good.alpha(theme.opacity.dot_glow)),
-                            )
-                            .blur_radius(px(s.status_dot)),
-                        ])
-                    })
-                    .when(!running, |el| el.border_1().border_color(hsla(c.faint)));
+                    .map(|el| {
+                        if running {
+                            el.size(px(6.)).bg(hsla(c.good))
+                        } else {
+                            el.size(px(7.)).border(px(1.4)).border_color(hsla(c.faint))
+                        }
+                    });
                 let name = div()
                     .flex_1()
                     .min_w_0()
@@ -814,8 +1073,6 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .when(running, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .when(!running, |el| el.opacity(theme.opacity.stopped))
                             .child(row.name.clone()),
                     )
                     .when_some(row.hint.clone(), |el, hint| {
@@ -828,28 +1085,28 @@ impl RoomiaApp {
                         )
                     });
                 let count = row.note(lead);
-                let mark_height = s.row_height * 0.43;
+                let mark_height = ROOM_ROW * 0.51;
                 let element = div()
                     .id(ElementId::NamedInteger("room".into(), ix as u64))
                     .relative()
-                    .h(px(s.row_height + usage_height))
+                    .h(px(ROOM_ROW + usage_height))
                     .flex()
                     .flex_col()
-                    .rounded(px(theme.radii.row))
+                    .rounded(px(ROW_RADIUS))
                     .cursor_pointer()
-                    .text_color(hsla(text))
+                    .text_color(hsla(if is_selected { c.ink } else { c.muted }))
+                    .when(is_selected, |el| el.font_weight(FontWeight(550.)))
                     .when(!row.exists, |el| el.opacity(theme.opacity.missing))
-                    .when(!is_selected, |el| pressable(el, &theme, theme.radii.row))
+                    .when(!is_selected, |el| pressable(el, &theme, ROW_RADIUS))
                     .tooltip(tip(title, theme.clone(), self.fonts.mono.clone()))
                     .child(
                         div()
-                            .h(px(s.row_height))
+                            .h(px(ROOM_ROW))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(s.pad_small))
-                            .pl(px(s.pad))
-                            .pr(px(s.pad_small))
+                            .gap(px(11.))
+                            .px(px(11.))
                             .child(dot)
                             .child(name)
                             .when_some(count, |el, count| {
@@ -861,6 +1118,9 @@ impl RoomiaApp {
                                         .text_color(hsla(c.faint))
                                         .child(count),
                                 )
+                            })
+                            .when(is_selected && running, |el| {
+                                el.child(self.room_wave(c.highlight))
                             }),
                     )
                     .when_some(usage, |el, usage| {
@@ -868,8 +1128,8 @@ impl RoomiaApp {
                             div()
                                 .id("room-usage")
                                 .h(px(usage_height))
-                                .ml(px(s.pad + s.status_dot + s.pad_small))
-                                .mr(px(s.pad_small))
+                                .ml(px(11. + 6. + 11.))
+                                .mr(px(11.))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -899,21 +1159,21 @@ impl RoomiaApp {
                 if !is_selected {
                     return element.into_any_element();
                 }
-                // The selected row: raised background and the accent marker grow in.
-                let raised = c.raised;
+                // The selected row: the accent wash and the marker at its left edge grow in.
+                let wash = c.wash;
                 let accent = c.accent_2;
-                let top = (s.row_height - mark_height) / 2.;
+                let top = (ROOM_ROW - mark_height) / 2.;
                 if !animate_selection {
                     return element
-                        .bg(hsla(raised))
+                        .bg(hsla(wash))
                         .child(
                             div()
                                 .absolute()
-                                .left(px(s.marker))
+                                .left_0()
                                 .top(px(top))
-                                .w(px(s.marker))
+                                .w(px(3.))
                                 .h(px(mark_height))
-                                .rounded(px(s.tiny))
+                                .rounded(px(5.))
                                 .bg(hsla(accent)),
                         )
                         .into_any_element();
@@ -922,11 +1182,11 @@ impl RoomiaApp {
                     .child(
                         div()
                             .absolute()
-                            .left(px(s.marker))
+                            .left_0()
                             .top(px(top))
-                            .w(px(s.marker))
+                            .w(px(3.))
                             .h(px(mark_height))
-                            .rounded(px(s.tiny))
+                            .rounded(px(5.))
                             .bg(hsla(accent))
                             .with_animation(
                                 ElementId::NamedInteger("mark".into(), selection),
@@ -942,7 +1202,7 @@ impl RoomiaApp {
                         ElementId::NamedInteger("selected".into(), selection),
                         Animation::new(Duration::from_millis(theme.motion.select_ms))
                             .with_easing(ease_in_out),
-                        move |el, t| el.bg(hsla(raised.alpha(raised.a * t))),
+                        move |el, t| el.bg(hsla(wash.alpha(wash.a * t))),
                     )
                     .into_any_element()
             })
