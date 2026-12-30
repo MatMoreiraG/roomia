@@ -99,6 +99,7 @@ fn queue_and_run(
         queue: &queue,
         path: path.clone(),
     };
+    let _beat = heartbeat(path.clone());
     log.line(format!("queued as {}", file_name(&path)));
     // A job that needed no review enters the queue here; this records that stage. A job
     // without a record has none.
