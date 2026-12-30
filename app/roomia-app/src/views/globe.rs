@@ -14,7 +14,7 @@ use gpui::{Bounds, Pixels, Styled, Window, canvas, fill, point, px, size};
 use super::{GLOBE_FRAME, widgets::hsla};
 use crate::{
     state::{
-        graph_camera::GraphCamera,
+        graph_camera::{CameraProjection, GraphCamera},
         graph_map::BiomeMap,
         graph_prepare::ShapeBuffer,
         graph_shape::{GraphShape, ShapeCloud},
@@ -59,6 +59,17 @@ pub(super) fn lands_of(map: &BiomeMap, color_of: impl Fn(&str) -> Color) -> Arc<
                 color: color_of(&region.name),
             })
             .collect(),
+    )
+}
+
+/// The radius and alpha of a Brain tissue dot at shape depth `z`, as `graph.js` shades it, for
+/// the preview and the large view alike. The dots thin out towards the grooves and the outline,
+/// and the far hemisphere fades behind the near one.
+pub(super) fn brain_dot(projection: &CameraProjection, z: f32) -> (f32, f32) {
+    let size = (projection.scale / 265.0).clamp(0.65, 1.8);
+    (
+        size * (0.68 + 0.61 * z.abs()),
+        0.27 + 0.2 * projection.hemisphere_facing(z.signum()),
     )
 }
 
@@ -222,14 +233,10 @@ impl Preview {
                     GraphShape::World => {
                         dot(x, y, radius * diameter * (0.64 + 0.36 * q.depth), color)
                     }
-                    GraphShape::Brain => dot(
-                        x,
-                        y,
-                        radius * 0.65 * (0.68 + 0.61 * p[2].abs()),
-                        color.alpha(
-                            color.a * (0.27 + 0.2 * projection.hemisphere_facing(p[2].signum())),
-                        ),
-                    ),
+                    GraphShape::Brain => {
+                        let (size, alpha) = brain_dot(&projection, p[2]);
+                        dot(x, y, radius * size, color.alpha(color.a * alpha))
+                    }
                     GraphShape::Galaxy => dot(x, y, radius * 0.62, color),
                 }
             }
@@ -279,6 +286,25 @@ mod tests {
         ];
         assert_eq!(land_at(&hits, 12.5, 10.0), Some(1));
         assert_eq!(land_at(&hits, 30.0, 10.0), None);
+    }
+
+    #[test]
+    fn brain_tissue_has_relief_and_a_fainter_far_hemisphere() {
+        let projection =
+            GraphCamera::overview(GraphShape::Brain).projection(GraphShape::Brain, [1200.0, 800.0]);
+        let size = projection.scale / 265.0;
+        let (crown, near) = brain_dot(&projection, 0.6);
+        let (groove, _) = brain_dot(&projection, 0.1);
+        let (mirrored, far) = brain_dot(&projection, -0.6);
+        assert!((crown - size * 1.046).abs() < 1e-4);
+        assert!((groove - size * 0.741).abs() < 1e-4);
+        assert_eq!(mirrored, crown);
+        assert!((near - 0.47).abs() < 1e-6);
+        assert!((far - 0.07).abs() < 1e-6);
+
+        let small = GraphCamera::mini_preview(GraphShape::Brain, 0.0)
+            .mini_projection(GraphShape::Brain, [200.0, 200.0]);
+        assert!((brain_dot(&small, 0.0).0 - 0.65 * 0.68).abs() < 1e-6);
     }
 
     #[test]

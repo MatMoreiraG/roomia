@@ -628,7 +628,16 @@ fn commit_tooltip(row: &CommitRow, age: &str) -> String {
     }
     meta.push(row.short_sha().to_owned());
     meta.push(age.to_owned());
-    format!("{}\n{}", row.subject(), meta.join(" · "))
+    if row.has_resolved_subject() {
+        format!(
+            "{}\n{}\n{}",
+            row.subject(),
+            row.original_subject(),
+            meta.join(" · ")
+        )
+    } else {
+        format!("{}\n{}", row.subject(), meta.join(" · "))
+    }
 }
 
 /// Reads the repository state, then the first page. An empty repository has no page to read.
@@ -665,12 +674,9 @@ fn origins_of(
         origins
             .into_iter()
             .map(|(sha, origin)| {
-                let agent = blame::origin_agent(&origin, &mut jobs);
-                let model = match &origin {
-                    Origin::Job { id, .. } => jobs.get(id).model,
-                    _ => None,
-                };
-                (sha, CommitAttribution::from_origin(origin, agent, model))
+                let facts = origin.job_id().map(|id| jobs.get(id));
+                let attribution = CommitAttribution::from_job_facts(origin, facts.as_ref());
+                (sha, attribution)
             })
             .collect(),
     )
@@ -695,5 +701,115 @@ pub(super) fn attribution_label(attribution: &CommitAttribution) -> Option<Strin
         Origin::Leader { account } => Some(labels::badge_leader(account)),
         Origin::OutsideAi { tool } => Some(tool.clone()),
         Origin::Unmarked { .. } | Origin::NotCommitted => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roomia_core::{
+        attribution::{FactsSource, JobFacts, JobMark},
+        project_git::CommitSummary,
+    };
+
+    fn make_row(subject: &str, origin: Origin, facts: Option<&JobFacts>) -> CommitRow {
+        CommitRow {
+            summary: CommitSummary {
+                sha: "1234567890abcdef1234567890abcdef12345678".into(),
+                parents: vec![],
+                author_name: "Roomia".into(),
+                author_email: "roomia@localhost".into(),
+                author_time: 1_000,
+                subject: subject.into(),
+                trailers: vec![],
+            },
+            attribution: CommitAttribution::from_job_facts(origin, facts),
+            publish: PublishStatus::Published,
+        }
+    }
+
+    #[test]
+    fn commit_tooltip_surfaces_original_subject_only_when_resolved() {
+        let verified_facts = JobFacts {
+            id: "ab12c".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Record {
+                path: PathBuf::from("/room/jobs/ab12c.json"),
+            },
+            agent: Some("claude2".into()),
+            account: None,
+            model: Some("opus".into()),
+            effort: None,
+            role: None,
+            task: Some("Fix the parser.".into()),
+            status: Some("done".into()),
+            started: None,
+            finished: None,
+        };
+        let missing_facts = JobFacts {
+            id: "xy98z".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Missing,
+            agent: None,
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            task: None,
+            status: None,
+            started: None,
+            finished: None,
+        };
+
+        let resolved = make_row(
+            "Roomia chair job ab12c",
+            Origin::Job {
+                id: "ab12c".into(),
+                mark: JobMark::Subject,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&verified_facts),
+        );
+        assert_eq!(
+            commit_tooltip(&resolved, "5 minutes ago"),
+            "Fix the parser.\nRoomia chair job ab12c\nclaude2 · ab12c · Roomia · 1234567 · 5 minutes ago"
+        );
+
+        let genuine = make_row(
+            "Fix the lexer",
+            Origin::Job {
+                id: "ab12c".into(),
+                mark: JobMark::Trailer,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&verified_facts),
+        );
+        assert_eq!(
+            commit_tooltip(&genuine, "5 minutes ago"),
+            "Fix the lexer\nclaude2 · ab12c · Roomia · 1234567 · 5 minutes ago"
+        );
+
+        let unknown = make_row(
+            "Roomia chair job xy98z",
+            Origin::Job {
+                id: "xy98z".into(),
+                mark: JobMark::Subject,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&missing_facts),
+        );
+        assert_eq!(
+            commit_tooltip(&unknown, "5 minutes ago"),
+            "Roomia chair job xy98z\njob xy98z · Roomia · 1234567 · 5 minutes ago"
+        );
     }
 }

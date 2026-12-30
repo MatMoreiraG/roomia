@@ -585,7 +585,7 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
             .map(display_name)
             .or_else(|| effort.clone()),
     };
-    let context = status.context.map(|usage| {
+    let context = status.context.usage.map(|usage| {
         let colour = hsla(usage_colour(theme, usage));
         let fill = usage.percent.clamp(0, 100) as f32 / 100.0;
         div()

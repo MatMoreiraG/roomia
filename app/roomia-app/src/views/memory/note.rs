@@ -1,3 +1,4 @@
+use super::editor::NoteAction;
 use super::*;
 
 impl RoomiaApp {
@@ -53,10 +54,19 @@ impl RoomiaApp {
             .flatten();
         let show_unverified = is_unverified(selected);
         let mut actions = div().flex().flex_wrap().gap(px(s.small)).when(!page, |el| {
-            el.child(self.mark_wrong_button(&theme))
-                .child(self.mark_outdated_button(&theme))
-                .child(self.comment_button(selected, &theme, cx))
-                .child(self.copy_to_user_button(&theme))
+            el.children(
+                [NoteAction::MarkWrong, NoteAction::MarkOutdated]
+                    .into_iter()
+                    .filter(|action| action.available(&selected.path, loaded.note.writer()))
+                    .map(|action| self.note_action_button(action, &selected.path, &theme, cx)),
+            )
+            .child(self.comment_button(selected, &theme, cx))
+            .when(
+                NoteAction::Copy.available(&selected.path, loaded.note.writer()),
+                |el| {
+                    el.child(self.note_action_button(NoteAction::Copy, &selected.path, &theme, cx))
+                },
+            )
         });
         if selected.path.starts_with("user/") {
             let editable = Arc::clone(&loaded);
@@ -139,7 +149,7 @@ impl RoomiaApp {
                 }))
                 .into_any_element()
         };
-        let mut body_el = div()
+        let body_el = div()
             .id("memory-note-body")
             .flex_1()
             .min_w_0()
@@ -188,6 +198,15 @@ impl RoomiaApp {
                         })),
                     ),
             )
+            .when_some(self.memory.error.as_ref(), |el, error| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad))
+                        .child(error.clone()),
+                )
+            })
             .when_some(
                 self.memory_comment_view(&selected.path, cx),
                 |el, comment| el.child(comment),
@@ -261,15 +280,6 @@ impl RoomiaApp {
                     .child(words::linked_from()),
             )
             .child(linked_from);
-        if let Some(error) = &self.memory.error {
-            body_el = body_el.child(
-                div()
-                    .flex_none()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.bad))
-                    .child(error.clone()),
-            );
-        }
         div()
             .flex_1()
             .min_w_0()
@@ -296,22 +306,26 @@ impl RoomiaApp {
         .detach();
     }
 
-    fn mark_wrong_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
-        disabled_action(
-            theme,
-            "memory-mark-wrong",
-            words::mark_wrong(),
-            self.fonts.ui.clone(),
-        )
-    }
-
-    fn mark_outdated_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
-        disabled_action(
-            theme,
-            "memory-mark-outdated",
-            words::mark_outdated(),
-            self.fonts.ui.clone(),
-        )
+    fn note_action_button(
+        &self,
+        action: NoteAction,
+        path: &str,
+        theme: &crate::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (id, label) = match action {
+            NoteAction::MarkWrong => ("memory-mark-wrong", words::mark_wrong()),
+            NoteAction::MarkOutdated => ("memory-mark-outdated", words::mark_outdated()),
+            NoteAction::Copy => ("memory-copy-to-user", words::copy_to_user_note()),
+        };
+        let button = button(theme, id, label, false);
+        if self.memory.saving {
+            return button.text_color(hsla(theme.colors.faint));
+        }
+        let path = path.to_owned();
+        button.on_click(cx.listener(move |this, _, _, cx| {
+            this.run_memory_note_action(action, &path, cx);
+        }))
     }
 
     fn comment_button(
@@ -508,15 +522,6 @@ impl RoomiaApp {
         .detach();
         cx.notify();
     }
-
-    fn copy_to_user_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
-        disabled_action(
-            theme,
-            "memory-copy-to-user",
-            words::copy_to_user_note(),
-            self.fonts.ui.clone(),
-        )
-    }
 }
 
 fn note_metadata(note: &MemoryNote) -> String {
@@ -543,21 +548,6 @@ fn note_metadata(note: &MemoryNote) -> String {
     });
     fields.push(paths.map_or_else(|| note.path.clone(), |paths| format!("paths: {paths}")));
     fields.join("  ·  ")
-}
-
-fn disabled_action(
-    theme: &crate::theme::Theme,
-    id: &'static str,
-    label: &'static str,
-    font: gpui::Font,
-) -> gpui::Stateful<gpui::Div> {
-    button(theme, id, label, false)
-        .text_color(hsla(theme.colors.faint))
-        .tooltip(tip(
-            words::action_unavailable().into(),
-            std::sync::Arc::new(theme.clone()),
-            font,
-        ))
 }
 
 fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {

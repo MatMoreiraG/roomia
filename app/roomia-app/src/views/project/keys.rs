@@ -36,6 +36,7 @@ impl ProjectView {
             _ if mods.control || mods.platform || mods.alt => return,
             _ => {}
         }
+        let was = self.selected_path();
         let Some(Ok(read)) = &self.read else { return };
         if stroke.key == "escape" {
             self.listing.clear_find(&read.index);
@@ -46,11 +47,27 @@ impl ProjectView {
         }
         self.scroll
             .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
-        if self.listing.file().is_none() {
-            self.select_preview(cx);
-        }
+        self.follow_selection(was, cx);
         cx.notify();
         cx.stop_propagation();
+    }
+
+    fn selected_path(&self) -> Option<String> {
+        self.listing
+            .selected_child()
+            .map(|child| child.path.clone())
+    }
+
+    /// After a key in the tree or the filter box: a newly selected row is shown. On a narrow pane
+    /// the file would cover the tree, so there Enter or a click opens it.
+    fn follow_selection(&mut self, was: Option<String>, cx: &mut Context<Self>) {
+        if self.selected_path() != was && !self.narrow {
+            self.show_selected(cx);
+        } else if self.listing.file().is_none() {
+            self.loading = None;
+            self.drop_file();
+            self.select_preview(cx);
+        }
     }
 
     pub(super) fn on_key(
@@ -133,7 +150,7 @@ impl ProjectView {
                 ..Default::default()
             };
         let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
-        let in_file = self.listing.file().is_some();
+        let in_file = self.listing.keys_in_file();
         if in_file && !mods.modified() {
             let step = match stroke.key.as_str() {
                 "left" => Some(-4.),
@@ -180,11 +197,15 @@ impl ProjectView {
         }
         let Some(Ok(read)) = &self.read else { return };
         let before = self.listing.cursor();
+        let was = self
+            .listing
+            .selected_child()
+            .map(|child| child.path.clone());
         let action = self.listing.key(key, &read.index);
         match action {
             Action::None => return,
             Action::Redraw => {
-                if self.listing.file().is_some() {
+                if self.listing.keys_in_file() {
                     if self.listing.cursor() != before {
                         self.file_scroll.scroll_to_item(
                             self.listing.cursor() as usize - 1,
@@ -195,11 +216,7 @@ impl ProjectView {
                     // A moved selection, or a closed file whose tree stayed on screen.
                     self.scroll
                         .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
-                }
-                if self.listing.file().is_none() {
-                    self.loading = None;
-                    self.drop_file();
-                    self.select_preview(cx);
+                    self.follow_selection(was, cx);
                 }
             }
             Action::LoadFile(path) => self.open_file(path, cx),

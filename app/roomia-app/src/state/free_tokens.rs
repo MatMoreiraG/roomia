@@ -1,4 +1,4 @@
-//! Tokens spent in a room by free agents, for the right corner of the tab bar. The plan is the
+//! Tokens spent in a room by free accounts, for the right corner of the tab bar. The plan is the
 //! same label the screen shows next to an account name (`plan_label`, with the `plan_labels`
 //! override from `settings.json`), falling back to the quota reading (`Quota::plan`).
 //! OpenCode jobs use their model's classification when recorded and count as free when the
@@ -10,12 +10,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use roomia_core::{
     adapters::opencode::ProviderClass,
     instances::Agent,
+    names::Names,
     plans,
     room::CostEntry,
     view::{AccountQuota, ModelClasses},
 };
 
-use super::{plan_label, room_usage::abbreviate_tokens};
+use super::{
+    plan_label,
+    room::{QuotaRow, QuotaStatus},
+    room_usage::abbreviate_tokens,
+};
 
 /// Plans that cost nothing: `free` in any case, or `local`.
 pub fn is_free_plan(plan: Option<&str>) -> bool {
@@ -29,11 +34,21 @@ pub fn is_free_plan(plan: Option<&str>) -> bool {
 pub struct FreeAccounts {
     plans: BTreeSet<String>,
     opencode: BTreeMap<String, BTreeSet<String>>,
+    account_names: BTreeMap<String, String>,
 }
 
 /// Names of free-plan accounts and the OpenCode accounts classified per model.
 pub fn free_names(quotas: &[AccountQuota]) -> FreeAccounts {
-    free_names_with(quotas, plan_label::plan_label)
+    let mut free = free_names_with(quotas, plan_label::plan_label);
+    let names = Names::load();
+    for account in quotas {
+        for agent in &account.agents {
+            free.account_names
+                .entry(names.id(agent).to_owned())
+                .or_insert_with(|| account.account.clone());
+        }
+    }
+    free
 }
 
 /// [`free_names`] with the label lookup given, so tests need no `settings.json`.
@@ -77,11 +92,19 @@ fn free_names_with(
             opencode.insert(name.clone(), models.clone());
         }
     }
-    FreeAccounts { plans, opencode }
+    let account_names = quotas
+        .iter()
+        .map(|account| (account.quota.agent.clone(), account.account.clone()))
+        .collect();
+    FreeAccounts {
+        plans,
+        opencode,
+        account_names,
+    }
 }
 
-/// `input + output` tokens of job entries per free agent, largest first. An entry belongs to
-/// its account when it has one, else to its agent. An entry whose model is known to be paid
+/// `input + output` tokens of job entries per free account, largest first. An entry belongs to
+/// its account when it has one, else to its agent's account. An entry whose model is known to be paid
 /// (`model_is_free` is `Some(false)`) is left out even on a free account.
 pub fn by_agent(costs: &[CostEntry], free: &FreeAccounts) -> Vec<(String, u64)> {
     let mut classes = None;
@@ -118,7 +141,8 @@ fn by_agent_with(
         };
         if counts {
             let sum = entry.input_tokens.saturating_add(entry.output_tokens);
-            let total = totals.entry(name.clone()).or_default();
+            let account = free.account_names.get(name).unwrap_or(name);
+            let total = totals.entry(account.clone()).or_default();
             *total = total.saturating_add(sum);
         }
     }
@@ -148,13 +172,34 @@ pub fn label_parts(by_agent: &[(String, u64)]) -> Option<(String, String, String
     ))
 }
 
-/// One `agent: tokens` line per agent, for the hover text.
-pub fn breakdown(by_agent: &[(String, u64)]) -> String {
-    by_agent
-        .iter()
-        .map(|(agent, tokens)| format!("{agent}: {}", abbreviate_tokens(*tokens)))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Display the account's quota readings alongside its recorded tokens.
+pub fn quota_lines(account: &str, quotas: &[QuotaRow]) -> Vec<String> {
+    let unknown = roomia_i18n::t("free_tokens.quota_unknown", "Quota unknown");
+    let mut lines = Vec::new();
+    for row in quotas.iter().filter(|row| row.account == account) {
+        match &row.status {
+            QuotaStatus::Windows(windows) => lines.extend(windows.iter().map(|window| {
+                let reading = window.used_percent.map_or(unknown, |_| &window.label);
+                [
+                    Some(window.name.as_str()),
+                    Some(reading),
+                    window.credits.as_deref(),
+                    window.reset.as_deref(),
+                    window.age.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+            })),
+            QuotaStatus::Error(error) => lines.push(format!("{unknown} · {error}")),
+            QuotaStatus::Availability(status) => lines.push(format!("{unknown} · {}", status.text)),
+        }
+    }
+    if lines.is_empty() {
+        lines.push(unknown.to_owned());
+    }
+    lines
 }
 
 #[cfg(test)]

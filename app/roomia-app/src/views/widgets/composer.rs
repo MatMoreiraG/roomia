@@ -18,12 +18,15 @@ use gpui::{
     MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
     ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
     TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    WrappedLine, canvas, deferred, div, fill, point, prelude::FluentBuilder, px, relative, size,
 };
+
+use roomia_i18n::t;
 
 use super::{Fonts, Icon, hsla, icon, pill, tip};
 use crate::{
     state::composer::{ComposerAction, ComposerState, KeyModifiers},
+    state::leader_status::ContextReading,
     theme::{Color, Theme},
     views::motion,
 };
@@ -184,7 +187,8 @@ pub struct Composer {
     fonts: Fonts,
     placeholder: SharedString,
     model: Option<String>,
-    context_percent: Option<i64>,
+    context: ContextReading,
+    context_open: bool,
     scroll_y: f32,
     keep_cursor_visible: bool,
     is_selecting: bool,
@@ -208,7 +212,8 @@ impl Composer {
             fonts,
             placeholder: SharedString::from("Message…"),
             model: None,
-            context_percent: None,
+            context: ContextReading::default(),
+            context_open: false,
             scroll_y: 0.0,
             keep_cursor_visible: false,
             is_selecting: false,
@@ -228,12 +233,12 @@ impl Composer {
     pub fn set_status(
         &mut self,
         model: Option<String>,
-        percent: Option<i64>,
+        context: ContextReading,
         cx: &mut Context<Self>,
     ) {
-        if self.model != model || self.context_percent != percent {
+        if self.model != model || self.context != context {
             self.model = model;
-            self.context_percent = percent;
+            self.context = context;
             cx.notify();
         }
     }
@@ -282,6 +287,7 @@ impl Composer {
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(message) = self.state.submit() {
+            self.context_open = false;
             self.scroll_y = 0.0;
             self.keep_cursor_visible = true;
             window.notify_text_input_changed(&self.focus_handle);
@@ -293,6 +299,14 @@ impl Composer {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
+        if self.context_open {
+            self.context_open = false;
+            cx.notify();
+            if stroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         let mods = KeyModifiers {
             shift: stroke.modifiers.shift,
             control: stroke.modifiers.control,
@@ -358,6 +372,7 @@ impl Composer {
         if !self.state.is_disabled() {
             window.request_virtual_keyboard();
         }
+        self.context_open = false;
         self.is_selecting = true;
         let offset = self
             .last_layout
@@ -976,6 +991,43 @@ impl Element for ComposerTextElement {
     }
 }
 
+fn context_counts(context: ContextReading) -> String {
+    let count = |value: Option<u64>| {
+        value
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| t("composer.unknown", "Unknown").to_owned())
+    };
+    t("composer.context_counts", "{used} / {window} tokens")
+        .replace("{used}", &count(context.used))
+        .replace("{window}", &count(context.window))
+}
+
+impl Composer {
+    fn context_popover(&self, model: &str) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let s = &self.theme.sizes;
+        div()
+            .absolute()
+            .right_0()
+            .bottom(relative(1.))
+            .max_w_full()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .p(px(s.pad))
+            .rounded(px(self.theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.text))
+            .child(t("composer.context", "Context window"))
+            .child(div().text_color(hsla(c.muted)).child(model.to_owned()))
+            .child(context_counts(self.context))
+    }
+}
+
 /// The context meter: a ring with an accent arc for the used share, clockwise from the top.
 fn context_ring(percent: i64, track: Color, accent: Color) -> impl IntoElement {
     let share = percent.clamp(0, 100) as f32 / 100.0;
@@ -1089,28 +1141,45 @@ impl Render for Composer {
                 if can_send { c.button_text } else { c.faint },
             ));
 
+        let model = self
+            .model
+            .as_deref()
+            .unwrap_or_else(|| t("composer.model_unknown", "Unknown model"));
+        let percent = self.context.usage.map(|usage| usage.percent);
+        let toggle = || {
+            cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.context_open = !this.context_open;
+                cx.notify();
+            })
+        };
         let tools_row = div()
+            .relative()
             .w_full()
             .mt(px(s.small))
             .flex()
             .items_center()
             .gap(px(s.small))
-            .when_some(self.model.clone(), |el, model| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .rounded(px(theme.radii.button))
-                        .bg(hsla(c.hover))
-                        .px(px(s.pad_small))
-                        .py(px(s.tiny))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.text))
-                        .child(model),
-                )
+            .when(self.context_open, |el| {
+                el.child(deferred(self.context_popover(model)).with_priority(1))
             })
+            .child(
+                div()
+                    .id("composer-model")
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .rounded(px(theme.radii.button))
+                    .bg(hsla(c.hover))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.text))
+                    .cursor_pointer()
+                    .on_click(toggle())
+                    .child(model.to_owned()),
+            )
             .when_some(disabled_reason, |el, reason| {
                 el.child(
                     div()
@@ -1137,19 +1206,26 @@ impl Render for Composer {
                 })
             })
             .child(div().flex_1())
-            .when_some(self.context_percent, |el, percent| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(s.icon_gap))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(context_ring(percent, c.line, c.accent_2))
-                        .child(format!("{percent}%")),
-                )
-            })
+            .child(
+                div()
+                    .id("composer-context")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(hsla(c.text)))
+                    .on_click(toggle())
+                    .when_some(percent, |el, percent| {
+                        el.child(context_ring(percent, c.line, c.accent_2))
+                            .child(format!("{percent}%"))
+                    })
+                    .when(percent.is_none(), |el| {
+                        el.child(t("composer.context_unknown", "Context unknown"))
+                    }),
+            )
             .child(send_button);
 
         div()
@@ -1169,6 +1245,12 @@ impl Render for Composer {
                 el.shadow(vec![
                     BoxShadow::new(px(0.), px(4.), hsla(c.shadow.alpha(0.08))).blur_radius(px(14.)),
                 ])
+            })
+            .when(self.context_open, |el| {
+                el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.context_open = false;
+                    cx.notify();
+                }))
             })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1191,5 +1273,20 @@ impl Render for Composer {
                     }),
             )
             .child(tools_row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_counts_distinguish_zero_from_missing_data() {
+        let mut context = ContextReading::default();
+        assert_eq!(context_counts(context), "Unknown / Unknown tokens");
+        context.window = Some(200000);
+        assert_eq!(context_counts(context), "Unknown / 200000 tokens");
+        context.used = Some(0);
+        assert_eq!(context_counts(context), "0 / 200000 tokens");
     }
 }

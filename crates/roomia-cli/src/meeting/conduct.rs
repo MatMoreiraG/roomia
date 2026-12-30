@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     leader_input::{self, Outcome, Request, State, Store, Target},
     meeting::{
-        Actor, Meeting, NewTurn, Speaker, TurnKind,
+        Actor, Meeting, NewTurn, Speaker, Status, TurnKind,
         events::{EventKind, HandAction},
         hands::{HandDecision, HandState},
         priority::NextAction,
@@ -27,7 +27,7 @@ use roomia_core::{
     },
     room::Room,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     checks,
@@ -86,6 +86,78 @@ enum Next {
     Conclude,
 }
 
+/// A single restartable step. Only the caller that claims a question gets its text.
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum Step {
+    Progress {
+        seat: u8,
+        sequence: u64,
+    },
+    Pending {
+        request: String,
+        target: Target,
+        state: State,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    Stopped {
+        status: Status,
+    },
+}
+
+pub(super) fn step_command(room: &Room, id: &str, program: &str, session: &str) -> Result<String> {
+    let outcome = step(
+        room.path(),
+        id,
+        || {
+            let live = live_leader(room)?;
+            ensure!(
+                live.program == program && live.session_id == session,
+                "the requested target and session do not match the running leader"
+            );
+            Ok(live)
+        },
+        |session, seat| guest::run_turn(room, session, seat).map(|_| ()),
+    )?;
+    Ok(serde_json::to_string(&outcome)?)
+}
+
+fn step(
+    room: &Path,
+    id: &str,
+    target: impl FnOnce() -> Result<Target>,
+    call: impl FnOnce(&guest::Session<'_>, u8) -> Result<()>,
+) -> Result<Step> {
+    let session = guest::Session::open(room, id)?;
+    let meeting = Meeting::load(room, id)?;
+    if meeting.phase().is_none() {
+        return Ok(Step::Stopped {
+            status: meeting.status(),
+        });
+    }
+    let live = target()?;
+    if let Some(progress) = advance(room, &meeting, &session, call)? {
+        return Ok(progress);
+    }
+
+    // The caller forwards the text. Only the leader's answer proves receipt. If the caller
+    // disappears, expiry marks the attempt ambiguous and a restart still cannot send it again.
+    let mut text = None;
+    let now = Utc::now();
+    let request = ask_leader(room, &meeting, &live, now, |store, id, target| {
+        let claimed = store.begin(id, target, now)?;
+        text = Some(claimed.text.clone());
+        Ok(claimed)
+    })?;
+    Ok(Step::Pending {
+        request: request.id,
+        target: request.target,
+        state: request.state,
+        text,
+    })
+}
+
 pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
     let caller = calling_leader(room).ok();
     let mut waiting: Option<(String, Instant)> = None;
@@ -102,14 +174,31 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
                 .as_ref()
                 .is_some_and(|caller| caller.same_session(&live));
             if own {
-                let request = ask_leader(room.path(), meeting, &live, Utc::now(), hand_over)?;
-                return Ok(ControlFlow::Break(request.text));
+                let mut handed_over = false;
+                let request = ask_leader(
+                    room.path(),
+                    meeting,
+                    &live,
+                    Utc::now(),
+                    |store, id, target| {
+                        let request = hand_over(store, id, target)?;
+                        handed_over = true;
+                        Ok(request)
+                    },
+                )?;
+                let output = if handed_over {
+                    request.text
+                } else {
+                    format!("Waiting for the leader's answer to {}.", request.id)
+                };
+                return Ok(ControlFlow::Break(output));
             }
             ensure!(
                 live.program == "codex",
-                "a {} leader cannot be sent questions from here; ask it to run `roomia meeting conduct {}` in its own session",
-                live.program,
-                meeting.id()
+                "use `roomia meeting conduct-step {} --target {} --session {}` to forward questions to this leader",
+                meeting.id(),
+                shell_quote(&live.program),
+                shell_quote(&live.session_id)
             );
             let deliver = leader_input::codex::deliver;
             let request = ask_leader(room.path(), meeting, &live, Utc::now(), deliver)?;
@@ -126,10 +215,8 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
                 }
             };
             if since.elapsed() >= LEADER_WAIT {
-                // The next run asks again instead of waiting for this one.
-                Store::new(room.path()).dismiss(&request.id, Utc::now())?;
                 bail!(
-                    "the leader did not answer {} in {} minutes; run this again to ask again",
+                    "the leader did not answer {} in {} minutes; the question remains pending",
                     request.id,
                     LEADER_WAIT.as_secs() / 60
                 );
@@ -169,27 +256,41 @@ fn conduct(
     let session = guest::Session::open(room, id)?;
     loop {
         let meeting = Meeting::load(room, id)?;
-        let Some(step) = meeting.next_step() else {
+        if meeting.phase().is_none() {
             return Ok(None);
-        };
-        match step {
-            // Without time left or with a pending command request no guest speaks; the leader acts.
-            NextAction::Planned(Phase::Guest(seat))
-                if !meeting.time_is_up(Utc::now()) && !meeting.has_pending_checks() =>
-            {
-                if let Err(error) = call(&session, seat) {
-                    session.ensure_finished().context(error.to_string())?;
-                    eprintln!("Guest {seat}: {}", plain_text(&format!("{error:#}")));
-                    skip(room, id, seat, &error)?;
-                }
-            }
-            _ => {
-                if let ControlFlow::Break(question) = leader(&meeting)? {
-                    return Ok(Some(question));
-                }
-            }
+        }
+        if advance(room, &meeting, &session, &mut call)?.is_none()
+            && let ControlFlow::Break(question) = leader(&meeting)?
+        {
+            return Ok(Some(question));
         }
     }
+}
+
+/// Give at most one guest the floor. On a running meeting, None means the leader acts next.
+fn advance(
+    room: &Path,
+    meeting: &Meeting,
+    session: &guest::Session<'_>,
+    call: impl FnOnce(&guest::Session<'_>, u8) -> Result<()>,
+) -> Result<Option<Step>> {
+    let Some(NextAction::Planned(Phase::Guest(seat))) = meeting.next_step() else {
+        return Ok(None);
+    };
+    if meeting.time_is_up(Utc::now()) || meeting.has_pending_checks() {
+        return Ok(None);
+    }
+    let id = meeting.id();
+    if let Err(error) = call(session, seat) {
+        session.ensure_finished().context(error.to_string())?;
+        eprintln!("Guest {seat}: {}", plain_text(&format!("{error:#}")));
+        skip(room, id, seat, &error)?;
+    }
+    let saved = Meeting::load(room, id)?;
+    Ok(Some(Step::Progress {
+        seat,
+        sequence: last_sequence(&saved),
+    }))
 }
 
 /// Records why the guest is passed over, unless the meeting moved on during the call: a remark
@@ -231,7 +332,19 @@ fn ask_leader(
     now: DateTime<Utc>,
     deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
 ) -> Result<Request> {
-    if needs_check(meeting, now) {
+    let check = needs_check(meeting, now);
+    let prefix = if check {
+        checks::id_prefix(meeting)
+    } else {
+        id_prefix(meeting)
+    };
+    if let Some(last) = newest(&Store::new(room), &prefix)?
+        && !last.dismissed
+        && !last.target.same_session(live)
+    {
+        bail!("question {} is pending for another leader session", last.id);
+    }
+    if check {
         checks::ask(room, meeting, live, now, deliver)
     } else {
         ask(room, meeting, live, now, deliver)
@@ -653,6 +766,132 @@ mod tests {
         assert_eq!(stopped, None);
         assert!(answers.next().is_none(), "the leader was not asked enough");
         Ok(questions)
+    }
+
+    #[test]
+    fn conduct_step_resumes_across_questions_guests_and_conclusion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let live = leader("s");
+        let run = || {
+            let outcome = step(
+                room,
+                &id,
+                || Ok(live.clone()),
+                |_, seat| reply(room, &id, seat, "Point."),
+            )?;
+            Ok::<_, anyhow::Error>(serde_json::to_value(outcome)?)
+        };
+
+        let first = run()?;
+        assert_eq!(first["outcome"], "pending");
+        assert_eq!(first["target"], serde_json::to_value(&live)?);
+        let request = first["request"].as_str().context("missing request")?;
+        assert!(first["text"].as_str().unwrap().contains(request));
+        let pending = run()?;
+        assert_eq!(pending["request"], request);
+        assert!(pending.get("text").is_none());
+        assert_eq!(Store::new(room).requests()?.len(), 1);
+
+        decide(room, &id, request, r#"{"message": "Open."}"#)?;
+        for seat in [1, 2] {
+            let progress = run()?;
+            assert_eq!(progress["outcome"], "progress");
+            assert_eq!(progress["seat"], seat);
+            assert_eq!(
+                progress["sequence"],
+                last_sequence(&Meeting::load(room, &id)?)
+            );
+        }
+        let last = run()?;
+        assert_ne!(last["request"], request);
+        assert!(last["text"].as_str().unwrap().contains("Point."));
+        let request = last["request"].as_str().context("missing request")?;
+        decide(
+            room,
+            &id,
+            request,
+            r#"{"message": "Done.", "next": "conclude"}"#,
+        )?;
+        let stopped = step(
+            room,
+            &id,
+            || panic!("no leader needed"),
+            |_, _| panic!("guest"),
+        )?;
+        assert!(matches!(
+            stopped,
+            Step::Stopped {
+                status: Status::Concluded
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn conduct_step_never_reissues_an_uncertain_question_to_a_replacement_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let run = |session| step(room, &id, || Ok(leader(session)), |_, _| panic!("guest"));
+        let Step::Pending { request, .. } = run("s")? else {
+            bail!("expected a question");
+        };
+        let store = Store::new(room);
+        store.expire(Utc::now() + chrono::TimeDelta::minutes(5))?;
+        assert!(matches!(
+            run("s")?,
+            Step::Pending { request: ref same, state: State::Ambiguous { .. }, text: None, .. }
+                if same == &request
+        ));
+        assert!(run("replacement").is_err());
+        assert_eq!(store.requests()?.len(), 1);
+
+        remark_by_person(room, &id, "Wait.")?;
+        assert!(decide(room, &id, &request, r#"{"message": "Open."}"#).is_err());
+        assert!(matches!(
+            run("replacement")?,
+            Step::Pending { request: next, text: Some(_), .. } if next != request
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn conduct_step_reuses_a_pending_check_before_the_next_guest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        decide(room, &id, &opening.id, r#"{"message": "Open."}"#)?;
+        reply(room, &id, 1, "Point.")?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.request_check("c1", 1, "git status", Utc::now())
+        })?;
+        let run = || {
+            step(
+                room,
+                &id,
+                || Ok(leader("s")),
+                |_, _| panic!("guest before check"),
+            )
+        };
+        let Step::Pending {
+            request,
+            text: Some(text),
+            ..
+        } = run()?
+        else {
+            bail!("expected a check question");
+        };
+        assert!(request.starts_with("check."));
+        assert!(text.contains("report-check"));
+        assert!(matches!(
+            run()?,
+            Step::Pending { request: same, text: None, .. } if same == request
+        ));
+        assert_eq!(Store::new(room).requests()?.len(), 2);
+        Ok(())
     }
 
     #[test]

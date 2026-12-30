@@ -60,6 +60,7 @@ use crate::{
         auto_driver::AutoDriver,
         chair_x::ChairPrompt,
         dropdown::Dropdown,
+        free_tokens,
         graph_prepare::PreviewJob,
         hardware::{HardwareConfig, HardwareSource},
         job_read,
@@ -291,8 +292,12 @@ pub struct RoomiaApp {
     settings_path: Option<PathBuf>,
     /// `--roomia FILE`, which wins over `roomia_binary`.
     roomia_flag: Option<PathBuf>,
-    /// The Settings window while it is open; the gear focuses it instead of opening another.
-    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    /// The Settings in-app overlay while it is open.
+    settings_overlay: Option<gpui::Entity<settings::SettingsWindow>>,
+    /// The handle focused before Settings opened, restored on close unless the underlying view changed.
+    settings_return_focus: Option<gpui::FocusHandle>,
+    /// Tracks whether Sign in was open on top of Settings so account state refreshes on return.
+    settings_login_open: bool,
     plugins_window: Option<gpui::WindowHandle<plugins::PluginsWindow>>,
     scores_window: Option<gpui::WindowHandle<scores::ScoresWindow>>,
     delete_window: Option<gpui::WindowHandle<room_menu::DeleteDialog>>,
@@ -386,6 +391,8 @@ pub struct RoomiaApp {
     memory_read: Option<Task<()>>,
     memory_search_focus: gpui::FocusHandle,
     memory_finder_focus: gpui::FocusHandle,
+    /// Takes the keys of the graph's "Find a note" box.
+    graph_find_focus: gpui::FocusHandle,
     /// Takes the keys of the sidebar's rooms filter.
     sidebar_filter_focus: gpui::FocusHandle,
     memory_editor_focus: gpui::FocusHandle,
@@ -412,8 +419,11 @@ pub struct RoomiaApp {
     open_error: Option<String>,
     /// Takes the keys while a dropdown is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
+    quota_detail: Option<quota::Detail>,
     quota_refresh: Refresh,
     quota_refresh_task: Option<Task<()>>,
+    free_tokens_open: bool,
+    free_tokens_focus: gpui::FocusHandle,
     home: Option<PathBuf>,
     /// Leader terminals by room folder. They stay alive while another room is shown.
     leaders: HashMap<PathBuf, LeaderPane>,
@@ -481,6 +491,8 @@ enum MemoryInput {
     None,
     Search,
     Finder,
+    /// The graph's "Find a note" box.
+    GraphFinder,
     Editor,
     /// The one-line title field "New note" asks for first.
     Title,
@@ -610,7 +622,9 @@ impl RoomiaApp {
             settings_problem,
             settings_path,
             roomia_flag: options.roomia,
-            settings_window: None,
+            settings_overlay: None,
+            settings_return_focus: None,
+            settings_login_open: false,
             plugins_window: None,
             scores_window: None,
             delete_window: None,
@@ -665,6 +679,7 @@ impl RoomiaApp {
             memory_read: None,
             memory_search_focus: cx.focus_handle(),
             memory_finder_focus: cx.focus_handle(),
+            graph_find_focus: cx.focus_handle(),
             sidebar_filter_focus: cx.focus_handle(),
             memory_editor_focus: cx.focus_handle(),
             memory_editor_focus_pending: false,
@@ -679,8 +694,11 @@ impl RoomiaApp {
             merge_diffs: MergeDiffs::default(),
             open_error: None,
             menu_focus: cx.focus_handle(),
+            quota_detail: None,
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
+            free_tokens_open: false,
+            free_tokens_focus: cx.focus_handle(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             leaders: HashMap::new(),
             wake,
@@ -857,8 +875,8 @@ impl RoomiaApp {
                     .await;
                 if let Some(catalogs) = refreshed {
                     let alive = this.update(cx, |app, cx| {
-                        if let Some(window) = app.settings_window {
-                            let _ = window.update(cx, |settings, _, cx| {
+                        if let Some(settings) = &app.settings_overlay {
+                            settings.update(cx, |settings, cx| {
                                 settings.sync_model_catalogs(catalogs, cx);
                             });
                         }
@@ -1645,8 +1663,8 @@ impl RoomiaApp {
                     }
                     if let Some((loaded, path, file)) = loaded {
                         app.apply_theme(loaded, path, cx);
-                        if let Some(window) = app.settings_window {
-                            let _ = window.update(cx, |settings, _, cx| {
+                        if let Some(settings) = app.settings_overlay.clone() {
+                            settings.update(cx, |settings, cx| {
                                 settings.sync_theme(app, file, cx);
                             });
                         }
@@ -1930,7 +1948,10 @@ impl RoomiaApp {
             self.reveal = motion::moving().then(|| (Instant::now(), self.theme.clone()));
         }
         self.theme = Arc::new(theme);
-        self.focus_pending |= before != self.shown_tab();
+        if before != self.shown_tab() {
+            self.settings_return_focus = None;
+            self.focus_pending = true;
+        }
         if terminal_changed {
             self.retheme_terminals(cx);
         }
@@ -1965,6 +1986,7 @@ impl RoomiaApp {
         if !self.shell.select(&path) {
             return;
         }
+        self.free_tokens_open = false;
         self.jobs_history.invalidate();
         self.selected_at = Some(Instant::now());
         let remembered = path.clone();
@@ -1977,6 +1999,7 @@ impl RoomiaApp {
             .detach();
         self.memory_input = MemoryInput::None;
         self.memory_editor_focus_pending = false;
+        self.settings_return_focus = None;
         self.jobs_scroll = UniformListScrollHandle::new();
         self.jobs.show_room(&path);
         self.memory.show_room(&path);
@@ -1996,6 +2019,7 @@ impl RoomiaApp {
         self.dropdown.close();
         let shown = self.shown_tab();
         if shown != before {
+            self.settings_return_focus = None;
             self.tab_slide_from = Some(before);
             self.tab_slid_at = Some(Instant::now());
             self.tab_moves += 1;
@@ -2226,12 +2250,9 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let c = &theme.colors;
         let shown = self.shown_tab();
-        let (free, free_hover) = match self.shell.details() {
-            Some(crate::state::Details::Ready(d)) => (
-                crate::state::free_tokens::label_parts(&d.free_tokens),
-                crate::state::free_tokens::breakdown(&d.free_tokens),
-            ),
-            _ => (None, String::new()),
+        let free = match self.shell.details() {
+            Some(Details::Ready(details)) => free_tokens::label_parts(&details.free_tokens),
+            _ => None,
         };
         // The slide of the tab a switch just activated, while it is young (motion.js): only the
         // page styles above Calm slide, at the chosen speed.
@@ -2370,8 +2391,10 @@ impl RoomiaApp {
                         .whitespace_nowrap()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
+                        .cursor_pointer()
                         .tooltip(widgets::tip(
-                            free_hover.into(),
+                            roomia_i18n::t("free_tokens.open", "View free tokens by account")
+                                .into(),
                             theme.clone(),
                             self.fonts.mono.clone(),
                         ))
@@ -2391,9 +2414,104 @@ impl RoomiaApp {
                                         .child(amount),
                                 )
                                 .child(tokens),
-                        ),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.free_tokens_open = true;
+                            this.free_tokens_focus.focus(window, cx);
+                            cx.notify();
+                        })),
                 )
             })
+    }
+
+    fn close_free_tokens(&mut self, cx: &mut Context<Self>) {
+        self.free_tokens_open = false;
+        self.focus_pending = true;
+        cx.notify();
+    }
+
+    fn free_tokens_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        if !self.free_tokens_open {
+            return None;
+        }
+        let theme = &self.theme;
+        let rows = details.free_tokens.iter().map(|(account, tokens)| {
+            div()
+                .flex_none()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("{account} · {tokens}")),
+                )
+                .child(
+                    div().text_color(hsla(theme.colors.muted)).children(
+                        free_tokens::quota_lines(account, &details.quotas)
+                            .into_iter()
+                            .map(|line| div().child(line)),
+                    ),
+                )
+        });
+        let card = widgets::modal_card(theme, 420.)
+            .max_w_full()
+            .max_h_full()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(widgets::modal_title(
+                theme,
+                roomia_i18n::t("free_tokens.title", "Free tokens spent"),
+            ))
+            .child(
+                div()
+                    .id("free-tokens-accounts")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme.sizes.pad_small))
+                    .children(rows),
+            )
+            .child(
+                widgets::modal_buttons(theme).child(
+                    widgets::button(
+                        theme,
+                        "close-free-tokens",
+                        roomia_i18n::t("free_tokens.close", "Close"),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_free_tokens(cx))),
+                ),
+            );
+        Some(
+            widgets::modal_backdrop(theme, "free-tokens-dialog")
+                .p(px(theme.sizes.pad))
+                .track_focus(&self.free_tokens_focus)
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_free_tokens(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_free_tokens(cx)),
+                )
+                .occlude()
+                .child(card),
+        )
+    }
+
+    /// Whether another app-level overlay is currently stacked above the Settings overlay.
+    pub(in crate::views) fn has_overlay_above_settings(&self) -> bool {
+        self.login.is_some()
+            || self.crash_notice.is_some()
+            || self.approvals.current().is_some()
+            || self.takeover.is_some()
+            || self.sidebar_state.new_room.is_some()
+            || self.sidebar_state.room_menu.is_some()
+            || self.sidebar_state.rename_dialog.is_some()
+            || self.closing != Closing::Open
     }
 
     fn icon_button(
@@ -2502,23 +2620,46 @@ impl Render for RoomiaApp {
             motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled);
         apply_appearance(window, &mut self.applied_appearance, transparent);
         let shown = self.shown_tab();
+        let overlay_above_settings = self.has_overlay_above_settings();
         let room_menu_focused =
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
-        if self.focus_pending && !room_menu_focused {
-            self.focus_pending = false;
-            // An open chat keeps the keyboard, so keys never go to a terminal under it.
-            if !self.focus_chat(window, cx) {
-                // A job's diff takes the keys, for Escape.
-                if shown == Tab::Jobs && self.jobs.diff().is_some() {
-                    self.jobs_diff_focus.focus(window, cx);
-                } else if shown.on_show().focus_project {
-                    self.project
-                        .update(cx, |project, cx| project.focus(window, cx));
-                } else {
-                    self.focus_leader_pane(window, cx);
+        if self.focus_pending && !room_menu_focused && !self.free_tokens_open {
+            match settings::resolve_app_focus(
+                overlay_above_settings,
+                self.settings_overlay.is_some(),
+                self.settings_return_focus.is_some(),
+            ) {
+                settings::AppFocusTarget::Defer => {}
+                settings::AppFocusTarget::SettingsOverlay => {
+                    self.focus_pending = false;
+                    if let Some(settings) = self.settings_overlay.clone() {
+                        settings.update(cx, |settings, cx| settings.request_focus(cx));
+                    }
+                }
+                settings::AppFocusTarget::SavedFocus => {
+                    self.focus_pending = false;
+                    if let Some(handle) = self.settings_return_focus.take() {
+                        handle.focus(window, cx);
+                    }
+                }
+                settings::AppFocusTarget::DefaultPane => {
+                    self.focus_pending = false;
+                    // An open chat keeps the keyboard, so keys never go to a terminal under it.
+                    if !self.focus_chat(window, cx) {
+                        // A job's diff takes the keys, for Escape.
+                        if shown == Tab::Jobs && self.jobs.diff().is_some() {
+                            self.jobs_diff_focus.focus(window, cx);
+                        } else if shown.on_show().focus_project {
+                            self.project
+                                .update(cx, |project, cx| project.focus(window, cx));
+                        } else {
+                            self.focus_leader_pane(window, cx);
+                        }
+                    }
                 }
             }
         }
+        self.sync_settings_overlay(overlay_above_settings, window, cx);
         self.sync_login_focus(window, cx);
         if self.memory_editor_focus_pending {
             self.memory_editor_focus_pending = false;
@@ -2585,11 +2726,13 @@ impl Render for RoomiaApp {
                 }
             })
             .children(self.menu_backdrop(cx))
+            .children(self.free_tokens_dialog(cx))
             .children(
                 (shown == Tab::Memory)
                     .then(|| self.vault_dialog(cx))
                     .flatten(),
             )
+            .children(self.settings_overlay(cx))
             .children(self.login_overlay(cx))
             .children(self.low_disk_overlay(cx))
             .children(self.crash_notice_overlay(cx))
