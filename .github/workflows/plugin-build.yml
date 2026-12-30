@@ -4,14 +4,19 @@ name: plugin build
 
 on:
   workflow_dispatch:
-  pull_request:
+  push:
     branches: [main]
-    paths:
+    paths: &inputs
       - .github/workflows/plugin-build.yml
       - scripts/plugin-build/**
       - examples/plugins/hello/**
       - crates/roomia-plugin-sdk/**
       - wit/**
+      # The SDK takes its version and edition from it.
+      - Cargo.toml
+  pull_request:
+    branches: [main]
+    paths: *inputs
 
 permissions:
   contents: read

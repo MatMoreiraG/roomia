@@ -114,7 +114,7 @@ jobs:
         if: matrix.name == 'ubuntu'
         run: |
           name=wasm-tools-1.264.0-x86_64-linux
-          curl -fsSLo "$RUNNER_TEMP/wasm-tools.tar.gz" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/wasm-tools.tar.gz" \
             "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$name.tar.gz"
           echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  $RUNNER_TEMP/wasm-tools.tar.gz" |
             sha256sum --check

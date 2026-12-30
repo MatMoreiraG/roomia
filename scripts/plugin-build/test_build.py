@@ -1,9 +1,12 @@
 """What a hostile plugin source cannot do to the build service. Needs Docker, like build.py."""
 
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import build
 
@@ -37,7 +40,7 @@ class Build(unittest.TestCase):
             for command in (
                 ["init", "--quiet"],
                 ["add", "--all"],
-                ["-c", "user.name=x", "-c", "user.email=x", "commit", "--quiet", "-m", "x"],
+                ["-c", "user.name=x", "-c", "user.email=x", "commit", "--quiet", "--no-gpg-sign", "-m", "x"],
             ):
                 subprocess.run(["git", *command], cwd=root, check=True)
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True)
@@ -62,14 +65,17 @@ class Build(unittest.TestCase):
         self.refused("not a plain path", "ln -s /etc/passwd out/plugin.wasm")
         self.refused("not a plain path", "rmdir out; ln -s /etc out; true")
         self.refused("is not a file", "mkfifo out/plugin.wasm")
+        self.refused("is not a file", "mkdir out/plugin.wasm")
         self.refused("cannot be read", "true")
+        self.refused("cannot be read", "", manifest__toml=MANIFEST.replace("out/", r"\u0000"))
         self.refused("is larger than", "truncate -s 8388609 out/plugin.wasm")
         outside = MANIFEST.replace("out/plugin.wasm", "../cargo/plugin.wasm")
         self.refused("not a plain path", "touch /cargo/plugin.wasm", manifest__toml=outside)
 
     def test_a_link_in_the_source_leads_nowhere(self):
-        self.refused("no complete", "", links=[("manifest.toml", "/etc/hostname")])
-        self.refused("not a plain path", "", folder="..")
+        self.refused("not a plain path", "", links=[("manifest.toml", "/etc/hostname")])
+        for folder in ("..", "/etc", ""):
+            self.refused("not a plain path", "", folder=folder)
 
     def test_the_source_chooses_neither_toolchain_nor_unlocked_dependencies(self):
         other = '[toolchain]\nchannel = "1.80.0"\n'
@@ -77,10 +83,32 @@ class Build(unittest.TestCase):
         self.assertIn(build.TOOLCHAIN, built.decode())
         newer = MANIFEST.replace(build.TOOLCHAIN, "1.94.0")
         self.refused("builds with Rust", "", manifest__toml=newer)
-        self.refused("cargo ended", "", Cargo__lock=None)
+        self.refused("ended with code 101", "", Cargo__lock=None)
 
     def test_a_failed_command_is_no_module(self):
-        self.refused("sh ended with code 3", "touch out/plugin.wasm\nexit 3")
+        self.refused("ended with code 3", "touch out/plugin.wasm\nexit 3")
+
+    def test_a_command_cannot_flood_hang_or_leave_anything(self):
+        script = (
+            "i=0; while [ $i -lt 3000 ]; do mkdir d; cd d; i=$((i+1)); done\n"
+            "chmod 0 /src/out/../d/d\n"
+            "cat /dev/zero | tr '\\0' x"
+        )
+        before = set(Path(tempfile.gettempdir()).glob("roomia-plugin-build-*"))
+        errors = io.StringIO()
+        with (
+            mock.patch.object(build, "BUILD_SECONDS", 5),
+            contextlib.redirect_stderr(errors),
+        ):
+            self.refused("longer than 5 seconds", script)
+        self.assertLess(len(errors.getvalue()), 2 * build.MAX_LOG_BYTES)
+        self.assertEqual(before, set(Path(tempfile.gettempdir()).glob("roomia-plugin-build-*")))
+        names = ["docker", "ps", "--quiet", "--filter=name=roomia-plugin-build-"]
+        self.assertEqual(subprocess.check_output(names), b"")
+
+    def test_text_of_the_source_gives_no_command(self):
+        text = build.one_line("x\n::error::y\x1b[31m ##[add-mask]z\u202e")
+        self.assertEqual(text, "x ::error::y [31m ## [add-mask]z ")
 
     def test_only_https_and_full_commits(self):
         for source in ("http://example.org/x", "/etc", "ext::sh -c id", "--upload-pack=id"):
