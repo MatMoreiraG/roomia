@@ -22,6 +22,28 @@ pub fn adds_nothing(room: &Room, id: &str) -> Result<bool> {
         == git_text(path, &["rev-parse", &format!("{}^{{tree}}", pending.head)])?)
 }
 
+/// A status refresh may see a blocked job between the fast-forward and recovery.
+/// Both individual and batch landings save the candidate on each member's entry.
+pub(crate) fn landed_candidate(room: &Room, id: &str) -> Result<bool> {
+    let queue = Queue {
+        dir: snapshot_dir(room)?,
+    };
+    let suffix = format!("-{id}.json");
+    for path in queue.entries()? {
+        if file_name(&path).ends_with(&suffix)
+            && let Some(entry) = read_entry(&path)?
+            && entry.id == id
+            && entry.state == EntryState::Landing
+            && entry.room.path(&path)? == room.path()
+            && let Some(commit) = entry.candidate.as_ref().and_then(Candidate::commit)
+            && on_branch(room, entry.target(), commit)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The queue is landing the job, or a dead process moved the room branch and no recovery has
 /// recorded it yet. A cancel, a close and a dismissal ask this under the jobs lock, which the
 /// `Landing` mark is also written under.
