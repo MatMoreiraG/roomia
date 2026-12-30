@@ -967,6 +967,8 @@ struct Journey {
     from: Option<Arc<ShapeBuffer>>,
     flight: bool,
     focus: Option<[f32; 3]>,
+    /// The [`path_seeds`] of every note, then every decorative dot, worked out once per morph.
+    seeds: Vec<[f32; 4]>,
 }
 
 #[derive(Debug, Default)]
@@ -992,15 +994,41 @@ pub fn shape_random(seed: usize) -> f32 {
     (n - n.floor()) as f32
 }
 
+/// The random numbers that scatter point `id` along its morph path.
+fn path_seeds(id: usize) -> [f32; 4] {
+    [0, 3200, 6400, 9600].map(|offset| shape_random(id + offset))
+}
+
+/// The frame budget of a morph: how many notes on screen get their full path, counted by region
+/// on the Brain and all together (one entry) elsewhere. It covers every note the renderer can
+/// draw under `limit`, with room to spare; the Brain shares its budget by region, so each region
+/// gets twice its share.
+fn path_quotas(buffer: &ShapeBuffer, visible_mask: &[bool], limit: usize) -> Vec<usize> {
+    if buffer.shape != GraphShape::Brain {
+        return vec![limit.saturating_add(limit / 4)];
+    }
+    let mut counts = vec![0usize; 1 << u8::BITS];
+    for note in buffer.visible_notes(visible_mask) {
+        counts[usize::from(note.region)] += 1;
+    }
+    let total = counts.iter().sum::<usize>().max(1);
+    counts
+        .into_iter()
+        .map(|count| count.saturating_mul(limit).div_ceil(total).saturating_mul(2))
+        .collect()
+}
+
+/// Where a point is `t` of the way through a morph. Without `full` it goes straight there, which
+/// costs far less: for notes over the frame budget.
 fn layout_point(
     style: ShapeStyle,
     t: f32,
-    id: usize,
+    [u, v, w, k]: [f32; 4],
     region: u8,
     from: Option<[f32; 3]>,
     b: [f32; 3],
+    full: bool,
 ) -> [f32; 3] {
-    let [u, v, w, k] = [0, 3200, 6400, 9600].map(|offset| shape_random(id + offset));
     let g = f32::from(region % 8);
     let intro = from.is_none();
     let a = from.unwrap_or_else(|| {
@@ -1020,6 +1048,9 @@ fn layout_point(
     let q = ease_smoothstep(local);
     let arc = (q * PI).sin();
     let mut p = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * q);
+    if !full {
+        return p;
+    }
     let strand = match style {
         ShapeStyle::Kinetic => {
             let impulse = if intro {
@@ -1071,6 +1102,7 @@ impl GraphState {
         if viewport[0] <= 1. || viewport[1] <= 1. {
             return;
         }
+        let limit = self.budget().point_limit;
         let entry_path = self.focus_on_entry.take();
         let focus = entry_path
             .as_deref()
@@ -1152,6 +1184,7 @@ impl GraphState {
                 camera: CameraFlight::new(old, to, duration),
                 from,
                 flight,
+                seeds: Vec::new(),
             });
             m.traces.clear();
             m.frame = None;
@@ -1194,10 +1227,35 @@ impl GraphState {
                 // Two working buffers let the scene retain the preceding frame.
                 std::mem::swap(&mut m.frame, &mut m.spare);
                 let frame = Arc::make_mut(m.frame.get_or_insert_with(|| target.clone()));
-                for (i, note) in frame.notes.iter_mut().enumerate() {
-                    let from = j.from.as_ref().and_then(|b| b.note(i)).map(|n| n.position);
-                    note.position =
-                        layout_point(style, t, i, note.region, from, target.notes[i].position);
+                let points = frame.notes.len() + frame.decorative.len();
+                if j.seeds.len() != points {
+                    j.seeds = (0..points).map(path_seeds).collect();
+                }
+                let projection = view.projection(target.shape, viewport);
+                let mut quotas = path_quotas(&target, &self.visible_mask, limit);
+                // Most important first, as the renderer fills its budget.
+                for &node in &target.notes_by_importance {
+                    let from = j.from.as_ref().and_then(|b| b.note(node));
+                    let from = from.map(|n| n.position);
+                    let note = &mut frame.notes[node];
+                    let quota = if target.shape == GraphShape::Brain {
+                        &mut quotas[usize::from(note.region)]
+                    } else {
+                        &mut quotas[0]
+                    };
+                    let full = *quota > 0 && self.visible_mask.get(node).copied().unwrap_or(true);
+                    note.position = layout_point(
+                        style,
+                        t,
+                        j.seeds[node],
+                        note.region,
+                        from,
+                        target.notes[node].position,
+                        full,
+                    );
+                    if full && projection.is_visible(projection.project(note.position)) {
+                        *quota -= 1;
+                    }
                 }
                 for (i, dot) in frame.decorative.iter_mut().enumerate() {
                     let from = j
@@ -1208,10 +1266,11 @@ impl GraphState {
                     dot.position = layout_point(
                         style,
                         t,
-                        i + frame.notes.len(),
+                        j.seeds[i + frame.notes.len()],
                         dot.region,
                         from,
                         target.decorative[i].position,
+                        true,
                     );
                 }
                 m.drawing = true;
