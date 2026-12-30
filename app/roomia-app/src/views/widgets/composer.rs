@@ -8,9 +8,6 @@
 //! selection, copy/cut/paste, `Shift+Enter` for a new line, and `Enter` to send (emitting
 //! [`ComposerEvent::Send`]). Pure editing state lives in [`crate::state::composer`].
 
-// Parts of this module are not wired into the views yet.
-#![allow(dead_code)]
-
 use std::{ops::Range, sync::Arc};
 
 use gpui::{

@@ -4,9 +4,6 @@
 //! operations, growing viewport height math, disabled state with a reason, and an optional
 //! "queued" label. Contains no GPUI types so every editing rule can be unit-tested directly.
 
-// Parts of this module are not wired into the views yet.
-#![allow(dead_code)]
-
 use std::{borrow::Cow, ops::Range};
 
 /// Default maximum number of visual lines the composer grows to before scrolling.
