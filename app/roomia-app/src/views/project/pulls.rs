@@ -42,7 +42,7 @@ use crate::{
         project_repo::{ProjectRepoState, RepoStatus},
     },
     theme::{Color, Theme},
-    views::widgets::{Icon, button, hsla, icon, no_ligatures, pill, tint_dot},
+    views::widgets::{Icon, button, disabled, hsla, icon, no_ligatures, pill, tint_dot},
 };
 
 /// Rows moved by Page Up and Page Down.
@@ -1119,13 +1119,38 @@ impl ProjectPrs {
             RepoStatus::Ready(_) => {}
         }
 
-        let pane = pane.child(self.render_toolbar(theme, cx));
+        // The toolbar belongs to the list's column, so the detail runs the full height, and it
+        // stays in place while the list loads, is empty or fails.
+        let list_pane = div()
+            .flex_none()
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_toolbar(theme, cx));
+        let no_detail = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border_l_1()
+                .border_color(hsla(c.line))
+        };
+        let split = |list: Div, detail: Div| {
+            pane.child(div().flex_1().min_h_0().flex().child(list).child(detail))
+        };
 
         if self.remote_task.is_some() && self.state.repository().is_none() {
-            return pane.child(message(labels::loading().into()));
+            return split(
+                list_pane.child(message(labels::loading().into())),
+                no_detail(),
+            );
         }
         if let Some(error) = self.state.remote_error() {
-            return pane.child(warning(error.to_owned()));
+            return split(list_pane.child(warning(error.to_owned())), no_detail());
         }
 
         let modal = self
@@ -1134,11 +1159,11 @@ impl ProjectPrs {
 
         let visible = self.state.visible_pulls();
         if visible.is_empty() {
-            let empty_pane = match self.state.list_status() {
+            let list_pane = match self.state.list_status() {
                 ListStatus::Idle | ListStatus::Loading => {
-                    pane.child(message(labels::loading().into()))
+                    list_pane.child(message(labels::loading().into()))
                 }
-                ListStatus::Failed(error) => pane.child(
+                ListStatus::Failed(error) => list_pane.child(
                     div()
                         .flex()
                         .items_center()
@@ -1161,9 +1186,9 @@ impl ProjectPrs {
                             ),
                         ),
                 ),
-                ListStatus::Ready => pane.child(message(labels::empty().into())),
+                ListStatus::Ready => list_pane.child(message(labels::empty().into())),
             };
-            return empty_pane.children(modal);
+            return split(list_pane, no_detail()).children(modal);
         }
 
         let inline_error = match self.state.list_status() {
@@ -1211,39 +1236,17 @@ impl ProjectPrs {
                 )
         });
 
-        let list_pane = div()
-            .flex_none()
-            .w(relative(0.32))
-            .min_w(px(340.))
-            .max_w(px(520.))
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        let list_pane = list_pane
             .children(inline_error)
             .child(list)
             .children(load_more_bar);
 
         let detail_pane = match self.state.selected_pull() {
             Some(pull) => self.render_detail_pane(theme, &view.code, &view.repo, pull, cx),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .child(message(labels::select_pr().into())),
+            None => no_detail().child(message(labels::select_pr().into())),
         };
 
-        pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(list_pane)
-                .child(detail_pane),
-        )
-        .children(modal)
+        split(list_pane, detail_pane).children(modal)
     }
 
     fn render_toolbar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
@@ -1286,75 +1289,51 @@ impl ProjectPrs {
 
         div()
             .flex_none()
-            .h(px(s.bar_height))
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
+            .min_h(px(50.))
+            .gap(px(7.))
+            .px(px(s.page_pad))
+            .py(px(10.))
             .border_b_1()
             .border_color(hsla(c.line))
+            .child(filter_switch)
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .children(self.state.repository().map(str::to_owned)),
-                    )
-                    .when(self.state.total_count() > 0, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(labels::count_of(
-                                    self.state.visible_pulls().len(),
-                                    self.state.total_count(),
-                                )),
-                        )
-                    }),
+                    .truncate()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .children(self.state.repository().map(str::to_owned)),
             )
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(filter_switch)
-                    .child(
-                        button(
-                            theme,
-                            "pulls-refresh",
-                            if refreshing {
-                                labels::refreshing()
-                            } else {
-                                labels::refresh()
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus(window, cx);
-                            view.prs.refresh(&view.repo, cx);
-                        })),
-                    )
-                    .child(
-                        button(theme, "pulls-new", action_words::new_pull(), false)
-                            .when(self.state.repository().is_none(), |el| {
-                                el.cursor_default().opacity(theme.opacity.stopped)
-                            })
-                            .when(self.state.repository().is_some(), |el| {
-                                el.on_click(cx.listener(|view, _, window, cx| {
-                                    view.prs.open_new_form(&view.repo, window, cx);
-                                }))
-                            }),
-                    ),
+                button(
+                    theme,
+                    "pulls-refresh",
+                    if refreshing {
+                        labels::refreshing()
+                    } else {
+                        labels::refresh()
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.prs.refresh(&view.repo, cx);
+                })),
+            )
+            .child(
+                button(theme, "pulls-new", action_words::new_pull(), false)
+                    .when(self.state.repository().is_none(), |el| {
+                        disabled(el, theme, false)
+                    })
+                    .when(self.state.repository().is_some(), |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.prs.open_new_form(&view.repo, window, cx);
+                        }))
+                    }),
             )
     }
 
