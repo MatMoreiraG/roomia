@@ -1016,6 +1016,17 @@ impl RoomDetails {
         }
     }
 
+    /// Whether this read shows job `id` in another state than `status`, read from its record. A
+    /// job it does not show, as one another job replaced on its chair, is never behind.
+    pub fn shows_other_state(&self, id: &str, status: Status) -> bool {
+        let state = JobState::of(status).unwrap_or(JobState::Finished(status));
+        self.chairs
+            .iter()
+            .filter_map(|chair| chair.job.as_ref())
+            .chain(&self.jobs)
+            .any(|job| job.id == id && job.state != state)
+    }
+
     /// Whether two reads show the same state. The fields that only move with the clock — a job
     /// line's `elapsed_seconds` (in `jobs` and inside the chairs), `quota_age_seconds` and a
     /// quota window's `age` — are left out: they tick on every read and repaint, they do not
@@ -1306,6 +1317,32 @@ mod tests {
             .iter()
             .map(|chair| (chair.number, chair.job.as_ref().map(|job| job.id.as_str())))
             .collect()
+    }
+
+    #[test]
+    fn a_job_record_ahead_of_the_room_read_shows_by_job_id() {
+        let now = Utc::now();
+        let running = details(2, &[job("a", Status::Running, Some(1), 2, now)], now);
+        assert!(!running.shows_other_state("a", Status::Running));
+        assert!(running.shows_other_state("a", Status::Done));
+        assert!(running.shows_other_state("a", Status::Merging));
+        assert!(!running.shows_other_state("b", Status::Done));
+
+        let done = details(2, &[finished("a", Status::Done, 1, 1, now)], now);
+        assert!(!done.shows_other_state("a", Status::Done));
+        assert!(done.shows_other_state("a", Status::Running));
+
+        // Once another job takes the chair, the old one's end changes nothing shown.
+        let replaced = details(
+            2,
+            &[
+                finished("a", Status::Done, 1, 1, now),
+                job("b", Status::Running, Some(1), 0, now),
+            ],
+            now,
+        );
+        assert!(!replaced.shows_other_state("a", Status::Failed));
+        assert!(replaced.shows_other_state("b", Status::Done));
     }
 
     #[test]
