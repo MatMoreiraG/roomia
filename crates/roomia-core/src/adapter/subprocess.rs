@@ -376,6 +376,13 @@ fn spawn_watched(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    if let Some(lock) = super::follow_up::BATCH_FIX_LOCK
+        .with_borrow(|lock| lock.as_ref().map(fs::File::try_clone).transpose())?
+    {
+        // The file is empty, keeping the usual EOF on stdin while the CLI holds the lock.
+        cmd.stdin(Stdio::from(lock));
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;

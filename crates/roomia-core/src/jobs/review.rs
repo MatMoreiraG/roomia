@@ -11,6 +11,13 @@ pub(super) fn review_verdict(action: ReviewAction, reason: &str) -> Result<Revie
     })
 }
 
+impl Job {
+    pub(super) fn review_approved_at(&self) -> Option<DateTime<Utc>> {
+        let verdict = self.reviews.last()?.verdict.as_ref()?;
+        (verdict.action == ReviewAction::Approved).then_some(verdict.at)
+    }
+}
+
 impl Jobs {
     pub(crate) fn review_reason_of(&self, id: &str) -> Option<String> {
         self.read(id).ok()?.review_reason
@@ -29,9 +36,7 @@ impl Jobs {
     }
 
     pub(crate) fn review_approved_at(&self, id: &str) -> Option<DateTime<Utc>> {
-        let job = self.read(id).ok()?;
-        let verdict = job.reviews.last()?.verdict.as_ref()?;
-        (verdict.action == ReviewAction::Approved).then_some(verdict.at)
+        self.read(id).ok()?.review_approved_at()
     }
 
     /// Yield the queue turn whenever the sealed commit still needs a verdict.
@@ -379,13 +384,18 @@ impl Jobs {
     /// the process the record names may act on it.
     pub fn review_work(&self, id: &str) -> Result<Option<ReviewWork>> {
         // A new job's runner must take its runner lock at once, not wait here for the jobs lock.
-        if !self.has_review(id) && !self.is_revert(id) {
+        if !self.read(id).is_ok_and(|job| {
+            !job.reviews.is_empty() || job.reverts.is_some() || job.repair.is_some()
+        }) {
             return Ok(None);
         }
         let _lock = self.lock()?;
         let job = self.read(id)?;
         if job.pid != process::id() || job.birth != process_birth(job.pid) {
             return Ok(None);
+        }
+        if job.repair.is_some() && job.status == Status::Merging {
+            return Ok(Some(ReviewWork::Merge));
         }
         // A revert has no agent to run: its runner only merges it.
         if job.reverts.is_some() && job.reviews.is_empty() {
@@ -489,6 +499,7 @@ impl Jobs {
             job.phase = None;
             job.provisional = None;
             job.fix_rounds = None;
+            job.repair = None;
             job.pid = process::id();
             job.stamp_process();
             job.leader_call = Some(this_process());
@@ -544,6 +555,7 @@ impl Jobs {
         job.phase = None;
         job.provisional = None;
         job.fix_rounds = None;
+        job.repair = None;
         job.seen_at = None;
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);

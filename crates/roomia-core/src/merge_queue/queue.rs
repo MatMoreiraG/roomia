@@ -109,6 +109,9 @@ pub(super) struct Entry {
     /// The failed batch the job was taken out of, because the failure pointed to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blamed: Option<Blamed>,
+    /// A failed batch must be followed by a verified gate before this job can move the branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) must_test: bool,
 }
 
 /// Why a job was taken out of a failed batch.
@@ -120,11 +123,6 @@ pub(super) struct Blamed {
     pub(super) after: Vec<String>,
     /// What pointed at the job.
     pub(super) why: String,
-    /// The failed test run of the batch, which the job's agent fixes at once (#339). `None` when
-    /// the room has no fix rounds (`[check]`): the job's own test run, after the other jobs',
-    /// then decides whether it failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) run: Option<CheckRun>,
 }
 
 impl Blamed {
@@ -514,11 +512,14 @@ pub(crate) fn prepare_rename<'a>(
 pub(super) struct EntryGuard<'a> {
     pub(super) queue: &'a Queue,
     pub(super) path: PathBuf,
+    pub(super) keep: bool,
 }
 
 impl Drop for EntryGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.remove(&self.path);
+        if !self.keep {
+            let _ = self.queue.remove(&self.path);
+        }
     }
 }
 

@@ -43,8 +43,8 @@ pub(super) enum Tested {
     Nothing,
     /// Tests were not run; the reason says why.
     Unverified(String),
-    /// The test sandbox could not start, so nothing ran: the merge is parked, never landed.
-    SandboxUnavailable(String),
+    /// A required gate could not run, so the merge is parked.
+    Unavailable(String),
     Ran {
         run: TestOutcome,
         sandboxed: bool,
@@ -323,13 +323,21 @@ impl Step<'_> {
     }
 
     pub(super) fn test(&self, policy: &RoomPolicy, sha: &str) -> Result<Tested> {
+        let unverified = |reason: &str| {
+            if self.entry.must_test {
+                Tested::Unavailable(format!(
+                    "{reason}; the job needs a verified gate after the batch failed; nothing landed"
+                ))
+            } else {
+                Tested::Unverified(format!("{reason}; landed without tests"))
+            }
+        };
         if policy.tests.command.trim().is_empty() && policy.tests.folders.is_empty() {
-            return Ok(Tested::Unverified(
-                "no test command is configured in [tests]; landed without tests".into(),
-            ));
+            return Ok(unverified("no test command is configured in [tests]"));
         }
         let changed = self.changed_paths()?;
         if policy.merge.skip_docs_tests
+            && !self.entry.must_test
             && self
                 .pending
                 .worktree
@@ -338,6 +346,12 @@ impl Step<'_> {
             return Ok(Tested::Unverified(DOCUMENTATION_ONLY.into()));
         }
         if !trust::is_trusted(self.room)? {
+            if self.entry.must_test {
+                return Ok(unverified(&format!(
+                    "the workspace is not trusted. {}",
+                    trust::notice(self.room)
+                )));
+            }
             return Ok(Tested::Unverified(format!(
                 "the workspace is not trusted, so the test commands did not run; landed without \
                  tests. {}",
@@ -352,8 +366,8 @@ impl Step<'_> {
         let (cmds, closure_note, covered) =
             test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
         if cmds.is_empty() {
-            return Ok(Tested::Unverified(
-                "no test command is configured in [tests] for the changed paths; landed without tests".into(),
+            return Ok(unverified(
+                "no test command is configured in [tests] for the changed paths",
             ));
         }
         let sandbox = if policy.merge.sandbox_tests {
@@ -365,7 +379,7 @@ impl Step<'_> {
                          parked and nothing landed. Fix the sandbox and run `roomia merge retry`"
                     );
                     self.line(&reason);
-                    return Ok(Tested::SandboxUnavailable(reason));
+                    return Ok(Tested::Unavailable(reason));
                 }
             }
         } else {
@@ -524,10 +538,7 @@ impl Step<'_> {
                 .iter()
                 .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
                 .sum();
-        } else if matches!(
-            tested,
-            Tested::Unverified(_) | Tested::SandboxUnavailable(_)
-        ) {
+        } else if matches!(tested, Tested::Unverified(_) | Tested::Unavailable(_)) {
             outcome.tests_run = Some(0);
         }
         if outcome.tests_run == Some(0) {
@@ -578,7 +589,7 @@ pub(super) fn landing_after(tested: &Tested) -> (MergeState, String) {
             "the room branch already holds the job's work".to_owned(),
         ),
         // A sandbox failure stops the merge and never reaches the landing.
-        Tested::Unverified(reason) | Tested::SandboxUnavailable(reason) => {
+        Tested::Unverified(reason) | Tested::Unavailable(reason) => {
             (MergeState::AcceptedUnverified, reason.clone())
         }
         Tested::Ran { run, .. } => (

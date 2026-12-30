@@ -488,6 +488,7 @@ impl Jobs {
             merge_started: None,
             merge_seconds: None,
             fix_rounds: None,
+            repair: None,
             stages: StageTimes::called(started),
             provisional: None,
             merge_retried: false,

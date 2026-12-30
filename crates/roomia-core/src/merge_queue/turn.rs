@@ -4,6 +4,8 @@ use super::*;
 pub(super) enum Waited {
     /// The job's entry is the first one, and this process works on it.
     Turn(Turn),
+    /// Its batch saved a repair for it.
+    Repair,
     /// The job was cancelled and its entry removed.
     Cancelled,
     /// Another process landed the job, in a batch or as a recovery, and recorded this outcome.
@@ -27,6 +29,7 @@ pub(super) fn wait_turn(
             .map(|outcome| Waited::Landed(Box::new(outcome)))
     };
     let mut behind = None;
+    let mut recovered_repairs = false;
     loop {
         let state = match read_entry(mine) {
             // A landing is recorded before the entry goes.
@@ -36,6 +39,12 @@ pub(super) fn wait_turn(
                 }
                 if cancel.requested() {
                     return Ok(Waited::Cancelled);
+                }
+                if jobs
+                    .batch_repair(cancel.id)
+                    .is_some_and(|repair| repair.answer.is_none())
+                {
+                    return Ok(Waited::Repair);
                 }
                 bail!("the job's merge queue entry {} disappeared", mine.display());
             }
@@ -50,6 +59,17 @@ pub(super) fn wait_turn(
             queue.verify_room(room)?;
             // A dead owner's batch says what its entries mean, so it goes before any of them.
             batch::recover(queue, &turn, room)?;
+            if jobs
+                .batch_repair(cancel.id)
+                .is_some_and(|repair| repair.answer.is_none())
+                && !cancel.requested()
+            {
+                return Ok(Waited::Repair);
+            }
+            if !recovered_repairs {
+                restart_repairs(queue, room, cancel.id);
+                recovered_repairs = true;
+            }
             loop {
                 if !mine.try_exists()? {
                     break;
@@ -125,6 +145,13 @@ pub(super) fn wait_turn(
     }
 }
 
+fn restart_repairs(queue: &Queue, room: &Room, waiting: &str) {
+    if let Err(error) = Jobs::new(room).recover_batch_repairs(room, |id| queue.has_entry(room, id))
+    {
+        MergeLog::new(room, waiting).line(format!("could not recover pending repairs: {error:#}"));
+    }
+}
+
 /// Whether the entry at `path`, which [`read_entry`] failed on with `error`, stays queued: after
 /// an I/O error, and when it does not parse, for instance with a state of a newer version, but
 /// names a holder that is alive.
@@ -189,9 +216,10 @@ pub(super) fn recover(
     mut entry: Entry,
     location: &Path,
 ) -> Result<()> {
-    let guard = EntryGuard {
+    let mut guard = EntryGuard {
         queue,
         path: path.to_owned(),
+        keep: false,
     };
     // Without its room there is nobody to report to.
     let Ok(room) = Room::open(location) else {
@@ -376,6 +404,7 @@ pub(super) fn recover(
     };
 
     // Run it again, now owned by this process.
+    let original = (entry.pid, entry.birth, entry.boot, entry.recovered);
     let pid = process::id();
     let birth = jobs::process_birth(pid);
     entry.room = EntryRoom::for_room(&room)?;
@@ -413,6 +442,24 @@ pub(super) fn recover(
         partners: Vec::new(),
         resolve: &adapter::resolve_merge_conflict,
     };
+    if step.entry.must_test && step.entry.part.is_some() {
+        match run_batch(queue, turn, &mut step, &jobs) {
+            Ok(Batched::Landed(_)) => return Ok(()),
+            Ok(Batched::Again) | Err(_) => {
+                // A further split leaves the entry to be picked up in its new position. A batch
+                // record left by an error also needs to keep its entries for replay.
+                guard.keep = true;
+                queue.rewrite(path, |entry| {
+                    (entry.pid, entry.birth, entry.boot, entry.recovered) = original;
+                    true
+                })?;
+                batch::recover(queue, turn, &room)?;
+                restart_repairs(queue, &room, &id);
+                return Ok(());
+            }
+            Ok(Batched::No) => {}
+        }
+    }
     let review = if recheck {
         step.adopt_head(&jobs, &jobs.declared_paths(&id), true)
     } else {

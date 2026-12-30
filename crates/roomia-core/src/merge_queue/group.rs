@@ -150,7 +150,7 @@ fn next_member(
     if entry.room.path(path)? != room.path() {
         return no("it comes from another room");
     }
-    if !entry.holder_alive(room.path()) {
+    if !entry.holder_alive(room.path()) && !(entry.must_test && entry.part.is_some()) {
         return no("its queue process is not running");
     }
     let pending = PendingMerge::new(Worktree::load(room, &entry.id)?, entry.head.clone());
@@ -325,7 +325,7 @@ fn test_and_land(
     let unverified = match &tested {
         Tested::Ran { .. } => None,
         Tested::Unverified(reason) => Some(reason.as_str()),
-        Tested::SandboxUnavailable(reason) => bail!("{reason}"),
+        Tested::Unavailable(reason) => bail!("{reason}"),
         Tested::Nothing => bail!("there was nothing to test"),
     };
     if policy.merge.land_when_dirty == LandWhenDirty::Never {

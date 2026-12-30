@@ -105,7 +105,22 @@ pub(super) fn fix_call(
     };
     let before = jobs.saved_usage(job)?;
     let started = Instant::now();
-    let turn = fix_round(&call, run, &session, totals, prompt).map_err(|error| {
+    let mut invoke = || fix_round(&call, run, &session, totals, prompt);
+    #[cfg(unix)]
+    let result = if jobs.batch_repair(job).is_some() {
+        let lock = jobs
+            .try_batch_repair_lock(job)?
+            .context("the earlier repair is still running")?;
+        super::follow_up::BATCH_FIX_LOCK.set(Some(lock));
+        let result = invoke();
+        super::follow_up::BATCH_FIX_LOCK.set(None);
+        result
+    } else {
+        invoke()
+    };
+    #[cfg(not(unix))]
+    let result = invoke();
+    let turn = result.map_err(|error| {
         // A fix round past the hard token cap stops the job like the first round.
         let Some(round) = error
             .downcast_ref::<roles::HardCapReached>()
@@ -124,8 +139,8 @@ pub(super) fn fix_call(
         }
         .stop(error, true, None)
     })?;
-    seal_turn(room, &jobs, job, &vault, &worktree, &turn)?;
-    jobs.save_fix_result(job, turn.result(adapter, &config))?;
+    let head = seal_turn(room, &jobs, job, &vault, &worktree, &turn)?;
+    jobs.save_fix_result(job, head, turn.result(adapter, &config))?;
     Ok(turn)
 }
 

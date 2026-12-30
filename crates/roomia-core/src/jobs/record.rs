@@ -131,46 +131,53 @@ pub(crate) enum ParentState {
     },
 }
 
-/// The fix round a job goes to after a failed test run (#339). It is saved before the job leaves
-/// the merge queue or waits for its agent, and goes once a round has ended, so neither a crash nor
-/// a wait for quota loses it. On a blocked job it means that the process merging it stopped.
+/// A failed batch sent this job to its author. Kept until its own gate records an outcome.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Repair {
-    /// The sealed commit that failed.
     pub(crate) head: String,
     pub(crate) run: CheckRun,
-    /// What the agent reads about the merge batch that named the job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) note: Option<String>,
-    /// The run was that of a batch, so the job has not failed by itself yet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) batch: bool,
-    /// The rounds before the one under way, which does not count if a usage limit stops it.
+    pub(crate) note: String,
+    /// The rounds to commit when the agent answers. An interrupted call can try again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) rounds: Option<Rounds>,
-    /// The agents that reached their usage limit, and until when.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) limited: BTreeMap<String, DateTime<Utc>>,
-    /// What happened to the edits of a round that a usage limit stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stopped: Option<String>,
-    /// The agent that did the work, once another one goes on with it. That one starts without a
-    /// session.
+    pub(super) started_boot: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) handed_from: Option<String>,
+    pub(crate) answer: Option<RepairAnswer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct RepairAnswer {
+    pub(crate) head: String,
+    pub(crate) unfinished: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) declined: bool,
+}
+
+impl RepairAnswer {
+    pub(crate) fn from_reply(head: String, reply: &str) -> Self {
+        let declined = reply.lines().any(|line| {
+            let line = line.trim().trim_end_matches('.');
+            line.eq_ignore_ascii_case("no fix needed")
+                || line.eq_ignore_ascii_case("nothing is wrong")
+        });
+        Self {
+            head,
+            unfinished: crate::vault::declared_unfinished(reply),
+            declined,
+        }
+    }
 }
 
 impl Repair {
-    pub(crate) fn new(head: &str, run: CheckRun, note: Option<String>, batch: bool) -> Self {
+    pub(crate) fn new(head: &str, run: CheckRun, note: String) -> Self {
         Self {
             head: head.to_owned(),
             run,
             note,
-            batch,
             rounds: None,
-            limited: BTreeMap::new(),
-            stopped: None,
-            handed_from: None,
+            started_boot: None,
+            answer: None,
         }
     }
 }

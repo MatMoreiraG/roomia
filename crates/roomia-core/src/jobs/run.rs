@@ -384,6 +384,7 @@ impl Jobs {
         }
         if job.stopping {
             job.stopping = false;
+            job.repair = None;
             job.end_conversation();
             self.save(&job)?;
             self.note_vault_completion(&mut job);
@@ -405,6 +406,7 @@ impl Jobs {
             return Ok(());
         }
         let now = Utc::now();
+        job.repair = None;
         if was_merging {
             finish_merge_timing_at(&mut job, now);
             self.restore_chair(&mut job);

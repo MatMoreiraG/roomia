@@ -66,7 +66,9 @@ pub use record::{
     BeforeOrAfter, Conversation, Dismissal, FreshSession, LimitedConversation, REVIEW_PHASE,
     ReviewWork, StageTimes, Status, Stop, StopKind, TestCommandTime,
 };
-pub(crate) use record::{ParentState, PreparedVault, REVIEW_HINT, Repair, tokens_short};
+pub(crate) use record::{
+    ParentState, PreparedVault, REVIEW_HINT, Repair, RepairAnswer, tokens_short,
+};
 use review::*;
 use review_policy::*;
 pub use reviewed::{
@@ -358,8 +360,7 @@ pub(crate) struct Job {
     /// (#350). It does not land before they did; empty once its patch was replayed without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parents: Vec<Parent>,
-    /// Why the sealed job waits for one of its `parents`, or for quota before its fix round
-    /// (`repair`), while it is `Merging`.
+    /// Why the sealed job waits for one of its `parents`, while it is `Merging`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_wait: Option<String>,
     /// The shell command patterns a senior call expects to run (#247).
