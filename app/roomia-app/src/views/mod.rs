@@ -444,6 +444,7 @@ pub struct RoomiaApp {
     _tasks: Vec<Task<()>>,
     _quit: Subscription,
     _keys: Subscription,
+    _project_events: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -556,6 +557,10 @@ impl RoomiaApp {
         let auto_status = Arc::new(Mutex::new(auto.status_line()));
         let theme = Arc::new(theme);
         let project = cx.new(|cx| ProjectView::new(theme.clone(), cx));
+        let project_events =
+            cx.subscribe(&project, |this, _, event: &project::ProjectEvent, cx| {
+                this.on_project_event(event, cx);
+            });
         let center = center::Center::new(
             options.room.is_none() && settings.startup.room == "last",
             cx,
@@ -665,6 +670,7 @@ impl RoomiaApp {
             _tasks: tasks,
             _quit: quit,
             _keys: keys,
+            _project_events: project_events,
         }
     }
 
