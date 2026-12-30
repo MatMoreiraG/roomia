@@ -288,6 +288,15 @@ pub(crate) fn run(
             wait_finish,
             provisional,
             timeout,
+            action: Some(jobs_action),
+            ..
+        } => jobs_action_command(jobs_action, room_path)?,
+        Action::Jobs {
+            json,
+            wait_finish,
+            provisional,
+            timeout,
+            action: None,
             ..
         } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
         Action::Blame { file } => blame_cmd::run(&file, room_path)?,

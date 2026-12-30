@@ -10,10 +10,11 @@ use chrono::Utc;
 use roomia_core::{
     jobs::{Dismissal, Jobs, Status as JobStatus},
     room::Room,
+    thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId, TurnId},
 };
 
 use super::{
-    args::{PlanAction, WaitUntil},
+    args::{JobsAction, PlanAction, WaitUntil},
     common::{can_delegate, human_command},
 };
 use crate::{calls, cost, plan, providers};
@@ -134,6 +135,129 @@ pub(crate) fn jobs_command(
         }
         if let Some(owed) = jobs.owed() {
             println!("owed: {owed}");
+        }
+    }
+    Ok(())
+}
+
+/// Parse an author string into an Author enum.
+fn parse_author(author: &str) -> Result<Author> {
+    match author.to_lowercase().as_str() {
+        "person" => Ok(Author::Person),
+        "leader" => Ok(Author::Leader),
+        "agent" => Ok(Author::Agent),
+        "roomia" => Ok(Author::Roomia),
+        other => anyhow::bail!("invalid author {other}: must be person, leader, agent, or roomia"),
+    }
+}
+
+/// Handle `roomia jobs <action>` subcommands.
+pub(crate) fn jobs_action_command(
+    action: JobsAction,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    match action {
+        JobsAction::Reply {
+            thread,
+            message,
+            operation,
+            author,
+            strict,
+        } => {
+            let op = operation
+                .map(OperationId::new)
+                .transpose()?
+                .unwrap_or_else(|| OperationId::new(&message).unwrap());
+            let author_enum = parse_author(&author)?;
+            // Try to use Jobs::send_conversation_turn for conversation threads (jobs with a conversation).
+            // This will enqueue the turn and launch it immediately if the chair is free.
+            // If the job doesn't have a conversation, fall back to Thread::append.
+            let result = jobs.send_conversation_turn(
+                &room,
+                &thread,
+                op.clone(),
+                author_enum.clone(),
+                &message,
+                strict,
+            );
+            let receipt = match result {
+                Ok(value) => value,
+                Err(_) => {
+                    // Fall back to direct thread append for non-conversation threads.
+                    let thread_id = ThreadId::new(thread.clone())?;
+                    let new_turn = NewTurn {
+                        operation: op,
+                        author: author_enum,
+                        text: message,
+                        state: DeliveryState::Queued,
+                        strict,
+                        job: Some(thread.clone()),
+                    };
+                    let appended = Thread::append(room.path(), &thread_id, new_turn, Utc::now())?;
+                    let turn = appended.turn();
+                    serde_json::json!({
+                        "thread": thread_id.as_str(),
+                        "turn": turn.id.0,
+                        "operation": turn.operation.as_str(),
+                        "state": turn.state,
+                        "started": false,
+                    })
+                }
+            };
+            println!("{}", serde_json::to_string(&receipt)?);
+        }
+        JobsAction::Status { thread, json } => {
+            let thread_id = ThreadId::new(thread.clone())?;
+            let thread_opt = Thread::load(room.path(), &thread_id)?;
+            if json {
+                let value = thread_opt.map_or(serde_json::json!({"thread": thread, "turns": []}), |t| {
+                    serde_json::json!({
+                        "thread": t.id.as_str(),
+                        "created": t.created.to_rfc3339(),
+                        "turns": t.turns.iter().map(|turn| serde_json::json!({
+                            "id": turn.id.0,
+                            "operation": turn.operation.as_str(),
+                            "author": turn.author,
+                            "text": turn.text,
+                            "state": turn.state,
+                            "strict": turn.strict,
+                            "created": turn.created.to_rfc3339(),
+                            "job": turn.job,
+                            "error": turn.error,
+                        })).collect::<Vec<_>>(),
+                    })
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                if let Some(thread) = thread_opt {
+                    println!("Thread: {} (created: {})", thread.id, thread.created.to_rfc3339());
+                    for turn in &thread.turns {
+                        let author_str: String = turn.author.clone().into();
+                        let state_str: String = turn.state.clone().into();
+                        println!(
+                            "  Turn {} [{}] {}: {}",
+                            turn.id.0,
+                            state_str,
+                            author_str,
+                            turn.text.chars().take(80).collect::<String>()
+                        );
+                        if let Some(error) = &turn.error {
+                            println!("    error: {error}");
+                        }
+                    }
+                } else {
+                    println!("Thread {} not found.", thread);
+                }
+            }
+        }
+        JobsAction::Cancel { thread, turn } => {
+            let thread_id = ThreadId::new(thread.clone())?;
+            let turn_id = TurnId(turn);
+            // Use Jobs::cancel_turn which handles both queued and running turns for conversation threads.
+            let result = jobs.cancel_turn(&thread, turn_id)?;
+            println!("{}", result);
         }
     }
     Ok(())
@@ -474,6 +598,13 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roomia_core::{
+        adapter::Config,
+        jobs::{Job, Status},
+        route::ConversationOnLimit,
+        thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId},
+    };
+    use std::process;
 
     /// #394: a kept checkout with nothing to save offers no recovery steps.
     #[test]
@@ -494,6 +625,128 @@ mod tests {
 
         let saved = text("/w on roomia/a.\nInspect it with `git -C /w status`");
         assert!(saved.contains("roomia job a --recover"), "{saved}");
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_action_reply_creates_thread_and_returns_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        
+        // Create a job to have a thread
+        let mut job = Job::queued("test-job".into(), "claude", &Config::default(), "task", process::id());
+        jobs.save(&job)?;
+        
+        // Reply to the thread
+        let output = jobs_action_command(
+            JobsAction::Reply {
+                thread: "test-job".into(),
+                message: "Hello, thread!".into(),
+                operation: None,
+                author: "person".into(),
+                strict: false,
+            },
+            room.path(),
+        );
+        
+        // Should succeed and return a receipt
+        assert!(output.is_ok());
+        
+        // Verify the thread was created with the turn
+        let thread = Thread::load(room.path(), &ThreadId::new("test-job")?)?.context("thread not found")?;
+        assert_eq!(thread.turns.len(), 1);
+        assert_eq!(thread.turns[0].text, "Hello, thread!");
+        assert_eq!(thread.turns[0].state, DeliveryState::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_action_status_shows_thread() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        
+        // Create a job and add a turn to its thread
+        let mut job = Job::queued("test-job2".into(), "claude", &Config::default(), "task", process::id());
+        jobs.save(&job)?;
+        
+        let new_turn = NewTurn {
+            operation: OperationId::new("op1")?,
+            author: Author::Person,
+            text: "First turn".into(),
+            state: DeliveryState::Queued,
+            strict: false,
+            job: Some("test-job2".into()),
+        };
+        Thread::append(room.path(), &ThreadId::new("test-job2")?, new_turn, Utc::now())?;
+        
+        // Status should show the thread
+        let output = jobs_action_command(
+            JobsAction::Status {
+                thread: "test-job2".into(),
+                json: false,
+            },
+            room.path(),
+        );
+        
+        assert!(output.is_ok());
+        
+        // JSON output should work too
+        let output = jobs_action_command(
+            JobsAction::Status {
+                thread: "test-job2".into(),
+                json: true,
+            },
+            room.path(),
+        );
+        
+        assert!(output.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_action_cancel_cancels_queued_turn() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        
+        // Create a finished read-only job with a conversation
+        let mut job = Job::running("test-job3".into(), "claude", &Config::default(), "task", process::id());
+        job.status = Status::Done;
+        job.chair = Some(1);
+        job.session = Some("session-1".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)?;
+        jobs.hold_conversation("test-job3", 3, ConversationOnLimit::Cancel)?;
+        
+        // Add a queued turn
+        let new_turn = NewTurn {
+            operation: OperationId::new("op1")?,
+            author: Author::Person,
+            text: "Turn to cancel".into(),
+            state: DeliveryState::Queued,
+            strict: false,
+            job: Some("test-job3".into()),
+        };
+        let appended = Thread::append(room.path(), &ThreadId::new("test-job3")?, new_turn, Utc::now())?;
+        let turn_id = appended.turn().id;
+        
+        // Cancel the turn
+        let output = jobs_action_command(
+            JobsAction::Cancel {
+                thread: "test-job3".into(),
+                turn: turn_id.0,
+            },
+            room.path(),
+        );
+        
+        assert!(output.is_ok());
+        
+        // Verify the turn was cancelled
+        let thread = Thread::load(room.path(), &ThreadId::new("test-job3")?)?.context("thread not found")?;
+        let cancelled_turn = thread.turns.iter().find(|t| t.id == turn_id).context("turn not found")?;
+        assert_eq!(cancelled_turn.state, DeliveryState::Cancelled);
         Ok(())
     }
 }
