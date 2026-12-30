@@ -726,9 +726,15 @@ pub struct QuotaProgram {
     pub blocks: Vec<QuotaBlock>,
 }
 
-/// An account, or one model family of an account, with its windows or its error.
+/// An account, or one model pool of an account, with its windows or its error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaBlock {
+    /// The provider behind this account (`agy`, `claude`, `codex`, `opencode`...).
+    pub provider: String,
+    /// The account name, without any model pool suffix (`agy`, `claude2`, `work`, `Zen`...).
+    pub account: String,
+    /// The model family/pool inside the account (`Claude`, `Gemini`), when windows split by pool.
+    pub pool: Option<String>,
     pub title: String,
     pub status: QuotaStatus,
 }
@@ -758,6 +764,15 @@ fn split_family(name: &str) -> (&str, Option<&str>) {
     (name, None)
 }
 
+/// Display title for one quota block: `account · pool` when the block is a model pool inside an
+/// account, else the account name as it is.
+fn block_title(account: &str, pool: Option<&str>) -> String {
+    match pool {
+        Some(pool) => format!("{account} · {pool}"),
+        None => account.to_owned(),
+    }
+}
+
 /// Groups the rows by program, then by account, then by model family. Programs and accounts come
 /// out alphabetically; inside an account, windows without a family come first, then the families
 /// alphabetically. OpenCode puts Zen first and is always boxed.
@@ -770,11 +785,7 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     let mut programs: Vec<QuotaProgram> = Vec::new();
     for row in &sorted {
         let program = row.program.as_str();
-        let accounts_in_program = sorted
-            .iter()
-            .filter(|other| other.program == program)
-            .count();
-        let blocks = row_blocks(row, accounts_in_program > 1);
+        let blocks = row_blocks(row);
         match programs.last_mut() {
             Some(last) if last.name == program => last.blocks.extend(blocks),
             _ => programs.push(QuotaProgram {
@@ -790,11 +801,15 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     programs
 }
 
-/// The blocks of one account: one when it has at most one family, else one per family. `named`
-/// puts the account in a family title (`agy2 Claude`) when its program has other accounts.
-fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
+/// The blocks of one account: one when its windows carry no model pool (or it has an error or
+/// availability line), else one per pool. Each block keeps its provider, account and pool
+/// separate and formats pooled titles as `account · pool`.
+fn row_blocks(row: &QuotaRow) -> Vec<QuotaBlock> {
     let QuotaStatus::Windows(windows) = &row.status else {
         return vec![QuotaBlock {
+            provider: row.program.clone(),
+            account: row.account.clone(),
+            pool: None,
             title: row.account.clone(),
             status: row.status.clone(),
         }];
@@ -810,23 +825,27 @@ fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
             None => families.push((family, vec![window])),
         }
     }
-    if families.len() <= 1 {
-        let group = families.pop().map(|(_, group)| group).unwrap_or_default();
+    if families.is_empty() {
         return vec![QuotaBlock {
+            provider: row.program.clone(),
+            account: row.account.clone(),
+            pool: None,
             title: row.account.clone(),
-            status: QuotaStatus::Windows(group),
+            status: QuotaStatus::Windows(Vec::new()),
         }];
     }
     families.sort_by(|a, b| a.0.cmp(&b.0));
     families
         .into_iter()
-        .map(|(family, group)| QuotaBlock {
-            title: match family {
-                Some(family) if named => format!("{} {family}", row.account),
-                Some(family) => family,
-                None => row.account.clone(),
-            },
-            status: QuotaStatus::Windows(group),
+        .map(|(pool, group)| {
+            let title = block_title(&row.account, pool.as_deref());
+            QuotaBlock {
+                provider: row.program.clone(),
+                account: row.account.clone(),
+                pool,
+                title,
+                status: QuotaStatus::Windows(group),
+            }
         })
         .collect()
 }
@@ -2288,7 +2307,7 @@ mod tests {
                     ("claude3", both.to_vec()),
                 ],
             ),
-            // Families become blocks with short window names.
+            // Families become blocks with short window names, keeping the account name.
             (
                 vec![windows_row(
                     "agy",
@@ -2296,7 +2315,10 @@ mod tests {
                 )],
                 "agy",
                 true,
-                vec![("Claude", both.to_vec()), ("Gemini", both.to_vec())],
+                vec![
+                    ("agy · Claude", both.to_vec()),
+                    ("agy · Gemini", both.to_vec()),
+                ],
             ),
             // Names without a family suffix are unchanged.
             (
@@ -2305,7 +2327,7 @@ mod tests {
                 false,
                 vec![("copilot", unchanged.to_vec())],
             ),
-            // With other accounts, a family title names its account.
+            // With other accounts, pooled titles use the same `account · pool` form.
             (
                 vec![
                     windows_row("agy2", &["5 h Claude", "5 h Gemini"]),
@@ -2315,8 +2337,8 @@ mod tests {
                 true,
                 vec![
                     ("agy", vec!["5 h"]),
-                    ("agy2 Claude", vec!["5 h"]),
-                    ("agy2 Gemini", vec!["5 h"]),
+                    ("agy2 · Claude", vec!["5 h"]),
+                    ("agy2 · Gemini", vec!["5 h"]),
                 ],
             ),
         ] {
@@ -2328,5 +2350,56 @@ mod tests {
         }
         assert_eq!(split_family("5 h Gemini"), ("5 h", Some("Gemini")));
         assert_eq!(split_family("Premium requests"), ("Premium requests", None));
+    }
+
+    #[test]
+    fn standalone_agy_pools_keep_provider_account_and_pool_distinct_from_native_claude() {
+        let rows = [
+            windows_row("claude", &["5 h", "Weekly"]),
+            windows_row("claude2", &["5 h", "Weekly"]),
+            windows_row(
+                "agy",
+                &["5 h Gemini", "Weekly Gemini", "5 h Claude", "Weekly Claude"],
+            ),
+        ];
+        let tree = group_quotas(&rows);
+        let identities: Vec<_> = tree
+            .iter()
+            .flat_map(|program| &program.blocks)
+            .map(|block| {
+                (
+                    block.provider.as_str(),
+                    block.account.as_str(),
+                    block.pool.as_deref(),
+                    block.title.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("agy", "agy", Some("Claude"), "agy · Claude"),
+                ("agy", "agy", Some("Gemini"), "agy · Gemini"),
+                ("claude", "claude", None, "claude"),
+                ("claude", "claude2", None, "claude2"),
+            ]
+        );
+
+        // Even a single-pool agy reading or a renamed agy account keeps provider, account and pool.
+        let mut renamed = windows_row("agy", &["5 h Gemini", "Weekly Gemini"]);
+        renamed.account = "work".into();
+        let single_pool = group_quotas(&[renamed]);
+        assert_eq!(single_pool.len(), 1);
+        assert_eq!(single_pool[0].blocks.len(), 1);
+        let block = &single_pool[0].blocks[0];
+        assert_eq!(
+            (
+                block.provider.as_str(),
+                block.account.as_str(),
+                block.pool.as_deref(),
+                block.title.as_str(),
+            ),
+            ("agy", "work", Some("Gemini"), "work · Gemini")
+        );
     }
 }
