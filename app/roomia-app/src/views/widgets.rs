@@ -89,6 +89,7 @@ pub enum Icon {
     Lock,
     Plug,
     Person,
+    Token,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -260,6 +261,20 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                 })
                 .collect();
             poly(&mut p, &hub);
+        }
+        Icon::Token => {
+            // The mockup's database cylinder (design.js `token`), drawn in its 24px
+            // viewBox scaled into the 14px icon space.
+            let radii = point(px(5.25 * s / 14.), px(2.3333 * s / 14.));
+            p.move_to(o(12.25, 4.0833));
+            p.arc_to(radii, px(0.), true, true, o(1.75, 4.0833));
+            p.arc_to(radii, px(0.), true, true, o(12.25, 4.0833));
+            p.move_to(o(1.75, 4.0833));
+            p.line_to(o(1.75, 9.9167));
+            p.cubic_bezier_to(o(12.25, 9.9167), o(1.75, 12.8333), o(12.25, 12.8333));
+            p.line_to(o(12.25, 4.0833));
+            p.move_to(o(1.75, 7.));
+            p.cubic_bezier_to(o(12.25, 7.), o(1.75, 9.9167), o(12.25, 9.9167));
         }
     }
     if let Ok(path) = p.build() {
