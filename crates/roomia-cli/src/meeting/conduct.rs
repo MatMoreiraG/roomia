@@ -62,6 +62,9 @@ struct Decision {
     finish: Option<Finish>,
     #[serde(default)]
     hands: Vec<HandAnswer>,
+    /// A result for a check whose original question was interrupted by a newer event.
+    #[serde(default)]
+    check: Option<checks::CheckReport>,
     #[serde(default)]
     next: Option<Next>,
 }
@@ -156,7 +159,7 @@ fn step(
     }
 
     let now = Utc::now();
-    if let Some(last) = current_question(room, &meeting, now)?
+    if let Question::Pending(last) = current_question(room, &meeting, &live, now)?
         && last.reach(&live) == Reach::Replaced
     {
         return Ok(Step::Replaced {
@@ -313,7 +316,8 @@ fn advance(
     let Some(NextAction::Planned(Phase::Guest(seat))) = meeting.next_step() else {
         return Ok(None);
     };
-    if meeting.time_is_up(Utc::now()) || meeting.has_pending_checks() {
+    let now = Utc::now();
+    if meeting.time_is_up(now) || meeting.next_check_to_route(now).is_some() {
         return Ok(None);
     }
     let id = meeting.id();
@@ -338,7 +342,7 @@ fn skip(room: &Path, id: &str, seat: u8, error: &anyhow::Error) -> Result<()> {
         let floor = NextAction::Planned(Phase::Guest(seat));
         if meeting.next_step() == Some(floor)
             && !meeting.time_is_up(now)
-            && !meeting.has_pending_checks()
+            && meeting.next_check_to_route(now).is_none()
         {
             let event = format!("skip.{seat}.{}", last_sequence(meeting));
             meeting.skip_guest(&event, seat, &reason, now)?;
@@ -356,10 +360,6 @@ fn id_prefix(meeting: &Meeting) -> String {
     format!("conduct.{}.{}.", meeting.id(), last_sequence(meeting))
 }
 
-fn needs_check(meeting: &Meeting, now: DateTime<Utc>) -> bool {
-    !meeting.has_pending_priority() && !meeting.time_is_up(now) && meeting.has_pending_checks()
-}
-
 /// What to tell about a question that this attempt did not hand over.
 fn standing(request: &Request) -> String {
     let id = &request.id;
@@ -372,19 +372,67 @@ fn standing(request: &Request) -> String {
     }
 }
 
-/// The newest question of the step `meeting` is at, unless it was withdrawn.
-fn current_question(room: &Path, meeting: &Meeting, now: DateTime<Utc>) -> Result<Option<Request>> {
-    let prefix = if needs_check(meeting, now) {
-        checks::id_prefix(meeting)
-    } else {
-        id_prefix(meeting)
-    };
-    let store = Store::new(room);
-    store.expire(now)?;
-    Ok(newest(&store, &prefix)?.filter(|last| !last.dismissed))
+/// A check can outlive the event sequence at which it was sent. When several checks
+/// were queued together, the next one could only have been asked after the previous result.
+fn interrupted_check(store: &Store, meeting: &Meeting, requested: u64) -> Result<Option<Request>> {
+    let start = meeting
+        .events()
+        .iter()
+        .rev()
+        .take_while(|event| event.sequence > requested)
+        .find(|event| matches!(event.kind, EventKind::CheckResult { .. }))
+        .map_or(requested, |event| event.sequence);
+    let prefix = format!("check.{}.", meeting.id());
+    Ok(store.requests()?.into_iter().rfind(|request| {
+        !request.dismissed
+            && !matches!(request.state, State::Queued | State::Unavailable { .. })
+            && request
+                .id
+                .strip_prefix(&prefix)
+                .and_then(|suffix| suffix.split_once('.'))
+                .and_then(|(sequence, _)| sequence.parse::<u64>().ok())
+                .is_some_and(|sequence| (start..last_sequence(meeting)).contains(&sequence))
+    }))
 }
 
-/// Routes a pending command check to the leader first, or asks for the next meeting decision.
+/// A priority reply is a new decision. Once it is recorded, an interrupted check
+/// still belongs to the session that may have received the original command.
+enum Question {
+    Check,
+    Decision,
+    Pending(Request),
+}
+
+fn current_question(
+    room: &Path,
+    meeting: &Meeting,
+    live: &Target,
+    now: DateTime<Utc>,
+) -> Result<Question> {
+    let store = Store::new(room);
+    store.expire(now)?;
+    let mut next = Question::Decision;
+    let mut prefix = id_prefix(meeting);
+    if let Some(check) = meeting.next_check_to_route(now) {
+        if let Some(previous) = interrupted_check(&store, meeting, check.sequence)? {
+            if previous.reach(live) == Reach::Replaced {
+                return Ok(Question::Pending(previous));
+            }
+        } else {
+            next = Question::Check;
+            prefix = checks::id_prefix(meeting);
+        }
+    }
+    if let Some(last) = newest(&store, &prefix)?
+        && !last.dismissed
+        && last.reach(live) != Reach::Unsent
+    {
+        return Ok(Question::Pending(last));
+    }
+    Ok(next)
+}
+
+/// A sent question stays bound to its session even when the time limit or wording changes.
 fn ask_leader(
     room: &Path,
     meeting: &Meeting,
@@ -392,51 +440,26 @@ fn ask_leader(
     now: DateTime<Utc>,
     deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
 ) -> Result<Request> {
-    if let Some(last) = current_question(room, meeting, now)? {
-        match last.reach(live) {
-            Reach::Replaced => bail!(
+    match current_question(room, meeting, live, now)? {
+        Question::Pending(last) => {
+            ensure!(
+                last.reach(live) != Reach::Replaced,
                 "replaced session: question {} is pending for another leader session",
                 last.id
-            ),
-            // Kept even if its text would differ now: a new question would be a resend.
-            Reach::Busy | Reach::Ambiguous => return Ok(last),
-            Reach::Unsent | Reach::Acknowledged => {}
+            );
+            Ok(last)
+        }
+        Question::Check => checks::ask(room, meeting, live, now, deliver),
+        Question::Decision => {
+            let store = Store::new(room);
+            let text = |id: &str| request_text(room, meeting, id, now);
+            let stored = store_request(&store, &id_prefix(meeting), live, text, now)?;
+            if matches!(stored.state, State::Queued | State::Unavailable { .. }) {
+                return Ok(deliver(&store, &stored.id, live)?);
+            }
+            Ok(stored)
         }
     }
-    if needs_check(meeting, now) {
-        checks::ask(room, meeting, live, now, deliver)
-    } else {
-        ask(room, meeting, live, now, deliver)
-    }
-}
-
-/// Puts the decision that `meeting` waits for to the leader session `live`. Asking again for the
-/// same step keeps the request, and `deliver` runs only for one that was not sent yet.
-fn ask(
-    room: &Path,
-    meeting: &Meeting,
-    live: &Target,
-    now: DateTime<Utc>,
-    deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
-) -> Result<Request> {
-    let store = Store::new(room);
-    store.expire(now)?;
-    // A question already sent stays when only the time limit ran out since: `apply` then accepts
-    // nothing but a conclusion.
-    if let Some(last) = newest(&store, &id_prefix(meeting))?
-        && !last.dismissed
-        && last.target.same_session(live)
-        && !matches!(last.state, State::Queued | State::Unavailable { .. })
-        && last.text == request_text(room, meeting, &last.id, last.created)
-    {
-        return Ok(last);
-    }
-    let text = |id: &str| request_text(room, meeting, id, now);
-    let stored = store_request(&store, &id_prefix(meeting), live, text, now)?;
-    if matches!(stored.state, State::Queued | State::Unavailable { .. }) {
-        return Ok(deliver(&store, &stored.id, live)?);
-    }
-    Ok(stored)
 }
 
 /// The delivery to the session that runs this command, which reads its output.
@@ -478,16 +501,35 @@ fn request_text(room: &Path, meeting: &Meeting, id: &str, now: DateTime<Utc>) ->
 }
 
 /// What the leader has to decide now, with an example answer.
-fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, &'static str) {
+fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, String) {
     let round = meeting.round();
     let pending = meeting.has_pending_priority();
     let mut task = String::new();
     if pending {
-        task.push_str("The person spoke: answer them in your message before the meeting goes on. ");
+        task.push_str("The person spoke. Answer them in your message. ");
     }
     if meeting.time_is_up(now) {
         task.push_str("The time limit is spent, so conclude the meeting.");
-        return (task, r#"{"message": "We stop here.", "next": "conclude"}"#);
+        return (
+            task,
+            r#"{"message": "We stop here.", "next": "conclude"}"#.into(),
+        );
+    }
+    if pending && (meeting.phase() != Some(Phase::Opening) || meeting.has_pending_checks()) {
+        task.push_str("Leave the pending decisions for the next question.");
+        return (task, r#"{"message": "We will include that."}"#.into());
+    }
+    if let Some(check) = meeting.next_check_to_route(now) {
+        task.push_str(
+            "A newer event interrupted a check that may have reached this session. Do not run \
+             it again. Report the result you have, or give a reason with a null exit code if \
+             the outcome is unknown.",
+        );
+        let example = serde_json::json!({
+            "message": "The check was interrupted.",
+            "check": {"request_id": check.id, "output": "Outcome unknown.", "exit_code": null}
+        });
+        return (task, example.to_string());
     }
     let example = match meeting.phase() {
         Some(Phase::Opening) => {
@@ -508,7 +550,10 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, &'static str) {
                 .limits
                 .rounds
                 .is_some_and(|limit| round >= limit);
-            if last {
+            let hands = meeting.hands_for_review();
+            if !hands.is_empty() {
+                task.push_str(&format!("The regular turns in round {round} are over."));
+            } else if last {
                 task.push_str(&format!(
                     "Round {round} is over and it was the last one: set \"next\" to \"conclude\"."
                 ));
@@ -519,18 +564,14 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, &'static str) {
                     round + 1
                 ));
             }
-            if pending && !last {
-                task.push_str(
-                    " If you open a round now, your message only answers the person, and you are \
-                     asked for the opening next.",
-                );
-            }
-            let hands = meeting.hands();
             if !hands.is_empty() {
                 task.push_str(
-                    "\n\nThese guests raised a hand. Answer in \"hands\" with \"admit\", \
-                     \"defer\" or \"decline\". An admitted guest speaks once more in this round, \
-                     so leave out \"next\" when you admit one.\n",
+                    "\n\nReview every hand below in one \"hands\" list. Use \"admit\", \
+                     \"defer\" until the next round, or \"decline\". Each admitted guest \
+                     speaks once more in the order listed. Leave out \"next\" when admitting \
+                     anyone. Without an admission you may leave out \"next\" for a separate \
+                     decision, or set it to \"conclude\" or, if another round is available, \
+                     \"round\".\n",
                 );
             }
             for hand in &hands {
@@ -545,22 +586,25 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, &'static str) {
                     cut(&quote(&hand.reason), MAX_REASON)
                 ));
             }
-            match (hands.first(), last) {
-                (Some(_), _) => {
-                    r#"{"message": "One more point.", "hands": [{"seat": 1, "action": "admit", "note": ""}]}"#
-                }
-                (None, false) => r#"{"message": "Now compare the costs.", "next": "round"}"#,
-                (None, true) => r#"{"message": "We ship the preview.", "next": "conclude"}"#,
+            if !hands.is_empty() {
+                let answers: Vec<_> = hands
+                    .iter()
+                    .map(|hand| serde_json::json!({"seat": hand.seat, "action": "admit"}))
+                    .collect();
+                return (
+                    task,
+                    serde_json::json!({"message": "Go ahead.", "hands": answers}).to_string(),
+                );
+            }
+            if last {
+                r#"{"message": "We ship the preview.", "next": "conclude"}"#
+            } else {
+                r#"{"message": "Now compare the costs.", "next": "round"}"#
             }
         }
-        // Only a remark from the person stops the meeting at a guest.
-        Some(Phase::Guest(seat)) => {
-            task.push_str(&format!("Guest {seat} speaks after it."));
-            r#"{"message": "Yes, we include that."}"#
-        }
-        None => "{}",
+        Some(Phase::Guest(_)) | None => "{}",
     };
-    (task, example)
+    (task, example.to_owned())
 }
 
 /// The discussion since the leader's last message; the newest entries when it is too long.
@@ -623,6 +667,14 @@ fn check_current(store: &Store, room: &Path, meeting: &Meeting, id: &str) -> Res
             )
         })?;
     ensure!(!request.dismissed, "question {id} was withdrawn");
+    if let Some(check) = meeting.next_check_to_route(request.created) {
+        let original = interrupted_check(store, meeting, check.sequence)?
+            .context("the interrupted check is no longer current")?;
+        ensure!(
+            original.target.same_session(&request.target),
+            "the check belongs to another leader session"
+        );
+    }
     ensure!(
         // As asked: a time limit that ran out since is `apply`'s to enforce.
         request.text == request_text(room, meeting, id, request.created),
@@ -661,13 +713,54 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
     );
     let pending = meeting.has_pending_priority();
     let phase = meeting.phase();
+    let interrupted = meeting.next_check_to_route(now);
+    let preempted = pending || interrupted.is_some();
+    if preempted {
+        ensure!(
+            decision.finish.is_none()
+                && decision.hands.is_empty()
+                && decision.next != Some(Next::Round),
+            "answer this question before deciding on turns or rounds"
+        );
+    }
+    match (interrupted, &decision.check) {
+        (Some(check), Some(report)) => {
+            ensure!(!conclude, "report the result before concluding");
+            ensure!(
+                report.request_id.trim() == check.id,
+                "expected a result for {}",
+                check.id
+            );
+            meeting.record_check_result(
+                Actor::Leader,
+                &format!("{id}.result"),
+                &check.id,
+                &report.output,
+                report.exit_code,
+                now,
+            )?;
+        }
+        (Some(_), None) => ensure!(conclude, "a check still awaits a result"),
+        (None, Some(_)) => bail!("the check is not the current decision"),
+        (None, None) => {}
+    }
+    if !preempted && !meeting.time_is_up(now) {
+        let review = meeting.hands_for_review();
+        ensure!(
+            review.len() == decision.hands.len()
+                && review
+                    .iter()
+                    .all(|hand| decision.hands.iter().any(|answer| answer.seat == hand.seat)),
+            "answer every hand awaiting review in one batch"
+        );
+    }
     match (phase, decision.finish) {
         (Some(Phase::FinishRequested(seat)), Some(finish)) => {
             let allow = finish == Finish::Allow;
             meeting.answer_finish(Actor::Leader, &format!("{id}.finish"), seat, allow, now)?;
         }
         (Some(Phase::FinishRequested(seat)), None) => ensure!(
-            conclude,
+            conclude || preempted,
             "guest {seat} asks to go on: set \"finish\" to \"allow\" or \"decline\""
         ),
         (_, Some(_)) => bail!("no guest asked to go on, so leave out \"finish\""),
@@ -698,11 +791,8 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
         meeting.decide_hands(Actor::Leader, &format!("{id}.hands"), &hands, now)?;
     }
 
-    let open = decision.next == Some(Next::Round);
-    let number = meeting.round().saturating_add(1);
-    // The message opens the new round, except when it answers the person: that comes first.
-    if open && !pending {
-        meeting.open_round(Actor::Leader, number, now)?;
+    if decision.next == Some(Next::Round) {
+        meeting.open_round(Actor::Leader, meeting.round().saturating_add(1), now)?;
     }
     let turn = NewTurn {
         speaker: Speaker::Leader,
@@ -712,14 +802,15 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
         edited: false,
     };
     meeting.speak(&format!("{id}.message"), turn, now)?;
-    if open && pending {
-        meeting.open_round(Actor::Leader, number, now)?;
-    }
     if conclude {
         meeting.conclude_rounds(Actor::Leader, now)?;
     }
+    // Declining the last finish request can leave a hand review or round decision next.
     ensure!(
-        pending || meeting.phase() != Some(Phase::Complete),
+        preempted
+            || decision.finish.is_some()
+            || !decision.hands.is_empty()
+            || meeting.phase() != Some(Phase::Complete),
         "the round is over: admit a hand, or set \"next\" to \"round\" or \"conclude\""
     );
     Ok(())
@@ -794,7 +885,7 @@ mod tests {
 
     fn question(room: &Path, id: &str) -> Result<Request> {
         let meeting = Meeting::load(room, id)?;
-        ask(room, &meeting, &leader("s"), Utc::now(), hand_over)
+        ask_leader(room, &meeting, &leader("s"), Utc::now(), hand_over)
     }
 
     fn decide(room: &Path, id: &str, request: &str, json: &str) -> Result<Meeting> {
@@ -1130,6 +1221,105 @@ mod tests {
     }
 
     #[test]
+    fn hand_review_is_complete_and_refreshes_after_withdrawal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        decide(room, &id, &opening.id, r#"{"message":"Open."}"#)?;
+        for seat in [1, 2] {
+            reply(room, &id, seat, "Point.")?;
+            Meeting::update(room, &id, Utc::now(), |meeting| {
+                meeting.raise_hand(&format!("h{seat}"), seat, "More", Utc::now())
+            })?;
+        }
+        let review = question(room, &id)?;
+        let partial = r#"{"message":"Only one.","hands":[{"seat":1,"action":"admit"}]}"#;
+        assert!(decide(room, &id, &review.id, partial).is_err());
+        assert!(
+            decide(
+                room,
+                &id,
+                &review.id,
+                r#"{"message":"Next.","next":"round"}"#
+            )
+            .is_err()
+        );
+        assert_eq!(Meeting::load(room, &id)?.hands_for_review().len(), 2);
+
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.withdraw_hand("lower", 1, Utc::now())
+        })?;
+        assert!(decide(room, &id, &review.id, partial).is_err());
+        let review = question(room, &id)?;
+        assert!(!review.text.contains("Guest 1:\n> More"));
+        assert!(review.text.contains("Guest 2:\n> More"));
+        assert!(review.text.contains(r#""seat":2"#));
+        let deferred = r#"{"message":"Later.","hands":[{"seat":2,"action":"defer"}]}"#;
+        decide(room, &id, &review.id, deferred)?;
+        let next = question(room, &id)?;
+        assert!(!next.text.contains("Review every hand"));
+        decide(
+            room,
+            &id,
+            &next.id,
+            r#"{"message":"Again.","next":"round"}"#,
+        )?;
+        reply(room, &id, 1, "One.")?;
+        reply(room, &id, 2, "Two.")?;
+        assert!(
+            question(room, &id)?
+                .text
+                .contains("Guest 2 (deferred before)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn priority_preempts_finish_and_hand_review_before_the_extra_turn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        decide(room, &id, &opening.id, r#"{"message":"Open."}"#)?;
+        reply(room, &id, 1, "First.")?;
+        reply(room, &id, 2, "Second.")?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.raise_hand("h", 1, "More", Utc::now())?;
+            meeting.request_finish("f", 2, Utc::now())
+        })?;
+        let finish = question(room, &id)?;
+        let decline = r#"{"message":"Next.","finish":"decline"}"#;
+        remark_by_person(room, &id, "Pause.")?;
+        assert!(decide(room, &id, &finish.id, decline).is_err());
+        let priority = question(room, &id)?;
+        assert!(!priority.text.contains("asks to go on"));
+        assert!(decide(room, &id, &priority.id, decline).is_err());
+        let answer = r#"{"message":"Understood."}"#;
+        let saved = decide(room, &id, &priority.id, answer)?;
+        assert_eq!(saved.phase(), Some(Phase::FinishRequested(2)));
+        let finish = question(room, &id)?;
+        decide(room, &id, &finish.id, decline)?;
+
+        let review = question(room, &id)?;
+        remark_by_person(room, &id, "Focus on tests.")?;
+        let admit = r#"{"message":"Go ahead.","hands":[{"seat":1,"action":"admit"}]}"#;
+        assert!(decide(room, &id, &review.id, admit).is_err());
+        let priority = question(room, &id)?;
+        assert!(decide(room, &id, &priority.id, admit).is_err());
+        decide(room, &id, &priority.id, answer)?;
+        let review = question(room, &id)?;
+        decide(room, &id, &review.id, admit)?;
+        remark_by_person(room, &id, "Keep it short.")?;
+        let priority = question(room, &id)?;
+        let saved = decide(room, &id, &priority.id, answer)?;
+        assert_eq!(saved.phase(), Some(Phase::Guest(1)));
+        reply(room, &id, 1, "Tests.")?;
+        assert!(Meeting::load(room, &id)?.hands().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_remark_from_the_person_during_a_failed_call_skips_nobody() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = dir.path();
@@ -1199,7 +1389,7 @@ mod tests {
         let request = question(room, &id)?;
         let later = Utc::now() + chrono::TimeDelta::minutes(2);
         let meeting = Meeting::load(room, &id)?;
-        let again = ask(room, &meeting, &leader("s"), later, hand_over)?;
+        let again = ask_leader(room, &meeting, &leader("s"), later, hand_over)?;
         assert_eq!(again, request);
         let done = serde_json::from_str(r#"{"message": "Done.", "next": "conclude"}"#)?;
         let meeting = store_decision(room, &id, &request.id, &leader("s"), &done, later)?;
@@ -1338,6 +1528,104 @@ mod tests {
             .context("missing result")?;
         assert_eq!(recorded.output, "M src/lib.rs\n");
         assert_eq!(recorded.exit_code, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_check_recovers_only_its_outcome_in_the_original_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        decide(room, &id, &opening.id, r#"{"message":"Open."}"#)?;
+        reply(room, &id, 1, "Point.")?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.request_check("c1", 1, "git status", Utc::now())?;
+            meeting.request_check("c2", 1, "pwd", Utc::now())
+        })?;
+        let run = |session| {
+            step(
+                room,
+                &id,
+                || Ok(leader(session)),
+                |_, _| panic!("guest before checks"),
+            )
+        };
+        let Step::Pending {
+            request: first,
+            text: Some(_),
+            ..
+        } = run("s")?
+        else {
+            bail!("expected the first check");
+        };
+        assert!(matches!(
+            run("s")?,
+            Step::Pending {
+                state: State::Sending,
+                text: None,
+                ..
+            }
+        ));
+        let store = Store::new(room);
+        store.expire(Utc::now() + chrono::TimeDelta::minutes(5))?;
+        remark_by_person(room, &id, "Wait.")?;
+        let priority = question(room, &id)?;
+        assert!(priority.text.contains("Wait."));
+        let stale = checks::CheckReport {
+            request_id: "c1".into(),
+            output: "ok".into(),
+            exit_code: Some(0),
+        };
+        assert!(checks::store_result(room, &id, &first, &leader("s"), &stale, Utc::now()).is_err());
+        decide(room, &id, &priority.id, r#"{"message":"Noted."}"#)?;
+
+        assert!(
+            matches!(run("other")?, Step::Replaced { request, state: State::Ambiguous { .. }, .. } if request == first)
+        );
+        let Step::Pending {
+            request: recovery,
+            text: Some(text),
+            ..
+        } = run("s")?
+        else {
+            bail!("expected the interrupted check outcome");
+        };
+        assert!(text.contains("Do not run it again."));
+        assert!(!text.contains("git status"));
+        assert!(
+            matches!(run("s")?, Step::Pending { request, text: None, .. } if request == recovery)
+        );
+        let wrong = r#"{"message":"Done.","check":{"request_id":"c2","output":"Unknown."}}"#;
+        assert!(decide(room, &id, &recovery, wrong).is_err());
+        let report =
+            r#"{"message":"Interrupted.","check":{"request_id":"c1","output":"Unknown."}}"#;
+        assert!(
+            store_decision(
+                room,
+                &id,
+                &recovery,
+                &leader("other"),
+                &serde_json::from_str(report)?,
+                Utc::now()
+            )
+            .is_err()
+        );
+        let saved = decide(room, &id, &recovery, report)?;
+        assert!(decide(room, &id, &recovery, report).is_err());
+        assert_eq!(saved.check_results().len(), 1);
+        assert_eq!(saved.check_result_for("c1").unwrap().exit_code, None);
+        let next = question(room, &id)?;
+        assert!(next.text.contains("Request ID: c2"));
+        assert!(next.text.contains("report-check"));
+        assert_eq!(
+            store
+                .requests()?
+                .iter()
+                .filter(|request| request.id.starts_with("check."))
+                .count(),
+            2
+        );
         Ok(())
     }
 
