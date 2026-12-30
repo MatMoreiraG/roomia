@@ -38,6 +38,7 @@ mod blame;
 mod changes;
 mod ci;
 mod claims;
+mod commit_detail;
 mod commits;
 mod file_view;
 mod header;
@@ -302,6 +303,8 @@ impl ProjectView {
         }
         self.issues
             .sync(root, shown && self.sub == ProjectSub::Issues, cx);
+        self.ci
+            .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
         self.commits
             .sync(root, shown && self.sub == ProjectSub::Commits, cx);
         if !shown {
@@ -496,10 +499,10 @@ impl Render for ProjectView {
                     .into_any_element(),
             ),
             ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
-            ProjectSub::Ci => Some(self.ci.render(self).into_any_element()),
+            ProjectSub::Ci => Some(self.ci.render(self, cx).into_any_element()),
             ProjectSub::Commits => Some(
                 self.commits
-                    .render_list(&theme, &self.source, cx)
+                    .render_list(&theme, &self.code, &self.source, cx)
                     .into_any_element(),
             ),
         };

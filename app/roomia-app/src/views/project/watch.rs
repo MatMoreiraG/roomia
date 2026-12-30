@@ -30,6 +30,7 @@ impl ProjectView {
                 let Ok(every) = this.update(cx, |view, cx| {
                     let outcome = view.repo.apply_result(&request, result);
                     if outcome.changed() {
+                        view.ci.sync(&view.repo, view.sub == ProjectSub::Ci, cx);
                         cx.notify();
                     }
                     view.every
