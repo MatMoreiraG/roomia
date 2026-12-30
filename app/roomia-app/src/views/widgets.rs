@@ -626,24 +626,6 @@ fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
     )
 }
 
-/// A one-line card: the tinted card look with only a row of `content`, `sizes.top_card_height`
-/// tall.
-pub fn strip_card(theme: &Theme, tint: Color, content: impl IntoElement) -> Div {
-    card_frame(theme, tint).child(
-        div()
-            .relative()
-            .h(px(theme.sizes.top_card_height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(theme.sizes.pad_small))
-            .px(px(theme.sizes.pad))
-            .bg(hsla(tint.alpha(theme.card.head)))
-            .text_size(px(theme.sizes.text))
-            .child(content),
-    )
-}
-
 /// The card's border, background, wash and shadow.
 fn card_frame(theme: &Theme, tint: Color) -> Div {
     let style = &theme.card;
