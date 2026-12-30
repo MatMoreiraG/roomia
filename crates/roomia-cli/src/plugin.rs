@@ -163,6 +163,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         Action::Log { action } => {
             let dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
+            let mut out = io::stdout();
             match action {
                 LogAction::Show {
                     id,
@@ -171,9 +172,9 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                     json,
                 } => show_log(&dir, &id, &Filter { since, call }, json)?,
                 LogAction::Verify { id: Some(id), .. } => {
-                    exit_with(report_log("", activity_log::verify(&dir, &id)));
+                    exit_with(report_log(&mut out, "", activity_log::verify(&dir, &id)));
                 }
-                LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&dir)),
+                LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&mut out, &dir)),
                 LogAction::AcceptTime { id } => {
                     require_terminal(
                         env::var_os("ROOMIA_ROLE").is_some(),
@@ -186,11 +187,13 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                     }
                 }
                 LogAction::Export { id, file } => {
-                    let report = activity_log::export(&dir, &id, &file).map(|exported| {
-                        println!("{}: {} records.", file.display(), exported.lines);
-                        exported.report
+                    exit_with(match activity_log::export(&dir, &id, &file) {
+                        Ok(exported) => {
+                            writeln!(out, "{}: {} records.", file.display(), exported.lines)
+                                .and_then(|()| report_log(&mut out, "", Ok(exported.report)))
+                        }
+                        Err(error) => report_log(&mut out, "", Err(error)),
                     });
-                    exit_with(report_log("", report));
                 }
             }
         }
@@ -259,47 +262,56 @@ fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
 }
 
 /// Print one result, each line after `prefix`. Returns the exit code it asks for.
-fn report_log(prefix: &str, report: Result<VerifyReport, LogError>) -> i32 {
+fn report_log(
+    out: &mut impl Write,
+    prefix: &str,
+    report: Result<VerifyReport, LogError>,
+) -> io::Result<i32> {
     let report = match report {
         Ok(report) => report,
         Err(error) => {
             eprintln!("{prefix}{}", plain_line(&error.to_string()));
-            return error.exit_code();
+            return Ok(error.exit_code());
         }
     };
     for note in &report.notes {
-        println!("{prefix}Note: {}", plain_line(&note.to_string()));
+        writeln!(out, "{prefix}Note: {}", plain_line(&note.to_string()))?;
     }
     let line = match &report.status {
         Status::Intact => format!("OK: {} records.", report.records),
         Status::Broken { seq, reason } => format!("Broken at seq {seq}: {reason}"),
         Status::AnchorsBroken { n, reason } => format!("Broken at anchor {n}: {reason}"),
     };
-    println!("{prefix}{}", plain_line(&line));
-    report.exit_code()
+    writeln!(out, "{prefix}{}", plain_line(&line))?;
+    Ok(report.exit_code())
 }
 
 /// Check every log, also after a broken one. Returns the exit code: a broken log outweighs an
 /// unreadable one.
-fn verify_all_logs(dir: &Path) -> i32 {
+fn verify_all_logs(out: &mut impl Write, dir: &Path) -> io::Result<i32> {
     let reports = match activity_log::verify_all(dir) {
         Ok(reports) => reports,
-        Err(error) => return report_log("", Err(error)),
+        Err(error) => return report_log(out, "", Err(error)),
     };
     if reports.is_empty() {
-        println!("No activity logs.");
+        writeln!(out, "No activity logs.")?;
     }
-    let codes: Vec<i32> = reports
-        .into_iter()
-        .map(|(id, report)| report_log(&format!("{}: ", plain_line(&id)), report))
-        .collect();
+    let mut codes = Vec::new();
+    for (id, report) in reports {
+        codes.push(report_log(out, &format!("{}: ", plain_line(&id)), report)?);
+    }
     if codes.contains(&1) {
-        return 1;
+        return Ok(1);
     }
-    codes.into_iter().max().unwrap_or(0)
+    Ok(codes.into_iter().max().unwrap_or(0))
 }
 
-fn exit_with(code: i32) {
+/// 1 says that a log is broken, so a result nobody could read is a 2.
+fn exit_with(code: io::Result<i32>) {
+    let code = code.unwrap_or_else(|error| {
+        eprintln!("could not print the result: {error}");
+        2
+    });
     if code != 0 {
         std::process::exit(code);
     }

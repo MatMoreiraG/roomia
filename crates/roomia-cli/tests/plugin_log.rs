@@ -32,15 +32,19 @@ fn log(root: &Path, args: &[&str]) -> Output {
 }
 
 fn roomia(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_roomia"))
+    command(root, args).output().unwrap()
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+    command
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
         .arg("plugin")
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    command
 }
 
 fn text(output: &Output) -> String {
@@ -202,4 +206,39 @@ fn export_copies_the_log_once_and_reports_its_check() {
         fs::read_to_string(root.join("evidence.jsonl")).unwrap(),
         edited
     );
+}
+
+#[test]
+fn a_log_whose_records_are_gone_is_not_shown_as_an_empty_one() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write(root, "hello", &["ok"]);
+    fs::remove_file(root.join(LOG).join("hello.jsonl")).unwrap();
+    let shown = log(root, &["show", "hello"]);
+    assert_eq!(shown.status.code(), Some(1));
+    let error = String::from_utf8(shown.stderr).unwrap();
+    assert!(error.contains("log broken at seq 1"), "{error}");
+}
+
+/// 1 says that a log is broken. A result that could not be printed is not that, nor a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_that_cannot_be_printed_is_an_error_of_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write(root, "hello", &["ok"]);
+    for args in [
+        &["log", "verify", "hello"][..],
+        &["log", "verify", "--all"],
+        &["log", "export", "hello", "copy.jsonl"],
+    ] {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = command(root, args).stdout(full).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.starts_with("could not print the result"), "{error}");
+    }
 }

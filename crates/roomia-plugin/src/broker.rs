@@ -797,6 +797,7 @@ impl Broker {
         let plugin_id = &self.common.manifest.id;
         let summary = audit.approval_summary();
         let approval = if granted {
+            self.log.flush()?;
             self.approvals.decide(plugin_id, permission, &summary)
         } else {
             None
@@ -824,6 +825,7 @@ impl Broker {
             (decision, summary.clone())
         });
         let mut sent = false;
+        let mut log_error = None;
         let result = if !allowed {
             Err(self.common.denial(Capability::Net))
         } else {
@@ -852,7 +854,8 @@ impl Broker {
                         .decision(decision.as_ref().map_or(Decision::Allowed, |(d, _)| *d))
                         .args(summary.as_str(), summary.as_bytes())
                         .result(NET_STARTED);
-                    log.append(entry).map_err(|_| {
+                    log.append(entry).map_err(|error| {
+                        log_error = Some(error);
                         HostError::Failed("could not write the activity log".into())
                     })?;
                     sent = true;
@@ -875,6 +878,10 @@ impl Broker {
                 }
             })
         };
+        // No plugin runs without its log.
+        if let Some(error) = log_error {
+            return Err(error);
+        }
         let entry = audit.entry(&result, decision);
         let entry = entry.micros(micros(started));
         if sent {
@@ -2184,6 +2191,65 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_cannot_be_logged_never_leaves_and_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        broker.net = net::Client::with_resolver(|_, _| panic!("the request left"));
+        // From here on, no refusal is written that would fail as well.
+        for _ in 0..=MAX_REFUSALS {
+            post(&mut broker);
+        }
+        // The next head cannot replace a directory.
+        let head = roomia_plugin_log::head_path(dir.path(), "hello");
+        fs::remove_file(&head).ok();
+        fs::create_dir_all(head.join("x")).unwrap();
+        let mut input = Vec::new();
+        let get = NetRequest {
+            method: "GET".into(),
+            url: "https://example.test/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        write_frame(&mut input, &Response::Import(Import::NetFetch(get))).unwrap();
+        let mut output = Vec::new();
+        let init = Request::Call(Call::Init);
+        let error = broker
+            .exchange(&mut input.as_slice(), &mut output, init)
+            .unwrap_err();
+        assert!(!error.is::<Crash>(), "{error:#}");
+        let mut output = output.as_slice();
+        assert!(matches!(
+            read_frame(&mut output).unwrap(),
+            Some(Request::Call(Call::Init))
+        ));
+        assert_eq!(read_frame::<Request>(&mut output).unwrap(), None);
+    }
+
+    #[test]
+    fn earlier_calls_are_on_disk_while_a_person_is_asked() {
+        struct Reads(PathBuf, Mutex<Vec<String>>);
+        impl Approver for Reads {
+            fn approve(&self, _: &str, _: &str, _: &str) -> Result<ApprovalDecision> {
+                let calls = records(&self.0).into_iter().map(|record| record.call);
+                self.1.lock().unwrap().extend(calls);
+                Ok(ApprovalDecision::Deny)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = Arc::new(Reads(dir.path().into(), Mutex::default()));
+        broker.approvals = Approvals::new(false, Some(approver.clone()));
+        // The first use of a grant is written at once, with all before it.
+        post(&mut broker);
+        call(&mut broker, Import::TimerClear(1));
+        approver.1.lock().unwrap().clear();
+        post(&mut broker);
+        assert_eq!(*approver.1.lock().unwrap(), ["net.fetch", "timer.clear"]);
+        broker.log.close().unwrap();
     }
 
     #[cfg(unix)]

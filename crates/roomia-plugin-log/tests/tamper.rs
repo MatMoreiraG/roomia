@@ -685,14 +685,13 @@ fn a_clock_jump_is_logged_also_when_its_flag_cannot_be_written() {
     let flag = dir.join(format!("{ID}.clock"));
     fs::create_dir(&flag).unwrap();
     let mut writer = open(dir, Options::default());
-    let call = || Entry::new(Kind::Call, "net.fetch");
-    writer.append(call()).unwrap();
+    writer.append(Entry::new(Kind::Call, "net.fetch")).unwrap();
     writer.flush().unwrap();
     fs::remove_dir(&flag).unwrap();
     assert!(!untrusted_time(dir, ID));
-    writer.append(call()).unwrap();
-    writer.close().unwrap();
+    writer.flush().unwrap();
     assert!(untrusted_time(dir, ID));
+    writer.close().unwrap();
     let report = verify(dir, ID).unwrap();
     assert!(report.is_intact());
     assert!(matches!(
