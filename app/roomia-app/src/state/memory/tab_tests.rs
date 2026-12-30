@@ -777,3 +777,45 @@ fn graph_shape_persists_across_restarts_and_room_changes() {
     assert_eq!(reloaded.graph_shape(), GraphShape::World);
     assert_eq!(reloaded.graph.shape(), GraphShape::World);
 }
+
+#[test]
+fn comments_go_only_where_core_takes_them() {
+    for path in ["decisions/a.md", "knowledge/a.md", "open/a.md"] {
+        assert!(can_comment(path, Some("codex")), "{path}");
+        assert!(!can_comment(path, Some("roomia")), "{path}");
+        assert!(!can_comment(path, None), "{path}");
+    }
+    for path in ["user/a.md", "problems/a.md", "Start.md"] {
+        assert!(!can_comment(path, Some("codex")), "{path}");
+    }
+}
+
+#[test]
+fn a_comment_draft_survives_a_failed_save_and_clears_on_success() {
+    let mut tab = MemoryTab::default();
+    tab.open_comment("decisions/a.md");
+    let comment = tab.comment.as_mut().unwrap();
+    assert_eq!(comment.submit(), None);
+    comment.input = crate::state::line_input::LineInput::new(" Still true ");
+    assert_eq!(comment.submit().as_deref(), Some("Still true"));
+    assert_eq!(comment.submit(), None, "one save at a time");
+
+    // A save in flight keeps its box, and another note's result is not this one's.
+    tab.open_comment("decisions/b.md");
+    tab.finish_comment("decisions/b.md", Ok(()));
+    assert!(tab.comment.as_ref().unwrap().saving());
+
+    tab.finish_comment("decisions/a.md", Err("locked".into()));
+    tab.open_comment("decisions/a.md");
+    let comment = tab.comment.as_mut().unwrap();
+    assert_eq!(comment.status, CommentStatus::Failed("locked".into()));
+    assert_eq!(comment.submit().as_deref(), Some("Still true"));
+
+    tab.finish_comment("decisions/a.md", Ok(()));
+    let comment = tab.comment.as_ref().unwrap();
+    assert_eq!(comment.status, CommentStatus::Saved("Still true".into()));
+    assert_eq!(comment.input.text(), "");
+
+    tab.open_comment("decisions/a.md");
+    assert_eq!(tab.comment.as_ref().unwrap().status, CommentStatus::Editing);
+}

@@ -22,7 +22,7 @@ use roomia_core::{
     room::Room,
     settings::TomlFile,
     vault::{
-        NoteActor, RebuildReport, RebuildSelection, Vault,
+        NoteActor, NoteChange, RebuildReport, RebuildSelection, Vault,
         affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
         inventory, is_user_note,
@@ -1265,6 +1265,23 @@ pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result
         .map_err(|error| format!("{error:#}"))
 }
 
+/// Appends the user's comment to the note at `relative`, as `roomia note comment` does.
+pub fn comment_note(room_path: &Path, relative: &str, text: &str) -> Result<(), String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    // `change_note` reports success without a vault, and the comment would be lost.
+    if !vault.exists() {
+        return Err(words::vault_gone().into());
+    }
+    vault
+        .change_note(
+            NoteActor::User,
+            relative,
+            NoteChange::Comment(text.to_owned()),
+        )
+        .map_err(|error| format!("{error:#}"))
+}
+
 pub fn find_obsidian() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).find_map(|dir| {
@@ -2182,6 +2199,15 @@ mod tests {
         let (_project, room_path) = test_room(temp.path());
         assert!(save_user_note(&room_path, "../knowledge/agent.md", "x").is_err());
         assert!(save_user_note(&room_path, "user/nested/note.md", "x").is_err());
+    }
+
+    #[test]
+    fn a_comment_needs_a_vault_and_a_note_that_takes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        assert!(comment_note(&room_path, "decisions/a.md", "x").is_err());
+        let relative = create_user_note(&room_path, None).unwrap();
+        assert!(comment_note(&room_path, &relative, "x").is_err());
     }
 
     #[test]
