@@ -286,6 +286,18 @@ fn report(id: &str, segments: Vec<PathBuf>, walker: &Walker, status: Status) -> 
 pub fn verify(dir: &Path, id: &str) -> Result<VerifyReport, LogError> {
     check_id(id)?;
     let segs = segments(dir, id)?;
+    let report = verify_segments(dir, id, segs.clone());
+    // A running plugin may rotate its log during the walk, which then misses a segment.
+    if !report.as_ref().is_ok_and(VerifyReport::is_intact) {
+        let now = segments(dir, id)?;
+        if now != segs {
+            return verify_segments(dir, id, now);
+        }
+    }
+    report
+}
+
+fn verify_segments(dir: &Path, id: &str, segs: Vec<PathBuf>) -> Result<VerifyReport, LogError> {
     let head = read_head(dir, id)?;
     let anchor_file = read_anchor_file(dir)?;
     let anchored = anchor_file.as_ref().is_some_and(|file| {
@@ -404,9 +416,23 @@ fn anchor_torn_note(file: &AnchorFile, notes: &mut Vec<Note>) {
     }
 }
 
-/// `verify --all`: every plugin with a log in `dir`.
-pub fn verify_all(dir: &Path) -> Result<Vec<VerifyReport>, LogError> {
-    plugin_ids(dir)?.iter().map(|id| verify(dir, id)).collect()
+/// A plugin id and what [`verify`] says of its log.
+pub type Checked = (String, Result<VerifyReport, LogError>);
+
+/// `verify --all`: every plugin with a log in `dir`, or with an anchor that says it had one.
+/// `Err` only when the folder or the anchors cannot be read.
+pub fn verify_all(dir: &Path) -> Result<Vec<Checked>, LogError> {
+    let mut ids = plugin_ids(dir)?;
+    if let Some(file) = read_anchor_file(dir)? {
+        ids.extend(file.lines.into_iter().flatten().map(|anchor| anchor.plugin));
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let report = verify(dir, &id);
+            (id, report)
+        })
+        .collect())
 }
 
 /// Verifies a file written by [`crate::export`]: the chain only, as there is no head or anchor

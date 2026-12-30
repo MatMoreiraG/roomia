@@ -8,11 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use roomia_core::room::Room;
 use roomia_plugin::{
-    activity_log::{self, Filter, LogError, Status},
+    activity_log::{self, Filter, LogError, Status, VerifyReport},
     approval::Approver,
     broker, cli,
     grants::{self, By, Grants},
@@ -61,12 +61,33 @@ pub enum LogAction {
     Show {
         /// Plugin id.
         id: String,
+        /// Only records from this time on, such as 2026-12-29T10:00:00Z.
+        #[arg(long, value_name = "TIME")]
+        since: Option<DateTime<Utc>>,
+        /// Only this call, such as net.fetch, or every call of one interface, such as net.
+        #[arg(long)]
+        call: Option<String>,
+        /// Print each record as it is stored, as one JSON object per line.
+        #[arg(long)]
+        json: bool,
     },
-    /// Check that the plugin's activity log was not changed. Exits 1 when it is broken and 2
-    /// when it cannot be checked.
+    /// Check that activity logs were not changed. Exits 1 when one is broken and 2 when one
+    /// cannot be checked.
     Verify {
         /// Plugin id.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Check the log of every plugin that has one, installed or not.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Copy the plugin's whole activity log into one new file, then check the log as
+    /// `plugin log verify` does.
+    Export {
+        /// Plugin id.
         id: String,
+        /// The file to write. It must not exist yet.
+        file: PathBuf,
     },
 }
 
@@ -135,8 +156,26 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             let dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
             match action {
-                LogAction::Show { id } => show_log(&dir, &id)?,
-                LogAction::Verify { id } => verify_log(&dir, &id),
+                LogAction::Show {
+                    id,
+                    since,
+                    call,
+                    json,
+                } => show_log(&dir, &id, &Filter { since, call }, json)?,
+                LogAction::Verify { id: Some(id), .. } => {
+                    exit_with(report_log("", activity_log::verify(&dir, &id)));
+                }
+                LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&dir)),
+                LogAction::Export { id, file } => {
+                    ensure!(
+                        file.symlink_metadata().is_err(),
+                        "{} already exists",
+                        file.display()
+                    );
+                    let exported = activity_log::export(&dir, &id, &std::path::absolute(&file)?)?;
+                    println!("{}: {} records.", file.display(), exported.lines);
+                    exit_with(report_log("", Ok(exported.report)));
+                }
             }
         }
         Action::Run { id } => {
@@ -167,23 +206,37 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn show_log(dir: &Path, id: &str) -> Result<()> {
-    let shown = match activity_log::show(dir, id, &Filter::default()) {
+/// `text` for the terminal. A log holds text that a plugin or whoever changed the file chose.
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
+    let shown = match activity_log::show(dir, id, filter) {
         Ok(shown) => shown,
         Err(LogError::NotFound(_)) => {
-            println!("No activity yet.");
+            eprintln!("No activity yet.");
             return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
     let mut out = io::stdout().lock();
     for record in &shown.records {
-        // A record holds text a plugin chose, which must not drive the terminal.
-        let line: String = activity_log::format_record(record)
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        writeln!(out, "{line}")?;
+        if json {
+            // JSON leaves DEL and the C1 controls bare. Escaped, the line means the same.
+            for c in record.to_line().trim_end().chars() {
+                if c.is_control() {
+                    write!(out, "\\u{:04x}", u32::from(c))?;
+                } else {
+                    write!(out, "{c}")?;
+                }
+            }
+            writeln!(out)?;
+        } else {
+            writeln!(out, "{}", plain(&activity_log::format_record(record)))?;
+        }
     }
     if shown.unreadable_lines > 0 {
         eprintln!("Unreadable lines: {}", shown.unreadable_lines);
@@ -191,27 +244,50 @@ fn show_log(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_log(dir: &Path, id: &str) {
-    let report = match activity_log::verify(dir, id) {
+/// Print one result, each line after `prefix`. Returns the exit code it asks for.
+fn report_log(prefix: &str, report: Result<VerifyReport, LogError>) -> i32 {
+    let report = match report {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(error.exit_code());
+            eprintln!("{prefix}{}", plain(&error.to_string()));
+            return error.exit_code();
         }
     };
     for note in &report.notes {
-        println!("Note: {note}");
+        println!("{prefix}Note: {note}");
     }
-    match &report.status {
-        Status::Intact => println!("OK: {} records.", report.records),
-        Status::Broken { seq, reason } => {
-            println!("Broken at seq {seq}: {reason}");
-            std::process::exit(1);
-        }
-        Status::AnchorsBroken { n, reason } => {
-            println!("Broken at anchor {n}: {reason}");
-            std::process::exit(1);
-        }
+    let line = match &report.status {
+        Status::Intact => format!("OK: {} records.", report.records),
+        Status::Broken { seq, reason } => format!("Broken at seq {seq}: {reason}"),
+        Status::AnchorsBroken { n, reason } => format!("Broken at anchor {n}: {reason}"),
+    };
+    println!("{prefix}{}", plain(&line));
+    report.exit_code()
+}
+
+/// Check every log, also after a broken one. Returns the exit code: a broken log outweighs an
+/// unreadable one.
+fn verify_all_logs(dir: &Path) -> i32 {
+    let reports = match activity_log::verify_all(dir) {
+        Ok(reports) => reports,
+        Err(error) => return report_log("", Err(error)),
+    };
+    if reports.is_empty() {
+        println!("No activity logs.");
+    }
+    let codes: Vec<i32> = reports
+        .into_iter()
+        .map(|(id, report)| report_log(&format!("{}: ", plain(&id)), report))
+        .collect();
+    if codes.contains(&1) {
+        return 1;
+    }
+    codes.into_iter().max().unwrap_or(0)
+}
+
+fn exit_with(code: i32) {
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
@@ -380,6 +456,32 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello"]).is_err());
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello", "timer", "--all"]).is_err());
+    }
+
+    #[test]
+    fn log_verify_requires_an_id_or_all_and_show_takes_its_filters() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(["plugin", "log"].iter().chain(arguments)).map(|cli| cli.action)
+        };
+        assert!(parse(&["verify", "hello"]).is_ok());
+        assert!(parse(&["verify", "--all"]).is_ok());
+        assert!(parse(&["verify"]).is_err());
+        assert!(parse(&["verify", "hello", "--all"]).is_err());
+        assert!(parse(&["show", "hello", "--since", "yesterday"]).is_err());
+        let action = parse(&[
+            "show",
+            "hello",
+            "--since",
+            "2026-12-29T10:00:00-03:00",
+            "--call",
+            "net",
+            "--json",
+        ]);
+        assert!(matches!(
+            action.unwrap(),
+            Action::Log { action: LogAction::Show { since: Some(since), call: Some(call), json: true, .. } }
+                if since.to_rfc3339() == "2026-12-29T13:00:00+00:00" && call == "net"
+        ));
     }
 
     #[test]

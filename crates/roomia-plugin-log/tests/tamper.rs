@@ -513,8 +513,45 @@ fn show_filters_by_time_and_call() {
     assert_eq!(show(dir, ID, &exact).unwrap().records.len(), 6);
     let line = roomia_plugin_log::format_record(&all.records[0]);
     assert!(line.contains("call net.fetch allowed ok"), "{line}");
+}
 
-    assert_eq!(verify_all(dir).unwrap().len(), 1);
+#[test]
+fn verify_all_reports_every_plugin_and_one_whose_files_are_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for id in ["edited", "erased", "fine"] {
+        let plugin = Plugin {
+            id: id.into(),
+            ..plugin()
+        };
+        let mut writer = Writer::open(dir, plugin, t0(), Options::default()).unwrap();
+        for i in 1..=3 {
+            writer.append(entry(i)).unwrap();
+        }
+        let mut anchors = Anchors::open(dir).unwrap();
+        writer.anchor(&mut anchors, t0()).unwrap();
+        writer.close().unwrap();
+    }
+    let path = current_path(dir, "edited");
+    let mut all = lines(&path);
+    all[1] = all[1].replace("ok", "no");
+    write_lines(&path, &all);
+    fs::remove_file(current_path(dir, "erased")).unwrap();
+    fs::remove_file(head_path(dir, "erased")).unwrap();
+
+    let bad: Vec<_> = verify_all(dir)
+        .unwrap()
+        .into_iter()
+        .map(|(id, report)| (id, report.unwrap().first_bad_seq()))
+        .collect();
+    assert_eq!(
+        bad,
+        [
+            ("edited".to_string(), Some(2)),
+            ("erased".to_string(), Some(1)),
+            ("fine".to_string(), None),
+        ]
+    );
 }
 
 #[test]

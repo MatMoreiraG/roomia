@@ -732,6 +732,9 @@ roomia plugin log export ID FILE
 record matches `ID.head`, and checks each anchor in `anchors.jsonl` appears in the plugin's chain.
 It exits 0 when the chain holds, 1 when it is broken (printing the first bad `seq` and why), 2
 when a file cannot be read. Quarantining a plugin whose chain is broken is `not built yet`.
+`--all` checks every plugin that has a log or an anchor, installed or not, goes on after a broken
+one and exits 1 when any is broken. `export` writes the log into a new file, broken or not, and
+then prints and exits as `verify` does.
 
 What it does not stop: a program running as the user can rewrite the whole log, the head and the
 anchors together. That matches the README's own limit for the role sandbox. Signing heads with a

@@ -7,6 +7,7 @@
 //! - `ID.open`: present while a writer has the log open; left behind by a crash;
 //! - `anchors.jsonl`: the anchor chain shared by every plugin.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -180,12 +181,12 @@ pub fn segments(dir: &Path, id: &str) -> Result<Vec<PathBuf>, LogError> {
     Ok(paths)
 }
 
-/// Plugin ids that have a segment or a head in `dir`, sorted.
-pub fn plugin_ids(dir: &Path) -> Result<Vec<String>, LogError> {
-    let mut ids = std::collections::BTreeSet::new();
+/// Plugin ids that have a segment or a head in `dir`.
+pub(crate) fn plugin_ids(dir: &Path) -> Result<BTreeSet<String>, LogError> {
+    let mut ids = BTreeSet::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
         Err(e) => return Err(io_err(dir)(e)),
     };
     for entry in entries {
@@ -202,7 +203,7 @@ pub fn plugin_ids(dir: &Path) -> Result<Vec<String>, LogError> {
             ids.insert(id.to_string());
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
 }
 
 /// Complete lines (without `\n`) and the bytes after the last newline, if any.
