@@ -1,5 +1,6 @@
 // OpenCode loads this first in the Windows sandbox (see `os::OPENCODE_PRELOAD` in roomwrap.rs). An
-// app container can't do three things OpenCode needs, and each one stops it.
+// app container can't do three things OpenCode needs, and each one stops it. roomia writes a line
+// above this one: `const given = [...]`, the real paths the run was given.
 const fs = require("fs");
 const path = require("path");
 const child = require("child_process");
@@ -7,8 +8,18 @@ const { callbackify, promisify } = require("util");
 
 const denied = (error) => error.code === "EPERM" || error.code === "EACCES";
 
+// The folders above the given ones and above the run's own TEMP. The container can't look at them,
+// but they are there, and they are no links, since a real path goes through them. About any other
+// refused path nothing is known, so its error stays.
+const above = new Set();
+for (let dir of [...given, process.env.TEMP].filter(Boolean)) {
+  while (dir !== (dir = path.dirname(dir))) above.add(dir.toLowerCase());
+}
+const refused = (error, name) =>
+  denied(error) && above.has(path.resolve(String(name)).toLowerCase());
+
 // 1. Windows looks up the drive letter for `realpath` in a service closed to the container. The
-// links are followed one by one here instead, and a folder it can't look at counts as no link.
+// links are followed one by one here instead.
 const split = (full) => {
   const { root } = path.parse(full);
   return [root, full.slice(root.length).split(path.sep).filter(Boolean)];
@@ -21,7 +32,7 @@ function follow(name) {
     try {
       if (fs.lstatSync(next).isSymbolicLink()) target = path.resolve(done, fs.readlinkSync(next));
     } catch (error) {
-      if (!denied(error)) throw error;
+      if (!refused(error, next)) throw error;
     }
     if (target === undefined) {
       done = next;
@@ -48,11 +59,11 @@ fs.realpath = Object.assign(callbackify(fs.promises.realpath), {
   native: callbackify(fs.promises.realpath),
 });
 
-// 2. OpenCode asks whether each folder above its own exists. A refused one does.
+// 2. OpenCode asks whether each folder above its own exists.
 const { access } = fs.promises;
 fs.promises.access = (name, mode) =>
   access(name, mode).catch((error) => {
-    if (mode || !denied(error)) throw error;
+    if (mode || !refused(error, name)) throw error;
   });
 fs.access = callbackify(fs.promises.access);
 

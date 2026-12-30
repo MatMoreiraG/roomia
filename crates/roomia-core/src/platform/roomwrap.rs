@@ -747,21 +747,28 @@ pub(crate) fn sandbox_args(
         mounts.bind("--bind", &temp);
         mounts.env.push(("CLAUDE_CODE_TMPDIR".into(), temp.into()));
     }
-    // A file of the run's own: roomwrap keeps it open, so another run couldn't replace it.
-    if let Some(preload) = os::OPENCODE_PRELOAD
-        && super::runs_opencode(policy.cli)
-    {
-        let path = fresh_dir(&state_folder("opencode-preload")?)?.join("preload.js");
-        fs::write(&path, preload)?;
-        mounts.bind("--ro-bind", &path);
-        mounts.env.push(("BUN_INSPECT_PRELOAD".into(), path.into()));
-    }
     for path in budgets {
         if !covered(&path) {
             mounts.bind("--ro-bind", &path);
         }
     }
     mounts.bind("--ro-bind", policy.routing);
+    // A file of the run's own: roomwrap keeps it open, so another run couldn't replace it.
+    if let Some(preload) = os::OPENCODE_PRELOAD
+        && super::runs_opencode(policy.cli)
+    {
+        let given: Vec<_> = mounts
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--bind" || pair[0] == "--ro-bind")
+            .map(|pair| pair[1].to_string_lossy())
+            .collect();
+        let given = serde_json::to_string(&given)?;
+        let path = fresh_dir(&state_folder("opencode-preload")?)?.join("preload.js");
+        fs::write(&path, format!("const given = {given};\n{preload}"))?;
+        mounts.bind("--ro-bind", &path);
+        mounts.env.push(("BUN_INSPECT_PRELOAD".into(), path.into()));
+    }
     mounts.flag("--chdir");
     mounts.args.push(workspace.into());
     Ok(mounts)
@@ -1445,6 +1452,13 @@ mod roomwrap_tests {
                 await promisify(fs.access)("C:\\Users");
                 await assert.rejects(fs.promises.access("C:\\Users", fs.constants.R_OK));
                 await assert.rejects(fs.promises.access("none"), { code: "ENOENT" });
+                // Refused, so it is not known to be no link, or to be there.
+                for (const name of ["closed-link", "closed-link\\sub", "closed", "closed\\none"]) {
+                    assert.throws(() => fs.realpathSync.native(name), { code: "EPERM" }, name);
+                    assert.throws(() => fs.realpathSync(name), { code: "EPERM" }, name);
+                    await assert.rejects(fs.promises.realpath(name), { code: "EPERM" }, name);
+                    await assert.rejects(fs.promises.access(name), { code: "EPERM" }, name);
+                }
                 for (const stop of [
                     (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
                     (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
@@ -1482,11 +1496,21 @@ mod roomwrap_tests {
         fs::create_dir_all(work.join("real/sub"))?;
         let routing = work.join("routing.toml");
         fs::write(&routing, "")?;
-        let linked = Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/j", "link", "real"])
-            .current_dir(&work)
-            .output()?;
-        assert!(linked.status.success(), "{linked:?}");
+        fs::create_dir(work.join("closed"))?;
+        // Only for its owner and administrators, not for the container.
+        let closed = "/inheritance:r /grant:r *S-1-3-4:F *S-1-5-32-544:F";
+        for script in [
+            "mklink /j link real".to_owned(),
+            "mklink /j closed-link real".to_owned(),
+            format!("icacls closed {closed}"),
+            format!("icacls closed-link /l {closed}"),
+        ] {
+            let done = Command::new("cmd.exe")
+                .args(["/d", "/c", &script])
+                .current_dir(&work)
+                .output()?;
+            assert!(done.status.success(), "{done:?}");
+        }
         let mounts = sandbox_args(
             &work,
             &work,

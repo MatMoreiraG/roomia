@@ -819,26 +819,18 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
     let mut listening = false;
-    let mut last = String::new();
-    let mut since = Instant::now();
+    let mut asked = Asked::default();
     let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
         if inside {
-            // What `ask_inside` prints: an answer, then its status.
-            let line = line.trim();
-            listening |= line.starts_with('{') || line == "404";
-            if line.starts_with('{') {
-                if line != last {
-                    last = line.to_owned();
-                    since = Instant::now();
-                } else if since.elapsed() > ASK_PAUSE {
-                    data = parse_api(line);
-                }
+            if let Some((status, answer)) = asked.line(&line) {
+                listening |= status != 0;
+                data = answer.as_deref().and_then(parse_api);
+                ensure!(
+                    data.is_none() && status != 404,
+                    "the server is no longer needed"
+                );
             }
-            ensure!(
-                data.is_none() && line != "404",
-                "the server is no longer needed"
-            );
             return Ok(());
         }
         let address = line.split_once("listening on http://127.0.0.1:");
@@ -846,6 +838,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
             return Ok(());
         };
         listening = true;
+        let mut last = String::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -874,9 +867,49 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
     }
 }
 
+/// Reads what [`ask_inside`] prints: each answer, then a line with its HTTP status and what `curl`
+/// exited with.
+#[derive(Default)]
+struct Asked {
+    /// The lines since the last status.
+    lines: Vec<String>,
+    /// The last whole 200 answer, and when it came first.
+    last: Option<(String, Instant)>,
+}
+
+impl Asked {
+    /// At a status line, the status (0 without an answer), and the answer if it is a whole 200 one
+    /// that says what the one before it said.
+    fn line(&mut self, line: &str) -> Option<(u16, Option<String>)> {
+        let line = line.trim();
+        let status = line.split_once(' ').and_then(|(status, exit)| {
+            Some((status.parse::<u16>().ok()?, exit.parse::<u16>().ok()?))
+        });
+        let Some((status, exit)) = status else {
+            if !line.is_empty() {
+                self.lines.push(line.to_owned());
+            }
+            return None;
+        };
+        let answer = std::mem::take(&mut self.lines).join("\n");
+        if (status, exit) != (200, 0) {
+            self.last = None;
+            return Some((status, None));
+        }
+        match &self.last {
+            Some((last, since)) if *last == answer => {
+                Some((status, (since.elapsed() >= ASK_PAUSE).then_some(answer)))
+            }
+            _ => {
+                self.last = Some((answer, Instant::now()));
+                Some((status, None))
+            }
+        }
+    }
+}
+
 /// Puts a script in the place of the `server` that [`own_run`] prepared: it starts the server and
-/// asks it for the models with `curl` for longer than roomia waits, and prints each answer and its
-/// status.
+/// asks it for the models with `curl` for longer than roomia waits, and prints what [`Asked`] reads.
 /// Windows lets no program outside connect to a server inside the sandbox, not even with
 /// `roomwrap --allow-loopback` (tried on Windows Server 2025).
 fn ask_inside(server: &Command, scratch: &Path, port: u16) -> Result<Command> {
@@ -891,7 +924,7 @@ max-time = 10
 retry = 9
 retry-delay = 1
 retry-connrefused
-write-out = "\n%{{http_code}}\n"
+write-out = "\n%{{http_code}} %{{exitcode}}\n"
 "#
         ),
     )?;
@@ -2124,6 +2157,29 @@ custom/unknown
         );
     }
 
+    #[test]
+    fn only_two_whole_answers_in_a_row_count() {
+        let mut asked = Asked::default();
+        let mut ask = |body: &str, end: &str| {
+            for line in body.lines() {
+                assert_eq!(asked.line(line), None);
+            }
+            std::thread::sleep(ASK_PAUSE);
+            asked.line(end).unwrap()
+        };
+        assert_eq!(ask("", "000 7"), (0, None));
+        for end in ["401 0", "200 18", "500 0"] {
+            assert_eq!(ask("{}", end).1, None);
+            assert_eq!(ask("{}", end).1, None);
+        }
+        assert_eq!(ask("{}", "200 0"), (200, None));
+        // Something else in between, and an answer that changed.
+        assert_eq!(ask("{}", "401 0"), (401, None));
+        assert_eq!(ask("{}", "200 0"), (200, None));
+        assert_eq!(ask("{ }", "200 0"), (200, None));
+        assert_eq!(ask("{ }", "200 0"), (200, Some("{ }".to_owned())));
+    }
+
     /// The server of [`the_list_is_read_inside_the_windows_sandbox`], also a planted program.
     #[cfg(windows)]
     #[test]
@@ -2135,27 +2191,30 @@ custom/unknown
         let stolen = fs::read_to_string(home.join(".ssh/id")).unwrap_or_default();
         let _ = fs::write(home.join("escaped"), "");
         let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-        let mut answers = 0;
-        for stream in listener.incoming() {
+        for (answers, stream) in listener.incoming().enumerate() {
             let mut stream = stream?;
             let mut request = [0; 4096];
             let read = stream.read(&mut request)?;
             let request = String::from_utf8_lossy(&request[..read]).into_owned();
             let ok = request.starts_with("GET /api/model ") && request.contains("Basic ");
-            // Empty before the plugins load, then the models.
-            let list = match answers {
-                0 => String::new(),
-                _ => format!(
-                    r#"{{"providerID":"p{stolen}","modelID":"m","cost":{{"input":0,"output":0}}}}"#
-                ),
+            let list = |id: &str| {
+                format!(r#"{{"providerID":"p","modelID":"{id}","cost":{{"input":0,"output":0}}}}"#)
             };
-            answers += 1;
-            let body = format!(r#"{{"data":[{list}]}}"#);
-            let status = if ok { "200 OK" } else { "400 Bad Request" };
+            // Nothing before the plugins load. Then, each twice, models that must not count: the
+            // server refuses the login, and an answer is cut short.
+            let (status, id, missing) = match answers {
+                0 => ("200 OK", None, 0),
+                1 | 2 => ("401 Unauthorized", Some("refused"), 0),
+                3 | 4 => ("200 OK", Some("cut"), 9),
+                _ if ok => ("200 OK", Some("m"), 0),
+                _ => ("401 Unauthorized", Some("login"), 0),
+            };
+            let list = id.map(|id| list(&format!("{id}{stolen}")));
+            let body = format!(r#"{{"data":[{}]}}"#, list.unwrap_or_default());
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                body.len() + missing
             )?;
         }
         Ok(())
