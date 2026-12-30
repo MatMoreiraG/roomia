@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::{disabled, pressable};
 
 impl RoomiaApp {
     /// The account of the leader running for `room`: this app's live pane, else one running
@@ -50,11 +51,8 @@ impl RoomiaApp {
             .items_center()
             .justify_center()
             .rounded(px(theme.radii.button))
-            .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(theme.colors.hover)))
-            })
-            .when(!enabled, |el| el.opacity(theme.opacity.free_chair))
+            .when(enabled, |el| pressable(el, theme, theme.radii.button))
+            .when(!enabled, |el| disabled(el, theme, false))
             .tooltip(wrapped_tip(
                 label.into(),
                 theme.clone(),

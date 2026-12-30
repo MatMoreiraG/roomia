@@ -1121,7 +1121,7 @@ impl Render for Composer {
             .flex_none()
             .flex()
             .flex_col()
-            .rounded(px(theme.radii.card + 2.0))
+            .rounded(px(theme.radii.composer))
             .bg(hsla(background))
             .border_1()
             .border_color(hsla(border_color))

@@ -1,7 +1,10 @@
 //! Small drawing pieces shared by the views: colour conversion, fonts, icons, the tinted card,
 //! pills and dots. Every colour, size and font comes from the theme.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub mod chat;
 pub mod chat_activity;
@@ -10,11 +13,12 @@ pub mod chat_prose;
 pub mod composer;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,
-    FontWeight, Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
-    Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window,
-    WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder, px, relative, size,
+    AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, DispatchPhase, Div, Font,
+    FontFallbacks, FontWeight, HitboxBehavior, Hsla, IntoElement, LineCap, LineJoin, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
+    Rgba, SharedString, StrokeOptions, Styled, Window, WindowBackgroundAppearance, canvas, div,
+    fill, font, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative,
+    size,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -698,6 +702,141 @@ pub fn pill(theme: &Theme, text: impl Into<SharedString>, color: Color, backgrou
         .child(text.into())
 }
 
+/// The ring of a control focused from the keyboard. It is drawn inside the edge: CSS also
+/// puts 1px of its 2px outline outside, which an inset shadow cannot.
+pub fn focus_ring(theme: &Theme) -> BoxShadow {
+    BoxShadow::new(px(0.), px(0.), hsla(theme.colors.accent_2))
+        .spread_radius(px(2.))
+        .inset()
+}
+
+/// Where one control's hover fade stands.
+#[derive(Default)]
+struct HoverFade {
+    hovered: bool,
+    pressed: bool,
+    from: f32,
+    since: Option<Instant>,
+}
+
+impl HoverFade {
+    /// The strength of the hover fill at `now`, and whether it has stopped changing. The curve
+    /// is CSS `ease`, the default of `transition`.
+    fn at(&self, now: Instant, beat: Duration) -> (f32, bool) {
+        let target = if self.hovered { 1.0 } else { 0.0 };
+        let Some(since) = self.since.filter(|_| !beat.is_zero()) else {
+            return (target, true);
+        };
+        let t = now.duration_since(since).as_secs_f32() / beat.as_secs_f32();
+        if t >= 1.0 {
+            return (target, true);
+        }
+        let eased = super::motion::cubic_bezier(0.25, 0.1, 0.25, 1.0, t);
+        (self.from + (target - self.from) * eased, false)
+    }
+
+    fn turn(&mut self, hovered: bool, now: Instant, beat: Duration) {
+        if hovered != self.hovered {
+            self.from = self.at(now, beat).0;
+            self.since = Some(now);
+            self.hovered = hovered;
+        }
+    }
+}
+
+/// The `quiet` fill that fades in under a hovered control. It goes in as the first child of a
+/// `relative` element with an id, whose hover style redraws it when the pointer comes and goes.
+fn hover_fill(theme: &Theme, radius: f32) -> impl IntoElement {
+    let color = hsla(theme.colors.quiet);
+    let beat = Duration::from_millis(theme.motion.beat_ms);
+    canvas(
+        |bounds, window, cx| {
+            let state = window.use_keyed_state("hover-fill", cx, |_, _| HoverFade::default());
+            (window.insert_hitbox(bounds, HitboxBehavior::Normal), state)
+        },
+        move |bounds, (hitbox, state), window, cx| {
+            let beat = if super::motion::moving() {
+                beat
+            } else {
+                Duration::ZERO
+            };
+            let hovered = hitbox.is_hovered(window);
+            let now = Instant::now();
+            let (strength, settled, pressed) = state.update(cx, |fade, _| {
+                fade.turn(hovered, now, beat);
+                let (strength, settled) = fade.at(now, beat);
+                (strength, settled, fade.pressed)
+            });
+            // While pressed the control's own `active` background shows alone.
+            if !pressed && strength > 0.0 {
+                window.paint_quad(
+                    fill(bounds, color.opacity(strength)).corner_radii(px(radius)),
+                );
+            }
+            if !settled {
+                window.request_animation_frame();
+            }
+            let down = state.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered(window)
+                {
+                    down.update(cx, |fade, _| fade.pressed = true);
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    state.update(cx, |fade, _| fade.pressed = false);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The states of a plain button: fading hover fill, ink text, pressed and keyboard focus.
+/// Call it before the element gets children, and give the element no other `hover`.
+pub fn pressable(
+    element: gpui::Stateful<Div>,
+    theme: &Theme,
+    radius: f32,
+) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
+    let c = &theme.colors;
+    element
+        .relative()
+        .cursor_pointer()
+        .hover(|style| style.text_color(hsla(c.ink)))
+        .active(|style| style.bg(hsla(c.hover)))
+        .focus_visible(|style| {
+            style
+                .text_color(hsla(c.ink))
+                .bg(hsla(c.quiet))
+                .shadow(vec![focus_ring(theme)])
+        })
+        .child(hover_fill(theme, radius))
+}
+
+/// A disabled button: dimmed, with no pressed look. GPUI has no `help` cursor, so the arrow.
+pub fn disabled(
+    element: gpui::Stateful<Div>,
+    theme: &Theme,
+    primary: bool,
+) -> gpui::Stateful<Div> {
+    use gpui::StatefulInteractiveElement;
+    let pressed = if primary {
+        theme.colors.accent
+    } else {
+        theme.colors.quiet
+    };
+    element
+        .opacity(theme.opacity.disabled)
+        .cursor_default()
+        .active(|style| style.bg(hsla(pressed)))
+}
+
 /// A text button: filled with the accent when `primary`, else outlined.
 pub fn button(
     theme: &Theme,
@@ -713,23 +852,28 @@ pub fn button(
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(s.icon_gap))
-        .h(px(s.button + s.small))
-        .px(px(s.pad))
+        .justify_center()
+        .gap(px(s.pad_small))
+        .px(px(s.button_pad_x))
+        .py(px(s.button_pad_y))
+        .whitespace_nowrap()
         .rounded(px(theme.radii.button))
         .cursor_pointer()
-        .text_size(px(s.text_label))
-        .font_weight(FontWeight::MEDIUM)
-        .when(primary, |el| {
-            el.bg(hsla(c.accent))
-                .text_color(hsla(c.text))
-                .hover(|style| style.bg(hsla(c.accent_2)))
-        })
-        .when(!primary, |el| {
-            el.border_1()
-                .border_color(hsla(c.line))
-                .text_color(hsla(c.text))
-                .hover(|style| style.bg(hsla(c.hover)))
+        .text_size(px(s.text))
+        .map(|el| {
+            if primary {
+                el.bg(hsla(c.accent))
+                    .text_color(hsla(c.button_text))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|style| style.bg(hsla(c.accent.brightness(1.12))))
+                    .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
+            } else {
+                let el = el
+                    .border_1()
+                    .border_color(hsla(c.line))
+                    .text_color(hsla(c.muted));
+                pressable(el, theme, theme.radii.button)
+            }
         })
         .child(label.into())
 }
@@ -756,6 +900,7 @@ pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::
         .border_1()
         .border_color(hsla(if on { c.accent_2 } else { c.line }))
         .hover(|style| style.border_color(hsla(c.accent_2)))
+        .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
         .child(div().size(px(knob - 2.0)).rounded_full().bg(hsla(if on {
             c.text
         } else {
@@ -833,16 +978,17 @@ fn tooltip(
     }
 }
 
-/// The drop shadow of a card, unless shadows are off.
+/// The shade under a floating surface, unless shadows are off.
 pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
     element.when(super::motion::shadow(), |el| {
         el.shadow(vec![
             BoxShadow::new(
                 px(0.),
-                px(theme.card.shadow_offset),
-                hsla(theme.colors.shadow),
+                px(theme.card.shade_offset),
+                hsla(theme.colors.scrim),
             )
-            .blur_radius(px(theme.card.shadow_blur)),
+            // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
+            .blur_radius(px(theme.card.shade_blur / 2.0)),
         ])
     })
 }
@@ -857,7 +1003,7 @@ pub fn modal_card(theme: &Theme, width: f32) -> Div {
         .flex()
         .flex_col()
         .gap(px(s.pad_small))
-        .rounded(px(theme.radii.card))
+        .rounded(px(theme.radii.dialog))
         .border_1()
         .border_color(hsla(c.line))
         .bg(hsla(c.card_base))
@@ -930,7 +1076,7 @@ pub fn menu_surface(theme: &Theme) -> Div {
         .flex()
         .flex_col()
         .py(px(s.tiny))
-        .rounded(px(theme.radii.card))
+        .rounded(px(theme.radii.dialog))
         .border(px(s.card_border_width))
         .border_color(hsla(c.line))
         .bg(hsla(c.card_base))
