@@ -15,6 +15,7 @@ use gpui::{
 use roomia_core::{
     jobs::{NextStep, ReviewState, Reviewer, Status},
     models::display_name,
+    vault::explain_reply::display_report,
     workspace::hunks::send_back_note,
 };
 
@@ -1354,7 +1355,10 @@ impl RoomiaApp {
             .reply
             .as_deref()
             .filter(|_| done.is_none() && left.is_none())
-            .map(|reply| preview_text(reply, PREVIEW_LINES, PREVIEW_CHARS, detail.reply_cut).0);
+            .map(|reply| {
+                let reply = display_report(reply);
+                preview_text(reply, PREVIEW_LINES, PREVIEW_CHARS, detail.reply_cut).0
+            });
         let task_open = self.jobs.expanded(Fold::Task);
         let quota_open = self.jobs.expanded(Fold::Quota);
         let fold_head = |button_id: &'static str,

@@ -14,6 +14,7 @@ use chrono::{DateTime, Local, Utc};
 use roomia_core::{
     jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
+    vault::explain_reply::display_report,
     vault::garden::{BATCH_REASON_PREFIX, PENDING_REVIEW_REASON_PREFIX, REVIEW_REASON_PREFIX},
     view::{JobView, QuotaAttemptView, UsageChange},
     workspace::hunks::{LineNote, Unit, line_anchor},
@@ -1044,7 +1045,7 @@ fn report_label(line: &str) -> Option<(usize, &str)> {
 pub fn done_and_left(reply: &str) -> (Option<String>, Option<String>) {
     let mut found: [Vec<&str>; 2] = Default::default();
     let mut current = None;
-    for line in reply.lines() {
+    for line in display_report(reply).lines() {
         let text = if let Some((label, rest)) = report_label(line) {
             current = Some(label);
             rest
@@ -1884,6 +1885,20 @@ mod tests {
             (Some("- a".into()), None)
         );
         assert_eq!(done_and_left("Doneness is high. é"), (None, None));
+    }
+
+    #[test]
+    fn claim_markers_stay_out_of_done_and_left() {
+        let reply = "Done: fixed.\nLeft: nothing\n@@claim One.\n@@quote src/a.rs 1-2";
+        assert_eq!(
+            done_and_left(reply),
+            (Some("fixed.".into()), Some("nothing".into()))
+        );
+        let example = "Done: documented.\n```\n@@claim Example\n@@quote x 1-2\n```";
+        assert_eq!(
+            done_and_left(example).0.as_deref(),
+            Some("documented.\n```\n@@claim Example\n@@quote x 1-2\n```")
+        );
     }
 
     #[test]
