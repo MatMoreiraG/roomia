@@ -45,7 +45,7 @@ use crate::{
     state::{
         icon_style,
         line_input::{self, LineInput, Outcome},
-        meeting::{SetupDraft, StartBlocker},
+        meeting::{Operation, SetupDraft, StartBlocker},
         meeting_catalog::{
             self, Availability, EffortOption, ParticipantCatalog, ParticipantOption, SeatRejection,
         },
@@ -85,8 +85,6 @@ pub(super) struct SetupUiState {
     pub open_menu: Option<(u8, SelectorKind)>,
     menu_cursor: Option<usize>,
     menu_scroll: ScrollHandle,
-    pub starting: bool,
-    pub start_error: Option<String>,
     pub instructions: Option<InstructionsEditor>,
 }
 
@@ -100,8 +98,6 @@ impl SetupUiState {
             open_menu: None,
             menu_cursor: None,
             menu_scroll: ScrollHandle::new(),
-            starting: false,
-            start_error: None,
             instructions: None,
         }
     }
@@ -109,11 +105,11 @@ impl SetupUiState {
     pub(super) fn clear_transient(&mut self) {
         self.topic_focused = false;
         self.open_menu = None;
-        self.start_error = None;
         self.instructions = None;
     }
 
-    pub(super) fn sync_topic(&mut self, slot: &str, topic: &str) {
+    /// Returns whether the form moved to another slot.
+    pub(super) fn sync_topic(&mut self, slot: &str, topic: &str) -> bool {
         let switched_slot = self.topic_slot.as_deref() != Some(slot);
         if switched_slot || (!self.topic_focused && self.topic_input.text() != topic) {
             self.topic_input = LineInput::new(topic);
@@ -121,9 +117,9 @@ impl SetupUiState {
             if switched_slot {
                 self.topic_focused = false;
                 self.open_menu = None;
-                self.start_error = None;
             }
         }
+        switched_slot
     }
 }
 
@@ -154,8 +150,9 @@ impl RoomiaApp {
         } else {
             start_block_reason(draft, catalog)
         };
-        let starting = ui.is_some_and(|state| state.starting);
-        let start_error = ui.and_then(|state| state.start_error.as_deref());
+        let start = Operation::Start(room.to_owned());
+        let starting = self.meetings.operations.is_pending(&start);
+        let start_error = self.meetings.operations.error(&start);
         let open_menu = ui.and_then(|state| state.open_menu);
 
         // Header: "New meeting · slot" and the subtle draft/proposed status pill.
@@ -379,8 +376,9 @@ impl RoomiaApp {
                         .and_then(|tab| tab.draft(&slot_click))
                         .map(|d| d.topic.clone())
                         .unwrap_or_default();
-                    let ui = this.meetings.ensure_setup_ui(&room_click, cx);
-                    ui.sync_topic(&slot_click, &topic);
+                    let ui = this
+                        .meetings
+                        .sync_topic(&room_click, &slot_click, &topic, cx);
                     ui.open_menu = None;
                     ui.topic_focused = true;
                     ui.focus.focus(window, cx);
@@ -422,8 +420,7 @@ impl RoomiaApp {
         // Handle clipboard paste for single-line topic input.
         if (m.control || m.platform) && key == "v" {
             if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let ui = self.meetings.ensure_setup_ui(room, cx);
-                ui.sync_topic(slot, &current_topic);
+                let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
                 for ch in pasted.chars() {
                     let mapped = if matches!(ch, '\n' | '\r' | '\t') {
                         ' '
@@ -437,7 +434,7 @@ impl RoomiaApp {
                     ui.topic_input.key(text, Some(text));
                 }
                 let updated = ui.topic_input.text();
-                ui.start_error = None;
+                self.meetings.dismiss_start_error(room);
                 if let Some(draft) = self
                     .meetings
                     .tab_mut(room)
@@ -452,13 +449,12 @@ impl RoomiaApp {
         }
 
         let typed = line_input::typed(event.keystroke.key_char.as_deref(), m.control, m.platform);
-        let ui = self.meetings.ensure_setup_ui(room, cx);
-        ui.sync_topic(slot, &current_topic);
+        let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
         let outcome = ui.topic_input.key(key, typed);
         match outcome {
             Outcome::Edited => {
                 let updated = ui.topic_input.text();
-                ui.start_error = None;
+                self.meetings.dismiss_start_error(room);
                 if let Some(draft) = self
                     .meetings
                     .tab_mut(room)
@@ -1430,7 +1426,7 @@ impl RoomiaApp {
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
             ui.topic_focused = false;
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         cx.notify();
     }
@@ -1444,7 +1440,7 @@ impl RoomiaApp {
                 ui.open_menu = None;
             }
             ui.topic_focused = false;
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         cx.notify();
     }
@@ -1471,7 +1467,7 @@ impl RoomiaApp {
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         cx.notify();
     }
@@ -1514,7 +1510,7 @@ impl RoomiaApp {
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         cx.notify();
     }
@@ -1542,7 +1538,7 @@ impl RoomiaApp {
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         cx.notify();
     }
@@ -1556,12 +1552,11 @@ impl RoomiaApp {
         if start_block_reason(&draft, catalog).is_some() {
             return;
         }
-        let ui = self.meetings.ensure_setup_ui(room, cx);
-        if ui.starting {
+        let operation = Operation::Start(room.to_owned());
+        if !self.meetings.operations.begin(&operation) {
             return;
         }
-        ui.starting = true;
-        ui.start_error = None;
+        let ui = self.meetings.ensure_setup_ui(room, cx);
         ui.open_menu = None;
         ui.topic_focused = false;
 
@@ -1646,11 +1641,10 @@ impl RoomiaApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
-                    ui.starting = false;
-                }
+                let operation = Operation::Start(room_path.clone());
                 match result {
                     Ok((rooms, catalog)) => {
+                        this.meetings.finish(&operation, Ok(()));
                         this.meetings.set_catalog(&room_path, catalog);
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
                             && let Some(token) = tab.begin_refresh()
@@ -1672,16 +1666,14 @@ impl RoomiaApp {
                         {
                             draft.meeting_id = Some(id);
                         }
-                        if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
-                            ui.start_error = Some(error);
-                        }
+                        this.meetings.finish(&operation, Err(error));
                     }
                 }
                 cx.notify();
             });
         });
 
-        self.meetings.set_start_task(room, task);
+        self.meetings.operation_tasks.insert(operation, task);
         cx.notify();
     }
 }

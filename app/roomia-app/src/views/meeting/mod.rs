@@ -25,7 +25,7 @@ use roomia_core::meeting::{Seat, slots::Rooms};
 
 use super::{Details, RoomiaApp, widgets::wrapped_tip};
 use crate::state::{
-    meeting::{PlanningTab, RefreshOutcome},
+    meeting::{Operation, Operations, PlanningTab, RefreshOutcome},
     meeting_catalog::{self, ParticipantCatalog},
     room::Leader,
 };
@@ -45,12 +45,10 @@ pub(super) struct MeetingViews {
     setup: HashMap<PathBuf, setup::SetupUiState>,
     /// In-flight background [`Rooms::load`] + catalog load tasks per workspace room.
     refresh_tasks: HashMap<PathBuf, Task<()>>,
-    /// In-flight background meeting start tasks per workspace room.
-    start_tasks: HashMap<PathBuf, Task<()>>,
-    /// In-flight meeting resume tasks per (workspace room, meeting).
-    resume_tasks: HashMap<(PathBuf, String), Task<()>>,
-    /// The last resume failure per (workspace room, meeting).
-    resume_errors: HashMap<(PathBuf, String), String>,
+    /// Starts and Resumes in flight and their failures.
+    operations: Operations,
+    /// The task of each operation in `operations`. It outlives the view.
+    operation_tasks: HashMap<Operation, Task<()>>,
     /// "Let leader choose" requests per workspace room and slot. They outlive the view.
     proposals: HashMap<(PathBuf, String), proposal::Run>,
 }
@@ -80,15 +78,15 @@ impl MeetingViews {
     pub(super) fn leave(&mut self, room: &Path) -> bool {
         self.close_role(room);
         self.refresh_tasks.remove(room);
-        self.start_tasks.remove(room);
-        self.resume_tasks
-            .retain(|(path, _), _| path.as_path() != room);
-        self.resume_errors
-            .retain(|(path, _), _| path.as_path() != room);
         if let Some(ui) = self.setup.get_mut(room) {
             ui.clear_transient();
         }
-        self.open.remove(room)
+        let was_open = self.open.remove(room);
+        // A failure that arrives while the view is closed waits for the return.
+        if was_open {
+            self.operations.dismiss_errors(room);
+        }
+        was_open
     }
 
     pub(super) fn tab(&self, room: &Path) -> Option<&PlanningTab> {
@@ -125,8 +123,33 @@ impl MeetingViews {
             .or_insert_with(|| setup::SetupUiState::new(cx.focus_handle()))
     }
 
-    fn set_start_task(&mut self, room: &Path, task: Task<()>) {
-        self.start_tasks.insert(room.to_owned(), task);
+    /// Edits the topic of `slot`; moving to another slot drops the Start failure.
+    fn sync_topic(
+        &mut self,
+        room: &Path,
+        slot: &str,
+        topic: &str,
+        cx: &mut Context<RoomiaApp>,
+    ) -> &mut setup::SetupUiState {
+        let ui = self
+            .setup
+            .entry(room.to_owned())
+            .or_insert_with(|| setup::SetupUiState::new(cx.focus_handle()));
+        if ui.sync_topic(slot, topic) {
+            self.operations
+                .dismiss_error(&Operation::Start(room.to_owned()));
+        }
+        ui
+    }
+
+    fn dismiss_start_error(&mut self, room: &Path) {
+        self.operations
+            .dismiss_error(&Operation::Start(room.to_owned()));
+    }
+
+    fn finish(&mut self, operation: &Operation, result: Result<(), String>) {
+        self.operation_tasks.remove(operation);
+        self.operations.finish(operation, result);
     }
 }
 
@@ -287,5 +310,45 @@ mod tests {
 
         views.enter(room);
         assert_eq!(views.tab(room).unwrap().selection(), &Selection::Overview);
+    }
+
+    #[test]
+    fn leaving_planning_keeps_start_and_resume_running() {
+        let mut views = MeetingViews::default();
+        let room = Path::new("/tmp/room");
+        let start = Operation::Start(room.to_owned());
+        let resume = Operation::Resume(room.to_owned(), "m1".to_owned());
+
+        views.enter(room);
+        for operation in [&start, &resume] {
+            assert!(views.operations.begin(operation));
+            views
+                .operation_tasks
+                .insert(operation.clone(), Task::ready(()));
+        }
+        views.leave(room);
+        views.enter(room);
+        for operation in [&start, &resume] {
+            assert!(views.operation_tasks.contains_key(operation));
+            assert!(!views.operations.begin(operation));
+        }
+    }
+
+    #[test]
+    fn a_failure_while_away_is_shown_on_return() {
+        let mut views = MeetingViews::default();
+        let room = Path::new("/tmp/room");
+        let start = Operation::Start(room.to_owned());
+
+        views.enter(room);
+        views.operations.begin(&start);
+        views.leave(room);
+        views.finish(&start, Err("no quota".to_owned()));
+        views.leave(room);
+        views.enter(room);
+        assert_eq!(views.operations.error(&start), Some("no quota"));
+
+        views.leave(room);
+        assert_eq!(views.operations.error(&start), None);
     }
 }

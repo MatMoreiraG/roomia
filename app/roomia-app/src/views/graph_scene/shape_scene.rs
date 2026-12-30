@@ -454,32 +454,24 @@ fn build_shape_scene(
                 color: c.text,
             });
         }
-        let ordinary = shape_edges(buffer.shape, points, &graph.neighbours, focus, remaining);
-        let (selected, mut local): (Vec<_>, Vec<_>) =
-            ordinary.into_iter().partition(|edge| edge.selected);
-        remaining -= selected.len();
-        flown.extend(selected.iter().map(|edge| edge.nodes));
-        let streets = streets::streets(buffer, points, &graph.neighbours, zoom, remaining);
-        let streets: Vec<_> = streets
-            .into_iter()
-            .filter(|edge| !flown.contains(&edge.nodes))
-            .collect();
-        // Cross-region links follow the street zoom policy, except for the focus.
-        local.retain(|edge| {
-            buffer.note(edge.nodes[0]).map(|n| n.region)
-                == buffer.note(edge.nodes[1]).map(|n| n.region)
-        });
-        local.truncate(remaining - streets.len());
-        let local_count = local.len();
-        for (index, edge) in local.into_iter().chain(streets).chain(selected).enumerate() {
+        // Streets are the World's alone, and it has no ordinary links.
+        let world = buffer.shape == GraphShape::World;
+        let mut streets = if world {
+            streets::streets(buffer, points, &graph.neighbours, zoom, remaining)
+        } else {
+            Vec::new()
+        };
+        streets.retain(|edge| !flown.contains(&edge.nodes));
+        let ordinary = shape_edges(buffer, points, &graph.neighbours, focus, zoom, remaining);
+        for edge in streets.into_iter().chain(ordinary) {
             let source = match focus {
                 Some(node) if edge.selected => node,
                 _ => edge.nodes[0],
             };
-            let push = if index < local_count {
-                push_edge
-            } else {
+            let push = if world || edge.selected {
                 push_ordered
+            } else {
+                push_edge
             };
             push(
                 &mut scene.edges,
