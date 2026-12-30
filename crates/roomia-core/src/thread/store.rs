@@ -85,9 +85,7 @@ impl Thread {
     ) -> Result<Appended> {
         let dir = Self::dir(room, id);
         fs::create_dir_all(&dir)?;
-        let lock = roomia_platform::fs::open_dir_lock(&dir)?;
-        lock.lock_file()?;
-        let _lock = UnlockOnDrop(lock);
+        let _lock = lock(&dir)?;
 
         let mut thread = Self::load(room, id)?.unwrap_or_else(|| Self {
             id: id.clone(),
@@ -139,6 +137,7 @@ impl Thread {
             author: new.author,
             text: new.text,
             state: new.state,
+            strict: new.strict,
             created: now,
             job: new.job,
             error: None,
@@ -148,6 +147,35 @@ impl Thread {
         save(&dir, thread)?;
         Ok(Appended::New(turn))
     }
+
+    /// Change the saved thread under its lock. `change` says whether there is anything to save.
+    /// Returns whether it was saved: never for a thread nothing was appended to.
+    pub(super) fn update(
+        room: &Path,
+        id: &ThreadId,
+        change: impl FnOnce(&mut Self) -> Result<bool>,
+    ) -> Result<bool> {
+        let dir = Self::dir(room, id);
+        if !dir.join(FILE).try_exists()? {
+            return Ok(false);
+        }
+        let _lock = lock(&dir)?;
+        let Some(mut thread) = Self::load(room, id)? else {
+            return Ok(false);
+        };
+        let changed = change(&mut thread)?;
+        if changed {
+            save(&dir, thread)?;
+        }
+        Ok(changed)
+    }
+}
+
+/// One writer at a time, until the returned lock is dropped.
+fn lock(dir: &Path) -> Result<UnlockOnDrop> {
+    let lock = roomia_platform::fs::open_dir_lock(dir)?;
+    lock.lock_file()?;
+    Ok(UnlockOnDrop(lock))
 }
 
 fn parse(id: &ThreadId, bytes: &[u8]) -> Result<Thread> {

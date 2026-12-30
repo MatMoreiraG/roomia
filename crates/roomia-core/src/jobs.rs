@@ -44,6 +44,7 @@ mod vault_facts;
 mod wait;
 
 pub use auto_review::AutoReview;
+use conversation::running_turn;
 pub use history::{JobModel, SessionJob};
 pub(crate) use inbox::JobSnapshot;
 pub use inbox::{Inbox, InboxPoll};

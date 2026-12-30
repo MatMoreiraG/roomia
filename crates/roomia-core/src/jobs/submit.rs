@@ -598,7 +598,13 @@ impl Jobs {
         strict: bool,
     ) -> Result<String> {
         let _lock = self.lock()?;
-        let mut job = self.prepare_conversation_turn(selector, message, strict)?;
+        let job = self.prepare_conversation_turn(selector, message, strict)?;
+        Ok(self.launch_turn(room, job)?.id)
+    }
+
+    /// Starts the runner of a prepared turn and saves `job` with it. Nothing is saved when the
+    /// runner cannot start. The caller holds the jobs lock.
+    pub(super) fn launch_turn(&self, room: &Room, mut job: Job) -> Result<Job> {
         let runner = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
@@ -612,7 +618,7 @@ impl Jobs {
         job.stamp_process();
         self.save(&job)?;
         runner.release();
-        Ok(job.id)
+        Ok(job)
     }
 
     pub fn start_with(
