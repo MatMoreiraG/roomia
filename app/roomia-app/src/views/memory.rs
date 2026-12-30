@@ -53,6 +53,7 @@ mod bulletin;
 mod editor;
 mod finder;
 mod header;
+pub(in crate::views) mod model_picker;
 mod note;
 mod refresh;
 mod review;
