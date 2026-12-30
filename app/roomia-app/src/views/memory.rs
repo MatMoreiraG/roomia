@@ -186,7 +186,7 @@ impl RoomiaApp {
                 .min_w_0()
                 .min_h_0()
                 .flex()
-                .p(px(21.))
+                // The Wiki screen pads its own rows, as the mockup's one reader padding does.
                 .text_size(px(13.))
                 .child(self.wiki_parts_view(cx))
                 .into_any_element()
@@ -207,14 +207,13 @@ impl RoomiaApp {
             .when_some(tree_view, |el, tree_view| {
                 el.child(
                     div()
-                        .w(gpui::relative(0.42))
-                        .min_w(px(440.))
-                        .max_w(px(720.))
-                        .px(px(14.))
-                        .py(px(18.))
+                        .w(gpui::relative(0.2))
+                        .min_w(px(180.))
+                        .max_w(px(345.))
+                        .p(px(13.))
                         .gap(px(2.))
                         .bg(hsla(c.sidebar))
-                        .text_size(px(14.))
+                        .text_size(px(13.))
                         .flex_none()
                         .min_h_0()
                         .flex()
