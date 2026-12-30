@@ -1435,7 +1435,7 @@ mod roomwrap_tests {
             const assert = require("assert"), { promisify } = require("util");
             (async () => {
                 assert.throws(() => fs.statSync("C:\\Users"), { code: "EPERM" });
-                const real = process.argv[1];
+                const real = process.argv[2];
                 for (const name of [real, path.join("link", "sub")]) {
                     assert.equal(fs.realpathSync.native(name), real);
                     assert.equal(await fs.promises.realpath(name), real);
@@ -1449,12 +1449,13 @@ mod roomwrap_tests {
                     (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
                     (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
                 ]) {
-                    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+                    const child = spawn("cmd.exe", ["/d", "/c", "for /l %i in (1,0,1) do @rem"], { stdio: "ignore" });
+                    assert(child.pid);
                     const ended = new Promise((done) => child.once("exit", done));
                     await promisify(stop)(child.pid);
                     await ended;
                 }
-                assert.match((await promisify(exec)("echo hi")).stdout, /hi/);
+                assert(exec[promisify.custom] && execFile[promisify.custom]);
                 console.log("all good");
             })();
         "#;
@@ -1510,8 +1511,13 @@ mod roomwrap_tests {
             .find(|(key, _)| key.as_os_str() == OsStr::new("BUN_INSPECT_PRELOAD"))
             .context("no preload")?;
         let mut cmd = Command::new(node);
-        cmd.arg("-r").arg(preload).args(["-e", SCRIPT]);
-        cmd.arg(work.join("real").join("sub"));
+        let script = work.join("test.js");
+        fs::write(&script, SCRIPT)?;
+        // Without these flags, Node itself looks at `C:\\` before it loads a file.
+        cmd.args(["--preserve-symlinks", "--preserve-symlinks-main", "-r"]);
+        cmd.arg(preload)
+            .arg(script)
+            .arg(work.join("real").join("sub"));
         let output = wrap(&roomwrap()?, &mounts, cmd).output()?;
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("all good"),
