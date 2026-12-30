@@ -24,7 +24,7 @@ use super::{
         issue_form::{IssueActions, NewIssueForm, words as form_words},
         search_icon,
     },
-    widgets::{button, hsla, menu_card},
+    widgets::{button, disabled, hsla, menu_card},
 };
 use crate::{
     state::{
@@ -833,7 +833,14 @@ impl ProjectIssues {
         }
         let warning = |text: String| message(text.into()).text_color(hsla(c.warn));
         let data = self.state.data();
-        let pane = pane
+        // The toolbar belongs to the list's column, so the open issue runs the full height.
+        // The column does not clip: the filters' lists open out of the toolbar.
+        let column = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(self.filter_row(theme, cx))
             .children(self.state.error().map(|error| warning(error.to_owned())))
             .children(
@@ -877,14 +884,15 @@ impl ProjectIssues {
                 .min_h_0()
                 .flex()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(list),
+                    column.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(list),
+                    ),
                 )
                 .children(self.detail_pane(theme, cx)),
         )
@@ -963,10 +971,10 @@ impl ProjectIssues {
             .py(px(10.))
             .border_b_1()
             .border_color(hsla(c.line))
+            .child(input)
             .child(self.filter(theme, Menu::State, cx))
             .child(self.filter(theme, Menu::Category, cx))
             .child(self.filter(theme, Menu::Work, cx))
-            .child(input)
             .child(div().flex_1())
             .when(self.state.data().is_some(), |el| {
                 el.child(
@@ -996,7 +1004,7 @@ impl ProjectIssues {
             .child(
                 button(theme, "issues-new", form_words::new_issue(), false)
                     .when(self.state.repository().is_none(), |el| {
-                        el.cursor_default().opacity(theme.opacity.stopped)
+                        disabled(el, theme, false)
                     })
                     .when(self.state.repository().is_some(), |el| {
                         el.on_click(cx.listener(|view, _, window, cx| {
