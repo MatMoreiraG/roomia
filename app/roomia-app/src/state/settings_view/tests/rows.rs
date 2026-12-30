@@ -373,13 +373,13 @@ fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         .filter(|(_, row)| !fields::is_advanced(&row.key))
         .count();
     assert_eq!(common_room, 16);
-    // 236 = 8 accounts * (2 above_default rows + routing rows); each also has 6 rows of
+    // 228 = 8 accounts * (2 above_default rows + routing rows); each also has 6 rows of
     // settings.json.
-    assert_eq!((before, after), (236, 284));
+    assert_eq!((before, after), (228, 276));
     for name in ["claude", "codex"] {
         let group = page.groups.iter().find(|group| group.name == name).unwrap();
-        assert_eq!(routing_fields(name).count(), 28);
-        assert_eq!(group.rows.len(), 36, "{name}");
+        assert_eq!(routing_fields(name).count(), 27);
+        assert_eq!(group.rows.len(), 35, "{name}");
         let common = group.rows.iter().filter(|row| !row.field.advanced).count();
         assert_eq!(common, 14, "{name}");
     }
