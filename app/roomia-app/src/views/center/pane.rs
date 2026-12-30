@@ -300,9 +300,10 @@ impl RoomiaApp {
                     .child(folder),
             );
         let style = &theme.card;
-        // A pane with a leader session is a plain surface, so the terminal in it does not sit
-        // in a tinted frame; the agent's hue stays on the dot and the pane border.
-        let plain = terminal.is_some();
+        // A pane with a leader session or Planning open is a plain surface, so the terminal or
+        // Planning view in it does not sit in a tinted frame; the agent's hue stays on the dot and
+        // the pane border.
+        let plain = terminal.is_some() || self.shows_planning(selected);
         let close_room = selected.to_owned();
         let minimize_room = selected.to_owned();
         let head = div()
@@ -323,6 +324,7 @@ impl RoomiaApp {
             .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
                 el.child(self.leader_view_button(selected, program, cx))
             })
+            .child(self.planning_view_button(selected, cx))
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(
@@ -356,27 +358,31 @@ impl RoomiaApp {
                 })),
             );
 
-        let mut last_session = None;
-        let mut show_terminal = true;
-        if let Some(Details::Ready(details)) = details {
-            last_session = details.last_session.as_ref();
-            show_terminal = self.switching.contains_key(selected)
-                || self.leader_state(selected) == Some(true)
-                || details.existing.is_empty();
-        }
-        let terminal_body = show_terminal
-            .then(|| self.terminal_body(selected, last_session, cx))
-            .flatten();
-        let body: AnyElement = match (terminal_body, details) {
-            (Some(terminal), _) => terminal,
-            (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
-                .px(px(s.pad))
-                .into_any_element(),
-            (None, Some(Details::Failed(error))) => {
-                self.load_error_note(error).p(px(s.pad)).into_any_element()
+        let body: AnyElement = if self.shows_planning(selected) {
+            self.planning_view(selected, cx)
+        } else {
+            let mut last_session = None;
+            let mut show_terminal = true;
+            if let Some(Details::Ready(details)) = details {
+                last_session = details.last_session.as_ref();
+                show_terminal = self.switching.contains_key(selected)
+                    || self.leader_state(selected) == Some(true)
+                    || details.existing.is_empty();
             }
-            (None, Some(Details::Ready(details))) => {
-                self.room_body(details, split, cx).into_any_element()
+            let terminal_body = show_terminal
+                .then(|| self.terminal_body(selected, last_session, cx))
+                .flatten();
+            match (terminal_body, details) {
+                (Some(terminal), _) => terminal,
+                (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
+                    .px(px(s.pad))
+                    .into_any_element(),
+                (None, Some(Details::Failed(error))) => {
+                    self.load_error_note(error).p(px(s.pad)).into_any_element()
+                }
+                (None, Some(Details::Ready(details))) => {
+                    self.room_body(details, split, cx).into_any_element()
+                }
             }
         };
         let body = div()

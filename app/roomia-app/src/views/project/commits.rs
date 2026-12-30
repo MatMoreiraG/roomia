@@ -1,13 +1,502 @@
-//! Controller slot of the Commits sub-tab. The commit history is not listed yet, so it shows an
-//! empty state; the feature fills in this struct and its render.
+//! The Project tab's Commits sub-tab: the paginated local history as one virtualized row per
+//! commit (SHA, subject, attribution, unpublished marker, author and age), with selection by mouse
+//! and keys. Git runs on background threads; the rows come from [`ProjectCommitsState`], which
+//! drops replies for requests it has since replaced.
+
+use std::{collections::HashMap, ops::Range, path::Path, path::PathBuf};
+
+use chrono::Utc;
+use gpui::Keystroke;
+use roomia_core::{
+    attribution::{Attributor, Origin},
+    project_git::{self, CommitPage, RepoState},
+};
 
 use super::*;
+use crate::{
+    state::project_commits::{
+        CommitAttribution, DEFAULT_PAGE_SIZE, ListStatus, ProjectCommitsState, PublishStatus,
+    },
+    theme::Theme,
+};
 
-#[derive(Default)]
-pub(super) struct ProjectCommits;
+/// Rows moved by Page Up and Page Down.
+const PAGE_STEP: usize = 10;
+/// The next page loads once the selection is this many rows from the end.
+const LOAD_AHEAD: usize = 5;
+
+/// What one read of the repository gives: its state, and the first page of commits.
+type HeadRead = (Result<RepoState, String>, Result<CommitPage, String>);
+
+mod labels {
+    use roomia_i18n::t;
+
+    pub fn badge_unpushed() -> &'static str {
+        t("commits.badge_unpushed", "unpushed")
+    }
+    pub fn badge_local() -> &'static str {
+        t("commits.badge_local", "local")
+    }
+    pub fn badge_job(id: &str) -> String {
+        t("commits.badge_job", "job {id}").replace("{id}", id)
+    }
+    pub fn badge_leader(account: &str) -> String {
+        t("commits.badge_leader", "leader ({account})").replace("{account}", account)
+    }
+    pub fn loading() -> &'static str {
+        t("commits.loading", "Loading commits…")
+    }
+    pub fn loading_more() -> &'static str {
+        t("commits.loading_more", "Loading more commits…")
+    }
+    pub fn empty() -> &'static str {
+        t("commits.empty", "This repository has no commits yet.")
+    }
+}
+
+/// The Commits sub-tab: the history state, its scroll position, and the reads in flight.
+pub(super) struct ProjectCommits {
+    /// The room's workspace the history is read from.
+    root: Option<PathBuf>,
+    /// The sub-tab is on screen, so the next sync is not an opening.
+    shown: bool,
+    state: ProjectCommitsState,
+    /// Why the repository could not be read.
+    error: Option<String>,
+    scroll: UniformListScrollHandle,
+    /// A read is running. Dropping the task keeps its result from being applied.
+    list_task: Option<Task<()>>,
+    /// Attribution for the loaded commits. A newer run replaces an older one, and it covers
+    /// every loaded commit, so nothing is lost by the replacement.
+    attribution_task: Option<Task<()>>,
+}
+
+impl Default for ProjectCommits {
+    fn default() -> Self {
+        Self {
+            root: None,
+            shown: false,
+            state: ProjectCommitsState::new(DEFAULT_PAGE_SIZE),
+            error: None,
+            scroll: UniformListScrollHandle::new(),
+            list_task: None,
+            attribution_task: None,
+        }
+    }
+}
 
 impl ProjectCommits {
-    pub(super) fn render(&self, view: &ProjectView) -> Div {
-        view.sub_empty(words::commits_empty())
+    /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
+    /// Opening the sub-tab reads the history again; another workspace starts over.
+    pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
+        let changed = self.root.as_deref() != root;
+        if changed {
+            self.root = root.map(Path::to_owned);
+            self.state.reset();
+            self.error = None;
+            self.list_task = None;
+            self.attribution_task = None;
+        }
+        let on_screen = shown && root.is_some();
+        let opened = on_screen && (changed || !self.shown);
+        self.shown = on_screen;
+        if !on_screen {
+            // Dropping the reads keeps them from publishing while the sub-tab is away.
+            self.list_task = None;
+            self.attribution_task = None;
+        } else if opened {
+            self.refresh(cx);
+        }
+    }
+
+    /// Reads the repository state and the first page off-thread. Skipped while a read runs.
+    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if self.list_task.is_some() {
+            return;
+        }
+        let limit = self.state.page_size();
+        self.list_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { read_head(&root, limit) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.commits.list_task = None;
+                view.commits.first_page_loaded(loaded, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Applies the repository state and the first page. The history is read whole, so the page
+    /// is applied as a refresh; the selection stays when its commit is still listed.
+    fn first_page_loaded(&mut self, loaded: HeadRead, cx: &mut Context<ProjectView>) {
+        let (repo, page) = loaded;
+        match repo {
+            Err(error) => {
+                self.state.sync_repo_state(None);
+                self.error = Some(error);
+            }
+            Ok(repo) => {
+                self.error = None;
+                self.state.sync_repo_state(Some(repo));
+                let request = self.state.begin_refresh();
+                self.state.apply_page(request.generation, page);
+                self.attribute(cx);
+            }
+        }
+    }
+
+    /// Loads the next page when more commits exist and no read is running.
+    fn load_more(&mut self, cx: &mut Context<ProjectView>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if self.list_task.is_some() {
+            return;
+        }
+        let Some(request) = self.state.begin_load_more() else {
+            return;
+        };
+        self.list_task = Some(cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_spawn(async move { list_page(&root, request.skip, request.limit) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.commits.list_task = None;
+                view.commits.page_loaded(request.generation, page, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn page_loaded(
+        &mut self,
+        generation: u64,
+        page: Result<CommitPage, String>,
+        cx: &mut Context<ProjectView>,
+    ) {
+        if self.state.apply_page(generation, page) {
+            self.attribute(cx);
+        }
+    }
+
+    /// Resolves merge ancestry and outside-AI marks for every loaded commit off-thread, then
+    /// applies them to the rows that are still current.
+    fn attribute(&mut self, cx: &mut Context<ProjectView>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let shas: Vec<String> = self
+            .state
+            .commits()
+            .iter()
+            .map(|row| row.sha().to_owned())
+            .collect();
+        if shas.is_empty() {
+            return;
+        }
+        let generation = self.state.list_gen();
+        self.attribution_task = Some(cx.spawn(async move |this, cx| {
+            let origins = cx
+                .background_spawn(async move { origins_of(&root, &shas) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.commits.attribution_task = None;
+                if let Some(origins) = origins {
+                    let attributions = origins
+                        .into_iter()
+                        .map(|(sha, origin)| {
+                            (sha, CommitAttribution::from_origin(origin, None, None))
+                        })
+                        .collect();
+                    view.commits
+                        .state
+                        .apply_attributions(generation, attributions);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Up and Down move the selection, Home and End go to the ends, Page Up and Page Down move
+    /// by a page and Escape clears the selection. Returns whether the key was taken.
+    pub(super) fn key(&mut self, stroke: &Keystroke, cx: &mut Context<ProjectView>) -> bool {
+        if stroke.modifiers.modified() {
+            return false;
+        }
+        match stroke.key.as_str() {
+            "up" => {
+                self.state.select_prev();
+            }
+            "down" => {
+                self.state.select_next();
+            }
+            "home" => {
+                self.state.select_first();
+            }
+            "end" => {
+                self.state.select_last();
+            }
+            "pageup" => {
+                self.state.select_page_up(PAGE_STEP);
+            }
+            "pagedown" => {
+                self.state.select_page_down(PAGE_STEP);
+            }
+            "escape" => {
+                self.state.clear_selection();
+            }
+            _ => return false,
+        }
+        self.reveal_selection(cx);
+        cx.notify();
+        true
+    }
+
+    fn select_row(&mut self, index: usize, cx: &mut Context<ProjectView>) {
+        self.state.select_index(index);
+        self.reveal_selection(cx);
+        cx.notify();
+    }
+
+    /// Scrolls the selected row into view and loads the next page when it nears the end.
+    fn reveal_selection(&mut self, cx: &mut Context<ProjectView>) {
+        let Some(index) = self.state.selected_index() else {
+            return;
+        };
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        if index + LOAD_AHEAD >= self.state.commits().len() {
+            self.load_more(cx);
+        }
+    }
+
+    // ---- drawing ----
+
+    /// The sub-tab's list, or the message that stands in for it.
+    pub(super) fn render_list(
+        &self,
+        theme: &Arc<Theme>,
+        source: &ProjectSource,
+        cx: &mut Context<ProjectView>,
+    ) -> Div {
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let message = |text: SharedString| {
+            div()
+                .flex_none()
+                .px(px(s.pad))
+                .py(px(s.pad_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let pane = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col();
+        match source {
+            ProjectSource::NoRoom => return pane.child(message(words::select_room().into())),
+            ProjectSource::Loading => return pane.child(message(words::reading_room().into())),
+            ProjectSource::Unavailable => {
+                return pane.child(message(words::unavailable().into()));
+            }
+            ProjectSource::Workspace(_) => {}
+        }
+        let warning = |text: String| message(text.into()).text_color(hsla(c.warn));
+        let commits = self.state.commits();
+        let error = self
+            .error
+            .clone()
+            .or_else(|| match self.state.list_status() {
+                ListStatus::Failed(error) => Some(error.clone()),
+                _ => None,
+            });
+        let list = if !commits.is_empty() {
+            let theme = theme.clone();
+            uniform_list(
+                "project-commits",
+                commits.len(),
+                cx.processor(move |view, range, _, cx| view.commits.rows(&theme, range, cx)),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .into_any_element()
+        } else if self.list_task.is_some() {
+            message(labels::loading().into()).into_any_element()
+        } else if let Some(error) = error {
+            warning(error).into_any_element()
+        } else if self.state.repo_state().is_some() {
+            message(labels::empty().into()).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        pane.children(
+            self.state
+                .list_error()
+                .map(|error| warning(error.to_owned())),
+        )
+        .child(list)
+        .children(
+            self.state
+                .is_loading_more()
+                .then(|| message(labels::loading_more().into())),
+        )
+    }
+
+    /// The rows in `range`, one per commit, for the uniform list.
+    fn rows(
+        &self,
+        theme: &Theme,
+        range: Range<usize>,
+        cx: &mut Context<ProjectView>,
+    ) -> Vec<AnyElement> {
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let now = Utc::now().timestamp();
+        let selected = self.state.selected_index();
+        let commits = self.state.commits();
+        range
+            .filter_map(|ix| commits.get(ix).map(|row| (ix, row)))
+            .map(|(ix, row)| {
+                let is_selected = selected == Some(ix);
+                let age = relative_age((now - row.author_time()).max(0));
+                let attribution_color = if row.attribution.is_roomia() {
+                    c.accent
+                } else {
+                    c.muted
+                };
+                div()
+                    .id(("project-commit", ix))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .h(px(s.project_row_height))
+                    .px(px(s.pad_small))
+                    .gap(px(s.icon_gap))
+                    .whitespace_nowrap()
+                    .rounded(px(theme.radii.row))
+                    .text_size(px(s.project_list_text))
+                    .when(is_selected, |el| el.bg(hsla(c.raised)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(row.short_sha().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(c.text))
+                            .child(row.subject().to_owned()),
+                    )
+                    .children(publish_label(row.publish).map(|label| {
+                        div()
+                            .flex_none()
+                            .px(px(s.tiny))
+                            .rounded(px(theme.radii.row))
+                            .border_1()
+                            .border_color(hsla(c.warn))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.warn))
+                            .child(label)
+                    }))
+                    .children(attribution_label(&row.attribution).map(|label| {
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(attribution_color))
+                            .child(label)
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .child(row.author_name().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(age),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        view.commits.select_row(ix, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+/// Reads the repository state, then the first page. An empty repository has no page to read.
+fn read_head(root: &Path, limit: usize) -> HeadRead {
+    let repo = project_git::repo_state(root).map_err(|error| format!("{error:#}"));
+    let page = match &repo {
+        Ok(state) if state.empty => Ok(CommitPage {
+            commits: Vec::new(),
+            skip: 0,
+            limit,
+            has_more: false,
+        }),
+        Ok(_) => list_page(root, 0, limit),
+        Err(error) => Err(error.clone()),
+    };
+    (repo, page)
+}
+
+fn list_page(root: &Path, skip: usize, limit: usize) -> Result<CommitPage, String> {
+    project_git::list_commits(root, skip, limit).map_err(|error| format!("{error:#}"))
+}
+
+/// Attribution of each commit in `shas`, or `None` when the repository cannot be read.
+fn origins_of(root: &Path, shas: &[String]) -> Option<HashMap<String, Origin>> {
+    let mut attributor = Attributor::new(root).ok()?;
+    let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
+    attributor.origins(&refs).ok()
+}
+
+/// The unpublished marker of a row, translated when the row is drawn.
+fn publish_label(publish: PublishStatus) -> Option<String> {
+    match publish {
+        PublishStatus::Unpublished => Some(labels::badge_unpushed().to_owned()),
+        PublishStatus::LocalOnly => Some(labels::badge_local().to_owned()),
+        PublishStatus::Unknown | PublishStatus::Published => None,
+    }
+}
+
+/// The attribution badge of a row, translated when the row is drawn.
+fn attribution_label(attribution: &CommitAttribution) -> Option<String> {
+    match &attribution.origin {
+        Origin::Job { id, .. } => Some(match attribution.agent.as_deref() {
+            Some(agent) if !agent.is_empty() => format!("{agent} · {id}"),
+            _ => labels::badge_job(id),
+        }),
+        Origin::Leader { account } => Some(labels::badge_leader(account)),
+        Origin::OutsideAi { tool } => Some(tool.clone()),
+        Origin::Unmarked { .. } | Origin::NotCommitted => None,
     }
 }

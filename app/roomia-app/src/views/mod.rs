@@ -13,6 +13,7 @@ mod jobs;
 mod leader_chat;
 mod login;
 mod marquee;
+mod meeting;
 mod memory;
 mod memory_graph;
 mod motion;
@@ -345,6 +346,8 @@ pub struct RoomiaApp {
     previews: chat::PreviewStore,
     /// The chat views of the leader panes (`views::leader_chat`).
     leader_chats: leader_chat::LeaderChats,
+    /// The Planning views of the leader panes (`views::meeting`).
+    meetings: meeting::MeetingViews,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -602,6 +605,7 @@ impl RoomiaApp {
             chat_generation: 0,
             previews: chat::PreviewStore::default(),
             leader_chats: leader_chat::LeaderChats::default(),
+            meetings: meeting::MeetingViews::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,

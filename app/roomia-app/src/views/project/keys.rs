@@ -59,7 +59,7 @@ impl ProjectView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only the Files sub-tab has the listing's keys; the others take none yet.
+        // Only the Files sub-tab has the listing's keys; Issues and Commits take their own.
         match self.sub {
             ProjectSub::Files => {}
             ProjectSub::Issues => {
@@ -69,7 +69,13 @@ impl ProjectView {
                 }
                 return;
             }
-            ProjectSub::Changes | ProjectSub::Prs | ProjectSub::Ci | ProjectSub::Commits => return,
+            ProjectSub::Commits => {
+                if self.commits.key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Changes | ProjectSub::Prs | ProjectSub::Ci => return,
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {

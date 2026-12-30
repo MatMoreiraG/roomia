@@ -27,6 +27,7 @@ impl ProjectView {
             _ => None,
         };
         self.issues.sync(root, sub == ProjectSub::Issues, cx);
+        self.commits.sync(root, sub == ProjectSub::Commits, cx);
         match sub {
             ProjectSub::Files => self.start_watch(cx),
             _ => {

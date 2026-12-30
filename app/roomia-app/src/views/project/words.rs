@@ -84,12 +84,6 @@ pub fn prs_empty() -> &'static str {
 pub fn ci_empty() -> &'static str {
     t("project.ci_empty", "CI runs are not shown here yet.")
 }
-pub fn commits_empty() -> &'static str {
-    t(
-        "project.commits_empty",
-        "The commit history is not shown here yet.",
-    )
-}
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
 }
