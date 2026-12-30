@@ -1,7 +1,11 @@
 use super::*;
+use gpui::relative;
 
-const OVERLAY_WIDTH: f32 = 1024.0;
+const OVERLAY_WIDTH: f32 = 900.0;
 const OVERLAY_HEIGHT: f32 = 700.0;
+// The share of the window the dialog may take on each axis.
+const OVERLAY_MAX_WIDTH: f32 = 0.92;
+const OVERLAY_MAX_HEIGHT: f32 = 0.9;
 
 /// Active nested layers inside Settings that intercept Escape, focus, or backdrop clicks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -454,25 +458,24 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The overlay's content: header with title/close, tab bars, and the open sub-tab.
+    /// The overlay's content: header with title/close, navigation row, and the open sub-tab.
     pub(super) fn page_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
         let header = div()
-            .h(px(s.bar_height))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(s.small))
-            .px(px(s.pad))
-            .bg(hsla(theme.backdrop(c.bar)))
+            .px(px(17.))
+            .py(px(12.))
             .border_b_1()
             .border_color(hsla(c.line))
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(s.text_title))
+                    .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.ink))
                     .child(words::window_title()),
@@ -486,16 +489,32 @@ impl SettingsWindow {
                 self.icon_button("close-settings", Icon::Close, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             );
-        let bar = div()
-            .h(px(s.bar_height))
+        let subs = self.view.tab.has_strip().then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(3.))
+                .pl(px(s.pad_small))
+                .border_l_1()
+                .border_color(hsla(c.line))
+                .children(self.view.tab.subs().iter().copied().map(|sub| {
+                    let id = SharedString::from(format!("settings-sub-{:?}", sub));
+                    settings_tab(&theme, id, sub == self.view.sub)
+                        .text_size(px(s.text_small))
+                        .child(sub.label())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
+                }))
+        });
+        // One row for both levels: the open tab's sub-tabs follow a divider and wrap with it.
+        let navigation = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(3.))
-            .px(px(s.pad_small))
-            .bg(hsla(theme.backdrop(c.bar)))
-            .border_b_1()
-            .border_color(hsla(c.line))
+            .px(px(FILE_PAGE_INSET))
+            .pt(px(16.))
             .children(Tab::ALL.into_iter().map(|tab| {
                 let id = SharedString::from(format!("settings-page-{}", tab.label()));
                 settings_tab(&theme, id, tab == self.view.tab)
@@ -504,25 +523,8 @@ impl SettingsWindow {
                         let sub = this.view.remembered_sub(tab);
                         this.open_sub(sub, cx);
                     }))
-            }));
-        let strip = self.view.tab.has_strip().then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .px(px(s.pad_small))
-                .h(px(s.bar_height))
-                .bg(hsla(theme.backdrop(c.bar)))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
-                .children(self.view.tab.subs().iter().copied().map(|sub| {
-                    let id = SharedString::from(format!("settings-sub-{:?}", sub));
-                    settings_tab(&theme, id, sub == self.view.sub)
-                        .child(sub.label())
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
-                }))
-        });
+            }))
+            .children(subs);
         let body = match self.view.sub.page() {
             Page::General | Page::Appearance => self.file_page(self.view.sub, cx),
             Page::Models => self.models_page(cx),
@@ -537,8 +539,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .child(header)
-            .child(bar)
-            .children(strip)
+            .child(navigation)
             .child(body)
             .into_any_element()
     }
@@ -648,13 +649,12 @@ impl RoomiaApp {
         let settings = self.settings_overlay.as_ref()?;
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
         let card = div()
             .id("settings-overlay-card")
             .w(px(OVERLAY_WIDTH))
-            .max_w_full()
+            .max_w(relative(OVERLAY_MAX_WIDTH))
             .h(px(OVERLAY_HEIGHT))
-            .max_h_full()
+            .max_h(relative(OVERLAY_MAX_HEIGHT))
             .min_w_0()
             .min_h_0()
             .flex()
@@ -663,13 +663,12 @@ impl RoomiaApp {
             .rounded(px(theme.radii.dialog))
             .border_1()
             .border_color(hsla(c.strong))
-            .bg(hsla(c.base))
+            .bg(hsla(c.raised))
             .map(|el| card_shadow(el, theme))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(settings.clone());
         Some(
             modal_backdrop(theme, "settings-overlay")
-                .p(px(s.pad))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.on_settings_backdrop_click(window, cx)),
