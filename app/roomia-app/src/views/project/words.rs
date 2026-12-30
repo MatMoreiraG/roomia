@@ -72,6 +72,9 @@ pub fn sub_ci() -> &'static str {
 pub fn sub_commits() -> &'static str {
     t("project.sub_commits", "Commits")
 }
+pub fn back_to_files() -> &'static str {
+    t("project.back_to_files", "Back to files")
+}
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
 }

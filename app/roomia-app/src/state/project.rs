@@ -143,6 +143,8 @@ pub struct ProjectTab {
     page: usize,
 
     file: Option<OpenFile>,
+    /// The open file is shown for the tree's selection: the tree keeps the keys.
+    tree_keys: bool,
     /// The open file is gone from disk: "This file was removed outside Roomia" + Back.
     removed: bool,
     /// 1-based line cursor, and the first visible line.
@@ -168,6 +170,7 @@ impl ProjectTab {
             selected: 0,
             page: 20,
             file: None,
+            tree_keys: false,
             removed: false,
             cursor: 1,
             file_scroll: 0,
@@ -201,6 +204,14 @@ impl ProjectTab {
     }
     pub fn removed(&self) -> bool {
         self.removed
+    }
+    /// Whether a file is open and the keys act on its lines, not on the tree.
+    pub fn keys_in_file(&self) -> bool {
+        self.file.is_some() && !self.tree_keys
+    }
+    /// Who takes the keys while a file is open.
+    pub fn set_tree_keys(&mut self, tree: bool) {
+        self.tree_keys = tree;
     }
     pub fn cursor(&self) -> u32 {
         self.cursor
@@ -520,7 +531,12 @@ impl ProjectTab {
     pub fn key(&mut self, key: Key, index: &PathIndex) -> Action {
         match key {
             Key::Esc => return self.esc(index),
-            Key::AltLeft | Key::Backspace | Key::AltUp if self.file.is_some() => {
+            Key::AltLeft if self.file.is_some() => {
+                self.close_file();
+                return Action::Redraw;
+            }
+            // In the tree they go up a folder, even with a file shown beside it.
+            Key::Backspace | Key::AltUp if self.keys_in_file() => {
                 self.close_file();
                 return Action::Redraw;
             }
@@ -529,11 +545,24 @@ impl ProjectTab {
             Key::Char('b') => return self.set_blame(!self.blame_on),
             _ => {}
         }
-        if self.file.is_some() {
-            self.file_key(key)
-        } else {
-            self.list_key(key, index)
+        if self.keys_in_file() {
+            return self.file_key(key);
         }
+        if self.file.is_some() {
+            // Beside the tree, the file's own letters still work, and Enter on its row steps in.
+            match key {
+                Key::Char(_) => return self.file_key(key),
+                Key::Enter
+                    if self.file.as_ref().map(OpenFile::path)
+                        == self.selected_child().map(|child| child.path.as_str()) =>
+                {
+                    self.tree_keys = false;
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
+        self.list_key(key, index)
     }
 
     /// Card, else pinned job, else back to the tree. In the tree: clears the filter.
@@ -667,6 +696,26 @@ mod tests {
             .iter()
             .map(|row| row.child.path.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_file_shown_for_the_selection_leaves_the_keys_in_the_tree() {
+        let index = index();
+        let mut tab = ProjectTab::new(false);
+        tab.refresh(&index);
+        tab.key(Key::End, &index);
+        let selected = tab.selected();
+        let path = tab.selected_child().unwrap().path.clone();
+        tab.show_file(text(&path, 9));
+        tab.set_tree_keys(true);
+        tab.key(Key::Up, &index);
+        assert_eq!((tab.selected(), tab.cursor()), (selected - 1, 1));
+        tab.key(Key::Down, &index);
+        // Enter on the shown file's row steps into the code.
+        assert_eq!(tab.key(Key::Enter, &index), Action::Redraw);
+        assert!(tab.keys_in_file());
+        tab.key(Key::Down, &index);
+        assert_eq!((tab.selected(), tab.cursor()), (selected, 2));
     }
 
     #[test]
