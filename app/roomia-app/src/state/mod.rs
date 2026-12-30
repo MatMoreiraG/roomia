@@ -75,6 +75,7 @@ pub mod project_ci;
 pub mod project_commits;
 pub mod project_file;
 pub mod project_issues;
+pub mod project_pulls;
 pub mod project_remote;
 pub mod project_repo;
 pub mod project_tree;

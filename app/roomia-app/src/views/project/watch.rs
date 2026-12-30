@@ -37,6 +37,8 @@ impl ProjectView {
                         };
                         view.issues
                             .sync(root, &view.repo, view.sub == ProjectSub::Issues, cx);
+                        view.prs
+                            .sync(root, &view.repo, view.sub == ProjectSub::Prs, cx);
                         cx.notify();
                     }
                     view.every
