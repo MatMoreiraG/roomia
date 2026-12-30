@@ -2,18 +2,21 @@
 //! Chat/Terminal toggle. Entering always starts at the room list (`Selection::Overview`) held by
 //! [`crate::state::meeting::PlanningTab`].
 
+mod rooms;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
+use roomia_core::meeting::slots::Rooms;
 
 use super::{RoomiaApp, hsla, widgets::wrapped_tip};
-use crate::state::meeting::{ActiveView, PlanningTab};
+use crate::state::meeting::PlanningTab;
 
 /// Per-room Planning view state for the leader panes.
 #[derive(Default)]
@@ -22,6 +25,8 @@ pub(super) struct MeetingViews {
     open: HashSet<PathBuf>,
     /// Pure Planning tab state per workspace room.
     tabs: HashMap<PathBuf, PlanningTab>,
+    /// In-flight background [`Rooms::load`] tasks per workspace room.
+    refresh_tasks: HashMap<PathBuf, Task<()>>,
 }
 
 impl MeetingViews {
@@ -38,11 +43,16 @@ impl MeetingViews {
     }
 
     pub(super) fn leave(&mut self, room: &Path) -> bool {
+        self.refresh_tasks.remove(room);
         self.open.remove(room)
     }
 
     pub(super) fn tab(&self, room: &Path) -> Option<&PlanningTab> {
         self.tabs.get(room)
+    }
+
+    pub(super) fn tab_mut(&mut self, room: &Path) -> Option<&mut PlanningTab> {
+        self.tabs.get_mut(room)
     }
 }
 
@@ -104,6 +114,7 @@ impl RoomiaApp {
             self.meetings.leave(room);
         } else {
             self.meetings.enter(room);
+            self.refresh_planning(room, cx);
         }
         if self.shell.selected() == Some(room) {
             self.focus_leader_pane(window, cx);
@@ -111,39 +122,34 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    /// The Planning view body for `room`. Until the room list view exists, renders a placeholder
-    /// for `ActiveView::Overview` from [`PlanningTab`].
-    pub(super) fn planning_view(&self, room: &Path, _cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
-        let c = &theme.colors;
-        let s = &theme.sizes;
-        let title = match self.meetings.tab(room).map(PlanningTab::active_view) {
-            Some(ActiveView::Overview) | None => words::all_rooms(),
-            _ => words::planning(),
+    fn refresh_planning(&mut self, room: &Path, cx: &mut Context<Self>) {
+        let Some(token) = self
+            .meetings
+            .tab_mut(room)
+            .and_then(PlanningTab::begin_refresh)
+        else {
+            return;
         };
-        div()
-            .id(SharedString::from(format!(
-                "planning-placeholder-{}",
-                room.display()
-            )))
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(s.icon_gap))
-            .p(px(s.pad))
-            .text_color(hsla(c.faint))
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(c.muted))
-                    .child(title),
-            )
-            .child(words::room_list_placeholder())
-            .into_any_element()
+        let room_path = room.to_owned();
+        let load_path = room_path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Rooms::load(&load_path).map_err(|error| format!("{error:#}")) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.meetings.tab_mut(&room_path) {
+                    tab.apply_refresh(token, result);
+                    cx.notify();
+                }
+            });
+        });
+        self.meetings.refresh_tasks.insert(room.to_owned(), task);
+    }
+
+    /// The Planning view body for `room`.
+    pub(super) fn planning_view(&self, room: &Path, cx: &mut Context<Self>) -> AnyElement {
+        self.planning_rooms_view(room, cx)
     }
 }
 
@@ -158,15 +164,6 @@ mod words {
     }
     pub fn back_to_leader() -> &'static str {
         t("meeting.back_to_leader", "Back to leader")
-    }
-    pub fn all_rooms() -> &'static str {
-        t("meeting.all_rooms", "All rooms")
-    }
-    pub fn room_list_placeholder() -> &'static str {
-        t(
-            "meeting.room_list_placeholder",
-            "The Planning room list will appear here.",
-        )
     }
 }
 
