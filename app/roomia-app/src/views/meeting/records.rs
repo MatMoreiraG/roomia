@@ -156,8 +156,8 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// Reopens an incomplete concluded meeting through [`Meeting::resume`], then reloads the
-    /// room's meetings so the record moves back to its slot or overflow.
+    /// Reopens an incomplete concluded meeting through [`Meeting::resume`], reloads the room's
+    /// meetings so the record moves back to its slot or overflow, and conducts it.
     fn resume_meeting(&mut self, room: &Path, meeting: &Meeting, cx: &mut Context<Self>) {
         if !PlanningTab::is_resumable(meeting) {
             return;
@@ -199,6 +199,7 @@ impl RoomiaApp {
                             let rooms = update.into_rooms(tab.rooms());
                             tab.apply_refresh(token, Ok(rooms));
                         }
+                        this.launch_conductor(&room_path, &meeting_id, cx);
                     }
                     Err(error) => {
                         this.meetings.finish(&task_operation, Err(error));
@@ -212,7 +213,7 @@ impl RoomiaApp {
     }
 }
 
-fn headline(meeting: &Meeting) -> &str {
+pub(super) fn headline(meeting: &Meeting) -> &str {
     let topic = meeting.topic().trim();
     if !topic.is_empty() {
         return topic;

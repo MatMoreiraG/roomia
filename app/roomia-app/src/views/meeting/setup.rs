@@ -1704,12 +1704,13 @@ impl RoomiaApp {
                             && let Some(token) = tab.begin_refresh()
                         {
                             if let Some(draft) = tab.draft_mut(&slot_for_ui) {
-                                draft.meeting_id = Some(id);
+                                draft.meeting_id = Some(id.clone());
                             }
                             let rooms = update.into_rooms(tab.rooms());
                             tab.apply_refresh(token, Ok(rooms));
                         }
                         this.sync_planning_leader(&room_path);
+                        this.launch_conductor(&room_path, &id, cx);
                     }
                     Err((error, kept_id, catalog)) => {
                         if let Some(catalog) = catalog {
