@@ -84,6 +84,31 @@ impl Meeting {
         hands
     }
 
+    /// Hands awaiting the leader's review at the end of this round. Deferral keeps a
+    /// hand up for the next round, even if another guest takes an extra turn now.
+    pub fn hands_for_review(&self) -> Vec<Hand> {
+        if self.phase() != Some(Phase::Complete) {
+            return Vec::new();
+        }
+        let mut hands = self.hands();
+        for event in self
+            .events
+            .iter()
+            .rev()
+            .take_while(|event| event.round == self.round)
+        {
+            if let EventKind::Hand {
+                seat,
+                action: HandAction::Defer,
+                ..
+            } = event.kind
+            {
+                hands.retain(|hand| hand.seat != seat || hand.state != HandState::Deferred);
+            }
+        }
+        hands
+    }
+
     /// Record a guest's request for an extra turn and return the event sequence. A retry with
     /// the same `id` adds nothing.
     pub fn raise_hand(
@@ -288,6 +313,39 @@ mod tests {
         )?;
         assert!(meeting.hands().is_empty());
         meeting.raise_hand("b", 1, "Again", now())?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_waits_for_the_floor_and_deferral_lasts_until_the_next_round() -> Result<()> {
+        let mut meeting = opened()?;
+        meeting.raise_hand("a", 1, "Locks", now())?;
+        meeting.raise_hand("b", 2, "Tests", now())?;
+        assert!(meeting.hands_for_review().is_empty());
+        say(&mut meeting, "g1", Speaker::Guest(1))?;
+        say(&mut meeting, "g2", Speaker::Guest(2))?;
+        assert_eq!(meeting.hands_for_review(), meeting.hands());
+        assert!(meeting.open_round(Actor::Leader, 2, now()).is_err());
+        meeting.decide_hands(
+            Actor::Leader,
+            "review",
+            &[
+                decision(1, HandAction::Admit),
+                decision(2, HandAction::Defer),
+            ],
+            now(),
+        )?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(1)));
+        meeting.withdraw_hand("withdraw", 1, now())?;
+        assert_eq!(meeting.phase(), Some(Phase::Complete));
+        assert!(meeting.hands_for_review().is_empty());
+        meeting.open_round(Actor::Leader, 2, now())?;
+        say(&mut meeting, "l2", Speaker::Leader)?;
+        say(&mut meeting, "g3", Speaker::Guest(1))?;
+        say(&mut meeting, "g4", Speaker::Guest(2))?;
+        assert_eq!(meeting.hands_for_review(), meeting.hands());
+        meeting.withdraw_hand("lower", 2, now())?;
+        assert!(meeting.hands_for_review().is_empty());
         Ok(())
     }
 
