@@ -22,6 +22,7 @@ use super::{
     blame::relative_age,
     commits::{attribution_label, no_ligatures, publish_label},
     file_view::Code,
+    revert::revert_button,
 };
 use crate::{
     state::{
@@ -471,12 +472,19 @@ impl CommitDetailPane {
                     ),
             )
             .child(
-                button(theme, "commit-detail-close", labels::close(), false).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.commits.clear_selection(cx);
-                    },
-                )),
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(s.pad_small))
+                    .child(revert_button(theme, "commit-detail-revert", row.sha(), cx))
+                    .child(
+                        button(theme, "commit-detail-close", labels::close(), false).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.focus(window, cx);
+                                view.commits.clear_selection(cx);
+                            }),
+                        ),
+                    ),
             )
     }
 
