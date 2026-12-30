@@ -45,6 +45,7 @@ mod commit_detail;
 mod commits;
 mod file_view;
 mod header;
+pub(super) mod issue_form;
 mod keys;
 mod listing;
 // Not mounted yet: the PRs sub-tab has no pull request list to open it from.
