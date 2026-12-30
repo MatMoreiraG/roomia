@@ -135,6 +135,19 @@ pub struct ShapeBuffer {
     pub region_notes: Vec<Vec<usize>>,
 }
 
+/// How much of the vault a [`ShapeBuffer`] addresses, and how much of it sits in shared regions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoteCoverage {
+    /// Notes prepared, one per graph node.
+    pub notes: usize,
+    /// Notes listed in a region, so reachable through its aggregate.
+    pub addressed: usize,
+    /// Folders sharing a region named after another ([`PlacedRegion::overflow`]).
+    pub overflow_folders: usize,
+    /// Notes of those folders.
+    pub overflow_notes: usize,
+}
+
 fn build_decorative(placement: &ShapePlacement) -> (Vec<ShapeDot>, Vec<Range<usize>>) {
     let total: usize = placement.cloud.regions.iter().map(Vec::len).sum();
     let mut decorative = Vec::with_capacity(total);
@@ -268,6 +281,22 @@ impl ShapeBuffer {
     /// Region metadata and 3D centroids (`BASE_REGIONS` = 8 when empty, `1..=MAX_REGIONS` otherwise).
     pub fn regions(&self) -> &[PlacedRegion] {
         &self.placement.regions
+    }
+
+    /// Note coverage of the whole vault, whatever the filter shows. Per-region populations are
+    /// in [`Self::regions`], per-note addresses in [`Self::note`].
+    #[allow(dead_code)]
+    pub fn coverage(&self) -> NoteCoverage {
+        let mut coverage = NoteCoverage {
+            notes: self.notes.len(),
+            addressed: self.region_notes.iter().map(Vec::len).sum(),
+            ..NoteCoverage::default()
+        };
+        for member in self.regions().iter().flat_map(PlacedRegion::overflow) {
+            coverage.overflow_folders += 1;
+            coverage.overflow_notes += member.note_count;
+        }
+        coverage
     }
 
     /// Shape-independent folder-to-region assignment.
@@ -1071,6 +1100,46 @@ mod tests {
             );
             assert_ne!(brain.notes[i].position, world.notes[i].position);
             assert_ne!(world.notes[i].position, galaxy.notes[i].position);
+        }
+    }
+
+    #[test]
+    fn preparation_accounts_for_every_note_and_addresses_it_independently_of_order() {
+        use super::super::graph_shape::MAX_REGIONS;
+
+        let mut notes: Vec<MemoryNote> = (0..20)
+            .flat_map(|folder| {
+                (0..2).map(move |note| test_note(&format!("f{folder:02}/{note}.md"), "", ""))
+            })
+            .collect();
+        let prepare = |notes: &[MemoryNote]| {
+            let indices = (0..notes.len()).collect();
+            PreparedGraph::build_with_shape(notes, &[], indices, 7, GraphShape::Galaxy)
+                .shape_buffer
+                .expect("shape buffer")
+        };
+        let buffer = prepare(&notes);
+        assert_eq!(
+            buffer.coverage(),
+            NoteCoverage {
+                notes: 40,
+                addressed: 40,
+                overflow_folders: 20 - MAX_REGIONS,
+                overflow_notes: 2 * (20 - MAX_REGIONS),
+            }
+        );
+        for (index, region) in buffer.regions().iter().enumerate() {
+            assert_eq!(region.note_count, buffer.region_notes(index).len());
+        }
+
+        notes.reverse();
+        let reversed = prepare(&notes);
+        assert_eq!(buffer.regions(), reversed.regions());
+        for (node, item) in buffer.notes.iter().enumerate() {
+            let other = reversed.note(notes.len() - 1 - node).expect("same note");
+            assert_eq!(item.identity_hash, other.identity_hash);
+            assert_eq!(item.region, other.region);
+            assert_eq!(item.position, other.position);
         }
     }
 }

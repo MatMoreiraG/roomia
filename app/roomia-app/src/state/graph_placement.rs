@@ -200,12 +200,16 @@ impl RegionMap {
     pub fn place(&self, shape: GraphShape, notes: &[NoteSpec]) -> ShapePlacement {
         let region_count = self.cloud_region_count();
         let cloud = ShapeCloud::build(shape, region_count);
-        let mut counts = vec![0usize; region_count];
+        // Registered folders are members even when `notes` holds none of theirs.
+        let mut tallies = vec![BTreeMap::<&str, usize>::new(); region_count];
+        for (key, &region) in &self.by_key {
+            tallies[region].insert(key, 0);
+        }
         let placed_notes: Vec<PlacedNote> = notes
             .iter()
             .map(|note| {
                 let region = self.resolve_folder(&note.folder);
-                counts[region] += 1;
+                *tallies[region].entry(&note.folder).or_default() += 1;
                 let hash = identity_hash(&note.identity);
                 let position = cloud.note_position_id(region, hash);
                 PlacedNote {
@@ -216,7 +220,8 @@ impl RegionMap {
                 }
             })
             .collect();
-        let regions = build_placed_regions(shape, self, &cloud, &counts);
+        let members = tallies.into_iter().map(region_members).collect();
+        let regions = build_placed_regions(shape, self, &cloud, members);
         ShapePlacement {
             shape,
             region_map: self.clone(),
@@ -240,7 +245,29 @@ pub struct PlacedRegion {
     pub place: String,
     /// Representative 3D centroid from [`ShapeCloud::centroids`].
     pub centroid: Vec3,
-    /// Number of placed notes in this region.
+    /// Number of placed notes in this region: the sum over [`Self::members`].
+    pub note_count: usize,
+    /// Every folder sharing this region, in canonical order, with its own population.
+    pub members: Vec<RegionMember>,
+}
+
+impl PlacedRegion {
+    /// Folders in this region besides the one it is named after (more than [`MAX_REGIONS`]
+    /// folders), so [`Self::label`] does not speak for their notes.
+    #[allow(dead_code)]
+    pub fn overflow(&self) -> impl Iterator<Item = &RegionMember> {
+        self.members
+            .iter()
+            .filter(|member| self.folder_key.as_ref() != Some(&member.folder_key))
+    }
+}
+
+/// One folder's share of a region's population.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionMember {
+    /// Stable folder or land key.
+    pub folder_key: String,
+    /// Number of placed notes of this folder.
     pub note_count: usize,
 }
 
@@ -296,7 +323,7 @@ impl ShapePlacement {
         }
         let region_count = self.region_map.cloud_region_count();
         let cloud = ShapeCloud::build(shape, region_count);
-        let counts: Vec<usize> = self.regions.iter().map(|r| r.note_count).collect();
+        let members = self.regions.iter().map(|r| r.members.clone()).collect();
         let notes: Vec<PlacedNote> = self
             .notes
             .iter()
@@ -307,7 +334,7 @@ impl ShapePlacement {
                 position: cloud.note_position_id(note.region, note.identity_hash),
             })
             .collect();
-        let regions = build_placed_regions(shape, &self.region_map, &cloud, &counts);
+        let regions = build_placed_regions(shape, &self.region_map, &cloud, members);
         ShapePlacement {
             shape,
             region_map: self.region_map.clone(),
@@ -371,17 +398,19 @@ fn build_placed_regions(
     shape: GraphShape,
     region_map: &RegionMap,
     cloud: &ShapeCloud,
-    counts: &[usize],
+    members: Vec<Vec<RegionMember>>,
 ) -> Vec<PlacedRegion> {
     let region_count = cloud.region_count();
-    (0..region_count)
-        .map(|index| {
+    members
+        .into_iter()
+        .enumerate()
+        .map(|(index, members)| {
             let place = place_name(shape, index, region_count);
             let slot = region_map.slots().get(index);
             let folder_key = slot.map(|s| s.key.clone());
             let label = slot.map_or_else(|| place.clone(), |s| s.label.clone());
             let centroid = cloud.centroids.get(index).copied().unwrap_or([0.0; 3]);
-            let note_count = counts.get(index).copied().unwrap_or(0);
+            let note_count = members.iter().map(|member| member.note_count).sum();
             PlacedRegion {
                 index,
                 folder_key,
@@ -389,9 +418,22 @@ fn build_placed_regions(
                 place,
                 centroid,
                 note_count,
+                members,
             }
         })
         .collect()
+}
+
+fn region_members(tally: BTreeMap<&str, usize>) -> Vec<RegionMember> {
+    let mut members: Vec<RegionMember> = tally
+        .into_iter()
+        .map(|(key, note_count)| RegionMember {
+            folder_key: key.to_owned(),
+            note_count,
+        })
+        .collect();
+    members.sort_by(|a, b| folder_sort_key(&a.folder_key).cmp(&folder_sort_key(&b.folder_key)));
+    members
 }
 
 fn default_label(key: &str) -> String {
@@ -578,6 +620,62 @@ mod tests {
             assert!(placed.region < MAX_REGIONS);
             assert!(is_finite(placed.position));
         }
+    }
+
+    #[test]
+    fn region_members_account_for_every_note_including_overflow() {
+        let folders = sample_folders(22);
+        let notes: Vec<NoteSpec> = folders
+            .iter()
+            .enumerate()
+            .flat_map(|(fi, folder)| {
+                (0..=fi % 3).map(move |ni| {
+                    NoteSpec::new(format!("{}/{ni}.md", folder.key), folder.key.clone())
+                })
+            })
+            .collect();
+        let placement = ShapePlacement::build(GraphShape::Brain, &folders, &notes);
+
+        for region in &placement.regions {
+            let placed = placement
+                .notes
+                .iter()
+                .filter(|note| note.region == region.index)
+                .count();
+            assert_eq!(region.note_count, placed);
+            let members: usize = region.members.iter().map(|m| m.note_count).sum();
+            assert_eq!(members, placed);
+        }
+        let overflow: Vec<&RegionMember> = placement
+            .regions
+            .iter()
+            .flat_map(|r| r.overflow())
+            .collect();
+        assert_eq!(overflow.len(), 22 - MAX_REGIONS);
+        for member in overflow {
+            assert!(
+                !placement
+                    .region_map
+                    .slots()
+                    .iter()
+                    .any(|slot| slot.key == member.folder_key)
+            );
+        }
+        let world = placement.with_shape(GraphShape::World);
+        for (a, b) in placement.regions.iter().zip(&world.regions) {
+            assert_eq!(a.members, b.members);
+        }
+
+        // A folder the fixed map never saw is still a member of the region its notes land in.
+        let stray = [NoteSpec::new("stray/a.md", "stray")];
+        let filtered = placement.region_map.place(GraphShape::Brain, &stray);
+        let region = &filtered.regions[filtered.notes[0].region];
+        assert_eq!(region.note_count, 1);
+        assert!(
+            region
+                .overflow()
+                .any(|m| m.folder_key == "stray" && m.note_count == 1)
+        );
     }
 
     #[test]

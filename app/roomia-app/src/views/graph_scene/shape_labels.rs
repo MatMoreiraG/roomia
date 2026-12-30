@@ -137,6 +137,7 @@ mod tests {
             place: "name".to_owned(),
             centroid,
             note_count,
+            members: Vec::new(),
         }
     }
 
