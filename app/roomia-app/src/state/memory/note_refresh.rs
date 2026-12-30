@@ -1,3 +1,5 @@
+use roomia_core::vault::garden::GardenSelection;
+
 use super::*;
 
 /// The "Update notes" action and its dialog: the garden plan computed off the
@@ -12,10 +14,11 @@ pub enum NoteRefresh {
     Planning,
     /// The inventory is missing and building it would touch written notes: the card asks first.
     NeedsSetup,
-    /// The card shows `plan` and the chosen `count`.
+    /// The card shows `plan` for the notes `selection` takes, and the chosen `count`.
     Planned {
         plan: GardenPlan,
         count: usize,
+        selection: GardenSelection,
     },
     /// The agents run for `count` notes; `done` notes and `tokens` so far.
     Running {
@@ -44,18 +47,49 @@ impl NoteRefresh {
         true
     }
 
-    /// The plan computed for the open card. Ignored when the card was closed meanwhile.
-    pub fn planned(&mut self, result: Result<GardenPlan, String>) {
+    /// The plan computed for the open card, for the notes `selection` takes. Ignored when the
+    /// card was closed meanwhile.
+    pub fn planned(&mut self, selection: GardenSelection, result: Result<GardenPlan, String>) {
         if !matches!(self, Self::Planning) {
             return;
         }
         *self = match result {
             Ok(plan) => {
                 let count = plan.fitting_count();
-                Self::Planned { plan, count }
+                Self::Planned {
+                    plan,
+                    count,
+                    selection,
+                }
             }
             Err(error) => Self::Failed(error),
         };
+    }
+
+    /// Picks which notes Run refreshes, as `--category` does in the CLI. The batches are cut from
+    /// the chosen notes, so the plan is made again: the card goes back to planning and `true` tells
+    /// the caller to plan for `selection`. `false` (ignored) while planning or running, and when
+    /// the card already takes `selection`.
+    pub fn set_selection(&mut self, selection: GardenSelection) -> bool {
+        let Self::Planned {
+            selection: chosen, ..
+        } = self
+        else {
+            return false;
+        };
+        if *chosen == selection {
+            return false;
+        }
+        *self = Self::Planning;
+        true
+    }
+
+    /// The notes Run refreshes, as [`Self::set_selection`] picked them.
+    pub fn selection(&self) -> Option<GardenSelection> {
+        match self {
+            Self::Planned { selection, .. } => Some(*selection),
+            _ => None,
+        }
     }
 
     /// Nothing was built: the open card offers to. Ignored when the card was closed meanwhile.
@@ -76,7 +110,7 @@ impl NoteRefresh {
 
     /// Picks how many notes to refresh, capped at the notes that need writing; `None` is all.
     pub fn set_count(&mut self, wanted: Option<usize>) {
-        if let Self::Planned { plan, count } = self {
+        if let Self::Planned { plan, count, .. } = self {
             let notes = plan.notes();
             *count = wanted.unwrap_or(notes).min(notes);
         }
@@ -100,7 +134,7 @@ impl NoteRefresh {
     /// The plan for the chosen count, recomputed from the stored plan (no file is read).
     pub fn summary(&self) -> Option<GardenSummary> {
         match self {
-            Self::Planned { plan, count } => Some(garden_summary(plan, *count)),
+            Self::Planned { plan, count, .. } => Some(garden_summary(plan, *count)),
             _ => None,
         }
     }
@@ -320,7 +354,7 @@ mod note_refresh_tests {
         GardenPick, NoteRefresh, model_choices, refresh_outcome, refresh_progress, thousands,
     };
     use roomia_core::vault::garden::{
-        BatchCost, GardenPlan, GardenRun, ReviewAgent, garden_summary,
+        BatchCost, GardenPlan, GardenRun, GardenSelection, ReviewAgent, garden_summary,
     };
 
     /// Batches of 8 notes, `batches` of them, with `left` tokens left today.
@@ -345,7 +379,7 @@ mod note_refresh_tests {
     fn planned(batches: usize, left: u64) -> NoteRefresh {
         let mut state = NoteRefresh::default();
         assert!(state.open());
-        state.planned(Ok(plan(batches, left)));
+        state.planned(GardenSelection::default(), Ok(plan(batches, left)));
         state
     }
 
@@ -496,10 +530,13 @@ mod note_refresh_tests {
     #[test]
     fn no_agent_disables_run() {
         let mut state = NoteRefresh::Planning;
-        state.planned(Ok(GardenPlan {
-            agents: Vec::new(),
-            ..plan(2, 1_000_000)
-        }));
+        state.planned(
+            GardenSelection::default(),
+            Ok(GardenPlan {
+                agents: Vec::new(),
+                ..plan(2, 1_000_000)
+            }),
+        );
         assert!(!state.can_run());
         assert_eq!(state.run(), None);
     }
@@ -550,7 +587,7 @@ mod note_refresh_tests {
             Some(("no agent lists routes in routing.toml".to_owned(), true))
         );
         let mut planning = NoteRefresh::Planning;
-        planning.planned(Err("no vault yet".to_owned()));
+        planning.planned(GardenSelection::default(), Err("no vault yet".to_owned()));
         assert_eq!(planning.message(), Some(("no vault yet".to_owned(), true)));
     }
 
@@ -563,13 +600,49 @@ mod note_refresh_tests {
     }
 
     #[test]
+    fn a_selection_change_plans_again_for_the_chosen_notes() {
+        let stale_only = GardenSelection {
+            empty: false,
+            stale: true,
+        };
+        let mut state = planned(10, 100_000_000);
+        assert_eq!(state.selection(), Some(GardenSelection::default()));
+        assert!(
+            !state.set_selection(GardenSelection::default()),
+            "the same selection plans nothing"
+        );
+        assert!(state.set_selection(stale_only), "the caller plans again");
+        assert_eq!(state, NoteRefresh::Planning);
+        assert!(
+            !state.set_selection(stale_only),
+            "a click while planning is ignored"
+        );
+        assert!(!state.can_run(), "no run until the new plan is in");
+
+        state.planned(stale_only, Ok(plan(3, 100_000_000)));
+        assert_eq!(state.selection(), Some(stale_only));
+        assert_eq!(
+            state.count(),
+            Some(24),
+            "the count is the notes of the new plan"
+        );
+        assert!(state.can_run());
+
+        let mut idle = NoteRefresh::Idle;
+        assert!(
+            !idle.set_selection(stale_only),
+            "nothing is planned, nothing changes"
+        );
+    }
+
+    #[test]
     fn cancel_closes_and_a_late_plan_is_dropped() {
         let mut state = planned(2, 300_000);
         state.close();
         assert_eq!(state, NoteRefresh::Idle);
         let mut closed = NoteRefresh::Planning;
         closed.close();
-        closed.planned(Ok(plan(2, 300_000)));
+        closed.planned(GardenSelection::default(), Ok(plan(2, 300_000)));
         assert_eq!(closed, NoteRefresh::Idle);
     }
 
