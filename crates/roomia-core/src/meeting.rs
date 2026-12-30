@@ -16,6 +16,7 @@
 
 pub mod checks;
 pub mod conclude;
+pub mod edits;
 pub mod events;
 pub mod hands;
 pub mod minutes;
