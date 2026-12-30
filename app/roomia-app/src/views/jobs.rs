@@ -20,7 +20,7 @@ use roomia_core::{
 
 use super::{
     RoomiaApp, Tab,
-    widgets::{Icon, button, hsla, menu_card, note},
+    widgets::{Icon, button, disabled, hsla, menu_card, note, pressable},
 };
 use crate::state::{
     Details,
@@ -99,9 +99,7 @@ fn review_button(
     label: &'static str,
     enabled: bool,
 ) -> gpui::Stateful<Div> {
-    button(theme, id, label, false).when(!enabled, |el| {
-        el.text_color(hsla(theme.colors.faint)).cursor_default()
-    })
+    button(theme, id, label, false).when(!enabled, |el| disabled(el, theme, false))
 }
 
 impl RoomiaApp {
@@ -270,8 +268,7 @@ impl RoomiaApp {
             .rounded(px(theme.radii.button))
             .border_1()
             .border_color(hsla(if open { c.accent } else { c.line }))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .text_size(px(s.text_label))
             .child(div().text_color(hsla(c.faint)).child(name))
             .child(chosen.label())
@@ -302,9 +299,8 @@ impl RoomiaApp {
                             .px(px(s.pad))
                             .py(px(s.tiny))
                             .text_size(px(s.text_label))
-                            .cursor_pointer()
                             .when(picked, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|style| style.bg(hsla(c.hover)))
+                            .map(|el| pressable(el, theme, 0.0))
                             .child(choice.label())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.jobs.choose(choice.clone());
@@ -388,9 +384,8 @@ impl RoomiaApp {
                     .flex_none()
                     .px(px(s.pad_small))
                     .rounded(px(theme.radii.button))
-                    .cursor_pointer()
                     .text_size(px(s.text_label))
-                    .hover(|style| style.bg(hsla(c.hover)))
+                    .map(|el| pressable(el, &theme, theme.radii.button))
                     .child("←")
                     .on_click(cx.listener(|this, _, _, cx| this.close_job_diff(cx))),
             )
@@ -794,7 +789,7 @@ impl RoomiaApp {
                             .rounded(px(theme.radii.row))
                             .cursor_pointer()
                             .when(selected, |el| el.bg(hsla(c.raised)))
-                            .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                            .when(!selected, |el| pressable(el, &theme, theme.radii.row))
                             .child(first)
                             .child(second)
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_job(&id, cx))),
@@ -1029,10 +1024,9 @@ impl RoomiaApp {
                             .px(px(s.pad_small))
                             .py(px(s.tiny))
                             .rounded(px(theme.radii.button))
-                            .cursor_pointer()
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.muted))
-                            .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                            .map(|el| pressable(el, &theme, theme.radii.button))
                             .child(text::open_log())
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
                     ),
