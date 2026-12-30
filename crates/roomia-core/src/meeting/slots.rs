@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
 use super::{Meeting, Status, store};
@@ -18,13 +19,13 @@ use crate::{
 const FILE: &str = "rooms.config.json";
 const DEFAULTS: [&str; 4] = ["Atlas", "Cedar", "Orbit", "Horizon"];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Slot {
     pub name: String,
     pub active: Option<Meeting>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Rooms {
     pub slots: Vec<Slot>,
     /// Running meetings beyond capacity, e.g. from an older installation.
@@ -158,7 +159,94 @@ impl Rooms {
     }
 }
 
+/// A committed Start or Resume and the snapshot read after it.
+pub struct RunningUpdate {
+    saved: Meeting,
+    reload: Result<Rooms>,
+}
+
+impl RunningUpdate {
+    /// Use the latest visible snapshot on failure, including any other operations that
+    /// finished while this one was in flight.
+    pub fn into_rooms(self, previous: &Rooms) -> Rooms {
+        let Self { saved, reload } = self;
+        let id = saved.id();
+        let mut rooms = match reload {
+            Ok(rooms) => {
+                if rooms.slots.iter().any(|slot| {
+                    slot.active
+                        .as_ref()
+                        .is_some_and(|meeting| meeting.id() == id)
+                }) || rooms
+                    .overflow
+                    .iter()
+                    .chain(&rooms.recent)
+                    .any(|meeting| meeting.id() == id)
+                {
+                    return rooms;
+                }
+                // A partial listing can omit an unreadable file. Keep its damage report.
+                rooms
+            }
+            Err(_) => previous.clone(),
+        };
+
+        // Replace every stale copy, including the archive entry on resume.
+        rooms.drafts.retain(|meeting| meeting.id() != id);
+        rooms.recent.retain(|meeting| meeting.id() != id);
+        rooms.overflow.retain(|meeting| meeting.id() != id);
+        for slot in &mut rooms.slots {
+            if slot
+                .active
+                .as_ref()
+                .is_some_and(|meeting| meeting.id() == id)
+            {
+                slot.active = None;
+            }
+        }
+        if let Some(slot) = rooms
+            .slots
+            .iter_mut()
+            .find(|slot| slot.active.is_none() && saved.slot() == Some(&slot.name))
+        {
+            slot.active = Some(saved);
+        } else {
+            rooms.overflow.push(saved);
+        }
+        rooms
+    }
+}
+
 impl Meeting {
+    /// Start or resume a saved meeting. A retry of a running ID only refreshes the snapshot.
+    pub fn update_running(
+        room: &Path,
+        id: &str,
+        now: DateTime<Utc>,
+        change: impl FnOnce(&mut Meeting) -> Result<()>,
+    ) -> Result<RunningUpdate> {
+        let result = Self::update(room, id, now, |meeting| {
+            ensure!(
+                meeting.status() != Status::Running,
+                "meeting is already running"
+            );
+            change(meeting)?;
+            ensure!(meeting.status() == Status::Running, "meeting did not start");
+            Ok(())
+        });
+        let saved = match result {
+            Ok((saved, ())) => saved,
+            Err(error) => match Self::load(room, id) {
+                Ok(meeting) if meeting.status() == Status::Running => meeting,
+                _ => return Err(error),
+            },
+        };
+        Ok(RunningUpdate {
+            saved,
+            reload: Rooms::load(room),
+        })
+    }
+
     /// Preferred room before start, assigned room while running, last room afterwards.
     pub fn slot(&self) -> Option<&str> {
         self.slot.as_deref()
@@ -249,6 +337,84 @@ mod tests {
         assert!(rooms.slots.iter().all(|slot| slot.active.is_none()));
         assert_eq!(rooms.recent[0].id(), a.id());
         assert_eq!(rooms.recent[1].id(), b.id());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_start_reload_keeps_one_running_id_across_retries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let now = Utc::now();
+        let draft = Meeting::create(room, "A", "Topic", now)?;
+        let previous = Rooms::load(room)?;
+        let mut update = Meeting::update_running(room, draft.id(), now, start)?;
+        let saved = update.saved.clone();
+        update.reload = Err(anyhow::anyhow!("reload failed"));
+        let recovered = update.into_rooms(&previous);
+        let recovered = RunningUpdate {
+            saved: saved.clone(),
+            reload: Err(anyhow::anyhow!("reload failed")),
+        }
+        .into_rooms(&recovered);
+        assert_eq!(recovered.slots[0].active.as_ref(), Some(&saved));
+        assert!(recovered.drafts.is_empty());
+        assert!(recovered.overflow.is_empty());
+
+        let retry = Meeting::update_running(room, draft.id(), now + TimeDelta::seconds(1), |_| {
+            panic!("a running meeting must not be started again")
+        })?
+        .into_rooms(&recovered);
+        assert_eq!(retry.slots[0].active.as_ref(), Some(&saved));
+        assert_eq!(Meeting::list(room)?.meetings, [saved]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_resume_reload_preserves_the_occupant_and_moves_the_record_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let now = Utc::now();
+        let first = Meeting::create(room, "A", "Topic", now)?;
+        Meeting::update(room, first.id(), now, start)?;
+        Meeting::update(room, first.id(), now, |m| m.conclude(true, now))?;
+        let second = Meeting::create(room, "B", "Topic", now)?;
+        let (occupant, ()) = Meeting::update(room, second.id(), now, start)?;
+        let previous = Rooms::load(room)?;
+        let mut update = Meeting::update_running(room, first.id(), now, |m| {
+            m.resume(Actor::Person, Limits::default(), now)
+        })?;
+        let saved = update.saved.clone();
+        update.reload = Err(anyhow::anyhow!("reload failed"));
+        let recovered = update.into_rooms(&previous);
+        assert!(recovered.recent.is_empty());
+        assert_eq!(recovered.slots[0].active.as_ref(), Some(&occupant));
+        assert_eq!(recovered.slots[1].active.as_ref(), Some(&saved));
+        let retry = Meeting::update_running(room, first.id(), now, |m| {
+            m.resume(Actor::Person, Limits::default(), now)
+        })?
+        .into_rooms(&recovered);
+        assert_eq!(retry.slots[1].active.as_ref(), Some(&saved));
+        assert_eq!(Meeting::list(room)?.meetings, [saved, occupant]);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_reload_keeps_the_saved_meeting_and_the_damage_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let now = Utc::now();
+        let draft = Meeting::create(room, "A", "Topic", now)?;
+        let (saved, ()) = Meeting::update(room, draft.id(), now, start)?;
+        let mut partial = Rooms::load(room)?;
+        partial.slots[0].active = None;
+        partial.unreadable.push(Meeting::path(room, draft.id())?);
+        let recovered = RunningUpdate {
+            saved: saved.clone(),
+            reload: Ok(partial),
+        }
+        .into_rooms(&Rooms::default());
+        assert_eq!(recovered.slots[0].active.as_ref(), Some(&saved));
+        assert_eq!(recovered.unreadable.len(), 1);
         Ok(())
     }
 
