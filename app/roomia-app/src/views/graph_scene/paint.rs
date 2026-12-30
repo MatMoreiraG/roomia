@@ -8,6 +8,36 @@ pub(in crate::views) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -
     }
 }
 
+fn paint_planes(layer: &flight::PlaneLayer, origin: Point<Pixels>, window: &mut Window) {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let moving;
+    let planes = if super::super::motion::moving() {
+        let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.;
+        moving = layer.routes.planes(&layer.camera, Some(ms));
+        &moving
+    } else {
+        &layer.resting
+    };
+    if planes.is_empty() {
+        return;
+    }
+    let mut path = PathBuilder::fill();
+    for plane in planes {
+        let [x, y] = plane.point.screen();
+        let (sin, cos) = plane.heading.sin_cos();
+        let at =
+            |u: f32, v: f32| origin + point(px(x + u * cos - v * sin), px(y + u * sin + v * cos));
+        path.move_to(at(5., 0.));
+        path.line_to(at(-4., 3.));
+        path.line_to(at(-2., 0.));
+        path.line_to(at(-4., -3.));
+        path.close();
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, hsla(layer.color));
+    }
+}
+
 /// Paints a scene with GPUI's GPU primitives: shadows for halos, glows and depth, analytic
 /// anti-aliased fill paths for the links, rounded quads for the nodes, shaped text for labels.
 pub(in crate::views) fn paint_scene(
@@ -45,6 +75,9 @@ pub(in crate::views) fn paint_scene(
                 window.paint_path(path.clone(), hsla(batch.color));
             }
         }
+        if let Some(layer) = &scene.planes {
+            paint_planes(layer, origin, window);
+        }
         for (cable, path) in scene.cables.iter().zip(&paths.fans) {
             if let Some(path) = path {
                 let mut color = cable.color;
@@ -79,7 +112,7 @@ pub(in crate::views) fn paint_scene(
         for label in &scene.folders {
             paint_label(label, origin, window, cx);
         }
-        for node in &scene.nodes {
+        for node in scene.decorative.iter().chain(&scene.nodes) {
             let area = disc(origin, node.at, node.radius);
             let round = Corners::all(px(node.radius));
             if let Some(shadow) = node.shadow {
@@ -368,30 +401,50 @@ pub(super) fn pixel_runs(start: f32, end: f32) -> impl Iterator<Item = (f32, f32
 /// into the pixels it covers.
 fn paint_stars(color: Color, bounds: Bounds<Pixels>, window: &mut Window) {
     let scale = window.scale_factor();
+    type StarQuads = ((Bounds<Pixels>, f32, Color), Vec<gpui::PaintQuad>);
+    thread_local! {
+        static CACHE: RefCell<Option<StarQuads>> = const { RefCell::new(None) };
+    }
+    CACHE.with_borrow_mut(|cache| {
+        let key = (bounds, scale, color);
+        if cache.as_ref().is_none_or(|(old, _)| *old != key) {
+            *cache = Some((key, star_quads(color, bounds, scale)));
+        }
+        if let Some((_, quads)) = cache {
+            window.paint_layer(|window| {
+                for quad in quads.iter() {
+                    window.paint_quad(quad.clone());
+                }
+            });
+        }
+    });
+}
+
+fn star_quads(color: Color, bounds: Bounds<Pixels>, scale: f32) -> Vec<gpui::PaintQuad> {
+    let mut quads = Vec::new();
     let left = (f32::from(bounds.origin.x) * scale).round();
     let top = (f32::from(bounds.origin.y) * scale).round();
     let width = f32::from(bounds.size.width) * scale;
     let height = f32::from(bounds.size.height) * scale;
     let color = hsla(color);
-    window.paint_layer(|window| {
-        for star in stars() {
-            let side = star.side * scale;
-            let (x, y) = (star.at[0] * width, star.at[1] * height);
-            for (row, rows, cover_y) in pixel_runs(y, y + side) {
-                for (column, columns, cover_x) in pixel_runs(x, x + side) {
-                    let alpha = star.alpha * cover_x * cover_y;
-                    if alpha < STAR_MIN_ALPHA {
-                        continue;
-                    }
-                    let area = Bounds {
-                        origin: point(px((left + column) / scale), px((top + row) / scale)),
-                        size: size(px(columns / scale), px(rows / scale)),
-                    };
-                    window.paint_quad(fill(area, color.opacity(alpha)));
+    for star in stars() {
+        let side = star.side * scale;
+        let (x, y) = (star.at[0] * width, star.at[1] * height);
+        for (row, rows, cover_y) in pixel_runs(y, y + side) {
+            for (column, columns, cover_x) in pixel_runs(x, x + side) {
+                let alpha = star.alpha * cover_x * cover_y;
+                if alpha < STAR_MIN_ALPHA {
+                    continue;
                 }
+                let area = Bounds {
+                    origin: point(px((left + column) / scale), px((top + row) / scale)),
+                    size: size(px(columns / scale), px(rows / scale)),
+                };
+                quads.push(fill(area, color.opacity(alpha)));
             }
         }
-    });
+    }
+    quads
 }
 
 /// What a shaped label line depends on.
@@ -658,7 +711,7 @@ impl Frost {
                 }
             }
         }
-        for node in &scene.nodes {
+        for node in scene.decorative.iter().chain(&scene.nodes) {
             splat(
                 node.at,
                 node.fill,

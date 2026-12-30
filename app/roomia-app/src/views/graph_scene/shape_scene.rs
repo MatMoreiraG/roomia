@@ -55,6 +55,8 @@ pub(super) struct ShapeKept {
     theme: Arc<crate::theme::Theme>,
     pub(super) scene: Rc<Scene>,
     points: ShapePoints,
+    projected_notes: usize,
+    routes: Rc<flight::FlightRoutes>,
     projection: CameraProjection,
     callouts: Rc<Callouts>,
 }
@@ -130,7 +132,52 @@ impl SceneCache {
             return Some(kept.scene.clone());
         }
         let projection = key.camera.projection(buffer.shape, key.viewport);
-        let (scene, points, callouts) = build_shape_scene(buffer, &projection, &key, graph, theme);
+        let prior = self.shape.take().filter(|old| {
+            Arc::ptr_eq(&old.buffer, buffer)
+                && old.key.build == key.build
+                && old.key.filter_rev == key.filter_rev
+        });
+        let routes = prior
+            .as_ref()
+            .filter(|old| old.key.budget.edge_limit == budget.edge_limit)
+            .map(|old| old.routes.clone())
+            .unwrap_or_else(|| {
+                let mut routes =
+                    flight::FlightRoutes::select(buffer, &graph.edges, &graph.visible_mask);
+                routes.limit(budget.edge_limit);
+                Rc::new(routes)
+            });
+        let mut prior = prior.filter(|old| {
+            old.projection == projection && old.key.budget.point_limit == budget.point_limit
+        });
+        let mut points = if let Some(old) = &mut prior {
+            // Remove any extra focus note admitted beyond the ordinary point budget.
+            old.points.notes.truncate(old.projected_notes);
+            std::mem::take(&mut old.points)
+        } else {
+            project_shape_points(
+                buffer,
+                &projection,
+                &graph.visible_mask,
+                PointBudget::from_budget(budget),
+            )
+        };
+        let projected_notes = points.notes.len();
+        let prior = prior.as_ref().filter(|old| Arc::ptr_eq(&old.theme, theme));
+        let mut scene = Scene::default();
+        let callouts = build_shape_scene(
+            &mut scene,
+            &mut points,
+            graph,
+            ShapeFrame {
+                buffer,
+                projection: &projection,
+                key: &key,
+                theme,
+                routes: &routes,
+                prior,
+            },
+        );
         let scene = Rc::new(scene);
         self.shape = Some(ShapeKept {
             key,
@@ -138,8 +185,10 @@ impl SceneCache {
             theme: theme.clone(),
             scene: scene.clone(),
             points,
+            projected_notes,
+            routes,
             projection,
-            callouts: Rc::new(callouts),
+            callouts,
         });
         Some(scene)
     }
@@ -215,22 +264,45 @@ fn arm_glows(
     glows
 }
 
+// Streets and arcs are sorted back to front. Only adjacent colours may be batched.
+fn push_ordered(batches: &mut Vec<EdgeBatch>, color: Color, edge: EdgeShape) {
+    if let Some(last) = batches.last_mut().filter(|batch| batch.color == color) {
+        last.edges.push(edge);
+    } else {
+        batches.push(EdgeBatch {
+            color,
+            edges: vec![edge],
+        });
+    }
+}
+
+struct ShapeFrame<'a> {
+    buffer: &'a ShapeBuffer,
+    projection: &'a CameraProjection,
+    key: &'a ShapeKey,
+    theme: &'a crate::theme::Theme,
+    routes: &'a Rc<flight::FlightRoutes>,
+    // Same graph, filter, point budget, projection and theme.
+    prior: Option<&'a ShapeKept>,
+}
+
 fn build_shape_scene(
-    buffer: &ShapeBuffer,
-    projection: &CameraProjection,
-    key: &ShapeKey,
+    scene: &mut Scene,
+    points: &mut ShapePoints,
     graph: &GraphState,
-    theme: &crate::theme::Theme,
-) -> (Scene, ShapePoints, Callouts) {
+    frame: ShapeFrame<'_>,
+) -> Rc<Callouts> {
+    let ShapeFrame {
+        buffer,
+        projection,
+        key,
+        theme,
+        routes,
+        prior,
+    } = frame;
     let c = &theme.colors;
     let budget = &key.budget;
     let zoom = key.camera.zoom;
-    let mut points = project_shape_points(
-        buffer,
-        projection,
-        &graph.visible_mask,
-        PointBudget::from_budget(budget),
-    );
     // The hovered note, else the selected one: emphasised, named and drawn with all its links.
     let focus = key.hover.or(key.selected);
     // It keeps its dot even when the note budget left it out.
@@ -271,79 +343,146 @@ fn build_shape_scene(
             .map_or(c.neutral, |info| lands.get(&info.folder))
     };
 
-    let mut nodes = Vec::with_capacity(points.decorative.len() + points.notes.len());
-    let dot_radius = (projection.scale / 265.0).clamp(0.65, 1.8) * 0.9;
-    for decorative in &points.decorative {
-        let point = decorative.point;
-        let mut alpha = (0.34 + 0.22 * point.depth).clamp(0.14, 0.6);
-        let color = match decorative.region {
-            Some(region) => {
-                if key.hover_region == Some(region) {
-                    alpha = (alpha * 1.8).min(0.95);
+    let same_region = prior.filter(|old| old.key.hover_region == key.hover_region);
+    if let Some(old) = same_region {
+        scene.decorative = old.scene.decorative.clone();
+    } else {
+        let nodes = Rc::make_mut(&mut scene.decorative);
+        nodes.reserve(points.decorative.len());
+        let dot_radius = (projection.scale / 265.0).clamp(0.65, 1.8) * 0.9;
+        for decorative in &points.decorative {
+            let point = decorative.point;
+            let mut alpha = (0.34 + 0.22 * point.depth).clamp(0.14, 0.6);
+            let color = match decorative.region {
+                Some(region) => {
+                    if key.hover_region == Some(region) {
+                        alpha = (alpha * 1.8).min(0.95);
+                    }
+                    region_colors
+                        .get(region as usize)
+                        .copied()
+                        .unwrap_or(c.faint)
                 }
-                region_colors
-                    .get(region as usize)
-                    .copied()
-                    .unwrap_or(c.faint)
+                None => c.faint,
+            };
+            nodes.push(dot(
+                point.screen(),
+                dot_radius * point.perspective,
+                color.alpha(alpha),
+            ));
+        }
+    }
+    let same_focus = prior.filter(|old| {
+        old.key.hover.or(old.key.selected) == focus && old.key.agent_colors == key.agent_colors
+    });
+    if let Some(old) = same_focus.filter(|old| old.key.budget.shadow_limit == budget.shadow_limit) {
+        scene.nodes.clone_from(&old.scene.nodes);
+    } else {
+        let nodes = &mut scene.nodes;
+        nodes.reserve(points.notes.len());
+        let linked: &[usize] = focus
+            .and_then(|node| graph.neighbours.get(node))
+            .map_or(&[], Vec::as_slice);
+        let mut glows = budget.shadow_limit;
+        let mut top = None;
+        // Least important first, so the important notes end on top; the focus after them all.
+        for note in points.notes.iter().rev() {
+            let node = note.node;
+            let focused = focus == Some(node);
+            let strong = focused || linked.binary_search(&node).is_ok();
+            let color = note_color(node);
+            let mut alpha = (0.78 + 0.35 * note.point.depth).clamp(0.35, 1.0);
+            if graph.info.get(node).is_some_and(|info| info.faded) && !strong {
+                alpha *= 0.45;
             }
-            None => c.faint,
-        };
-        nodes.push(dot(
-            point.screen(),
-            dot_radius * point.perspective,
-            color.alpha(alpha),
-        ));
+            let mut radius = note_radius(buffer, node, projection, zoom);
+            if strong {
+                radius = radius.max(3.0);
+            }
+            let mut draw = dot(note.point.screen(), radius, color.alpha(alpha));
+            if (strong || weight(buffer, node) > GLOW_WEIGHT) && glows > 0 {
+                glows -= 1;
+                draw.glow = Some(color.alpha(if strong { 0.7 } else { 0.3 }));
+            }
+            if focused {
+                draw.ring = c.text;
+                draw.ring_width = 1.5;
+                top = Some(draw);
+            } else {
+                nodes.push(draw);
+            }
+        }
+        nodes.extend(top);
     }
-
-    let linked: &[usize] = focus
-        .and_then(|node| graph.neighbours.get(node))
-        .map_or(&[], Vec::as_slice);
-    let mut glows = budget.shadow_limit;
-    let mut top = None;
-    // Least important first, so the important notes end on top; the focus after them all.
-    for note in points.notes.iter().rev() {
-        let node = note.node;
-        let focused = focus == Some(node);
-        let strong = focused || linked.binary_search(&node).is_ok();
-        let color = note_color(node);
-        let mut alpha = (0.78 + 0.35 * note.point.depth).clamp(0.35, 1.0);
-        if graph.info.get(node).is_some_and(|info| info.faded) && !strong {
-            alpha *= 0.45;
+    if let Some(old) = same_focus
+        .filter(|old| old.key.links == key.links && old.key.budget.edge_limit == budget.edge_limit)
+    {
+        SceneCache::reuse_shape_edges(scene, &old.scene);
+        scene.planes = old.scene.planes.clone();
+    } else if key.links {
+        if let Some(old) = prior {
+            scene.inherit_from(&old.scene);
         }
-        let mut radius = note_radius(buffer, node, projection, zoom);
-        if strong {
-            radius = radius.max(3.0);
+        let mut remaining = budget.edge_limit;
+        let mut flown = std::collections::HashSet::new();
+        if buffer.shape == GraphShape::World && remaining > 0 {
+            let flights = routes.project(projection, None);
+            for arc in flights.arcs.iter().rev() {
+                remaining -= 1;
+                flown.insert([arc.from.min(arc.to), arc.from.max(arc.to)]);
+                let color = note_color(arc.from).alpha(0.65);
+                for run in &arc.runs {
+                    for pair in run.windows(2) {
+                        push_ordered(
+                            &mut scene.edges,
+                            color,
+                            EdgeShape {
+                                from: pair[0].screen(),
+                                to: pair[1].screen(),
+                                start_width: 1.1,
+                                end_width: 1.1,
+                                bow: 0.,
+                            },
+                        );
+                    }
+                }
+            }
+            scene.planes = Some(flight::PlaneLayer {
+                routes: routes.clone(),
+                camera: *projection,
+                resting: flights.planes,
+                color: c.text,
+            });
         }
-        let mut draw = dot(note.point.screen(), radius, color.alpha(alpha));
-        if (strong || weight(buffer, node) > GLOW_WEIGHT) && glows > 0 {
-            glows -= 1;
-            draw.glow = Some(color.alpha(if strong { 0.7 } else { 0.3 }));
-        }
-        if focused {
-            draw.ring = c.text;
-            draw.ring_width = 1.5;
-            top = Some(draw);
-        } else {
-            nodes.push(draw);
-        }
-    }
-    nodes.extend(top);
-
-    let mut edges = Vec::new();
-    if key.links {
-        for edge in shape_edges(
-            buffer.shape,
-            &points,
-            &graph.neighbours,
-            focus,
-            budget.edge_limit,
-        ) {
+        let ordinary = shape_edges(buffer.shape, points, &graph.neighbours, focus, remaining);
+        let (selected, mut local): (Vec<_>, Vec<_>) =
+            ordinary.into_iter().partition(|edge| edge.selected);
+        remaining -= selected.len();
+        flown.extend(selected.iter().map(|edge| edge.nodes));
+        let streets = streets::streets(buffer, points, &graph.neighbours, zoom, remaining);
+        let streets: Vec<_> = streets
+            .into_iter()
+            .filter(|edge| !flown.contains(&edge.nodes))
+            .collect();
+        // Cross-region links follow the street zoom policy, except for the focus.
+        local.retain(|edge| {
+            buffer.note(edge.nodes[0]).map(|n| n.region)
+                == buffer.note(edge.nodes[1]).map(|n| n.region)
+        });
+        local.truncate(remaining - streets.len());
+        let local_count = local.len();
+        for (index, edge) in local.into_iter().chain(streets).chain(selected).enumerate() {
             let source = match focus {
                 Some(node) if edge.selected => node,
                 _ => edge.nodes[0],
             };
-            push_edge(
-                &mut edges,
+            let push = if index < local_count {
+                push_edge
+            } else {
+                push_ordered
+            };
+            push(
+                &mut scene.edges,
                 note_color(source).alpha(edge.alpha),
                 EdgeShape {
                     from: edge.from,
@@ -355,11 +494,48 @@ fn build_shape_scene(
             );
         }
     }
+    if let Some(old) = same_region {
+        scene.core_glows.clone_from(&old.scene.core_glows);
+        scene.arm_glows.clone_from(&old.scene.arm_glows);
+    } else {
+        let (core_glows, arm_glows) = if buffer.shape == GraphShape::Galaxy {
+            let glow = |radius: f32, color: Color| Halo {
+                at: projection.center,
+                radius: projection.scale * GALAXY_RADIUS * radius,
+                color,
+            };
+            // The theme's purple is the colour of the `programs` folder.
+            let core = vec![
+                glow(0.46, c.folder_color("programs").alpha(0.40)),
+                glow(0.12, c.accent_3.alpha(0.75)),
+            ];
+            (
+                core,
+                arm_glows(projection, &region_colors, key.hover_region),
+            )
+        } else {
+            Default::default()
+        };
+
+        scene.core_glows = core_glows;
+        scene.arm_glows = arm_glows;
+    }
+    scene.sky = Some(SkyDraw {
+        edge: theme.backdrop(c.sidebar),
+        star: c.muted,
+    });
+
+    if let Some(old) =
+        same_focus.filter(|old| old.key.labels == key.labels && old.key.section == key.section)
+    {
+        scene.labels.clone_from(&old.scene.labels);
+        return old.callouts.clone();
+    }
     let mut callouts = Callouts::new(*projection);
     let mut labels = Vec::new();
     if key.labels {
         let mut anchors = shape_anchors(
-            &points,
+            points,
             projection,
             if key.section.is_some() {
                 &[]
@@ -439,38 +615,8 @@ fn build_shape_scene(
         }
     }
 
-    let (core_glows, arm_glows) = if buffer.shape == GraphShape::Galaxy {
-        let glow = |radius: f32, color: Color| Halo {
-            at: projection.center,
-            radius: projection.scale * GALAXY_RADIUS * radius,
-            color,
-        };
-        // The theme's purple is the colour of the `programs` folder.
-        let core = vec![
-            glow(0.46, c.folder_color("programs").alpha(0.40)),
-            glow(0.12, c.accent_3.alpha(0.75)),
-        ];
-        (
-            core,
-            arm_glows(projection, &region_colors, key.hover_region),
-        )
-    } else {
-        Default::default()
-    };
-
-    let scene = Scene {
-        sky: Some(SkyDraw {
-            edge: theme.backdrop(c.sidebar),
-            star: c.muted,
-        }),
-        core_glows,
-        arm_glows,
-        edges,
-        nodes,
-        labels,
-        ..Scene::default()
-    };
-    (scene, points, callouts)
+    scene.labels = labels;
+    Rc::new(callouts)
 }
 
 #[cfg(test)]

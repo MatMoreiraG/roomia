@@ -62,8 +62,6 @@ pub(super) const GHOST_ALPHA: f32 = 0.3;
 
 mod build;
 mod cache;
-// Not drawn yet: the World renderer that uses it is a later step.
-#[allow(dead_code)]
 mod flight;
 mod map;
 mod paint;
@@ -73,8 +71,6 @@ mod shape_labels;
 mod shape_pick;
 mod shape_points;
 mod shape_scene;
-// Not drawn yet: the shape renderer that uses it is a later step.
-#[allow(dead_code)]
 mod streets;
 #[cfg(test)]
 mod tests;
@@ -99,7 +95,7 @@ pub(super) struct EdgeShape {
 }
 
 /// Links of one colour, painted as one path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EdgeBatch {
     pub(super) color: Color,
     edges: Vec<EdgeShape>,
@@ -130,7 +126,7 @@ impl CableDraw {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct NodeDraw {
     at: Vec2,
     radius: f32,
@@ -141,7 +137,7 @@ struct NodeDraw {
     shadow: Option<Color>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct LabelDraw {
     text: SharedString,
     /// Top centre.
@@ -153,7 +149,7 @@ struct LabelDraw {
 }
 
 /// A soft disc of light: behind a folder's notes, or one of the Galaxy's glows.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Halo {
     at: Vec2,
     radius: f32,
@@ -198,6 +194,8 @@ pub(super) struct Scene {
     folders: Vec<LabelDraw>,
     edges: Vec<EdgeBatch>,
     cables: Vec<CableDraw>,
+    decorative: Rc<Vec<NodeDraw>>,
+    planes: Option<flight::PlaneLayer>,
     nodes: Vec<NodeDraw>,
     labels: Vec<LabelDraw>,
     /// Map level only: region names at their cores, never overlapping, on top.
