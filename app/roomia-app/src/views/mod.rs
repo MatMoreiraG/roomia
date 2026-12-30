@@ -1945,7 +1945,7 @@ impl RoomiaApp {
         let before = self.shown_tab();
         let terminal_changed = theme.terminal != self.theme.terminal;
         if theme.colors != self.theme.colors {
-            self.reveal = motion::moving().then(|| (Instant::now(), self.theme.clone()));
+            self.reveal = motion::start_reveal(&self.theme, motion::theme_style(), Instant::now());
         }
         self.theme = Arc::new(theme);
         if before != self.shown_tab() {
