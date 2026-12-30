@@ -799,6 +799,16 @@ impl RoomiaApp {
                     })
                     .detach();
             }
+            ProjectEvent::SendCommitMessage {
+                room,
+                generation,
+                prompt,
+            } => {
+                self.send_commit_message(room.clone(), *generation, prompt.clone(), cx);
+            }
+            ProjectEvent::DismissCommitMessage { room, request_id } => {
+                self.dismiss_commit_message(room.clone(), request_id.clone(), cx);
+            }
         }
     }
 

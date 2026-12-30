@@ -244,6 +244,14 @@ impl ProjectChanges {
         self.commit.start_preview(&self.state, room_dir, cx);
     }
 
+    pub(super) fn start_commit_message_draft(
+        &mut self,
+        room_dir: PathBuf,
+        cx: &mut Context<ProjectView>,
+    ) {
+        self.commit.start_draft(&self.state, room_dir, cx);
+    }
+
     pub(super) fn root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
