@@ -51,6 +51,10 @@ pub(super) struct MeetingViews {
     operation_tasks: HashMap<Operation, Task<()>>,
     /// "Let leader choose" requests per workspace room and slot. They outlive the view.
     proposals: HashMap<(PathBuf, String), proposal::Run>,
+    /// Keyboard focus of the room name field in the rail.
+    name_focus: Option<gpui::FocusHandle>,
+    /// Room list saves per workspace room. They outlive the view.
+    name_tasks: HashMap<PathBuf, Task<()>>,
 }
 
 impl MeetingViews {
