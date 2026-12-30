@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash # With pipefail, so a crash still fails the step after `| tee`.
+
 jobs:
   fuzz:
     name: ${{ matrix.target }}
@@ -31,6 +35,7 @@ jobs:
       CERTIFICATE: ${{ inputs.certificate }}
     steps:
       - uses: actions/checkout@v4
+      - run: fuzz/test_run.sh
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install --locked cargo-fuzz --version 0.13.2
       # The versions roomia ships, not the newest ones.
