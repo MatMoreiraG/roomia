@@ -404,13 +404,8 @@ impl RoomiaApp {
             editor.update(cx, |editor, cx| {
                 editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
                 editor.set_status(
-                    Some(
-                        status
-                            .and_then(|s| s.model.as_deref())
-                            .map(display_name)
-                            .unwrap_or_else(|| pane.launch.account.clone()),
-                    ),
-                    status.and_then(|s| s.context).map(|usage| usage.percent),
+                    status.and_then(|s| s.model.as_deref()).map(display_name),
+                    status.map(|s| s.context).unwrap_or_default(),
                     cx,
                 );
                 let draft = chats.drafts.draft_text(&key).unwrap_or_default();
