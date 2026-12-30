@@ -2,17 +2,34 @@
 //! strongly.
 //!
 //! Only links between notes the vault really connects are drawn, each as its own straight line
-//! (no bundles). The Brain draws thin links and the Galaxy faint ones; the World draws none here
-//! (its links are flight arcs). The selected note's links are stronger and drawn whatever the
-//! shape's ordinary links have left of the budget. A link needs both of its notes projected and
-//! on screen (and, on the World, on the near side), so the ends culled by
+//! (no bundles). The Brain draws thin links between notes of one region, more of them as the
+//! camera gets closer, and the Galaxy faint ones between any two notes; the World draws none here
+//! (its links are flight arcs and [`streets`](super::streets)). The selected note's links are
+//! stronger, reach any region and are drawn whatever the shape's ordinary links have left of the
+//! budget. A link needs both of its notes projected and on screen, so the ends culled by
 //! [`project_shape_points`](super::shape_points::project_shape_points) take their links with them.
 //! A note past the frame's note budget, or filtered out, has no links either.
 
 use std::collections::HashMap;
 
 use super::shape_points::{LitNote, ShapePoints};
-use crate::state::{graph_shape::GraphShape, graph_sim::Vec2};
+use crate::state::{graph_prepare::ShapeBuffer, graph_shape::GraphShape, graph_sim::Vec2};
+
+/// The links revealed at [`FAR_ZOOM`] and farther out.
+pub(super) const FAR_LINKS: usize = 24;
+/// The most links revealed, from [`NEAR_ZOOM`] on.
+pub(super) const NEAR_LINKS: usize = 480;
+/// The camera zoom of the overview.
+const FAR_ZOOM: f32 = 1.0;
+const NEAR_ZOOM: f32 = 5.0;
+
+/// How many links inside regions `zoom` reveals, on the Brain and as the World's streets. Each
+/// equal zoom factor multiplies the count alike, as the camera zooms by factors.
+pub(super) fn revealed_links(zoom: f32) -> usize {
+    let closeness = (zoom / FAR_ZOOM).ln() / (NEAR_ZOOM / FAR_ZOOM).ln();
+    let growth = NEAR_LINKS as f32 / FAR_LINKS as f32;
+    (FAR_LINKS as f32 * growth.powf(closeness.clamp(0.0, 1.0))).round() as usize
+}
 
 /// The width and opacity of one kind of link.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,16 +72,17 @@ pub(super) struct ShapeEdge {
 /// that painting in order leaves the selected note's links on top.
 ///
 /// `neighbours` is the graph's adjacency (`GraphState::neighbours`, both directions, no
-/// repeats). Past the limit the selected note's links win, then those of the most important
-/// notes, in the order of [`ShapePoints::notes`].
+/// repeats), and `buffer` the one `points` was projected from. Past the limit the selected note's
+/// links win, then those of the most important notes, in the order of [`ShapePoints::notes`].
 pub(super) fn shape_edges(
-    shape: GraphShape,
+    buffer: &ShapeBuffer,
     points: &ShapePoints,
     neighbours: &[Vec<usize>],
     selected: Option<usize>,
+    zoom: f32,
     limit: usize,
 ) -> Vec<ShapeEdge> {
-    let ordinary = match shape {
+    let ordinary = match buffer.shape {
         GraphShape::Brain => BRAIN_LINK,
         GraphShape::Galaxy => GALAXY_LINK,
         GraphShape::World => return Vec::new(),
@@ -108,6 +126,12 @@ pub(super) fn shape_edges(
         .take(limit)
         .collect();
     let selected = selected.map(|&(_, note)| note.node);
+    let by_region = buffer.shape == GraphShape::Brain;
+    let region = |node: usize| buffer.note(node).map(|note| note.region);
+    let mut count = limit - lit.len();
+    if by_region {
+        count = count.min(revealed_links(zoom));
+    }
 
     let mut edges: Vec<ShapeEdge> = points
         .notes
@@ -120,10 +144,12 @@ pub(super) fn shape_edges(
                 .filter(|&&other| Some(other) != selected)
                 .filter_map(|other| shown.get(other))
                 // Once per pair: from its more important end.
-                .filter(move |&&(other, _)| other > rank)
+                .filter(move |&&(other, to)| {
+                    other > rank && (!by_region || region(to.node) == region(from.node))
+                })
                 .map(move |&(_, to)| edge(from, to, ordinary, false))
         })
-        .take(limit - lit.len())
+        .take(count)
         .collect();
     edges.extend(lit);
     edges
@@ -134,8 +160,8 @@ mod tests {
     use super::super::shape_points::{PointBudget, project_shape_points};
     use super::*;
     use crate::state::{
-        graph_camera::{GraphCamera, ZOOM_MIN},
-        graph_prepare::{NotePoint, ShapeBuffer},
+        graph_camera::{GraphCamera, ZOOM_MAX, ZOOM_MIN},
+        graph_prepare::NotePoint,
         graph_shape::Vec3,
     };
 
@@ -144,8 +170,9 @@ mod tests {
         notes: usize::MAX,
     };
 
-    /// Notes numbered by their place in `positions`, most important first, seen from the front.
-    fn points(positions: &[Vec3]) -> ShapePoints {
+    /// Notes of one region, numbered by their place in `positions`, most important first, seen
+    /// from the front.
+    fn frame(positions: &[Vec3]) -> (ShapeBuffer, ShapePoints) {
         let shape = GraphShape::Brain;
         let mut buffer = ShapeBuffer::empty(shape);
         buffer.notes = positions
@@ -168,7 +195,8 @@ mod tests {
         let mut camera = GraphCamera::overview(shape);
         camera.zoom = ZOOM_MIN;
         let camera = camera.projection(shape, [1200.0, 800.0]);
-        project_shape_points(&buffer, &camera, &[], ALL)
+        let points = project_shape_points(&buffer, &camera, &[], ALL);
+        (buffer, points)
     }
 
     const FOUR: [Vec3; 4] = [
@@ -189,8 +217,11 @@ mod tests {
 
     #[test]
     fn real_links_once_each_thin_on_the_brain_and_faint_on_the_galaxy() {
-        let points = points(&FOUR);
-        let draw = |shape| shape_edges(shape, &points, &adjacency(), None, usize::MAX);
+        let (mut buffer, points) = frame(&FOUR);
+        let mut draw = |shape| {
+            buffer.shape = shape;
+            shape_edges(&buffer, &points, &adjacency(), None, ZOOM_MIN, usize::MAX)
+        };
         let brain = draw(GraphShape::Brain);
         assert_eq!(pairs(&brain), [[0, 1], [0, 2], [1, 2], [2, 3]]);
         assert_eq!(brain[0].from, points.notes[0].point.screen());
@@ -203,13 +234,72 @@ mod tests {
     }
 
     #[test]
+    fn the_brain_keeps_to_regions_but_for_the_selected_note() {
+        let (mut buffer, points) = frame(&FOUR);
+        buffer.notes[2].region = 1;
+        buffer.notes[3].region = 1;
+        let mut draw = |shape, selected| {
+            buffer.shape = shape;
+            pairs(&shape_edges(
+                &buffer,
+                &points,
+                &adjacency(),
+                selected,
+                ZOOM_MAX,
+                usize::MAX,
+            ))
+        };
+        assert_eq!(draw(GraphShape::Brain, None), [[0, 1], [2, 3]]);
+        assert_eq!(draw(GraphShape::Brain, Some(0)), [[2, 3], [0, 1], [0, 2]]);
+        assert_eq!(
+            draw(GraphShape::Galaxy, None),
+            [[0, 1], [0, 2], [1, 2], [2, 3]]
+        );
+    }
+
+    #[test]
+    fn zooming_in_reveals_more_brain_links_but_not_galaxy_ones() {
+        assert_eq!(revealed_links(ZOOM_MIN), FAR_LINKS);
+        assert_eq!(revealed_links(FAR_ZOOM), FAR_LINKS);
+        assert!(revealed_links(2.0) > FAR_LINKS && revealed_links(2.0) < revealed_links(3.0));
+        assert_eq!(revealed_links(NEAR_ZOOM), NEAR_LINKS);
+        assert_eq!(revealed_links(ZOOM_MAX), NEAR_LINKS);
+
+        // 40 notes all linked: 780 links.
+        let positions: Vec<Vec3> = (0..40u8)
+            .map(|node| [f32::from(node) * 0.01, 0.0, 0.0])
+            .collect();
+        let complete: Vec<Vec<usize>> = (0..40)
+            .map(|node| (0..40).filter(|&other| other != node).collect())
+            .collect();
+        let (mut buffer, points) = frame(&positions);
+        let mut draw = |shape, zoom| {
+            buffer.shape = shape;
+            pairs(&shape_edges(
+                &buffer,
+                &points,
+                &complete,
+                None,
+                zoom,
+                usize::MAX,
+            ))
+        };
+        let far = draw(GraphShape::Brain, FAR_ZOOM);
+        let near = draw(GraphShape::Brain, ZOOM_MAX);
+        assert_eq!((far.len(), near.len()), (FAR_LINKS, NEAR_LINKS));
+        assert!(near.starts_with(&far));
+        assert_eq!(draw(GraphShape::Galaxy, FAR_ZOOM).len(), 780);
+    }
+
+    #[test]
     fn selected_links_are_stronger_and_last() {
-        let points = points(&FOUR);
+        let (buffer, points) = frame(&FOUR);
         let edges = shape_edges(
-            GraphShape::Brain,
+            &buffer,
             &points,
             &adjacency(),
             Some(2),
+            ZOOM_MIN,
             usize::MAX,
         );
         assert_eq!(pairs(&edges), [[0, 1], [0, 2], [1, 2], [2, 3]]);
@@ -222,13 +312,14 @@ mod tests {
 
     #[test]
     fn the_limit_keeps_selected_links_then_the_important_ones() {
-        let points = points(&FOUR);
+        let (buffer, points) = frame(&FOUR);
         let draw = |selected, limit| {
             pairs(&shape_edges(
-                GraphShape::Brain,
+                &buffer,
                 &points,
                 &adjacency(),
                 selected,
+                ZOOM_MIN,
                 limit,
             ))
         };
@@ -242,11 +333,13 @@ mod tests {
     fn a_link_to_an_end_off_screen_is_not_drawn() {
         let mut positions = FOUR;
         positions[2] = [50.0, 0.0, 0.0];
+        let (buffer, points) = frame(&positions);
         let edges = shape_edges(
-            GraphShape::Brain,
-            &points(&positions),
+            &buffer,
+            &points,
             &adjacency(),
             Some(2),
+            ZOOM_MIN,
             usize::MAX,
         );
         assert_eq!(pairs(&edges), [[0, 1]]);

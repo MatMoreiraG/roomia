@@ -1,15 +1,16 @@
-//! The streets of one frame of a 3D memory graph shape: real links between notes of different
-//! regions, revealed as the camera gets closer.
+//! The streets of one frame of the World: real links between notes of one region, revealed as
+//! the camera gets closer. Only the World has them.
 //!
-//! Far out only the strongest few show; zooming in adds weaker ones, up to a fixed count. The
-//! adjacency has no weights, so a street is as strong as the less important of its two notes,
-//! then as the other one. Both notes must be in the frame's [`ShapePoints`], so a street with an
-//! end off screen, filtered out, past the note budget or on the far side of the World is hidden.
+//! Far out only the strongest few show; zooming in adds weaker ones, up to a fixed count
+//! ([`revealed_links`]). The adjacency has no weights, so a street is as strong as the less
+//! important of its two notes, then as the other one. Both notes must be in the frame's
+//! [`ShapePoints`], so a street with an end off screen, filtered out, past the note budget or on
+//! the far side of the World is hidden.
 
 use std::collections::HashMap;
 
 use super::{
-    shape_edges::{LinkStyle, ShapeEdge},
+    shape_edges::{LinkStyle, ShapeEdge, revealed_links},
     shape_points::{LitNote, ShapePoints},
 };
 use crate::state::graph_prepare::ShapeBuffer;
@@ -18,21 +19,6 @@ const STREET: LinkStyle = LinkStyle {
     width: 0.9,
     alpha: 0.40,
 };
-/// The streets shown at [`FAR_ZOOM`] and farther out.
-const FAR_STREETS: usize = 24;
-/// The most streets of a frame, shown from [`NEAR_ZOOM`] on.
-const NEAR_STREETS: usize = 480;
-/// The camera zoom of the overview.
-const FAR_ZOOM: f32 = 1.0;
-const NEAR_ZOOM: f32 = 5.0;
-
-/// How many streets `zoom` reveals. Each equal zoom factor multiplies the count alike, as the
-/// camera zooms by factors.
-fn street_count(zoom: f32) -> usize {
-    let closeness = (zoom / FAR_ZOOM).ln() / (NEAR_ZOOM / FAR_ZOOM).ln();
-    let growth = NEAR_STREETS as f32 / FAR_STREETS as f32;
-    (FAR_STREETS as f32 * growth.powf(closeness.clamp(0.0, 1.0))).round() as usize
-}
 
 /// The streets of one frame, the weakest first so that painting in order leaves the strongest
 /// on top. There are at most `limit` (`Budget::edge_limit`), and fewer the farther out `zoom`
@@ -47,7 +33,7 @@ pub(super) fn streets(
     zoom: f32,
     limit: usize,
 ) -> Vec<ShapeEdge> {
-    let count = street_count(zoom).min(limit);
+    let count = revealed_links(zoom).min(limit);
     let region = |node: usize| buffer.notes.get(node).map(|note| note.region);
     // Each projected note's place in the importance order.
     let ranks: HashMap<usize, usize> = points
@@ -68,7 +54,7 @@ pub(super) fn streets(
                 .get(weaker.node)
                 .into_iter()
                 .flatten()
-                .filter(|&&other| region(other) != home)
+                .filter(|&&other| region(other) == home)
                 .filter_map(|other| ranks.get(other).copied())
                 .filter(|&other| other < rank)
                 .collect();
@@ -99,7 +85,10 @@ fn street(a: &LitNote, b: &LitNote) -> ShapeEdge {
 
 #[cfg(test)]
 mod tests {
-    use super::super::shape_points::{PointBudget, project_shape_points};
+    use super::super::{
+        shape_edges::{FAR_LINKS, NEAR_LINKS},
+        shape_points::{PointBudget, project_shape_points},
+    };
     use super::*;
     use crate::state::{
         graph_camera::{GraphCamera, ZOOM_MAX, ZOOM_MIN},
@@ -139,12 +128,13 @@ mod tests {
         (buffer, points)
     }
 
-    /// Notes 0 and 1 share a region; 2 and 3 have one each.
-    const FOUR: [(u8, Vec3); 4] = [
-        (0, [0.0, 0.0, 0.0]),
-        (0, [0.2, 0.0, 0.0]),
-        (1, [0.0, 0.2, 0.0]),
-        (2, [0.2, 0.2, 0.0]),
+    /// Notes 0, 1 and 2 share a region; 3 and 4 another.
+    const FIVE: [(u8, Vec3); 5] = [
+        (0, [0.0, 0.0, 1.0]),
+        (0, [0.2, 0.0, 0.95]),
+        (0, [0.0, 0.2, 0.95]),
+        (1, [0.2, 0.2, 0.95]),
+        (1, [0.1, 0.1, 1.0]),
     ];
 
     fn pairs(edges: &[ShapeEdge]) -> Vec<[usize; 2]> {
@@ -159,30 +149,24 @@ mod tests {
     }
 
     #[test]
-    fn only_links_between_regions_the_strongest_painted_last() {
-        let (buffer, points) = frame(GraphShape::Brain, &FOUR);
-        let draw = |limit| pairs(&streets(&buffer, &points, &complete(4), ZOOM_MAX, limit));
-        assert_eq!(draw(usize::MAX), [[2, 3], [1, 3], [0, 3], [1, 2], [0, 2]]);
-        assert_eq!(draw(2), [[1, 2], [0, 2]]);
+    fn only_links_inside_regions_the_strongest_painted_last() {
+        let (buffer, points) = frame(GraphShape::World, &FIVE);
+        let draw = |limit| pairs(&streets(&buffer, &points, &complete(5), ZOOM_MAX, limit));
+        assert_eq!(draw(usize::MAX), [[3, 4], [1, 2], [0, 2], [0, 1]]);
+        assert_eq!(draw(2), [[0, 2], [0, 1]]);
         assert!(draw(0).is_empty());
     }
 
     #[test]
-    fn zooming_in_reveals_more_up_to_a_fixed_count() {
-        assert_eq!(street_count(ZOOM_MIN), FAR_STREETS);
-        assert_eq!(street_count(FAR_ZOOM), FAR_STREETS);
-        assert!(street_count(2.0) > FAR_STREETS && street_count(2.0) < street_count(3.0));
-        assert_eq!(street_count(NEAR_ZOOM), NEAR_STREETS);
-        assert_eq!(street_count(ZOOM_MAX), NEAR_STREETS);
-
-        // 40 notes of 40 regions: 780 links.
-        let notes: Vec<(u8, Vec3)> = (0..40)
-            .map(|node| (node, [f32::from(node) * 0.01, 0.0, 0.0]))
+    fn zooming_in_adds_weaker_streets() {
+        // 40 notes of one region: 780 links.
+        let notes: Vec<(u8, Vec3)> = (0..40u8)
+            .map(|node| (0, [f32::from(node) * 0.005, 0.0, 1.0]))
             .collect();
-        let (buffer, points) = frame(GraphShape::Brain, &notes);
+        let (buffer, points) = frame(GraphShape::World, &notes);
         let draw = |zoom| pairs(&streets(&buffer, &points, &complete(40), zoom, usize::MAX));
-        let (far, near) = (draw(FAR_ZOOM), draw(ZOOM_MAX));
-        assert_eq!((far.len(), near.len()), (FAR_STREETS, NEAR_STREETS));
+        let (far, near) = (draw(ZOOM_MIN), draw(ZOOM_MAX));
+        assert_eq!((far.len(), near.len()), (FAR_LINKS, NEAR_LINKS));
         // Zooming in only adds weaker streets below the ones already shown.
         assert!(near.ends_with(&far));
     }
@@ -193,11 +177,11 @@ mod tests {
             GraphShape::World,
             &[
                 (0, [0.0, 0.0, 1.0]),
-                (1, [0.0, 0.0, -1.0]),
-                (2, [0.3, 0.0, 0.95]),
+                (0, [0.0, 0.0, -1.0]),
+                (0, [0.3, 0.0, 0.95]),
             ],
         );
-        let edges = streets(&buffer, &points, &complete(3), FAR_ZOOM, usize::MAX);
+        let edges = streets(&buffer, &points, &complete(3), ZOOM_MIN, usize::MAX);
         assert_eq!(pairs(&edges), [[0, 2]]);
     }
 }
