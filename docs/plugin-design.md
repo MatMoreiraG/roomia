@@ -735,6 +735,32 @@ Writes are buffered and flushed with `fsync` at most once per second. A crash ca
 second of records. At the next start the broker notices the unclean exit and writes a `load`
 record saying so; `verify` then reports a short tail as "lost in crash", not as tampering.
 
+Time: the broker does not take the PC's clock for granted. It writes a `load` record `log.clock`
+with result `untrusted-time`, the time it expected and the time it found, when
+
+- a record would be more than 2 seconds older than the newest one before it, also from an earlier
+  session, or
+- during a session, the clock and the time since the PC booted, sleep included, went apart by more
+  than a minute plus 43 seconds a day (`clock.rs`).
+
+The limits leave room for a clock that is read to the second when the PC wakes, for one that runs a
+little fast, and for network time putting it right. One jump gives one record: the next check starts
+from the new time. The record is part of the chain, and logs without one verify as before.
+
+A plugin with a jump is flagged by the file `ID.clock`. `plugin list` and `plugin run` then warn that
+some times may be wrong and name harmless causes, such as a corrected clock or a flat clock battery.
+The flag blocks nothing. `log accept-time ID`, from a person at a terminal, takes the flag away and
+leaves the records, which `verify` lists as a note. The app does not show the flag yet.
+
+What the time check does not see:
+
+- a wrong clock that was wrong from the start and stays consistent, such as one set back before the
+  first record, or before the PC booted and still later than the last record;
+- a clock set ahead while the plugin does not run;
+- steps below the limits;
+- on WSL, a clock set ahead: its time since boot stops while Windows sleeps, so only the first check
+  runs there. A virtual machine that was paused can show a jump that nobody made.
+
 Frames: step 2 renders up to 60 frames a second. One record per frame would be 216,000 records an
 hour. The plan is one `export` record per surface per second with the frame count and a SHA-256
 over the concatenated frame digests (open question 3).
@@ -745,6 +771,7 @@ Commands:
 roomia plugin log show ID [--since TIME] [--call net.fetch] [--json]
 roomia plugin log verify [ID | --all]
 roomia plugin log export ID FILE
+roomia plugin log accept-time ID
 ```
 
 `verify` walks every segment, recomputes every hash, checks `seq` has no gaps, checks the last
@@ -756,8 +783,9 @@ one and exits 1 when any is broken. `export` writes the log into a new file, bro
 then prints and exits as `verify` does.
 
 What it does not stop: a program running as the user can rewrite the whole log, the head and the
-anchors together. That matches the README's own limit for the role sandbox. Signing heads with a
-key held in the keyring would raise the bar a little; it is left out of step 0.
+anchors together, and the marks of clock jumps go with it. That matches the README's own limit for the
+role sandbox. Signing heads with a key held in the keyring would raise the bar a little; it is left
+out of step 0.
 
 ## 8. Marketplace
 

@@ -11,7 +11,7 @@ use crate::files::{
     split_lines,
 };
 use crate::record::{Record, genesis, hex_decode32};
-use crate::writer::{RECOVER_CALL, UNCLEAN_EXIT};
+use crate::writer::{CLOCK_CALL, RECOVER_CALL, UNCLEAN_EXIT, UNTRUSTED_TIME};
 
 /// Why a seq (or an anchor) is bad.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +97,8 @@ pub enum Note {
     TornTail { after_seq: u64, bytes: u64 },
     /// A `load` record reports an unclean exit before it; records buffered then were lost.
     UncleanExit { seq: u64 },
+    /// The clock jumped just before record `seq`, so times near it may be wrong.
+    UntrustedTime { seq: u64, jump: String },
     /// The head is behind the last record (a crash between the write and the head update).
     HeadBehind { head_seq: u64, last_seq: u64 },
     /// A torn line at the end of `anchors.jsonl`.
@@ -116,6 +118,13 @@ impl fmt::Display for Note {
                 write!(
                     f,
                     "lost in crash: seq {seq} reports an unclean exit before it"
+                )
+            }
+            Note::UntrustedTime { seq, jump } => {
+                write!(
+                    f,
+                    "untrusted time: the clock jumped at seq {seq} ({jump}); a corrected clock or \
+                     a flat clock battery can cause this"
                 )
             }
             Note::HeadBehind { head_seq, last_seq } => {
@@ -263,6 +272,10 @@ impl<'a> Walker<'a> {
         }
         if record.call == RECOVER_CALL && record.result == UNCLEAN_EXIT {
             self.notes.push(Note::UncleanExit { seq });
+        }
+        if record.call == CLOCK_CALL && record.result == UNTRUSTED_TIME {
+            let jump = record.args;
+            self.notes.push(Note::UntrustedTime { seq, jump });
         }
         self.prev = record.hash;
         Ok(())

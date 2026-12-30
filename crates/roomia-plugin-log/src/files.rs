@@ -5,6 +5,7 @@
 //! - `ID.N.jsonl`: rotated segments, `N` from 1, oldest first;
 //! - `ID.head`: `{seq, hash}` of the last flushed record, replaced atomically;
 //! - `ID.open`: present while a writer has the log open; left behind by a crash;
+//! - `ID.clock`: present after a clock jump until the user has seen it;
 //! - `anchors.jsonl`: the anchor chain shared by every plugin.
 
 use std::collections::BTreeSet;
@@ -132,6 +133,27 @@ pub fn head_path(dir: &Path, id: &str) -> PathBuf {
 
 pub(crate) fn open_marker_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.open"))
+}
+
+pub(crate) fn clock_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.clock"))
+}
+
+/// Whether the log holds a clock jump that [`accept_times`] did not cover yet.
+pub fn untrusted_time(dir: &Path, id: &str) -> bool {
+    check_id(id).is_ok() && clock_path(dir, id).exists()
+}
+
+/// Takes note that the user knows of the clock jumps so far. The log keeps its records of them.
+/// `false` when there was none to accept.
+pub fn accept_times(dir: &Path, id: &str) -> Result<bool, LogError> {
+    check_id(id)?;
+    let path = clock_path(dir, id);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(&path)(e)),
+    }
 }
 
 pub fn anchors_path(dir: &Path) -> PathBuf {

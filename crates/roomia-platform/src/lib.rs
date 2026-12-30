@@ -498,6 +498,23 @@ pub mod crash {
         }
     }
 
+    /// Time since the machine booted, counting the time it slept. No program can set it, so it
+    /// shows when someone or something set the clock. `None` where the system has no such time,
+    /// and on WSL, which does not count the time Windows sleeps.
+    pub fn uptime() -> Option<std::time::Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            static WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *WSL.get_or_init(|| {
+                read_proc("sys/kernel/osrelease")
+                    .is_some_and(|release| release.to_lowercase().contains("microsoft"))
+            }) {
+                return None;
+            }
+        }
+        imp::uptime()
+    }
+
     /// Linux system CPU counters, if available.
     pub fn cpu_times_text() -> Option<String> {
         read_proc("stat")
@@ -584,6 +601,21 @@ pub mod crash {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert_eq!(super::boot_id(), Some(id));
+        }
+
+        #[test]
+        fn the_uptime_runs_as_fast_as_time_does() {
+            // WSL has none.
+            let Some(before) = super::uptime() else {
+                return;
+            };
+            let started = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let passed = super::uptime().unwrap() - before;
+            assert!(passed.as_millis() >= 150, "{passed:?}");
+            // Windows counts in steps of 16 ms.
+            let most = started.elapsed() + std::time::Duration::from_millis(100);
+            assert!(passed <= most, "{passed:?}");
         }
     }
 }

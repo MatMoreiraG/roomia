@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::anchors::{Anchor, Anchors};
-use crate::clock;
+use crate::clock::{self, Watch};
 use crate::files::{
-    DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, check_id, current_path, io_err,
-    open_append, open_marker_path, read_head, rotated_numbers, segment_path, split_lines, sync_dir,
-    write_atomic, write_head,
+    DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, check_id, clock_path, current_path,
+    io_err, open_append, open_marker_path, read_head, rotated_numbers, segment_path, split_lines,
+    sync_dir, write_atomic, write_head,
 };
 use crate::record::{Entry, Kind, Record, format_time, genesis};
 use crate::verify::Reason;
@@ -28,6 +28,10 @@ use crate::verify::Reason;
 pub const UNCLEAN_EXIT: &str = "unclean-exit";
 /// `call` of the record written after an unclean exit.
 pub const RECOVER_CALL: &str = "log.recover";
+/// Result of the record written when the clock jumped.
+pub const UNTRUSTED_TIME: &str = "untrusted-time";
+/// `call` of the record written when the clock jumped.
+pub const CLOCK_CALL: &str = "log.clock";
 /// `call` of the record written after each anchor.
 pub const ANCHOR_CALL: &str = "log.anchor";
 
@@ -97,6 +101,9 @@ pub struct Writer {
     pending: Vec<Pending>,
     last_flush: Instant,
     opened_at: DateTime<Utc>,
+    watch: Watch,
+    /// The clock jumped, and `ID.clock` does not say so yet.
+    jumped: bool,
     recovery: Option<Recovery>,
     closed: bool,
 }
@@ -245,7 +252,9 @@ impl Writer {
             },
             pending: Vec::new(),
             last_flush: Instant::now(),
-            opened_at: clock::now(),
+            opened_at: clock::now().at,
+            watch: Watch::new(tip.and_then(|tip| tip.at.parse().ok())),
+            jumped: false,
             recovery: None,
             closed: false,
         };
@@ -298,12 +307,33 @@ impl Writer {
         self.recovery.as_ref()
     }
 
-    /// Chains one record. It reaches the disk at the next flush.
-    pub fn append(&mut self, entry: Entry) -> Result<Record, LogError> {
+    /// Chains one record, and before it another one when the clock jumped. They reach the disk at
+    /// the next flush.
+    pub fn append(&mut self, mut entry: Entry) -> Result<Record, LogError> {
+        if entry.at.is_none() {
+            let now = clock::now();
+            if let Some(expected) = self.watch.check(now) {
+                let jump = format!(
+                    "expected={} found={}",
+                    format_time(expected),
+                    format_time(now.at)
+                );
+                let jump = Entry::new(Kind::Load, CLOCK_CALL).args(jump, &[]);
+                self.chain(jump.result(UNTRUSTED_TIME).at(now.at));
+                self.jumped = true;
+            }
+            entry.at = Some(now.at);
+        }
+        let record = self.chain(entry);
+        self.tick()?;
+        Ok(record)
+    }
+
+    fn chain(&mut self, entry: Entry) -> Record {
         let seq = self.last_seq + 1;
         let mut record = Record {
             seq,
-            at: format_time(entry.at.unwrap_or_else(clock::now)),
+            at: format_time(entry.at.unwrap_or_else(Utc::now)),
             plugin: self.plugin.id.clone(),
             version: self.plugin.version.clone(),
             module: self.plugin.module.clone(),
@@ -329,8 +359,7 @@ impl Writer {
         });
         self.last_seq = seq;
         self.last_hash = record.hash.clone();
-        self.tick()?;
-        Ok(record)
+        record
     }
 
     /// Flushes when records are waiting and `flush_interval` has passed. Call it from a timer so
@@ -347,6 +376,10 @@ impl Writer {
     pub fn flush(&mut self) -> Result<(), LogError> {
         if self.pending.is_empty() {
             return Ok(());
+        }
+        if self.jumped {
+            write_atomic(&clock_path(&self.dir, &self.plugin.id), b"")?;
+            self.jumped = false;
         }
         let max = self.options.max_segment_bytes;
         while !self.pending.is_empty() {
@@ -403,7 +436,10 @@ impl Writer {
             .unwrap_or((0, self.opened_at));
         let new = self.last_seq.saturating_sub(seq);
         // The anchor record written after an anchor does not make the next one due by itself.
-        new > 1 && (new >= self.options.anchor_every || now - at >= self.options.anchor_interval)
+        // After the clock went back, the last anchor can be in the future.
+        new > 1
+            && (new >= self.options.anchor_every
+                || (now - at).abs() >= self.options.anchor_interval)
     }
 
     /// Anchors when [`Writer::anchor_due`].
@@ -433,8 +469,7 @@ impl Writer {
         let anchor = anchors.append(&self.plugin.id, self.durable.seq, &self.durable.hash, now)?;
         self.append(
             Entry::new(Kind::Anchor, ANCHOR_CALL)
-                .args(format!("n={} seq={}", anchor.n, anchor.seq), &[])
-                .at(now),
+                .args(format!("n={} seq={}", anchor.n, anchor.seq), &[]),
         )?;
         Ok(Some(anchor))
     }

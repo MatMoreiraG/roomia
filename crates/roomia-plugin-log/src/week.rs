@@ -1,6 +1,7 @@
 //! Seven days of a plugin's log in a minute, for the step 0 gate (docs/plugin-design.md section
 //! 10): a real process writes at the times of a timeline, dies in the middle of writes, comes
-//! back, and changes version. The log must verify, and one changed record must show.
+//! back, and changes version, while the PC's clock is set back and ahead. The log must verify, the
+//! records of clock jumps must stand where the clock jumped, and one changed record must show.
 //!
 //! `ROOMIA_PLUGIN_TIMELINE=FILE` runs it on a real timeline instead of the invented one in
 //! `tests/week.txt`, which describes the format. Failures name lines and records by number and
@@ -15,11 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::{
     Anchors, Decision, Entry, Filter, Kind, Note, Options, Plugin, Status, Writer,
-    clock::simulated, segments, show, verify, verify_all,
+    clock::{Reading, simulated},
+    segments, show, untrusted_time, verify, verify_all,
 };
 
 const ID: &str = "week";
@@ -38,6 +40,17 @@ enum Event {
     Restart,
     Crash,
     Update(String),
+    /// The PC's clock goes this many seconds ahead, or back.
+    Clock(i64),
+}
+
+/// What the plugin's process does next.
+#[derive(Clone, Copy)]
+struct Step {
+    real: DateTime<Utc>,
+    /// What the PC's clock says at that time.
+    clock: DateTime<Utc>,
+    crash: bool,
 }
 
 fn timeline() -> Vec<(DateTime<Utc>, Event)> {
@@ -57,6 +70,7 @@ fn timeline() -> Vec<(DateTime<Utc>, Event)> {
             (Some("job"), None, None) => Some(Event::Job),
             (Some("restart"), None, None) => Some(Event::Restart),
             (Some("crash"), None, None) => Some(Event::Crash),
+            (Some("clock"), Some(seconds), None) => seconds.parse().ok().map(Event::Clock),
             (Some("update"), Some(version), None) => Some(Event::Update(version.into())),
             _ => None,
         };
@@ -72,9 +86,11 @@ fn timeline() -> Vec<(DateTime<Utc>, Event)> {
     events
 }
 
-/// Make sure a week without them still has crashes and a new version.
+/// Make sure a week without them still has crashes, a new version and clock jumps.
 fn with_trouble(events: Vec<(DateTime<Utc>, Event)>) -> Vec<(DateTime<Utc>, Event)> {
     let updated = events.iter().any(|(_, e)| matches!(e, Event::Update(_)));
+    let jumped = events.iter().any(|(_, e)| matches!(e, Event::Clock(_)));
+    let mut jumps = [-7200, 7200].into_iter().filter(|_| !jumped);
     let half = events.len() / 2;
     let mut jobs = 0;
     let mut all = Vec::new();
@@ -84,6 +100,10 @@ fn with_trouble(events: Vec<(DateTime<Utc>, Event)>) -> Vec<(DateTime<Utc>, Even
         }
         jobs += usize::from(event == Event::Job);
         let crash = event == Event::Job && jobs % JOBS_PER_CRASH == 0;
+        // Between two jobs, back by two hours and later ahead again.
+        if event == Event::Job && matches!(all.last(), Some((_, Event::Job))) && jobs > 5 {
+            all.extend(jumps.next().map(|seconds| (at, Event::Clock(seconds))));
+        }
         all.push((at, event));
         if crash {
             all.push((at, Event::Crash));
@@ -111,7 +131,7 @@ fn length(dir: &Path) -> u64 {
 
 /// One run of the plugin in a process of its own. A crash is its last event and kills it in the
 /// middle of a write.
-fn session(dir: &Path, version: &str, events: &[(DateTime<Utc>, Event)]) {
+fn session(dir: &Path, version: &str, steps: &[Step]) {
     let mut child = Process(
         Command::new(env::current_exe().unwrap())
             .args(["--exact", "week::plugin_process", "--ignored"])
@@ -123,16 +143,12 @@ fn session(dir: &Path, version: &str, events: &[(DateTime<Utc>, Event)]) {
             .unwrap(),
     );
     let mut input = child.0.stdin.take().unwrap();
-    for (at, event) in events {
-        let word = if *event == Event::Crash {
-            "crash"
-        } else {
-            "job"
-        };
-        writeln!(input, "{} {word}", at.timestamp_millis()).unwrap();
+    for step in steps {
+        let [real, clock] = [step.real, step.clock].map(|time| time.timestamp_millis());
+        writeln!(input, "{real} {clock} {}", step.crash).unwrap();
     }
     drop(input);
-    if !events.iter().any(|(_, event)| *event == Event::Crash) {
+    if !steps.iter().any(|step| step.crash) {
         assert!(
             child.0.wait().unwrap().success(),
             "the plugin process failed"
@@ -174,16 +190,27 @@ fn plugin_process() {
     let Some(dir) = env::var_os(DIR) else { return };
     let dir = Path::new(&dir);
     let version = env::var(VERSION).unwrap();
-    let mut events = BufReader::new(std::io::stdin()).lines().map(|line| {
+    let mut steps = BufReader::new(std::io::stdin()).lines().map(|line| {
         let line = line.unwrap();
-        let (at, event) = line.split_once(' ').unwrap();
-        let at = DateTime::from_timestamp_millis(at.parse().unwrap()).unwrap();
-        (at, event == "crash")
+        let words: Vec<_> = line.split(' ').collect();
+        let time = |word: &str| DateTime::from_timestamp_millis(word.parse().unwrap()).unwrap();
+        Step {
+            real: time(words[0]),
+            clock: time(words[1]),
+            crash: words[2] == "true",
+        }
     });
-    let Some((start, mut crash)) = events.next() else {
-        return;
+    let Some(mut step) = steps.next() else { return };
+    let set_clock = |step: Step| {
+        // The nights between two jobs are as if the PC slept: the uptime goes on.
+        simulated::set(Reading {
+            at: step.clock,
+            uptime: Some(Duration::from_millis(
+                step.real.timestamp_millis().try_into().unwrap(),
+            )),
+        });
     };
-    simulated::set(start);
+    set_clock(step);
     let plugin = Plugin {
         id: ID.into(),
         module: crate::sha256_hex(version.as_bytes()),
@@ -195,14 +222,13 @@ fn plugin_process() {
         flush_interval: Duration::MAX,
         ..Options::default()
     };
-    let mut writer = Writer::open(dir, plugin, start, options).unwrap();
+    let mut writer = Writer::open(dir, plugin, step.clock, options).unwrap();
     let mut anchors = Anchors::open(dir).unwrap();
     writer
         .append(Entry::new(Kind::Load, "runtime.load"))
         .unwrap();
-    let mut at = start;
     loop {
-        if crash {
+        if step.crash {
             for n in 0..CUT_RECORDS {
                 let entry = Entry::new(Kind::Call, "storage.set");
                 writer.append(entry.args("", &n.to_le_bytes())).unwrap();
@@ -221,12 +247,12 @@ fn plugin_process() {
             .unwrap();
         // The broker flushes within a second and looks for a due anchor all the time.
         writer.flush().unwrap();
-        writer.maybe_anchor(&mut anchors, at).unwrap();
-        let Some(next) = events.next() else { break };
-        (at, crash) = next;
-        simulated::set(at);
+        writer.maybe_anchor(&mut anchors, step.clock).unwrap();
+        let Some(next) = steps.next() else { break };
+        step = next;
+        set_clock(step);
     }
-    writer.anchor(&mut anchors, at).unwrap();
+    writer.anchor(&mut anchors, step.clock).unwrap();
     writer.close().unwrap();
 }
 
@@ -248,16 +274,36 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
     let mut run = Vec::new();
     // The version and time of every job that was sent.
     let mut sent = Vec::new();
+    let mut offset = TimeDelta::zero();
+    // The clock of the last job, and the jumps the log must show, by the time after each.
+    let mut last_clock = None;
+    let mut jumps = Vec::new();
     // The last job comes again at the end, so that every crash has a session after it.
     let last = [(events.last().unwrap().0, Event::Job)];
     for (at, event) in events.iter().chain(&last) {
+        let clock = *at + offset;
+        let mut step = |crash| {
+            let set = run.last().is_some_and(|last: &Step| {
+                (last.clock - last.real - (clock - *at)).abs() > TimeDelta::minutes(1)
+            });
+            if set || last_clock.is_some_and(|last| last > clock) {
+                jumps.push(crate::format_time(clock));
+            }
+            last_clock = Some(clock);
+            run.push(Step {
+                real: *at,
+                clock,
+                crash,
+            });
+        };
         match event {
+            Event::Clock(seconds) => offset += TimeDelta::seconds(*seconds),
             Event::Job => {
-                sent.push((version, crate::format_time(*at)));
-                run.push((*at, Event::Job));
+                sent.push((version, crate::format_time(clock)));
+                step(false);
             }
             Event::Crash => {
-                run.push((*at, Event::Crash));
+                step(true);
                 session(dir, version, &std::mem::take(&mut run));
             }
             Event::Restart => session(dir, version, &std::mem::take(&mut run)),
@@ -276,9 +322,22 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
         seen(|note| matches!(note, Note::UncleanExit { .. })),
         crashes
     );
+    let records = show(dir, ID, &Filter::default()).unwrap().records;
+    let marks: Vec<_> = report
+        .notes
+        .iter()
+        .filter_map(|note| match note {
+            Note::UntrustedTime { seq, .. } => Some(records[*seq as usize - 1].at.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        marks == jumps,
+        "a clock jump is missing, or shows where there was none"
+    );
+    assert_eq!(untrusted_time(dir, ID), !jumps.is_empty());
     assert!(report.anchors > 0);
     assert!(report.segments.len() > 1, "the log never rotated");
-    let records = show(dir, ID, &Filter::default()).unwrap().records;
     let jobs: Vec<_> = records
         .iter()
         .filter(|record| record.call == "room-status.jobs")
@@ -294,9 +353,10 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
         .filter(|record| !record.args.starts_with("torn_bytes=0 "))
         .count();
     eprintln!(
-        "{days:.1} days, {} jobs, {crashes} crashes ({cut} cut a record in half), {} records in \
-         {} segments, {} anchors: ok",
+        "{days:.1} days, {} jobs, {crashes} crashes ({cut} cut a record in half), {} clock \
+         jumps, {} records in {} segments, {} anchors: ok",
         jobs.len(),
+        marks.len(),
         report.records,
         report.segments.len(),
         report.anchors

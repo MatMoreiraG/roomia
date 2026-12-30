@@ -18,11 +18,15 @@ mod writer;
 
 pub use anchors::{Anchor, Anchors, anchors_genesis};
 pub use files::{
-    ANCHORS_FILE, DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, anchors_path, check_id,
-    current_path, default_dir, head_path, read_head, segment_path, segments,
+    ANCHORS_FILE, DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, accept_times, anchors_path,
+    check_id, current_path, default_dir, head_path, read_head, segment_path, segments,
+    untrusted_time,
 };
 pub use frames::{Frame, FrameMerger, RENDER_CALL, frame_digest};
 pub use query::{Exported, Filter, Shown, export, format_record, show};
 pub use record::{Decision, Entry, Kind, Record, chain_hash, format_time, genesis, sha256_hex};
 pub use verify::{Checked, Note, Reason, Status, VerifyReport, verify, verify_all, verify_export};
-pub use writer::{ANCHOR_CALL, Options, Plugin, RECOVER_CALL, Recovery, UNCLEAN_EXIT, Writer};
+pub use writer::{
+    ANCHOR_CALL, CLOCK_CALL, Options, Plugin, RECOVER_CALL, Recovery, UNCLEAN_EXIT, UNTRUSTED_TIME,
+    Writer,
+};

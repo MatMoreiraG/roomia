@@ -1402,6 +1402,7 @@ name = "roomia-plugin-log"
 version = "0.13.0"
 dependencies = [
  "chrono",
+ "roomia-platform",
  "serde",
  "serde_json",
  "sha2",

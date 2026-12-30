@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_plugin::activity_log::{Entry, Kind, Options, Plugin, Writer};
+use roomia_plugin::activity_log::{Entry, Kind, Options, Plugin, Writer, accept_times};
 
 const LOG: &str = "state/roomia/plugins/log";
 
@@ -28,12 +28,16 @@ fn write(root: &Path, id: &str, results: &[&str]) {
 }
 
 fn log(root: &Path, args: &[&str]) -> Output {
+    roomia(root, &[&["log"], args].concat())
+}
+
+fn roomia(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_roomia"))
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
-        .args(["plugin", "log"])
+        .arg("plugin")
         .args(args)
         .output()
         .unwrap()
@@ -112,6 +116,53 @@ fn text_from_the_log_never_drives_the_terminal() {
     let broken = log(root, &["verify", "hello"]);
     assert_eq!(broken.status.code(), Some(1));
     assert!(!redraws(&text(&broken)));
+}
+
+#[test]
+fn a_clock_jump_warns_until_a_person_accepts_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let version = root.join(".local/share/roomia/plugins/hello/0.1.0");
+    fs::create_dir_all(&version).unwrap();
+    let hello = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/hello");
+    fs::copy(hello.join("manifest.toml"), version.join("manifest.toml")).unwrap();
+    let list = || {
+        let listed = roomia(root, &["list"]);
+        assert_eq!(text(&listed), "hello\t0.1.0\t\"Hello\"\n", "{listed:?}");
+        String::from_utf8(listed.stderr).unwrap()
+    };
+    let plugin = || Plugin {
+        id: "hello".into(),
+        version: "0.1.0".into(),
+        module: "0".repeat(64),
+    };
+    let dir = root.join(LOG);
+    let open = || Writer::open(&dir, plugin(), Utc::now(), Options::default()).unwrap();
+    let mut writer = open();
+    let tomorrow = Utc::now() + chrono::Duration::days(1);
+    let call = Entry::new(Kind::Call, "net.fetch");
+    writer.append(call.clone().at(tomorrow)).unwrap();
+    writer.close().unwrap();
+    assert_eq!(list(), "");
+
+    let mut writer = open();
+    writer.append(call).unwrap();
+    writer.close().unwrap();
+    assert!(list().starts_with("plugin hello: the computer's clock jumped"));
+    // The mark is part of an unbroken chain.
+    let checked = log(root, &["verify", "hello"]);
+    assert!(checked.status.success());
+    assert!(
+        text(&checked).starts_with("Note: untrusted time: the clock jumped at seq 2 (expected=")
+    );
+    assert!(text(&checked).ends_with("OK: 3 records.\n"));
+
+    let refused = log(root, &["accept-time", "hello"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!list().is_empty());
+    assert!(accept_times(&dir, "hello").unwrap());
+    assert_eq!(list(), "");
+    assert!(text(&log(root, &["verify", "hello"])).contains("untrusted time"));
 }
 
 #[test]

@@ -79,11 +79,15 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 &mut io::stderr().lock(),
             )?;
         }
-        Action::List => write_list(
-            &install::list(paths)?,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        )?,
+        Action::List => {
+            let listing = install::list(paths)?;
+            write_list(&listing, &mut io::stdout().lock(), &mut io::stderr().lock())?;
+            if let Some(log_dir) = roomia_plugin_log::default_dir() {
+                for plugin in &listing.plugins {
+                    warn_untrusted_time(&log_dir, &plugin.id);
+                }
+            }
+        }
         Action::Remove { id, yes } => {
             // `--yes` replaces the terminal and the question, never the rule that a Roomia
             // call cannot delete a plugin's data.
@@ -116,6 +120,21 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Say so when the clock jumped while the plugin's log was written. It names causes and accuses
+/// nobody: the clock alone does not show who or what set it. `false` when there is nothing to say.
+pub fn warn_untrusted_time(log_dir: &Path, id: &str) -> bool {
+    let untrusted = roomia_plugin_log::untrusted_time(log_dir, id);
+    if untrusted {
+        eprintln!(
+            "plugin {id}: the computer's clock jumped, so some times in its activity log may be \
+             wrong. A corrected clock or a flat clock battery can cause this.\n  \
+             See when: roomia plugin log show {id} --call log.clock\n  \
+             Stop this warning: roomia plugin log accept-time {id}"
+        );
+    }
+    untrusted
 }
 
 /// One line per readable plugin on `output`. The broken ones go to `errors` with their reason,

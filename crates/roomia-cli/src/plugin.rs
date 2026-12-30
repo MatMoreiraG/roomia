@@ -83,6 +83,12 @@ pub enum LogAction {
         #[arg(long)]
         all: bool,
     },
+    /// Stop the warning about clock jumps recorded so far, once you know why the clock jumped.
+    /// The log keeps its records of them.
+    AcceptTime {
+        /// Plugin id.
+        id: String,
+    },
     /// Copy the plugin's whole activity log into one new file, then check the log as
     /// `plugin log verify` does.
     Export {
@@ -168,6 +174,17 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                     exit_with(report_log("", activity_log::verify(&dir, &id)));
                 }
                 LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&dir)),
+                LogAction::AcceptTime { id } => {
+                    require_terminal(
+                        env::var_os("ROOMIA_ROLE").is_some(),
+                        io::stdin().is_terminal(),
+                    )?;
+                    if activity_log::accept_times(&dir, &id)? {
+                        println!("The warning for {id} is off until the clock jumps again.");
+                    } else {
+                        println!("{id} has no such warning.");
+                    }
+                }
                 LogAction::Export { id, file } => {
                     let report = activity_log::export(&dir, &id, &file).map(|exported| {
                         println!("{}: {} records.", file.display(), exported.lines);
@@ -185,6 +202,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
+            let warned = cli::warn_untrusted_time(&log_dir, &id);
             let interactive = env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal();
             if interactive {
                 broker::verified_component(&dir, &manifest)?;
@@ -197,9 +215,13 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             };
             let approver =
                 interactive.then(|| Arc::new(cli::TerminalApprover) as Arc<dyn Approver>);
-            broker::run_in_room_with_approver(
+            let result = broker::run_in_room_with_approver(
                 &host, &dir, manifest, &paths, &log_dir, room, approver,
-            )?;
+            );
+            if !warned {
+                cli::warn_untrusted_time(&log_dir, &id);
+            }
+            result?;
         }
     }
     Ok(())
@@ -246,7 +268,7 @@ fn report_log(prefix: &str, report: Result<VerifyReport, LogError>) -> i32 {
         }
     };
     for note in &report.notes {
-        println!("{prefix}Note: {note}");
+        println!("{prefix}Note: {}", plain_line(&note.to_string()));
     }
     let line = match &report.status {
         Status::Intact => format!("OK: {} records.", report.records),
@@ -286,7 +308,7 @@ fn exit_with(code: i32) {
 fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
     ensure!(
         !role_set && terminal,
-        "changing plugin grants needs a person at a terminal outside a Roomia call"
+        "this change needs a person at a terminal outside a Roomia call"
     );
     Ok(())
 }
