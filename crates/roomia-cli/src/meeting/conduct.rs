@@ -6,6 +6,9 @@
 //! `conduct.MEETING.SEQUENCE.N`, where SEQUENCE is the meeting's last event: anything recorded
 //! after the question makes its answer stale. A leader may also conduct from its own session,
 //! where the question is the output of the command and needs no delivery.
+//!
+//! A question is bound to one leader session. One that was never sent moves to the leader that
+//! runs now. One that may have reached a session is never sent again, to that session or another.
 
 use std::{
     ops::ControlFlow,
@@ -17,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::{
-    leader_input::{self, Outcome, Request, State, Store, Target},
+    leader_input::{self, Delivery, Outcome, Reach, Request, State, Store, Target},
     meeting::{
         Actor, Meeting, NewTurn, Speaker, Status, TurnKind,
         events::{EventKind, HandAction},
@@ -104,6 +107,17 @@ enum Step {
     Stopped {
         status: Status,
     },
+    /// Roomia has no way to send to this leader's program. Nothing was stored.
+    Unsupported {
+        target: Target,
+    },
+    /// Another session has, or may have, the question of this step. Nothing was sent.
+    Replaced {
+        request: String,
+        asked: Target,
+        target: Target,
+        state: State,
+    },
 }
 
 pub(super) fn step_command(room: &Room, id: &str, program: &str, session: &str) -> Result<String> {
@@ -141,10 +155,24 @@ fn step(
         return Ok(progress);
     }
 
+    let now = Utc::now();
+    if let Some(last) = current_question(room, &meeting, now)?
+        && last.reach(&live) == Reach::Replaced
+    {
+        return Ok(Step::Replaced {
+            request: last.id,
+            asked: last.target,
+            target: live,
+            state: last.state,
+        });
+    }
+    if Delivery::of(&live.program).is_none() {
+        return Ok(Step::Unsupported { target: live });
+    }
+
     // The caller forwards the text. Only the leader's answer proves receipt. If the caller
     // disappears, expiry marks the attempt ambiguous and a restart still cannot send it again.
     let mut text = None;
-    let now = Utc::now();
     let request = ask_leader(room, &meeting, &live, now, |store, id, target| {
         let claimed = store.begin(id, target, now)?;
         text = Some(claimed.text.clone());
@@ -189,17 +217,25 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
                 let output = if handed_over {
                     request.text
                 } else {
-                    format!("Waiting for the leader's answer to {}.", request.id)
+                    standing(&request)
                 };
                 return Ok(ControlFlow::Break(output));
             }
-            ensure!(
-                live.program == "codex",
-                "use `roomia meeting conduct-step {} --target {} --session {}` to forward questions to this leader",
-                meeting.id(),
-                shell_quote(&live.program),
-                shell_quote(&live.session_id)
-            );
+            match Delivery::of(&live.program) {
+                Some(Delivery::CodexQueue) => {}
+                // Only the program that hosts the leader can send to these.
+                Some(Delivery::Terminal | Delivery::OpenCodeQueue) => bail!(
+                    "use `roomia meeting conduct-step {} --target {} --session {}` to forward questions to this leader",
+                    meeting.id(),
+                    shell_quote(&live.program),
+                    shell_quote(&live.session_id)
+                ),
+                None => bail!(
+                    "unsupported leader: Roomia cannot send to {}; run `roomia meeting conduct {}` inside the leader's session",
+                    live.program,
+                    meeting.id()
+                ),
+            }
             let deliver = leader_input::codex::deliver;
             let request = ask_leader(room.path(), meeting, &live, Utc::now(), deliver)?;
             if let State::Unavailable { reason } = &request.state {
@@ -208,7 +244,7 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
             let since = match &waiting {
                 Some((id, since)) if *id == request.id => *since,
                 _ => {
-                    eprintln!("{}: waiting for the leader.", request.id);
+                    eprintln!("{}", standing(&request));
                     let now = Instant::now();
                     waiting = Some((request.id.clone(), now));
                     now
@@ -324,6 +360,30 @@ fn needs_check(meeting: &Meeting, now: DateTime<Utc>) -> bool {
     !meeting.has_pending_priority() && !meeting.time_is_up(now) && meeting.has_pending_checks()
 }
 
+/// What to tell about a question that this attempt did not hand over.
+fn standing(request: &Request) -> String {
+    let id = &request.id;
+    match &request.state {
+        State::Sending => format!("{id}: busy, an earlier attempt is still sending it."),
+        State::Ambiguous { reason } => format!(
+            "{id}: the leader may have the question ({reason}); it is not sent again. Waiting for an answer."
+        ),
+        _ => format!("{id}: waiting for the leader's answer."),
+    }
+}
+
+/// The newest question of the step `meeting` is at, unless it was withdrawn.
+fn current_question(room: &Path, meeting: &Meeting, now: DateTime<Utc>) -> Result<Option<Request>> {
+    let prefix = if needs_check(meeting, now) {
+        checks::id_prefix(meeting)
+    } else {
+        id_prefix(meeting)
+    };
+    let store = Store::new(room);
+    store.expire(now)?;
+    Ok(newest(&store, &prefix)?.filter(|last| !last.dismissed))
+}
+
 /// Routes a pending command check to the leader first, or asks for the next meeting decision.
 fn ask_leader(
     room: &Path,
@@ -332,19 +392,18 @@ fn ask_leader(
     now: DateTime<Utc>,
     deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
 ) -> Result<Request> {
-    let check = needs_check(meeting, now);
-    let prefix = if check {
-        checks::id_prefix(meeting)
-    } else {
-        id_prefix(meeting)
-    };
-    if let Some(last) = newest(&Store::new(room), &prefix)?
-        && !last.dismissed
-        && !last.target.same_session(live)
-    {
-        bail!("question {} is pending for another leader session", last.id);
+    if let Some(last) = current_question(room, meeting, now)? {
+        match last.reach(live) {
+            Reach::Replaced => bail!(
+                "replaced session: question {} is pending for another leader session",
+                last.id
+            ),
+            // Kept even if its text would differ now: a new question would be a resend.
+            Reach::Busy | Reach::Ambiguous => return Ok(last),
+            Reach::Unsent | Reach::Acknowledged => {}
+        }
     }
-    if check {
+    if needs_check(meeting, now) {
         checks::ask(room, meeting, live, now, deliver)
     } else {
         ask(room, meeting, live, now, deliver)
@@ -845,7 +904,11 @@ mod tests {
             Step::Pending { request: ref same, state: State::Ambiguous { .. }, text: None, .. }
                 if same == &request
         ));
-        assert!(run("replacement").is_err());
+        assert!(matches!(
+            run("replacement")?,
+            Step::Replaced { request: ref same, ref asked, ref target, state: State::Ambiguous { .. } }
+                if same == &request && asked.session_id == "s" && target.session_id == "replacement"
+        ));
         assert_eq!(store.requests()?.len(), 1);
 
         remark_by_person(room, &id, "Wait.")?;
@@ -854,6 +917,69 @@ mod tests {
             run("replacement")?,
             Step::Pending { request: next, text: Some(_), .. } if next != request
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsupported_leader_is_reported_and_nothing_is_stored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let live = Target {
+            program: "gemini".into(),
+            ..leader("s")
+        };
+        assert!(matches!(
+            step(room, &id, || Ok(live.clone()), |_, _| panic!("guest"))?,
+            Step::Unsupported { target } if target == live
+        ));
+        assert!(Store::new(room).requests()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_never_sent_moves_to_the_replacement_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let meeting = Meeting::load(room, &id)?;
+        let offline = |store: &Store, id: &str, live: &Target| {
+            store.begin(id, live, Utc::now())?;
+            store.finish(id, Outcome::Unavailable("offline".into()), Utc::now())
+        };
+        let first = ask_leader(room, &meeting, &leader("s"), Utc::now(), offline)?;
+        let second = ask_leader(room, &meeting, &leader("new"), Utc::now(), hand_over)?;
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.target.session_id, "new");
+        assert!(Store::new(room).requests()?[0].dismissed);
+        Ok(())
+    }
+
+    #[test]
+    fn an_uncertain_question_is_not_resent_when_its_text_would_differ() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let meeting = Meeting::load(room, &id)?;
+        let live = leader("s");
+        let store = Store::new(room);
+        let asked = format!("{}1", id_prefix(&meeting));
+        store.submit(&asked, live.clone(), "Older wording.", Utc::now())?;
+        store.begin(&asked, &live, Utc::now())?;
+        let ask_again = || {
+            ask_leader(room, &meeting, &live, Utc::now(), |_, _, _| {
+                panic!("resent")
+            })
+        };
+        let busy = ask_again()?;
+        assert_eq!(busy.state, State::Sending);
+        assert!(standing(&busy).contains("busy"));
+
+        store.finish(&asked, Outcome::Ambiguous("timeout".into()), Utc::now())?;
+        let unsure = ask_again()?;
+        assert_eq!(unsure.id, asked);
+        assert!(standing(&unsure).contains("not sent again"));
+        assert_eq!(store.requests()?.len(), 1);
         Ok(())
     }
 

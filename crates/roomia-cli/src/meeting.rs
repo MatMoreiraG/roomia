@@ -62,7 +62,8 @@ pub enum Action {
         /// Meeting id.
         meeting: String,
     },
-    /// Advance a meeting once. Returns JSON with outcome progress, pending or stopped.
+    /// Advance a meeting once. Returns JSON with outcome progress, pending, stopped, unsupported
+    /// or replaced; a pending state tells sending (busy) from ambiguous.
     /// Forward a pending question to the specified leader session only when text is present.
     /// Run again after progress or after the leader answers with decide or report-check.
     ConductStep {
