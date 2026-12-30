@@ -868,17 +868,16 @@ pub(super) fn render_diff_rows(
     range: Range<usize>,
     id_prefix: &'static str,
 ) -> Vec<AnyElement> {
-    let s = &theme.sizes;
     let c = &theme.colors;
     let cell = code.cell;
-    let row_w = s.pad + parsed.max_cols as f32 * cell.width + s.pad;
+    let row_w = 46. + parsed.max_cols as f32 * cell.width;
 
     range
         .filter_map(|ix| parsed.lines.get(ix).map(|line| (ix, line)))
         .map(|(ix, line)| {
             let (fg, bg, bold) = match line.kind {
-                DiffLineKind::Added => (c.diff_added, Some(c.diff_added.fade(0.10)), false),
-                DiffLineKind::Removed => (c.diff_removed, Some(c.diff_removed.fade(0.10)), false),
+                DiffLineKind::Added => (c.diff_added, Some(c.diff_added.alpha(0.10)), false),
+                DiffLineKind::Removed => (c.diff_removed, Some(c.diff_removed.alpha(0.10)), false),
                 DiffLineKind::HunkHeader => (c.accent, Some(c.accent.fade(0.08)), false),
                 DiffLineKind::FileHeader => (c.muted, None, true),
                 DiffLineKind::Binary => (c.warn, Some(c.warn.fade(0.10)), false),
@@ -889,14 +888,17 @@ pub(super) fn render_diff_rows(
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(cell.height))
+                .min_h(px(24.))
+                .h(px(cell.height + 2.))
                 .min_w_full()
                 .w(px(row_w))
-                .px(px(s.pad))
+                .px(px(5.))
+                .py(px(1.))
                 .whitespace_nowrap()
                 .text_color(hsla(fg))
                 .when_some(bg, |el, bg| el.bg(hsla(bg)))
                 .when(bold, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .child(crate::views::widgets::diff_number(theme, ix))
                 .child(line.text.clone())
                 .into_any_element()
         })

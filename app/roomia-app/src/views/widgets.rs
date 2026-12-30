@@ -13,12 +13,12 @@ pub mod chat_prose;
 pub mod composer;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, DispatchPhase, Div, Font,
-    FontFallbacks, FontWeight, HitboxBehavior, Hsla, IntoElement, LineCap, LineJoin, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
-    Rgba, SharedString, StrokeOptions, Styled, Window, WindowBackgroundAppearance, canvas, div,
-    fill, font, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative,
-    size,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context,
+    DispatchPhase, Div, Font, FontFallbacks, FontWeight, HitboxBehavior, Hsla, IntoElement,
+    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder,
+    PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window,
+    WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -769,9 +769,7 @@ fn hover_fill(theme: &Theme, radius: f32) -> impl IntoElement {
             });
             // While pressed the control's own `active` background shows alone.
             if !pressed && strength > 0.0 {
-                window.paint_quad(
-                    fill(bounds, color.opacity(strength)).corner_radii(px(radius)),
-                );
+                window.paint_quad(fill(bounds, color.opacity(strength)).corner_radii(px(radius)));
             }
             if !settled {
                 window.request_animation_frame();
@@ -798,11 +796,7 @@ fn hover_fill(theme: &Theme, radius: f32) -> impl IntoElement {
 
 /// The states of a plain button: fading hover fill, ink text, pressed and keyboard focus.
 /// Call it before the element gets children, and give the element no other `hover`.
-pub fn pressable(
-    element: gpui::Stateful<Div>,
-    theme: &Theme,
-    radius: f32,
-) -> gpui::Stateful<Div> {
+pub fn pressable(element: gpui::Stateful<Div>, theme: &Theme, radius: f32) -> gpui::Stateful<Div> {
     use gpui::{InteractiveElement, StatefulInteractiveElement};
     let c = &theme.colors;
     element
@@ -820,11 +814,7 @@ pub fn pressable(
 }
 
 /// A disabled button: dimmed, with no pressed look. GPUI has no `help` cursor, so the arrow.
-pub fn disabled(
-    element: gpui::Stateful<Div>,
-    theme: &Theme,
-    primary: bool,
-) -> gpui::Stateful<Div> {
+pub fn disabled(element: gpui::Stateful<Div>, theme: &Theme, primary: bool) -> gpui::Stateful<Div> {
     use gpui::StatefulInteractiveElement;
     let pressed = if primary {
         theme.colors.accent
@@ -993,40 +983,142 @@ pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
     })
 }
 
+/// The motion gate always takes precedence over the preview style.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Effect {
+    Off,
+    Calm,
+    Kinetic,
+    Orbit,
+    Prism,
+}
+
+pub(super) fn effect() -> Effect {
+    if !super::motion::moving() {
+        return Effect::Off;
+    }
+    static STYLE: std::sync::OnceLock<Effect> = std::sync::OnceLock::new();
+    *STYLE.get_or_init(|| match std::env::var("ROOMIA_MOTION_STYLE").as_deref() {
+        Ok("Calm") => Effect::Calm,
+        Ok("Orbit") => Effect::Orbit,
+        Ok("Prism") => Effect::Prism,
+        Ok("Off") => Effect::Off,
+        _ => Effect::Kinetic,
+    })
+}
+
+pub(super) fn enter(el: Div, id: impl Into<gpui::ElementId>, theme: &Theme) -> AnyElement {
+    if effect() == Effect::Off || theme.motion.beat_ms == 0 {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(theme.motion.beat_ms))
+            .with_easing(|t| super::motion::bezier(super::motion::EASE, t)),
+        |el, t| el.relative().top(px(5. * (1. - t))).opacity(t),
+    )
+    .into_any_element()
+}
+
+/// For windows that receive the complete dialog, keep its containing block window-sized.
+pub(super) fn dialog_layer(theme: &Theme, id: &'static str, overlay: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(enter(div().size_full().child(overlay), id, theme))
+}
+
+pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
+    div()
+        .w(px(36.))
+        .whitespace_nowrap()
+        .flex_none()
+        .pr(px(14.))
+        .text_right()
+        .text_color(hsla(theme.colors.faint))
+        .child((index + 1).to_string())
+}
+
 /// The card of a dialog drawn over the window.
 pub fn modal_card(theme: &Theme, width: f32) -> Div {
     let c = &theme.colors;
     let s = &theme.sizes;
     div()
         .w(px(width))
-        .p(px(s.pad + s.small))
+        .p(px(20.))
         .flex()
         .flex_col()
         .gap(px(s.pad_small))
         .rounded(px(theme.radii.dialog))
         .border_1()
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
+        .border_color(hsla(c.strong))
+        .bg(hsla(c.raised))
         .map(|el| card_shadow(el, theme))
         .text_size(px(s.text_label))
-        .text_color(hsla(c.muted))
+        .text_color(hsla(c.text))
 }
 
-/// The shade over the whole window that centres a dialog.
-pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+/// Keep the scrim and its input barrier stationary while the card enters.
+pub struct ModalBackdrop<'a> {
+    surface: gpui::Stateful<Div>,
+    theme: &'a Theme,
+}
+
+impl Styled for ModalBackdrop<'_> {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.surface.style()
+    }
+}
+
+impl gpui::InteractiveElement for ModalBackdrop<'_> {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.surface.interactivity()
+    }
+}
+
+impl gpui::StatefulInteractiveElement for ModalBackdrop<'_> {}
+
+impl ModalBackdrop<'_> {
+    pub fn child(self, card: impl IntoElement) -> gpui::Stateful<Div> {
+        let slot = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card);
+        self.surface.child(enter(slot, "modal-enter", self.theme))
+    }
+}
+
+pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> ModalBackdrop<'_> {
     use gpui::InteractiveElement;
+    // A 3px backdrop blur requires a GPUI backdrop texture sampling pass.
+    ModalBackdrop {
+        theme,
+        surface: div()
+            .id(id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .bg(hsla(theme.colors.scrim)),
+    }
+}
+
+fn modal_bar(theme: &Theme) -> Div {
     div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(theme.colors.shadow))
+        .flex_none()
+        .mx(px(-20.))
+        .px(px(17.))
+        .py(px(12.))
+        .bg(hsla(theme.colors.raised))
+        .border_color(hsla(theme.colors.line))
 }
 
 pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
-    div()
+    modal_bar(theme)
+        .mt(px(-20.))
+        .rounded_t(px(theme.radii.dialog - 1.))
+        .border_b_1()
         .text_size(px(theme.sizes.text_title))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(hsla(theme.colors.text))
@@ -1035,8 +1127,10 @@ pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
 
 /// The row of buttons at the bottom of a dialog.
 pub fn modal_buttons(theme: &Theme) -> Div {
-    div()
-        .pt(px(theme.sizes.small))
+    modal_bar(theme)
+        .mb(px(-20.))
+        .rounded_b(px(theme.radii.dialog - 1.))
+        .border_t_1()
         .flex()
         .flex_wrap()
         .justify_end()
@@ -1069,22 +1163,127 @@ pub fn apply_appearance(
 }
 
 /// The surface of a floating menu; the caller places it.
-pub fn menu_surface(theme: &Theme) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
+pub struct MenuSurface<'a>(&'a Theme);
+
+pub fn menu_surface(theme: &Theme) -> MenuSurface<'_> {
+    MenuSurface(theme)
+}
+
+impl MenuSurface<'_> {
+    pub fn id(self, id: impl Into<gpui::ElementId>) -> MenuCard {
+        use gpui::InteractiveElement;
+        let theme = self.0;
+        let c = &theme.colors;
+        let surface = div()
+            .flex()
+            .flex_col()
+            .p(px(5.))
+            .min_w(px(178.))
+            .max_w(px(420.))
+            .text_size(px(13.))
+            .text_color(hsla(c.text))
+            .rounded(px(theme.radii.dialog))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .map(|el| card_shadow(el, theme))
+            .id(id);
+        MenuCard {
+            surface,
+            raised: c.raised,
+            count: 0,
+        }
+    }
+}
+
+fn menu_item(item: impl IntoElement, index: usize, raised: Color) -> AnyElement {
+    use super::motion::{EASE_OUT, bezier};
+    let style = effect();
+    if style == Effect::Off {
+        return item.into_any_element();
+    }
+    let calm = style == Effect::Calm;
+    let delay = if calm { 0 } else { 34 * index as u64 };
+    let duration = if calm { 135 } else { 315 };
+    let total = duration + delay;
     div()
+        .relative()
+        .flex_none()
         .flex()
         .flex_col()
-        .py(px(s.tiny))
-        .rounded(px(theme.radii.dialog))
-        .border(px(s.card_border_width))
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
-        .map(|el| card_shadow(el, theme))
+        .child(item)
+        .with_animation(
+            ("menu-arrive", index),
+            Animation::new(Duration::from_millis(total)),
+            move |el, t| {
+                let t = bezier(
+                    EASE_OUT,
+                    (t * total as f32 - delay as f32) / duration as f32,
+                );
+                let remaining = 1. - t;
+                match style {
+                    Effect::Calm => el.opacity(0.66 + 0.34 * t),
+                    Effect::Prism => el.opacity(t).left(px(20. * remaining)),
+                    // Approximate the projected face by clipping its height about the centre.
+                    Effect::Orbit => {
+                        let cover = 0.5 * (1. - (88_f32.to_radians() * remaining).cos());
+                        let mask = || {
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(relative(cover))
+                                .bg(hsla(raised))
+                        };
+                        el.opacity(t).when(cover > 0., |el| {
+                            el.child(mask().top_0()).child(mask().bottom_0())
+                        })
+                    }
+                    _ => el.opacity(t).top(px(-15. * remaining)),
+                }
+            },
+        )
+        .into_any_element()
+}
+
+/// Wrap each child as it is appended so loops and iterator-built menus stagger alike.
+#[derive(gpui::IntoElement)]
+pub struct MenuCard {
+    surface: gpui::Stateful<Div>,
+    count: usize,
+    raised: Color,
+}
+
+impl Styled for MenuCard {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.surface.style()
+    }
+}
+
+impl gpui::InteractiveElement for MenuCard {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.surface.interactivity()
+    }
+}
+impl gpui::StatefulInteractiveElement for MenuCard {}
+
+impl ParentElement for MenuCard {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        for item in elements {
+            self.surface
+                .extend([menu_item(item, self.count, self.raised)]);
+            self.count += 1;
+        }
+    }
+}
+impl gpui::RenderOnce for MenuCard {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.surface
+    }
 }
 
 /// The card a dropdown's list is drawn in, under its button (the button's parent is `relative`).
-pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> MenuCard {
     use gpui::{InteractiveElement, StatefulInteractiveElement};
     let s = &theme.sizes;
     menu_surface(theme)

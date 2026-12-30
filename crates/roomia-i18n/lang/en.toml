@@ -379,6 +379,7 @@
 "finder.reason.title" = "title"
 "jobs.cancel" = "Cancel"
 "jobs.cancelling" = "Cancelling…"
+"jobs.copied_id" = "Copied"
 "jobs.copy_id" = "Copy id"
 "jobs.count_many" = "{count} jobs"
 "jobs.count_of" = "{shown} of {total}"
