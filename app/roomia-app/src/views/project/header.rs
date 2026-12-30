@@ -27,7 +27,8 @@ impl ProjectView {
             _ => None,
         };
         self.changes.sync(root, sub == ProjectSub::Changes, cx);
-        self.issues.sync(root, sub == ProjectSub::Issues, cx);
+        self.issues
+            .sync(root, &self.repo, sub == ProjectSub::Issues, cx);
         self.ci.sync(&self.repo, sub == ProjectSub::Ci, cx);
         self.commits.sync(root, sub == ProjectSub::Commits, cx);
         match sub {

@@ -1,16 +1,14 @@
-//! The Project tab's Issues sub-tab: the filter row, the list and the selected issue. `gh` (with
-//! the user's own login) and git run on background threads, and nothing is written to GitHub.
+//! The Project tab's Issues sub-tab: the filter row, the list and the selected issue.
+//! GitHub reads go through [`crate::state::project_remote`] and [`roomia_core::github`] on
+//! background threads; git runs on background threads for work-state detection, and nothing is
+//! written to GitHub.
 
 use std::{
     collections::HashSet,
-    fs::File,
-    io::{ErrorKind, Read, Seek},
     ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Arc,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::{
@@ -18,6 +16,7 @@ use gpui::{
     Keystroke, MouseButton, ParentElement, ScrollHandle, ScrollStrategy, SharedString, Styled,
     Task, UniformListScrollHandle, deferred, div, prelude::*, px, uniform_list,
 };
+use roomia_core::github;
 
 use super::{
     project::{ProjectSource, ProjectView, git},
@@ -28,9 +27,11 @@ use crate::{
         dropdown::Dropdown,
         line_input::{self, LineInput, Outcome},
         project_issues::{
-            self, Cited, Detail, Filters, Issue, IssueState, LIMIT, Work, categories, day,
-            gh_reason, other_hosts, parse_detail, parse_issues,
+            self, Cited, Detail, Filters, Issue, IssueState, LIMIT, RemoteTarget, Work, categories,
+            day, from_github_detail, from_github_issues, remote_name, remote_target,
         },
+        project_remote::RemoteRequest,
+        project_repo::{ProjectRepoState, RepoBinding},
     },
     theme::Theme,
 };
@@ -38,25 +39,6 @@ use crate::{
 mod words {
     use roomia_i18n::t;
 
-    pub fn could_not_run_gh(error: &str) -> String {
-        t(
-            "project_issues.could_not_run_gh",
-            "Could not run gh: {error}",
-        )
-        .replace("{error}", error)
-    }
-    pub fn gh_not_installed() -> &'static str {
-        t(
-            "project_issues.gh_not_installed",
-            "gh is not installed in the system's program folders. Install the GitHub CLI to list issues.",
-        )
-    }
-    pub fn gh_timeout() -> &'static str {
-        t(
-            "project_issues.gh_timeout",
-            "GitHub did not answer in time. Check the network and press Refresh.",
-        )
-    }
     pub fn choice_all() -> &'static str {
         t("project_issues.choice_all", "all")
     }
@@ -141,9 +123,6 @@ mod words {
     }
 }
 
-/// A `gh` call that takes longer is stopped.
-const GH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Where "landed on main" looks, first that exists.
 const MAIN_REFS: [&str; 4] = [
     "refs/heads/main",
@@ -151,63 +130,6 @@ const MAIN_REFS: [&str; 4] = [
     "refs/heads/master",
     "refs/remotes/origin/master",
 ];
-
-/// Runs `command`, a `gh` call. Its output goes to temporary files, so a long list cannot fill a
-/// pipe while the time limit is watched. A failure is the one line to show.
-fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
-    let failed = |error: std::io::Error| words::could_not_run_gh(&error.to_string());
-    let mut out = tempfile::tempfile().map_err(failed)?;
-    let mut err = tempfile::tempfile().map_err(failed)?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(out.try_clone().map_err(failed)?)
-        .stderr(err.try_clone().map_err(failed)?)
-        .spawn()
-        .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => words::gh_not_installed().to_owned(),
-            _ => failed(error),
-        })?;
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(words::gh_timeout().to_owned());
-            }
-        }
-    };
-    let read = |file: &mut File| {
-        let mut bytes = Vec::new();
-        file.rewind()
-            .and_then(|()| file.read_to_end(&mut bytes))
-            .map(|_| bytes)
-    };
-    if status.success() {
-        read(&mut out).map_err(failed)
-    } else {
-        let stderr = read(&mut err).map_err(failed)?;
-        Err(gh_reason(status.code(), &String::from_utf8_lossy(&stderr)))
-    }
-}
-
-fn gh(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = roomia_platform::programs::command("gh");
-    command
-        .current_dir(root)
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        // The room's repository, as plain JSON, whatever the app was started with.
-        .env_remove("GH_REPO")
-        .env_remove("GH_FORCE_TTY")
-        .env_remove("CLICOLOR_FORCE");
-    run(command, GH_TIMEOUT)
-}
 
 /// The issues cited by the current branch, with two log reads however many issues there are.
 fn read_cited(root: &Path) -> Result<Cited, String> {
@@ -234,68 +156,53 @@ fn read_cited(root: &Path) -> Result<Cited, String> {
     Ok(Cited::read(&String::from_utf8_lossy(&log), &on_main))
 }
 
+fn resolve_with_gh(root: &Path) -> Result<Option<String>, String> {
+    github::Github::resolve_repository(root)
+        .map(Some)
+        .map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return "Install GitHub CLI (gh) on PATH and run gh auth login.".to_owned();
+            }
+            format!("{error}. Check gh auth status and repository access.")
+        })
+}
+
+/// Resolves the GitHub target (`OWNER/REPO` or `HOST/OWNER/REPO`) from the repository's configured
+/// Git remotes, using `gh` for custom GitHub Enterprise hosts and dotless SSH host aliases.
+fn read_github_repository(
+    root: &Path,
+    preferred_remote: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Ok(remotes) = git(root, &["remote", "-v"]) else {
+        return resolve_with_gh(root);
+    };
+    match remote_target(&String::from_utf8_lossy(&remotes), preferred_remote) {
+        RemoteTarget::Repository(repo) => Ok(Some(repo)),
+        RemoteTarget::SshAlias => resolve_with_gh(root),
+        RemoteTarget::CheckHosts(candidates) => {
+            let mut checked = HashSet::new();
+            for candidate in candidates {
+                if checked.insert(candidate.host.clone())
+                    && github::Github::auth_status_host(&candidate.host)
+                {
+                    return Ok(Some(candidate.repository));
+                }
+            }
+            Ok(None)
+        }
+        RemoteTarget::NotOnGithub => Ok(None),
+    }
+}
+
 /// What one refresh read.
 struct Snapshot {
     issues: Vec<Issue>,
     cited: Cited,
     categories: Vec<String>,
     git_error: Option<String>,
-}
-
-/// Fails for a repository that is not on GitHub, before `gh` can ask for a login it does not
-/// need. When git cannot list the remotes, `gh` gives the reason.
-fn check_remote(root: &Path) -> Result<(), String> {
-    let Ok(remotes) = git(root, &["remote", "-v"]) else {
-        return Ok(());
-    };
-    let Some(hosts) = other_hosts(&String::from_utf8_lossy(&remotes)) else {
-        return Ok(());
-    };
-    let known = hosts
-        .iter()
-        .any(|host| gh(root, &["auth", "status", "--hostname", host]).is_ok());
-    if known {
-        Ok(())
-    } else {
-        Err(project_issues::NOT_ON_GITHUB.to_owned())
-    }
-}
-
-fn fetch(root: &Path) -> Result<Snapshot, String> {
-    check_remote(root)?;
-    let limit = LIMIT.to_string();
-    let json = gh(
-        root,
-        &[
-            "issue",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            &limit,
-            "--json",
-            "number,title,state,labels,createdAt,closedAt,url",
-        ],
-    )?;
-    let issues = parse_issues(&json)?;
-    let (cited, git_error) = match read_cited(root) {
-        Ok(cited) => (cited, None),
-        Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
-    };
-    Ok(Snapshot {
-        categories: categories(&issues),
-        issues,
-        cited,
-        git_error,
-    })
-}
-
-fn fetch_detail(root: &Path, number: u64) -> Result<Detail, String> {
-    let number = number.to_string();
-    parse_detail(&gh(
-        root,
-        &["issue", "view", &number, "--json", "body,comments"],
-    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +244,10 @@ impl Choice {
 
 pub(super) struct ProjectIssues {
     root: Option<PathBuf>,
+    binding: Option<RepoBinding>,
+    repository: Option<String>,
+    /// True while the sub-tab is on screen and waiting for `ProjectRepoState` to finish loading.
+    waiting_for_repo: bool,
     /// The sub-tab is on screen, so the next sync is not an opening.
     shown: bool,
     data: Option<Snapshot>,
@@ -366,6 +277,9 @@ impl ProjectIssues {
     fn empty(root: Option<PathBuf>, input_focus: FocusHandle, menu_focus: FocusHandle) -> Self {
         Self {
             root,
+            binding: None,
+            repository: None,
+            waiting_for_repo: false,
             shown: false,
             data: None,
             read_at: None,
@@ -385,9 +299,16 @@ impl ProjectIssues {
         }
     }
 
-    /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
-    /// Opening it reads again when the data is old; another workspace starts over.
-    pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
+    /// `root` is the room's workspace once known, `repo` the tracked repository state, `shown`
+    /// whether the sub-tab is on screen. Opening it reads again when the data is old; another
+    /// workspace starts over.
+    pub(super) fn sync(
+        &mut self,
+        root: Option<&Path>,
+        repo: &ProjectRepoState,
+        shown: bool,
+        cx: &mut Context<ProjectView>,
+    ) {
         let other = root.is_some() && self.root.as_deref() != root;
         if other {
             *self = Self::empty(
@@ -396,28 +317,117 @@ impl ProjectIssues {
                 self.menu_focus.clone(),
             );
         }
+        let next_binding = repo.binding();
+        let binding_changed = self.binding != next_binding;
+        if binding_changed {
+            self.binding = next_binding;
+            self.repository = None;
+            self.loading = None;
+            self.detail_task = None;
+            if self.binding.is_none() && !repo.is_loading() {
+                self.data = None;
+                self.read_at = None;
+                self.visible.clear();
+                self.selected = None;
+                self.detail = None;
+            }
+        }
         let on_screen = shown && root.is_some();
         let opened = on_screen && (other || !self.shown);
         self.shown = on_screen;
+        self.waiting_for_repo = on_screen && repo.is_loading();
         if !on_screen {
             self.dropdown.close();
+            return;
         }
-        if opened && project_issues::stale(self.read_at.map(|at| at.elapsed())) {
-            self.refresh(cx);
+        if repo.is_loading() {
+            return;
+        }
+        let needs_error = repo.binding().is_none() && self.data.is_none() && self.error.is_none();
+        if ((opened || binding_changed)
+            && project_issues::stale(self.read_at.map(|at| at.elapsed())))
+            || needs_error
+        {
+            self.refresh(repo, cx);
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
+    fn refresh(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
         if self.loading.is_some() {
             return;
         }
+        let Some(binding) = repo.binding() else {
+            if let Err(error) = RemoteRequest::new(repo, "") {
+                self.error = Some(error.to_owned());
+                cx.notify();
+            }
+            return;
+        };
+        let root = binding.root().to_path_buf();
+        let preferred_remote = repo
+            .upstream()
+            .and_then(|upstream| remote_name(&upstream.name))
+            .map(str::to_owned);
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { fetch(&root) }).await;
+            let resolved = cx
+                .background_spawn({
+                    let root = root.clone();
+                    async move { read_github_repository(&root, preferred_remote.as_deref()) }
+                })
+                .await;
+            let request = this
+                .update(cx, |view, cx| {
+                    if !view.repo.is_current_binding(&binding) {
+                        return None;
+                    }
+                    let repository = match resolved {
+                        Ok(Some(repository)) => repository,
+                        Ok(None) => {
+                            view.issues.repository = None;
+                            view.issues.loading = None;
+                            view.issues.error = Some(project_issues::NOT_ON_GITHUB.to_owned());
+                            cx.notify();
+                            return None;
+                        }
+                        Err(error) => {
+                            view.issues.repository = None;
+                            view.issues.loading = None;
+                            view.issues.error = Some(error);
+                            cx.notify();
+                            return None;
+                        }
+                    };
+                    if view.issues.repository.as_deref() != Some(repository.as_str()) {
+                        view.issues.repository = Some(repository.clone());
+                        view.issues.detail_task = None;
+                    }
+                    match RemoteRequest::new(&view.repo, &repository) {
+                        Ok(request) => Some((request, repository)),
+                        Err(error) => {
+                            view.issues.loading = None;
+                            view.issues.error = Some(error.to_owned());
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            let Some((request, repository)) = request else {
+                return;
+            };
+            let (remote, cited) = cx
+                .background_spawn(async move {
+                    let remote = request.run(|gh| gh.list_issues(github::State::All));
+                    let cited = read_cited(&root);
+                    (remote, cited)
+                })
+                .await;
             this.update(cx, |view, cx| {
-                view.issues.loaded(result, cx);
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.loaded(result, cited, &view.repo, cx);
                 cx.notify();
             })
             .ok();
@@ -426,10 +436,27 @@ impl ProjectIssues {
     }
 
     /// A failed refresh keeps the list it had, under the reason.
-    fn loaded(&mut self, result: Result<Snapshot, String>, cx: &mut Context<ProjectView>) {
+    fn loaded(
+        &mut self,
+        result: Result<Vec<github::Issue>, String>,
+        cited: Result<Cited, String>,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
         self.loading = None;
         match result {
-            Ok(data) => {
+            Ok(raw_issues) => {
+                let issues = from_github_issues(raw_issues);
+                let (cited, git_error) = match cited {
+                    Ok(cited) => (cited, None),
+                    Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
+                };
+                let data = Snapshot {
+                    categories: categories(&issues),
+                    issues,
+                    cited,
+                    git_error,
+                };
                 if self
                     .filters
                     .category
@@ -446,7 +473,7 @@ impl ProjectIssues {
                 self.error = None;
                 self.apply();
                 if self.selected.is_some() {
-                    self.load_detail(cx);
+                    self.load_detail(repo, cx);
                 }
             }
             Err(error) => self.error = Some(error),
@@ -464,14 +491,14 @@ impl ProjectIssues {
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
     }
 
-    fn select(&mut self, number: u64, cx: &mut Context<ProjectView>) {
+    fn select(&mut self, number: u64, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
         if self.selected == Some(number) && !matches!(self.detail, Some(Err(_))) {
             return;
         }
         self.selected = Some(number);
         self.detail = None;
         self.detail_scroll = ScrollHandle::new();
-        self.load_detail(cx);
+        self.load_detail(repo, cx);
         cx.notify();
     }
 
@@ -481,17 +508,36 @@ impl ProjectIssues {
         self.detail_task = None;
     }
 
-    fn load_detail(&mut self, cx: &mut Context<ProjectView>) {
-        let (Some(root), Some(number)) = (self.root.clone(), self.selected) else {
+    fn load_detail(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
+        let Some(number) = self.selected else {
             return;
+        };
+        let Some(repository) = self.repository.clone() else {
+            self.detail = Some(Err(project_issues::NOT_ON_GITHUB.to_owned()));
+            self.detail_task = None;
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.detail = Some(Err(error.to_owned()));
+                self.detail_task = None;
+                return;
+            }
         };
         // Replacing the task drops the read of the row selected before.
         self.detail_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { fetch_detail(&root, number) })
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.view_issue(number)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.issues.detail = Some(result);
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                if view.issues.selected != Some(number) {
+                    return;
+                }
+                view.issues.detail = Some(result.map(from_github_detail));
                 view.issues.detail_task = None;
                 cx.notify();
             })
@@ -582,7 +628,9 @@ impl ProjectIssues {
                 el.child(message(words::showing_newest(LIMIT).into()))
             });
         let list = match data {
-            None if self.loading.is_some() => message(words::loading().into()).into_any_element(),
+            None if self.loading.is_some() || self.waiting_for_repo => {
+                message(words::loading().into()).into_any_element()
+            }
             None => div().into_any_element(),
             Some(data) if data.issues.is_empty() => {
                 message(words::empty().into()).into_any_element()
@@ -714,7 +762,7 @@ impl ProjectIssues {
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus(window, cx);
-                    view.issues.refresh(cx);
+                    view.issues.refresh(&view.repo, cx);
                 })),
             )
     }
@@ -939,7 +987,7 @@ impl ProjectIssues {
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
-                        view.issues.select(number, cx);
+                        view.issues.select(number, &view.repo, cx);
                     }))
                     .into_any_element()
             })
@@ -1068,13 +1116,6 @@ impl ProjectIssues {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_missing_gh_says_so() {
-        let command = Command::new("roomia-test-no-such-gh");
-        let error = run(command, GH_TIMEOUT).unwrap_err();
-        assert!(error.starts_with("gh is not installed"), "{error}");
-    }
 
     #[test]
     fn work_state_reads_the_branch_and_main_of_a_repository() {
