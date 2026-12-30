@@ -1,25 +1,31 @@
 //! Data behind the chat view of a leader pane: which view a pane shows, and the bounded reader
 //! of the leader's own Claude Code transcript. Plain blocking code with no UI types.
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 use roomia_core::{
     chat::{
         ChatItem, ChatKind, ChatParseState,
-        transcript::{Unsupported, line_start, read_transcript},
+        transcript::{RecordClass, Unsupported, classify_line, read_transcript},
     },
     settings::LeaderViewMode,
 };
+
+use roomia_platform::fs::open_nofollow;
 
 use super::job_read::{ReadOutcome, retain_items};
 
 /// The only program whose transcript the chat view reads.
 pub const CHAT_PROGRAM: &str = "claude";
-/// Bytes read from the end of a transcript on the first read.
+/// Start with this much recent history, extending backwards if a speaker is missing.
 pub const INITIAL_BYTES: u64 = 4 * 1024 * 1024;
 /// Most bytes kept of one message, command or path.
 pub const MAX_ITEM_BYTES: usize = 32 * 1024;
-/// Most chunks (about 4 MiB each) one call reads.
+/// Bound both the initial search and the number of forward reads per call.
 const READS_PER_CALL: usize = 4;
 /// The job id of the items: a leader's conversation belongs to no job.
 pub const LEADER_JOB: &str = "leader";
@@ -55,6 +61,7 @@ pub struct TranscriptTail {
     path: PathBuf,
     offset: u64,
     started: bool,
+    reset_pending: bool,
     parse: ChatParseState,
 }
 
@@ -64,6 +71,7 @@ impl TranscriptTail {
             path: path.into(),
             offset: 0,
             started: false,
+            reset_pending: false,
             parse: ChatParseState::new(LEADER_JOB),
         }
     }
@@ -84,11 +92,10 @@ impl TranscriptTail {
         if self.started && len < self.offset {
             self.started = false;
             self.parse = ChatParseState::new(LEADER_JOB);
-            read.outcome.reset = true;
+            self.reset_pending = true;
         }
         if !self.started {
-            // The line cut by the limit is not a record: start at the next one.
-            match line_start(&self.path, len.saturating_sub(INITIAL_BYTES)) {
+            match history_start(&self.path, len) {
                 Ok(Some(start)) => self.offset = start,
                 Ok(None) => return read,
                 Err(_) => {
@@ -118,8 +125,83 @@ impl TranscriptTail {
                 break;
             }
         }
+        // A rewrite may leave the file empty or mid-record for several polls. Replace the
+        // visible history only when there is something to show in its place.
+        if self.reset_pending && !read.outcome.items.is_empty() {
+            read.outcome.reset = true;
+            self.reset_pending = false;
+        }
         read
     }
+}
+
+/// Find a whole-record boundary, keeping the usual recent window and looking further back
+/// for the latest prompt and reply. Replay forwards so tool results see their requests.
+fn history_start(path: &Path, len: u64) -> io::Result<Option<u64>> {
+    if len <= INITIAL_BYTES {
+        return Ok(Some(0));
+    }
+    let mut file = open_nofollow(path, OpenOptions::new().read(true))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+
+    let base = len.saturating_sub(INITIAL_BYTES * READS_PER_CALL as u64);
+    let mut bytes = vec![0; (len - base) as usize];
+    let mut start = bytes.len();
+    let mut end = None;
+    let mut history = None;
+    let mut prompt = false;
+    let mut reply = false;
+    let mut probe = ChatParseState::new(LEADER_JOB);
+    while start > 0 {
+        let previous = start.saturating_sub(INITIAL_BYTES as usize);
+        file.seek(SeekFrom::Start(base + previous as u64))?;
+        file.read_exact(&mut bytes[previous..start])?;
+
+        // Carry the end across blocks. The first newline skips any unfinished suffix,
+        // and only the actual start of the file can stand in for a preceding newline.
+        let boundaries = bytes[previous..start]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, &byte)| (byte == b'\n').then_some(previous + index + 1))
+            .chain((previous == 0 && base == 0).then_some(0));
+        for boundary in boundaries {
+            let offset = base + boundary as u64;
+            if offset >= len - INITIAL_BYTES {
+                history = Some(offset);
+            }
+            let Some(last) = end.replace(boundary) else {
+                continue;
+            };
+            if let RecordClass::Shown(items) =
+                classify_line(&mut probe, &bytes[boundary..last], offset)
+            {
+                // Outside the usual window, extend only for a missing speaker. A log
+                // with just one speaker can still start near its end.
+                for item in items {
+                    match item.kind {
+                        ChatKind::LeaderMessage { .. } if !prompt => prompt = true,
+                        ChatKind::AgentMessage { .. } if !reply => reply = true,
+                        _ => continue,
+                    }
+                    history = Some(offset);
+                }
+            }
+            if prompt && reply && offset <= len - INITIAL_BYTES {
+                break;
+            }
+        }
+        if prompt && reply {
+            break;
+        }
+        start = previous;
+    }
+    Ok(history.or_else(|| end.map(|boundary| base + boundary as u64)))
 }
 
 /// The item as the view keeps it: no token counts (they draw nothing), and long commands and
@@ -238,6 +320,107 @@ mod tests {
         assert!(read.skipped && read.fallback.is_none());
         assert!(read.outcome.items.len() < count);
         assert_eq!(texts(&read).last(), Some(&"last"));
+    }
+
+    #[test]
+    fn finds_both_speakers_across_a_long_bookkeeping_suffix_and_retries_a_partial_line() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let reply =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}"#;
+        let mut log = prompt(1, "question");
+        log.push_str(&format!(
+            "{{\"type\":\"progress\",\"data\":\"{}\"}}\n",
+            "x".repeat(INITIAL_BYTES as usize)
+        ));
+        log.push_str(reply);
+        log.push('\n');
+        log.push_str(&format!(
+            "{{\"type\":\"summary\",\"data\":\"{}\"}}\n",
+            "x".repeat(INITIAL_BYTES as usize)
+        ));
+        let next = prompt(2, "next");
+        log.push_str(&next[..10]);
+        fs::write(&path, log).unwrap();
+
+        let mut tail = TranscriptTail::new(&path);
+        let first = tail.read();
+        assert!(first.fallback.is_none());
+        assert_eq!(texts(&first), ["question"]);
+        assert!(
+            matches!(&first.outcome.items[1].kind, ChatKind::AgentMessage { text, .. } if text == "answer")
+        );
+        append(&path, &next[10..]);
+        assert_eq!(texts(&tail.read()), ["next"]);
+        assert!(tail.read().outcome.items.is_empty());
+    }
+
+    #[test]
+    fn a_long_command_run_keeps_the_conversation_and_resolves_the_last_command() {
+        use roomia_core::chat::CommandStatus;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut log = prompt(1, "question");
+        log.push_str(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}"#,
+        );
+        log.push('\n');
+        let command = "x".repeat(8192);
+        for id in 0..600 {
+            log.push_str(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","id":"{id}","input":{{"command":"{command}"}}}}]}}}}"#
+            ));
+            log.push('\n');
+        }
+        assert!(log.len() as u64 > INITIAL_BYTES);
+        fs::write(&path, log).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        let first = tail.read();
+        assert!(first.fallback.is_none());
+        assert_eq!(texts(&first), ["question"]);
+        assert!(
+            matches!(&first.outcome.items[1].kind, ChatKind::AgentMessage { text, .. } if text == "answer")
+        );
+        assert!(first.outcome.items.len() <= 500);
+
+        append(
+            &path,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"599"}]}}"#,
+        );
+        append(&path, "\n");
+        let result = tail.read();
+        assert!(matches!(
+            result.outcome.items[0].kind,
+            ChatKind::Command {
+                status: CommandStatus::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_empty_rewrite_waits_for_visible_replacement_items_before_resetting() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, prompt(1, "previous")).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        let mut state = super::super::chat::ChatState::new(dir.path(), LEADER_JOB, "");
+        state.apply(tail.read().outcome);
+
+        fs::write(&path, "").unwrap();
+        assert!(!state.apply(tail.read().outcome));
+        let line = prompt(2, "replacement");
+        append(&path, &line[..10]);
+        assert!(!state.apply(tail.read().outcome));
+        assert!(!state.is_empty());
+
+        append(&path, &line[10..]);
+        let read = tail.read();
+        assert!(read.outcome.reset);
+        assert_eq!(texts(&read), ["replacement"]);
+        state.apply(read.outcome);
+        assert_eq!(state.display_items().len(), 1);
     }
 
     #[test]
