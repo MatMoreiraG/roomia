@@ -32,7 +32,6 @@ use super::{
     ProjectEvent, ProjectView,
     commit_detail::{ParsedDiff, parse_diff, render_diff_rows, render_truncated_banner},
     commit_form::{has_conflicts, selected_changes},
-    commits::no_ligatures,
     file_view::Code,
 };
 use crate::{
@@ -44,7 +43,10 @@ use crate::{
     theme::Theme,
     views::{
         RoomiaApp,
-        widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, pill},
+        widgets::{
+            button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, no_ligatures,
+            pill,
+        },
     },
 };
 
