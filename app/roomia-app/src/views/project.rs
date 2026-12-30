@@ -43,6 +43,7 @@ mod ci_log;
 mod claims;
 mod commit_detail;
 mod commit_form;
+mod commit_message;
 mod commits;
 mod file_view;
 mod header;
@@ -144,6 +145,15 @@ pub(super) enum ProjectEvent {
         prompt: String,
     },
     DismissCiFix {
+        room: PathBuf,
+        request_id: String,
+    },
+    SendCommitMessage {
+        room: PathBuf,
+        generation: u64,
+        prompt: String,
+    },
+    DismissCommitMessage {
         room: PathBuf,
         request_id: String,
     },
@@ -432,6 +442,23 @@ impl ProjectView {
         cx: &mut Context<Self>,
     ) -> bool {
         let changed = self.ci.state.apply_fix_state(generation, run_id, next);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub(super) fn commit_draft_is_current(&self, generation: u64) -> bool {
+        self.changes.commit.draft.is_current(generation)
+    }
+
+    fn apply_commit_draft_update(
+        &mut self,
+        generation: u64,
+        update: commit_message::DraftUpdate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.changes.commit.apply_draft_update(generation, update);
         if changed {
             cx.notify();
         }
