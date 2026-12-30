@@ -4,7 +4,7 @@
 //! **Stale-refresh protection:** each workspace room switch, refresh start or local write bumps a
 //! monotonic `generation` counter. A refresh result carrying another room path or an older
 //! generation is dropped without mutating state. A failed refresh keeps the last good [`Rooms`]
-//! snapshot alongside the error.
+//! snapshot alongside the error, and a record that turns unreadable keeps its last good copy.
 
 #![allow(dead_code)]
 
@@ -39,6 +39,15 @@ pub enum RefreshOutcome {
     Failed,
     /// The read belonged to another room or an outdated generation and was dropped.
     Stale,
+}
+
+/// A record listed apart from the meetings because it could not be read in full.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DamagedRecord {
+    /// The file name of the record.
+    pub name: String,
+    /// The parts that were unreadable; empty when nothing of the file could be read.
+    pub problems: Vec<String>,
 }
 
 /// What is currently selected inside the Planning tab.
@@ -523,6 +532,10 @@ pub struct PlanningTab {
     loaded: bool,
     loading: bool,
     load_error: Option<String>,
+    /// A problem left by a local write, kept until the next one or the next entry.
+    room_warning: Option<String>,
+    /// Bumped when an applied refresh changes what there is to show.
+    revision: u64,
     rooms: Rooms,
     selection: Selection,
     drafts: HashMap<String, SetupDraft>,
@@ -556,6 +569,7 @@ impl PlanningTab {
         self.loaded = false;
         self.loading = false;
         self.load_error = None;
+        self.room_warning = None;
         self.rooms = Rooms::default();
         self.selection = Selection::Overview;
         self.drafts.clear();
@@ -592,6 +606,32 @@ impl PlanningTab {
         self.load_error.as_deref()
     }
 
+    /// Whether nothing has been read yet and no read has failed.
+    pub fn is_first_load(&self) -> bool {
+        !self.loaded && self.load_error.is_none()
+    }
+
+    pub fn room_warning(&self) -> Option<&str> {
+        self.room_warning.as_deref()
+    }
+
+    pub fn set_room_warning(&mut self, warning: String) {
+        self.room_warning = Some(warning);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Starts a periodic refresh, unless one is still being read: a newer generation would drop
+    /// it, so a slow read would never be applied.
+    pub fn begin_poll(&mut self) -> Option<RefreshToken> {
+        if self.loading {
+            return None;
+        }
+        self.begin_refresh()
+    }
+
     /// Starts a new refresh and returns the token the background task must pass back to
     /// [`Self::apply_refresh`]. Returns `None` when no workspace room is bound.
     pub fn begin_refresh(&mut self) -> Option<RefreshToken> {
@@ -623,14 +663,32 @@ impl PlanningTab {
         }
         self.loading = false;
         match result {
-            Ok(rooms) => {
+            Ok(mut rooms) => {
+                keep_unreadable_records(&self.rooms, &mut rooms);
+                if !self.loaded || self.load_error.is_some() || !same_rooms(&self.rooms, &rooms) {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                let watched = match self.active_view() {
+                    ActiveView::Live { meeting, .. } => Some(meeting.id().to_owned()),
+                    _ => None,
+                };
                 self.rooms = rooms;
                 self.loaded = true;
                 self.load_error = None;
                 self.reconcile_after_refresh();
+                // A watched meeting that ended is followed to its minutes.
+                if let Some(id) = watched
+                    && self.rooms.recent.iter().any(|meeting| meeting.id() == id)
+                {
+                    self.selection = Selection::Archive(id);
+                    self.archive_section = ArchiveSection::Minutes;
+                }
                 RefreshOutcome::Applied
             }
             Err(error) => {
+                if self.load_error.as_ref() != Some(&error) {
+                    self.revision = self.revision.wrapping_add(1);
+                }
                 self.load_error = Some(error);
                 RefreshOutcome::Failed
             }
@@ -690,6 +748,45 @@ impl PlanningTab {
                 .any(|meeting| !meeting.damage().is_empty())
     }
 
+    /// The unreadable files, then the room list and meetings that were read only in part.
+    pub fn damaged_records(&self) -> Vec<DamagedRecord> {
+        let rooms = &self.rooms;
+        let mut records: Vec<DamagedRecord> = rooms
+            .unreadable
+            .iter()
+            .map(|path| DamagedRecord {
+                name: path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+                problems: Vec::new(),
+            })
+            .collect();
+        if !rooms.damage.is_empty() {
+            records.push(DamagedRecord {
+                name: "rooms.config.json".into(),
+                problems: rooms.damage.clone(),
+            });
+        }
+        let meetings = rooms
+            .slots
+            .iter()
+            .filter_map(|slot| slot.active.as_ref())
+            .chain(&rooms.overflow)
+            .chain(&rooms.drafts)
+            .chain(&rooms.recent);
+        records.extend(
+            meetings
+                .filter(|meeting| !meeting.damage().is_empty())
+                .map(|meeting| DamagedRecord {
+                    name: format!("{}.json", meeting.id()),
+                    problems: meeting.damage().to_vec(),
+                }),
+        );
+        records
+    }
+
     // ---- adding and renaming rooms ----
 
     /// Whether the room list can be changed: it and every meeting record were read.
@@ -742,6 +839,7 @@ impl PlanningTab {
             Ok(Some(_)) => {
                 edit.saving = true;
                 edit.error = None;
+                self.room_warning = None;
                 let target = edit.target.clone();
                 self.invalidate_refresh();
                 Some((target, name))
@@ -808,6 +906,7 @@ impl PlanningTab {
         self.selection = Selection::Overview;
         self.back_stack.clear();
         self.forward_stack.clear();
+        self.room_warning = None;
         // A save in flight still has to move the renamed room's draft.
         self.room_edit.take_if(|edit| !edit.saving);
     }
@@ -1368,6 +1467,71 @@ impl PlanningTab {
     }
 }
 
+/// Carries the last good copy of what `next` could not read over from `previous`, so a damaged
+/// file does not take its room or meeting off the screen.
+fn keep_unreadable_records(previous: &Rooms, next: &mut Rooms) {
+    if next.unreadable.is_empty() {
+        return;
+    }
+    // Only an unreadable room list leaves no rooms: keep the last names and seat the running
+    // meetings in them.
+    if next.slots.is_empty() {
+        for old in &previous.slots {
+            let seated = next
+                .overflow
+                .iter()
+                .position(|meeting| meeting.slot() == Some(&old.name));
+            next.slots.push(Slot {
+                name: old.name.clone(),
+                active: seated.map(|index| next.overflow.remove(index)),
+            });
+        }
+    }
+    let unreadable = next.unreadable.clone();
+    let lost = |meeting: &&Meeting| {
+        unreadable
+            .iter()
+            .any(|path| path.file_stem().is_some_and(|stem| stem == meeting.id()))
+    };
+    for old in &previous.slots {
+        let Some(meeting) = old.active.as_ref().filter(lost) else {
+            continue;
+        };
+        match next
+            .slots
+            .iter_mut()
+            .find(|slot| slot.name == old.name && slot.active.is_none())
+        {
+            Some(slot) => slot.active = Some(meeting.clone()),
+            None => next.overflow.push(meeting.clone()),
+        }
+    }
+    next.overflow
+        .extend(previous.overflow.iter().filter(lost).cloned());
+    next.drafts
+        .extend(previous.drafts.iter().filter(lost).cloned());
+    // `recent` is newest first: each copy goes back where it was.
+    for (index, meeting) in previous.recent.iter().enumerate() {
+        if lost(&meeting) {
+            next.recent
+                .insert(index.min(next.recent.len()), meeting.clone());
+        }
+    }
+}
+
+fn same_rooms(a: &Rooms, b: &Rooms) -> bool {
+    a.slots.len() == b.slots.len()
+        && a.slots
+            .iter()
+            .zip(&b.slots)
+            .all(|(a, b)| a.name == b.name && a.active == b.active)
+        && a.overflow == b.overflow
+        && a.drafts == b.drafts
+        && a.recent == b.recent
+        && a.unreadable == b.unreadable
+        && a.damage == b.damage
+}
+
 fn push_bounded(stack: &mut Vec<Selection>, item: Selection) {
     if stack.len() >= MAX_HISTORY {
         stack.remove(0);
@@ -1824,5 +1988,98 @@ mod tests {
             edited_room_names(&rooms, None, "Birch"),
             Err(RoomNameError::Unreadable)
         );
+    }
+
+    fn poll(tab: &mut PlanningTab, room: &Path) {
+        let token = tab.begin_poll().unwrap();
+        tab.apply_refresh(token, Ok(Rooms::load(room).unwrap()));
+    }
+
+    fn record_file(room: &Path, id: &str) -> PathBuf {
+        let mut folders = vec![room.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.ends_with(format!("{id}.json")) {
+                    return path;
+                }
+            }
+        }
+        panic!("no file for record {id}");
+    }
+
+    #[test]
+    fn a_poll_waits_for_the_read_in_flight_and_counts_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = PlanningTab::new();
+        tab.set_room(dir.path().to_owned());
+        assert!(tab.is_first_load());
+        let token = tab.begin_refresh().unwrap();
+        assert_eq!(tab.begin_poll(), None);
+        tab.apply_refresh(token, Ok(Rooms::load(dir.path()).unwrap()));
+        assert!(!tab.is_first_load());
+
+        let revision = tab.revision();
+        poll(&mut tab, dir.path());
+        assert_eq!(tab.revision(), revision);
+        Meeting::create(dir.path(), "A", "Topic", ts(0)).unwrap();
+        poll(&mut tab, dir.path());
+        assert_ne!(tab.revision(), revision);
+    }
+
+    #[test]
+    fn a_watched_meeting_that_ends_elsewhere_shows_its_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = dir.path();
+        let live = Meeting::create(room, "A", "Topic", ts(0)).unwrap();
+        start_meeting(room, live.id(), "Atlas", ts(1));
+        let mut tab = planning_tab(room);
+        assert!(tab.select_slot("Atlas"));
+
+        Meeting::update(room, live.id(), ts(2), |m| m.conclude(false, ts(2))).unwrap();
+        poll(&mut tab, room);
+        assert_eq!(tab.selection(), &Selection::Archive(live.id().to_owned()));
+    }
+
+    #[test]
+    fn a_meeting_that_turns_unreadable_keeps_its_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = dir.path();
+        let live = Meeting::create(room, "A", "Topic", ts(0)).unwrap();
+        start_meeting(room, live.id(), "Cedar", ts(1));
+        let mut tab = planning_tab(room);
+        assert!(tab.damaged_records().is_empty());
+
+        std::fs::write(record_file(room, live.id()), "{").unwrap();
+        for _ in 0..2 {
+            poll(&mut tab, room);
+            assert_eq!(tab.slots()[1].active.as_ref().unwrap().id(), live.id());
+            assert_eq!(
+                tab.damaged_records(),
+                [DamagedRecord {
+                    name: format!("{}.json", live.id()),
+                    problems: Vec::new(),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_room_list_keeps_the_last_names_and_seats() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = dir.path();
+        Rooms::configure(room, &["One".into(), "Two".into()]).unwrap();
+        let live = Meeting::create(room, "A", "Topic", ts(0)).unwrap();
+        start_meeting(room, live.id(), "Two", ts(1));
+        let mut tab = planning_tab(room);
+
+        std::fs::write(record_file(room, "rooms.config"), "{").unwrap();
+        poll(&mut tab, room);
+        assert_eq!(room_names(&tab), ["One", "Two"]);
+        assert_eq!(tab.slots()[1].active.as_ref().unwrap().id(), live.id());
+        assert!(tab.overflow().is_empty());
+        assert!(!tab.can_configure_rooms());
     }
 }
