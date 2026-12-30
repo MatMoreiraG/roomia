@@ -108,7 +108,11 @@ mod tests {
         ShapePoints {
             decorative: points
                 .iter()
-                .map(|&(region, point)| DecorativeDot { point, region })
+                .map(|&(region, point)| DecorativeDot {
+                    point,
+                    z: 0.0,
+                    region,
+                })
                 .collect(),
             notes: Vec::new(),
         }
