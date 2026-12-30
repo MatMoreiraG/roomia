@@ -34,14 +34,7 @@ impl Meeting {
     ) -> Result<Vec<Permissions>> {
         let guests = &self.setup.guests;
         ensure!(!guests.is_empty(), "the meeting has no guest");
-        check_guests(guests)?;
-        guests
-            .iter()
-            .map(|guest| {
-                check_guest(guest, participants, settings, policy)
-                    .with_context(|| format!("guest {} ({})", guest.seat, guest.role))
-            })
-            .collect()
+        check_all(guests, participants, settings, policy)
     }
 
     /// [`Meeting::start`] after [`Meeting::check_start`]; a refusal leaves the meeting as it was.
@@ -57,6 +50,23 @@ impl Meeting {
         self.start(actor, now)?;
         Ok(permissions)
     }
+}
+
+/// The checks of [`Meeting::check_start`] on guests that may not be seated yet.
+pub(super) fn check_all(
+    guests: &[Guest],
+    participants: &[Participant],
+    settings: &Settings,
+    policy: &Policy,
+) -> Result<Vec<Permissions>> {
+    check_guests(guests)?;
+    guests
+        .iter()
+        .map(|guest| {
+            check_guest(guest, participants, settings, policy)
+                .with_context(|| format!("guest {} ({})", guest.seat, guest.role))
+        })
+        .collect()
 }
 
 fn check_guest(
