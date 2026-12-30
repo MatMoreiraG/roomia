@@ -745,7 +745,8 @@ with result `untrusted-time`, the time it expected and the time it found, when
 
 The limits leave room for a clock that is read to the second when the PC wakes and for one that runs
 at a slightly wrong speed. A larger correction by network time does leave a record, and harms nothing.
-One jump gives one record: the next check starts from the new time. The record is part of the chain, and logs without one verify as before.
+One jump gives one record: the next check starts from the new time. The record is part of the chain,
+and logs without one verify as before.
 
 A plugin with a jump is flagged by the file `ID.clock`. `plugin list` and `plugin run` then warn that
 some times may be wrong and name harmless causes, such as a corrected clock or a flat clock battery.

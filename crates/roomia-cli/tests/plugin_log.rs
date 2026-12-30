@@ -122,7 +122,12 @@ fn text_from_the_log_never_drives_the_terminal() {
 fn a_clock_jump_warns_until_a_person_accepts_it() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    let version = root.join(".local/share/roomia/plugins/hello/0.1.0");
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    };
+    let version = root.join(data).join("roomia/plugins/hello/0.1.0");
     fs::create_dir_all(&version).unwrap();
     let hello = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/hello");
     fs::copy(hello.join("manifest.toml"), version.join("manifest.toml")).unwrap();
