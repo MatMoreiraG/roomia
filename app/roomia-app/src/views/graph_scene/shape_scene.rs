@@ -15,6 +15,7 @@ use crate::state::{
     graph_prepare::ShapeBuffer,
     graph_shape::{GraphShape, galaxy_point},
 };
+use crate::views::globe;
 
 /// Strength of the dot's glow for this top share of the notes, by importance.
 const GLOW_WEIGHT: f32 = 0.955;
@@ -352,7 +353,14 @@ fn build_shape_scene(
         let dot_radius = (projection.scale / 265.0).clamp(0.65, 1.8) * 0.9;
         for decorative in &points.decorative {
             let point = decorative.point;
-            let mut alpha = (0.34 + 0.22 * point.depth).clamp(0.14, 0.6);
+            let (radius, mut alpha) = if buffer.shape == GraphShape::Brain {
+                globe::brain_dot(projection, decorative.z)
+            } else {
+                (
+                    dot_radius * point.perspective,
+                    (0.34 + 0.22 * point.depth).clamp(0.14, 0.6),
+                )
+            };
             let color = match decorative.region {
                 Some(region) => {
                     if key.hover_region == Some(region) {
@@ -365,11 +373,7 @@ fn build_shape_scene(
                 }
                 None => c.faint,
             };
-            nodes.push(dot(
-                point.screen(),
-                dot_radius * point.perspective,
-                color.alpha(alpha),
-            ));
+            nodes.push(dot(point.screen(), radius, color.alpha(alpha)));
         }
     }
     let same_focus = prior.filter(|old| {
