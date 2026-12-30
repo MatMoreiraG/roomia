@@ -209,25 +209,29 @@ mod tests {
         use clap::FromArgMatches;
 
         let command = command();
-        assert!(command.clone().try_get_matches_from(["meeting", "list"]).is_ok());
         assert!(
             command
                 .clone()
-                .try_get_matches_from(["meeting", "show", "20990101-000000-0"])
+                .try_get_matches_from(["roomia", "list"])
                 .is_ok()
         );
         assert!(
             command
                 .clone()
-                .try_get_matches_from(["meeting", "create", "Atlas"])
+                .try_get_matches_from(["roomia", "show", "20990101-000000-0"])
+                .is_ok()
+        );
+        assert!(
+            command
+                .clone()
+                .try_get_matches_from(["roomia", "create", "Atlas"])
                 .is_err()
         );
         let matches = command
-            .try_get_matches_from(["meeting", "create", "Atlas", "--topic", "Ship it"])
+            .try_get_matches_from(["roomia", "create", "Atlas", "--topic", "Ship it"])
             .expect("valid create command");
-        let (_, action) = matches.subcommand().expect("subcommand");
         assert!(matches!(
-            Action::from_arg_matches(action).expect("create action"),
+            Action::from_arg_matches(&matches).expect("create action"),
             Action::Create { title, topic } if title == "Atlas" && topic == "Ship it"
         ));
     }
