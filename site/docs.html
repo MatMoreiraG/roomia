@@ -39,6 +39,7 @@
         <li><a href="#vault">Shared notes (vault)</a></li>
         <li><a href="#files">Room and configuration files</a></li>
         <li><a href="#connect">Connecting a CLI by hand</a></li>
+        <li><a href="#translations">Translations</a></li>
         <li><a href="#guides-heading">Guides</a></li>
       </ul>
     </div>
@@ -249,10 +250,22 @@ args = ["--room", "/path/to/.roomia", "mcp"]
 tool_timeout_sec = 660</code></pre></div>
       <p>See <a href="https://github.com/MatMoreiraG/roomia/blob/main/crates/NOTES.md">crates/NOTES.md</a> for the other CLIs, <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/claude-code-permissions.md">Claude Code permissions</a> and <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/desktop-apps.md">desktop apps</a>.</p>
     </section>
+    <section aria-labelledby="translations">
+      <h2 id="translations">Translations</h2>
+      <p>The desktop app reads its interface text from flat TOML files in <code>crates/roomia-i18n/lang/</code>. The English template is refreshed at each release and published at <a class="text-link" href="translations/en.toml">translations/en.toml</a>.</p>
+      <ol>
+        <li>Download <a class="text-link" href="translations/en.toml">translations/en.toml</a> and save it as <code>crates/roomia-i18n/lang/&lt;code&gt;.toml</code> (for example <code>es.toml</code> or <code>pt-BR.toml</code>).</li>
+        <li>Translate only the text on the right of each <code>=</code>. Keep the keys on the left and every <code>{placeholder}</code> unchanged.</li>
+        <li>Delete any line you do not translate yet; missing keys fall back to English.</li>
+        <li>Add one entry for your code to <code>LANGUAGES</code> in <code>crates/roomia-i18n/src/lib.rs</code>, check it with <code>cargo test -p roomia-i18n</code>, and open a pull request.</li>
+      </ol>
+      <p>See the full <a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/translations.md">translations guide</a> for details.</p>
+    </section>
     <section aria-labelledby="guides-heading">
       <h2 id="guides-heading">Guides</h2>
       <ul class="doc-list">
         <li><a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/themes.md">Themes</a><span>Write a theme file to change colors, fonts, sizes and layout of the app.</span></li>
+        <li><a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/translations.md">Translations</a><span>Translate the desktop app from <a class="text-link" href="translations/en.toml">translations/en.toml</a>.</span></li>
         <li><a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/languages.md">Languages</a><span>Teach roomia a new language with a small data-only TOML file.</span></li>
         <li><a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/local-models.md">Local models</a><span>Point OpenCode at a model served from your own machine, and let roomia check the setup.</span></li>
         <li><a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/docs/free-providers.md">Free providers</a><span>Free model providers you can call through your own OpenCode login.</span></li>

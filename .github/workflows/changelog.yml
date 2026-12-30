@@ -17,16 +17,20 @@ jobs:
           fetch-depth: 0
       - name: Fetch tags
         run: git fetch --tags --force
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check translations and refresh site/translations/en.toml
+        run: cargo run -p roomia-i18n --example catalog -- --strict site/translations/en.toml
       - name: Rebuild the release list
         run: site/gen-changelog.sh
-      - name: Commit the page
+      - name: Commit the release files
         run: |
-          if git diff --quiet -- site/changelog.html; then
-            echo "Changelog already up to date"
+          if git diff --quiet -- site/changelog.html site/translations/en.toml &&
+            [ -z "$(git ls-files --others --exclude-standard -- site/translations/en.toml)" ]; then
+            echo "Release files already up to date"
             exit 0
           fi
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git add site/changelog.html
-          git commit -m "Update the changelog page for ${GITHUB_REF_NAME}"
+          git add site/changelog.html site/translations/en.toml
+          git commit -m "Update changelog and English catalog for ${GITHUB_REF_NAME}"
           git push origin HEAD:main
