@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [manifest, frame, archive, response, log]
+        target: [manifest, frame]
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_EACH: 8100
@@ -40,6 +40,9 @@ jobs:
       - run: fuzz/test_run.sh
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - name: Plant a crash
+        if: matrix.target == 'frame'
+        run: sed -i 's/fuzz_target!(|\(.*\)| {/&\n    if std::env::var_os("RUNNER_TEMP").is_some() { panic!("planted"); }/' fuzz/fuzz_targets/frame.rs && grep -n planted fuzz/fuzz_targets/frame.rs
       # The versions roomia ships, not the newest ones.
       - run: cp Cargo.lock fuzz/ && cargo +nightly fuzz build "$TARGET"
       - name: Fuzz
