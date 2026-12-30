@@ -614,6 +614,8 @@ mod tests {
         assert!(writer.flush().is_err());
         assert_eq!(writer.pending(), 0);
         fs::remove_dir_all(&head).unwrap();
+        writer.flush().unwrap();
+        assert!(head.is_file());
         writer.close().unwrap();
         assert_eq!(verify(dir, "hello").unwrap().notes, []);
     }
