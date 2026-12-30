@@ -2,6 +2,7 @@
 //! Chat/Terminal toggle. Entering always starts at the room list (`Selection::Overview`) held by
 //! [`crate::state::meeting::PlanningTab`].
 
+mod conversation;
 mod instructions;
 mod proposal;
 mod rooms;
@@ -34,6 +35,8 @@ pub(super) struct MeetingViews {
     open: HashSet<PathBuf>,
     /// Pure Planning tab state per workspace room.
     tabs: HashMap<PathBuf, PlanningTab>,
+    /// The open participant details dialog, scoped to its room and meeting.
+    role: Option<(PathBuf, String, roomia_core::meeting::Speaker)>,
     /// Cached participant catalog per workspace room.
     catalogs: HashMap<PathBuf, ParticipantCatalog>,
     /// Transient UI state for the meeting setup form per workspace room.
@@ -62,7 +65,14 @@ impl MeetingViews {
         }
     }
 
+    fn close_role(&mut self, room: &Path) {
+        if self.role.as_ref().is_some_and(|(path, _, _)| path == room) {
+            self.role = None;
+        }
+    }
+
     pub(super) fn leave(&mut self, room: &Path) -> bool {
+        self.close_role(room);
         self.refresh_tasks.remove(room);
         self.start_tasks.remove(room);
         if let Some(ui) = self.setup.get_mut(room) {
