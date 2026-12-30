@@ -22,6 +22,7 @@ mod push;
 pub use push::{PushCommit, PushPreview, preview_push, push};
 
 pub mod branches;
+pub mod commit_plan;
 pub mod sync;
 pub mod write_guard;
 
