@@ -114,7 +114,12 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
 /// Agents' words reach the terminal: [`plain_line`] for each part between line breaks and tabs,
 /// which stay.
 fn plain_text(text: &str) -> String {
-    let line = |line: &str| line.split('\t').map(plain_line).collect::<Vec<_>>().join("\t");
+    let line = |line: &str| {
+        line.split('\t')
+            .map(plain_line)
+            .collect::<Vec<_>>()
+            .join("\t")
+    };
     text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 

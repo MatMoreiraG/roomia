@@ -1384,19 +1384,12 @@ impl PullActions {
                         .items_center()
                         .gap(px(s.pad_small))
                         .child(
-                            button(
-                                theme,
-                                ("pr-confirm-cancel", number),
-                                words::cancel(),
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            button(theme, ("pr-confirm-cancel", number), words::cancel(), false)
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.prs.actions.cancel_confirm(number);
                                     view.focus(window, cx);
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         )
                         .child(
                             button(theme, ("pr-confirm-ok", number), confirm_label, true).on_click(
@@ -1627,7 +1620,9 @@ mod tests {
         draft.head = LineInput::new("feat/pr-actions");
         assert_eq!(draft.validate(), Err(NewPullValidation::BodyEmpty));
 
-        draft.body.paste("Implements comment, create, close, merge, squash.");
+        draft
+            .body
+            .paste("Implements comment, create, close, merge, squash.");
         let params = draft.begin_create().unwrap();
         assert_eq!(params.head, "feat/pr-actions");
         assert_eq!(params.base, "main");

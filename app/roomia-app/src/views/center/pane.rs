@@ -189,8 +189,7 @@ impl RoomiaApp {
             // The mockup's `.session .dot`: a crisp ring in place of the shared dot's glow.
             .child(tint_dot(&theme, tint, running).when(running, |el| {
                 el.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10)))
-                        .spread_radius(px(3.)),
+                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10))).spread_radius(px(3.)),
                 ])
             }))
             .child(

@@ -440,12 +440,7 @@ pub(super) fn cut(text: &str, max: usize) -> String {
 }
 
 /// Refuses an answer to a question that the meeting no longer waits on.
-fn check_current(
-    store: &Store,
-    room: &Path,
-    meeting: &Meeting,
-    id: &str,
-) -> Result<()> {
+fn check_current(store: &Store, room: &Path, meeting: &Meeting, id: &str) -> Result<()> {
     ensure!(meeting.phase().is_some(), "the meeting is not running");
     let request = newest(store, &id_prefix(meeting))?
         .filter(|newest| newest.id == id)

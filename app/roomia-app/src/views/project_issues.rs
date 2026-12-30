@@ -888,23 +888,16 @@ impl ProjectIssues {
             .cursor_text()
             .text_size(px(13.))
             .child(search_icon(hsla(c.muted)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .overflow_hidden()
-                    .map(|el| {
-                        if empty {
-                            el.text_color(hsla(c.faint))
-                                .child(words::filter_placeholder())
-                        } else {
-                            el.child(before)
-                                .child(div().text_color(hsla(c.accent)).child("▏"))
-                                .child(after)
-                        }
-                    }),
-            )
+            .child(div().flex_1().min_w_0().flex().overflow_hidden().map(|el| {
+                if empty {
+                    el.text_color(hsla(c.faint))
+                        .child(words::filter_placeholder())
+                } else {
+                    el.child(before)
+                        .child(div().text_color(hsla(c.accent)).child("▏"))
+                        .child(after)
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _, window, cx| {

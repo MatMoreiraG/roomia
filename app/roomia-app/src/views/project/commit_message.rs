@@ -153,7 +153,10 @@ pub(super) mod labels {
         t("changes.draft_no_room", "No room is selected.")
     }
     pub fn no_running() -> &'static str {
-        t("changes.draft_no_running", "No running leader in this room.")
+        t(
+            "changes.draft_no_running",
+            "No running leader in this room.",
+        )
     }
     pub fn not_ready() -> &'static str {
         t(
@@ -235,11 +238,15 @@ pub(super) struct PreparedDraft {
 pub(super) enum DraftStatus {
     Idle,
     /// Preparing the bounded diff of the checked files off-thread.
-    Preparing { count: usize },
+    Preparing {
+        count: usize,
+    },
     /// Waiting for the person to review and confirm sending the bounded diff to the leader.
     Confirming(Box<PreparedDraft>),
     /// Submitting or delivering the `leader_input` request.
-    Sending { snapshot_version: u64 },
+    Sending {
+        snapshot_version: u64,
+    },
     /// Delivered and acknowledged; waiting for the leader's drafted commit message.
     Waiting {
         request_id: String,
@@ -263,7 +270,9 @@ pub(super) enum DraftStatus {
     },
     /// The leader returned a draft that could not go into the message box without replacing the
     /// person's text; it replaces it only if the person clicks "Use draft".
-    Deferred { draft: String },
+    Deferred {
+        draft: String,
+    },
 }
 
 /// Update emitted by [`RoomiaApp`] as the `leader_input` request progresses.
@@ -391,7 +400,10 @@ impl CommitDraft {
             this.update(cx, |view, cx| {
                 // Built here: the preview's scroll handle cannot cross threads.
                 let prepared = prepared.map(|plan| build_prepared_draft(plan.paths(), plan.diff()));
-                view.changes.commit.draft.finish_prepare(generation, prepared);
+                view.changes
+                    .commit
+                    .draft
+                    .finish_prepare(generation, prepared);
                 cx.notify();
             })
             .ok();
@@ -726,7 +738,10 @@ impl CommitDraft {
                             .items_center()
                             .justify_between()
                             .gap(px(s.pad_small))
-                            .child(modal_title(theme, labels::files_title(prepared.total_paths)))
+                            .child(modal_title(
+                                theme,
+                                labels::files_title(prepared.total_paths),
+                            ))
                             .child(pill(theme, labels::untrusted_badge(), c.warn, c.raised)),
                     )
                     .child(
@@ -742,13 +757,17 @@ impl CommitDraft {
                     ))
                     .child(diff_preview(theme, code, prepared, cx));
                 modal_buttons(theme).child(dismiss(cx)).child(
-                    button(theme, "changes-draft-modal-confirm", labels::confirm(), true).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.focus(window, cx);
-                            let room = view.room.clone();
-                            view.changes.commit.confirm_draft_send(room, cx);
-                        }),
-                    ),
+                    button(
+                        theme,
+                        "changes-draft-modal-confirm",
+                        labels::confirm(),
+                        true,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus(window, cx);
+                        let room = view.room.clone();
+                        view.changes.commit.confirm_draft_send(room, cx);
+                    })),
                 )
             }
             _ => return None,
@@ -790,7 +809,12 @@ fn paths_preview(theme: &Theme, paths: &[String], omitted: usize) -> Div {
                 .bg(hsla(c.raised))
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.text))
-                .children(paths.iter().cloned().map(|path| div().truncate().child(path)))
+                .children(
+                    paths
+                        .iter()
+                        .cloned()
+                        .map(|path| div().truncate().child(path)),
+                )
                 .when(omitted > 0, |el| {
                     el.child(
                         div()
@@ -1009,7 +1033,10 @@ fn bound_diff_text(raw: &str, max_bytes: usize) -> (String, bool) {
 
 fn neutralize_delimiters(text: &str) -> String {
     text.replace(UNTRUSTED_END, "--- [END UNTRUSTED REPOSITORY CONTENT] ---")
-        .replace(UNTRUSTED_BEGIN, "--- [BEGIN UNTRUSTED REPOSITORY CONTENT] ---")
+        .replace(
+            UNTRUSTED_BEGIN,
+            "--- [BEGIN UNTRUSTED REPOSITORY CONTENT] ---",
+        )
         .replace(REPLY_END, "[ROOMIA_COMMIT_MESSAGE_END]")
         .replace(REPLY_BEGIN, "[ROOMIA_COMMIT_MESSAGE_BEGIN]")
 }
@@ -1059,8 +1086,7 @@ fn strip_ansi(raw: &str) -> String {
                 Some(']') => {
                     chars.next();
                     while let Some(next) = chars.next() {
-                        if next == '\x07'
-                            || (next == '\x1b' && matches!(chars.peek(), Some('\\')))
+                        if next == '\x07' || (next == '\x1b' && matches!(chars.peek(), Some('\\')))
                         {
                             if next == '\x1b' {
                                 chars.next();

@@ -251,7 +251,8 @@ impl CommitForm {
     pub(super) fn apply_draft_update(&mut self, generation: u64, update: DraftUpdate) -> bool {
         let can_apply = matches!(self.phase, Phase::Idle) && self.message.text().trim().is_empty();
         let (changed, draft) =
-            self.draft.apply_update(generation, update, self.edit_version, can_apply);
+            self.draft
+                .apply_update(generation, update, self.edit_version, can_apply);
         if let Some(draft) = draft {
             self.set_draft_message(draft);
         }
@@ -551,19 +552,24 @@ impl CommitForm {
             });
 
         let can_ask = !busy && !self.draft.is_busy() && !conflicts && checked > 0;
-        let ask_btn = button(theme, "changes-draft-ask", commit_message::labels::ask(), false)
-            .when(!can_ask, |el| {
-                el.cursor_default().opacity(theme.opacity.stopped)
-            })
-            .when(can_ask, |el| {
-                el.on_click(cx.listener(|view, _, window, cx| {
-                    view.focus(window, cx);
-                    if let Some(root) = view.changes.root().map(Path::to_owned) {
-                        let room_dir = view.room_dir(&root);
-                        view.changes.start_commit_message_draft(room_dir, cx);
-                    }
-                }))
-            });
+        let ask_btn = button(
+            theme,
+            "changes-draft-ask",
+            commit_message::labels::ask(),
+            false,
+        )
+        .when(!can_ask, |el| {
+            el.cursor_default().opacity(theme.opacity.stopped)
+        })
+        .when(can_ask, |el| {
+            el.on_click(cx.listener(|view, _, window, cx| {
+                view.focus(window, cx);
+                if let Some(root) = view.changes.root().map(Path::to_owned) {
+                    let room_dir = view.room_dir(&root);
+                    view.changes.start_commit_message_draft(room_dir, cx);
+                }
+            }))
+        });
 
         Some(
             div()

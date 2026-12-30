@@ -587,15 +587,8 @@ mod tests {
             Split {
                 case: "a replaced roomia mcp server is skipped",
                 processes: app_alone(),
-                details: vec![job_process(
-                    300,
-                    &["/usr/bin/roomia", "mcp"],
-                    None,
-                )],
-                leftovers: vec![
-                    leftover(300, "roomia (deleted)"),
-                    leftover(200, "sleep"),
-                ],
+                details: vec![job_process(300, &["/usr/bin/roomia", "mcp"], None)],
+                leftovers: vec![leftover(300, "roomia (deleted)"), leftover(200, "sleep")],
                 remaining: Some(vec![leftover(200, "sleep")]),
                 jobs: Some(Vec::new()),
                 replaced: Some(Vec::new()),

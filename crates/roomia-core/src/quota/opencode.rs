@@ -1814,7 +1814,10 @@ mod tests {
             now,
         )?;
         let note = std::fs::read_to_string(dir.path().join("agents/opencode.md"))?;
-        assert!(note.contains("OpenCode provider `openrouter:free`"), "{note}");
+        assert!(
+            note.contains("OpenCode provider `openrouter:free`"),
+            "{note}"
+        );
 
         let status = provider_status(
             &config,

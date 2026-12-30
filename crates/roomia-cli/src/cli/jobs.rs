@@ -152,10 +152,7 @@ fn parse_author(author: &str) -> Result<Author> {
 }
 
 /// Handle `roomia jobs <action>` subcommands.
-pub(crate) fn jobs_action_command(
-    action: JobsAction,
-    room_path: &Path,
-) -> Result<()> {
+pub(crate) fn jobs_action_command(action: JobsAction, room_path: &Path) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
     match action {
@@ -212,27 +209,32 @@ pub(crate) fn jobs_action_command(
             let thread_id = ThreadId::new(thread.clone())?;
             let thread_opt = Thread::load(room.path(), &thread_id)?;
             if json {
-                let value = thread_opt.map_or(serde_json::json!({"thread": thread, "turns": []}), |t| {
-                    serde_json::json!({
-                        "thread": t.id.as_str(),
-                        "created": t.created.to_rfc3339(),
-                        "turns": t.turns.iter().map(|turn| serde_json::json!({
-                            "id": turn.id.0,
-                            "operation": turn.operation.as_str(),
-                            "author": turn.author,
-                            "text": turn.text,
-                            "state": turn.state,
-                            "strict": turn.strict,
-                            "created": turn.created.to_rfc3339(),
-                            "job": turn.job,
-                            "error": turn.error,
-                        })).collect::<Vec<_>>(),
-                    })
-                });
+                let value =
+                    thread_opt.map_or(serde_json::json!({"thread": thread, "turns": []}), |t| {
+                        serde_json::json!({
+                            "thread": t.id.as_str(),
+                            "created": t.created.to_rfc3339(),
+                            "turns": t.turns.iter().map(|turn| serde_json::json!({
+                                "id": turn.id.0,
+                                "operation": turn.operation.as_str(),
+                                "author": turn.author,
+                                "text": turn.text,
+                                "state": turn.state,
+                                "strict": turn.strict,
+                                "created": turn.created.to_rfc3339(),
+                                "job": turn.job,
+                                "error": turn.error,
+                            })).collect::<Vec<_>>(),
+                        })
+                    });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 if let Some(thread) = thread_opt {
-                    println!("Thread: {} (created: {})", thread.id, thread.created.to_rfc3339());
+                    println!(
+                        "Thread: {} (created: {})",
+                        thread.id,
+                        thread.created.to_rfc3339()
+                    );
                     for turn in &thread.turns {
                         let author_str: String = turn.author.clone().into();
                         let state_str: String = turn.state.clone().into();
