@@ -193,6 +193,24 @@ fn a_batch_that_did_not_land_goes_back_and_each_job_lands_alone() -> Result<()> 
 }
 
 #[test]
+fn a_refresh_after_a_batch_landed_leaves_interrupted_members_for_recovery() -> Result<()> {
+    let fx = Fixture::new()?;
+    let pair = Pair::new(&fx)?;
+    let jobs = Jobs::new(&fx.room);
+    for (id, head) in BATCHED.iter().zip(&pair.heads) {
+        jobs.record_merge(id, json!({"state": "blocked", "head": head}))?;
+        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+    }
+    pair.stop_at(&fx, batch::Stage::Landing, true)?;
+    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
+    for id in BATCHED {
+        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+    }
+    pair.recover(&fx)?;
+    pair.assert_landed_and_done(&fx)
+}
+
+#[test]
 fn a_landed_batch_is_recorded_once_and_never_lands_again() -> Result<()> {
     for stage in [batch::Stage::Landing, batch::Stage::Landed] {
         let fx = Fixture::new()?;

@@ -3,6 +3,41 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+fn unfinished_work_is_parked_only_when_there_is_work_to_review() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let empty = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "Blocked: missing input")?;
+            jobs.enter_merge(id)?;
+            let outcome = park_unfinished(&fx.room, &jobs, id, &pending, "missing input");
+            assert_eq!(outcome.state, MergeState::Blocked);
+            assert!(outcome.recovery.is_none());
+            assert!(!pending.worktree.path.exists());
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "Blocked: missing input"}),
+    )?;
+    let job = jobs.status(Some(&format!("id {empty}")))?;
+    assert_eq!(job["status"], "blocked", "{job}");
+    assert_eq!(job["merge"]["reason"], "unfinished: missing input");
+    let changed = parked_job(&fx, &jobs, true)?;
+    let view = snapshot(&fx.room)?;
+    assert!(view.entries.is_empty());
+    assert_eq!(view.parked.len(), 1);
+    assert_eq!(view.parked[0].id, changed);
+    assert!(Worktree::load(&fx.room, &changed).is_ok());
+    Ok(())
+}
+
+#[test]
 fn cancel_while_waiting_removes_the_entry() -> Result<()> {
     let fx = Fixture::new()?;
     fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'sleep 1'\n")?;

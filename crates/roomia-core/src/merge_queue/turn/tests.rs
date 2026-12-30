@@ -407,6 +407,37 @@ fn closing_a_job_during_its_recovery_stops_the_landing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_refresh_after_a_recovery_landed_waits_for_the_queue_record() -> Result<()> {
+    let fx = Fixture::new()?;
+    interrupted_merge(&fx)?;
+    let jobs = Jobs::new(&fx.room);
+    let pending = PendingMerge::load(&fx.room, INTERRUPTED)?;
+    jobs.record_merge(
+        INTERRUPTED,
+        json!({"state": "blocked", "head": pending.head}),
+    )?;
+    assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+
+    let path = fx.queue()?.entries()?.remove(0);
+    let mut entry = read_entry(&path)?.expect("the dead entry");
+    let candidate = pending.worktree.candidate(&fx.base)?;
+    entry.recovered = 1;
+    entry.source = Some(pending.worktree.merge_source());
+    entry.mark(&path, EntryState::Landing, Some(&candidate), Some(&fx.base))?;
+    pending.worktree.land(&fx.room, &candidate)?;
+
+    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
+    assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+    recover_first(&fx)?;
+    let job = interrupted_job(&jobs)?;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["merge"]["state"], "accepted", "{job}");
+    assert_eq!(job["merge"]["recovered"], true);
+    assert_eq!(job["merge"]["to"], fx.head()?);
+    Ok(())
+}
+
 /// A close must not succeed while a runner lands the job, nor once a dead one has moved
 /// the branch: the recovery's record would replace the close reason.
 #[test]
