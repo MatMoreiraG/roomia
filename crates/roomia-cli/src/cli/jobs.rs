@@ -152,7 +152,12 @@ fn parse_author(author: &str) -> Result<Author> {
 }
 
 /// Handle `roomia jobs <action>` subcommands.
-pub(crate) fn jobs_action_command(action: JobsAction, room_path: &Path) -> Result<()> {
+/// `list_json` is `--json` given before the subcommand (`roomia jobs --json status ID`).
+pub(crate) fn jobs_action_command(
+    action: JobsAction,
+    list_json: bool,
+    room_path: &Path,
+) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
     match action {
@@ -208,7 +213,7 @@ pub(crate) fn jobs_action_command(action: JobsAction, room_path: &Path) -> Resul
         JobsAction::Status { thread, json } => {
             let thread_id = ThreadId::new(thread.clone())?;
             let thread_opt = Thread::load(room.path(), &thread_id)?;
-            if json {
+            if json || list_json {
                 let value =
                     thread_opt.map_or(serde_json::json!({"thread": thread, "turns": []}), |t| {
                         serde_json::json!({
@@ -255,7 +260,6 @@ pub(crate) fn jobs_action_command(action: JobsAction, room_path: &Path) -> Resul
             }
         }
         JobsAction::Cancel { thread, turn } => {
-            let thread_id = ThreadId::new(thread.clone())?;
             let turn_id = TurnId(turn);
             // Use Jobs::cancel_turn which handles both queued and running turns for conversation threads.
             let result = jobs.cancel_turn(&thread, turn_id)?;

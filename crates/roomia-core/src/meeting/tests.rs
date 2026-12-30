@@ -200,7 +200,7 @@ fn a_damaged_file_keeps_what_it_can_and_a_copy_of_the_rest() -> Result<()> {
     fs::write(&path, b"{\"id\": \"trunc")?;
     let listing = Meeting::list(room)?;
     assert!(listing.meetings.is_empty());
-    assert_eq!(listing.unreadable, [path.clone()]);
+    assert_eq!(listing.unreadable, std::slice::from_ref(&path));
     assert!(Meeting::update(room, &id, now(), |_| Ok(())).is_err());
     assert_eq!(fs::read(&path)?, b"{\"id\": \"trunc");
     Ok(())

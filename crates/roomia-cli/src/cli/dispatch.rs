@@ -286,11 +286,16 @@ pub(crate) fn run(
         Action::Jobs {
             json,
             wait_finish,
-            provisional,
-            timeout,
             action: Some(jobs_action),
             ..
-        } => jobs_action_command(jobs_action, room_path)?,
+        } => {
+            // `--provisional` and `--timeout` require `--wait-finish`, so this covers them.
+            anyhow::ensure!(
+                wait_finish.is_none(),
+                "--wait-finish cannot be used with a jobs subcommand"
+            );
+            jobs_action_command(jobs_action, json, room_path)?
+        }
         Action::Jobs {
             json,
             wait_finish,
