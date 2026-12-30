@@ -3,7 +3,14 @@
 //! rejection. No GPUI types and no I/O.
 
 use chrono::DateTime;
-use roomia_core::github::{Github, Job, WorkflowRun};
+use roomia_core::github::{Github, Job, JobLog, Rerun, WorkflowRun};
+
+/// Maximum bytes requested for a failing job log (well within `JobLog`'s 1 MiB cap).
+pub const MAX_LOG_BYTES: usize = 256 * 1024;
+/// Maximum display characters per log line so minified or binary-like output cannot stall shaping.
+pub const MAX_LOG_LINE_CHARS: usize = 2_000;
+/// Maximum display lines kept in memory for one failing job log.
+pub const MAX_LOG_LINES: usize = 10_000;
 
 /// Normalized outcome of a workflow run or job check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,8 +242,160 @@ pub enum JobsStatus {
     Failed(String),
 }
 
-/// Pure state for the CI sub-tab: runs list, selection, selected run's checks, and generation
-/// counters that drop stale background replies.
+/// Sanitized, bounded plain-text log for one failed job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiLog {
+    pub job_id: u64,
+    pub job_name: String,
+    pub lines: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Load status of the on-demand failing job log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LogStatus {
+    #[default]
+    Idle,
+    Loading,
+    Ready(CiLog),
+    Failed(String),
+}
+
+/// State of the re-run workflow action for the selected run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RerunStatus {
+    #[default]
+    Idle,
+    Confirming {
+        run_id: u64,
+        scope: Rerun,
+    },
+    Running {
+        run_id: u64,
+        scope: Rerun,
+    },
+    Succeeded {
+        run_id: u64,
+        scope: Rerun,
+    },
+    Failed {
+        run_id: u64,
+        scope: Rerun,
+        error: String,
+    },
+}
+
+/// Strips ANSI escape sequences, control characters and Unicode bidi overrides so CI output
+/// renders strictly as safe plain text. Bounds line length and total line count.
+pub fn sanitize_log_text(raw: &str, already_truncated: bool) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+    let mut line_truncated = false;
+    let mut truncated = already_truncated;
+
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                // Skip ANSI CSI (\x1b[ ... <0x40..=0x7E>), OSC (\x1b] ... BEL or ST),
+                // or two-byte escape sequences.
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if lines.len() >= MAX_LOG_LINES {
+                    truncated = true;
+                    break;
+                }
+                lines.push(std::mem::take(&mut current));
+                current_chars = 0;
+                line_truncated = false;
+            }
+            '\n' => {
+                if lines.len() >= MAX_LOG_LINES {
+                    truncated = true;
+                    break;
+                }
+                lines.push(std::mem::take(&mut current));
+                current_chars = 0;
+                line_truncated = false;
+            }
+            '\t' => {
+                for _ in 0..4 {
+                    if current_chars < MAX_LOG_LINE_CHARS {
+                        current.push(' ');
+                        current_chars += 1;
+                    } else if !line_truncated {
+                        current.push('…');
+                        line_truncated = true;
+                        break;
+                    }
+                }
+            }
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => {
+                if current_chars < MAX_LOG_LINE_CHARS {
+                    current.push(c);
+                    current_chars += 1;
+                } else if !line_truncated {
+                    current.push('…');
+                    line_truncated = true;
+                }
+            }
+        }
+    }
+    if (!current.is_empty() || lines.is_empty()) && lines.len() < MAX_LOG_LINES {
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    } else if !current.is_empty() {
+        truncated = true;
+    }
+    (lines, truncated)
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Pure state for the CI sub-tab: runs list, selection, selected run's checks, on-demand
+/// failing log with search, rerun confirmation/state, and generation counters that drop
+/// stale background replies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectCiState {
     runs: Vec<CiRun>,
@@ -246,6 +405,14 @@ pub struct ProjectCiState {
     jobs: Vec<CiCheck>,
     jobs_status: JobsStatus,
     jobs_gen: u64,
+    log_job_id: Option<u64>,
+    log_status: LogStatus,
+    log_gen: u64,
+    log_query: String,
+    log_matches: Vec<usize>,
+    log_match_cursor: usize,
+    rerun_status: RerunStatus,
+    rerun_gen: u64,
 }
 
 impl ProjectCiState {
@@ -253,15 +420,12 @@ impl ProjectCiState {
         Self::default()
     }
 
-    /// Clears runs, selection and jobs, invalidating every in-flight request.
+    /// Clears runs, selection, jobs, log and rerun state, invalidating every in-flight request.
     pub fn reset(&mut self) {
         self.runs.clear();
         self.runs_status = RunsStatus::Idle;
         self.runs_gen = self.runs_gen.wrapping_add(1);
-        self.selected_run_id = None;
-        self.jobs.clear();
-        self.jobs_status = JobsStatus::Idle;
-        self.jobs_gen = self.jobs_gen.wrapping_add(1);
+        self.clear_selection();
     }
 
     /// Starts a workflow runs load and returns the generation token that tags the reply.
@@ -297,6 +461,15 @@ impl ProjectCiState {
         true
     }
 
+    /// Selects the first run when none is currently selected and runs are available.
+    /// Returns `Some((run_id, jobs_gen))` when jobs should be fetched.
+    pub fn ensure_selection(&mut self) -> Option<(u64, u64)> {
+        if self.selected_run_id.is_some() || self.runs.is_empty() {
+            return None;
+        }
+        self.select_index(0)
+    }
+
     /// Selects a run by its `database_id`. Returns `Some(jobs_gen)` when jobs should be fetched.
     pub fn select_run(&mut self, run_id: u64) -> Option<u64> {
         if !self.runs.iter().any(|run| run.id == run_id) {
@@ -307,10 +480,16 @@ impl ProjectCiState {
         {
             return None;
         }
+        let changed = self.selected_run_id != Some(run_id);
         self.selected_run_id = Some(run_id);
         self.jobs.clear();
         self.jobs_gen = self.jobs_gen.wrapping_add(1);
         self.jobs_status = JobsStatus::Loading;
+        if changed {
+            self.clear_log();
+            self.log_query.clear();
+            self.clear_rerun();
+        }
         Some(self.jobs_gen)
     }
 
@@ -353,12 +532,15 @@ impl ProjectCiState {
         Some((run_id, self.jobs_gen))
     }
 
-    /// Clears the selected run and its jobs, invalidating any in-flight jobs load.
+    /// Clears the selected run, its jobs, log and rerun state, invalidating in-flight loads.
     pub fn clear_selection(&mut self) {
         self.selected_run_id = None;
         self.jobs.clear();
         self.jobs_status = JobsStatus::Idle;
         self.jobs_gen = self.jobs_gen.wrapping_add(1);
+        self.clear_log();
+        self.log_query.clear();
+        self.clear_rerun();
     }
 
     /// Applies a jobs reply for `run_id`. Drops stale replies if the generation or selected run
@@ -412,6 +594,221 @@ impl ProjectCiState {
 
     pub fn jobs_status(&self) -> &JobsStatus {
         &self.jobs_status
+    }
+
+    pub fn first_failed_job(&self) -> Option<&CiCheck> {
+        self.jobs.iter().find(|job| job.result == CiResult::Failure)
+    }
+
+    pub fn has_failed_jobs(&self) -> bool {
+        self.first_failed_job().is_some()
+    }
+
+    /// Starts an on-demand failing log load for `job_id` in the currently selected run.
+    /// Returns `Some((run_id, log_gen))` when the job exists in the current run.
+    pub fn begin_log_load(&mut self, job_id: u64) -> Option<(u64, u64)> {
+        let run_id = self.selected_run_id?;
+        if !self.jobs.iter().any(|job| job.id == job_id) {
+            return None;
+        }
+        self.log_job_id = Some(job_id);
+        self.log_gen = self.log_gen.wrapping_add(1);
+        self.log_status = LogStatus::Loading;
+        self.log_matches.clear();
+        self.log_match_cursor = 0;
+        Some((run_id, self.log_gen))
+    }
+
+    /// Applies a failing log reply. Drops stale replies if generation, run or job changed.
+    pub fn apply_log(
+        &mut self,
+        generation: u64,
+        run_id: u64,
+        job_id: u64,
+        result: Result<JobLog, String>,
+    ) -> bool {
+        if generation != self.log_gen
+            || self.selected_run_id != Some(run_id)
+            || self.log_job_id != Some(job_id)
+        {
+            return false;
+        }
+        match result {
+            Ok(log) => {
+                let job_name = self
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == job_id)
+                    .map(|job| job.name.clone())
+                    .unwrap_or_else(|| format!("#{job_id}"));
+                let (lines, truncated) = sanitize_log_text(&log.text, log.truncated);
+                self.log_status = LogStatus::Ready(CiLog {
+                    job_id,
+                    job_name,
+                    lines,
+                    truncated,
+                });
+                self.recompute_log_matches();
+            }
+            Err(error) => {
+                self.log_status = LogStatus::Failed(error);
+                self.log_matches.clear();
+                self.log_match_cursor = 0;
+            }
+        }
+        true
+    }
+
+    /// Closes the loaded log and invalidates any in-flight log fetch.
+    pub fn clear_log(&mut self) {
+        self.log_job_id = None;
+        self.log_status = LogStatus::Idle;
+        self.log_gen = self.log_gen.wrapping_add(1);
+        self.log_matches.clear();
+        self.log_match_cursor = 0;
+    }
+
+    /// Updates the case-insensitive plain-text search query over the loaded log.
+    pub fn set_log_query(&mut self, query: String) {
+        if self.log_query == query {
+            return;
+        }
+        self.log_query = query;
+        self.recompute_log_matches();
+    }
+
+    fn recompute_log_matches(&mut self) {
+        self.log_matches.clear();
+        self.log_match_cursor = 0;
+        let query = self.log_query.trim();
+        if query.is_empty() {
+            return;
+        }
+        let LogStatus::Ready(log) = &self.log_status else {
+            return;
+        };
+        let needle = query.to_lowercase();
+        for (ix, line) in log.lines.iter().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                self.log_matches.push(ix);
+            }
+        }
+    }
+
+    /// Advances to the next matching log line and returns its line index.
+    pub fn next_log_match(&mut self) -> Option<usize> {
+        if self.log_matches.is_empty() {
+            return None;
+        }
+        self.log_match_cursor = (self.log_match_cursor + 1) % self.log_matches.len();
+        self.log_matches.get(self.log_match_cursor).copied()
+    }
+
+    /// Moves to the previous matching log line and returns its line index.
+    pub fn prev_log_match(&mut self) -> Option<usize> {
+        if self.log_matches.is_empty() {
+            return None;
+        }
+        self.log_match_cursor = if self.log_match_cursor == 0 {
+            self.log_matches.len() - 1
+        } else {
+            self.log_match_cursor - 1
+        };
+        self.log_matches.get(self.log_match_cursor).copied()
+    }
+
+    pub fn current_log_match_line(&self) -> Option<usize> {
+        self.log_matches.get(self.log_match_cursor).copied()
+    }
+
+    pub fn log_job_id(&self) -> Option<u64> {
+        self.log_job_id
+    }
+
+    pub fn log_status(&self) -> &LogStatus {
+        &self.log_status
+    }
+
+    pub fn log_query(&self) -> &str {
+        &self.log_query
+    }
+
+    pub fn log_matches(&self) -> &[usize] {
+        &self.log_matches
+    }
+
+    pub fn log_match_cursor(&self) -> usize {
+        self.log_match_cursor
+    }
+
+    /// Opens an inline confirmation for re-running the selected run.
+    pub fn request_rerun(&mut self, scope: Rerun) -> bool {
+        let Some(run_id) = self.selected_run_id else {
+            return false;
+        };
+        if matches!(self.rerun_status, RerunStatus::Running { .. }) {
+            return false;
+        }
+        self.rerun_status = RerunStatus::Confirming { run_id, scope };
+        true
+    }
+
+    /// Dismisses a pending confirmation or finished rerun notice.
+    pub fn cancel_rerun(&mut self) {
+        if !matches!(self.rerun_status, RerunStatus::Running { .. }) {
+            self.rerun_status = RerunStatus::Idle;
+        }
+    }
+
+    /// Confirms the pending rerun and returns `Some((run_id, scope, rerun_gen))` to dispatch.
+    pub fn confirm_rerun(&mut self) -> Option<(u64, Rerun, u64)> {
+        let RerunStatus::Confirming { run_id, scope } = self.rerun_status else {
+            return None;
+        };
+        if self.selected_run_id != Some(run_id) {
+            self.rerun_status = RerunStatus::Idle;
+            return None;
+        }
+        self.rerun_gen = self.rerun_gen.wrapping_add(1);
+        self.rerun_status = RerunStatus::Running { run_id, scope };
+        Some((run_id, scope, self.rerun_gen))
+    }
+
+    /// Applies the rerun reply. Stale replies (generation or selection mismatch) are dropped.
+    pub fn apply_rerun(
+        &mut self,
+        generation: u64,
+        run_id: u64,
+        scope: Rerun,
+        result: Result<(), String>,
+    ) -> bool {
+        if generation != self.rerun_gen || self.selected_run_id != Some(run_id) {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.rerun_status = RerunStatus::Succeeded { run_id, scope };
+                self.clear_log();
+            }
+            Err(error) => {
+                self.rerun_status = RerunStatus::Failed {
+                    run_id,
+                    scope,
+                    error,
+                };
+            }
+        }
+        true
+    }
+
+    /// Resets rerun state and invalidates any in-flight rerun reply.
+    pub fn clear_rerun(&mut self) {
+        self.rerun_gen = self.rerun_gen.wrapping_add(1);
+        self.rerun_status = RerunStatus::Idle;
+    }
+
+    pub fn rerun_status(&self) -> &RerunStatus {
+        &self.rerun_status
     }
 }
 
@@ -595,5 +992,96 @@ origin\tgit@github.com:me/fork.git (push)\n";
         ));
         assert_eq!(state.selected_run_id(), None);
         assert!(state.jobs().is_empty());
+    }
+
+    #[test]
+    fn sanitizes_ansi_control_and_bidi_in_log_text() {
+        let raw = "\x1b[31mFAIL\x1b[0m\tline\u{202E}one\r\n\x1b]0;title\x07second\x00line\rthird";
+        let (lines, truncated) = sanitize_log_text(raw, false);
+        assert!(!truncated);
+        assert_eq!(lines, vec!["FAIL    lineone", "secondline", "third"]);
+    }
+
+    #[test]
+    fn log_search_and_stale_log_replies() {
+        let mut state = ProjectCiState::new();
+        let rgen = state.begin_runs_load();
+        state.apply_runs(
+            rgen,
+            Ok(vec![
+                sample_run(10, "First", Some("main"), Some("failure")),
+                sample_run(20, "Second", Some("feat"), Some("success")),
+            ]),
+        );
+        let jgen = state.select_run(10).unwrap();
+        state.apply_jobs(
+            jgen,
+            10,
+            Ok(vec![sample_job(101, "macos", "completed", Some("failure"))]),
+        );
+
+        let (run_id, lgen1) = state.begin_log_load(101).unwrap();
+        assert_eq!(run_id, 10);
+        let (_, lgen2) = state.begin_log_load(101).unwrap();
+        // Stale log reply dropped.
+        assert!(!state.apply_log(
+            lgen1,
+            10,
+            101,
+            Ok(JobLog {
+                text: "stale".into(),
+                truncated: false,
+            })
+        ));
+        assert!(state.apply_log(
+            lgen2,
+            10,
+            101,
+            Ok(JobLog {
+                text: "alpha\nBeta error\nGAMMA ERROR".into(),
+                truncated: true,
+            })
+        ));
+        assert!(matches!(state.log_status(), LogStatus::Ready(log) if log.truncated));
+
+        state.set_log_query("error".into());
+        assert_eq!(state.log_matches(), &[1, 2]);
+        assert_eq!(state.current_log_match_line(), Some(1));
+        assert_eq!(state.next_log_match(), Some(2));
+        assert_eq!(state.next_log_match(), Some(1));
+        assert_eq!(state.prev_log_match(), Some(2));
+
+        // Switching runs clears the loaded log.
+        state.select_run(20);
+        assert_eq!(*state.log_status(), LogStatus::Idle);
+        assert!(state.log_matches().is_empty());
+    }
+
+    #[test]
+    fn rerun_confirmation_and_stale_reply_rejection() {
+        let mut state = ProjectCiState::new();
+        let rgen = state.begin_runs_load();
+        state.apply_runs(
+            rgen,
+            Ok(vec![
+                sample_run(10, "First", Some("main"), Some("failure")),
+                sample_run(20, "Second", Some("feat"), Some("success")),
+            ]),
+        );
+        state.select_run(10);
+        assert!(state.request_rerun(Rerun::Failed));
+        assert_eq!(
+            *state.rerun_status(),
+            RerunStatus::Confirming {
+                run_id: 10,
+                scope: Rerun::Failed
+            }
+        );
+        let (run_id, scope, gen1) = state.confirm_rerun().unwrap();
+        assert_eq!((run_id, scope), (10, Rerun::Failed));
+        // Switching runs invalidates the in-flight rerun reply.
+        state.select_run(20);
+        assert!(!state.apply_rerun(gen1, 10, Rerun::Failed, Ok(())));
+        assert_eq!(*state.rerun_status(), RerunStatus::Idle);
     }
 }
