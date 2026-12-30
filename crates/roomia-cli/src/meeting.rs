@@ -1,4 +1,4 @@
-//! `roomia meeting`: the meetings of a room.
+//! `roomia meeting`: list, show, create and run the meetings of a room.
 
 mod checks;
 mod conduct;
@@ -7,9 +7,10 @@ mod propose;
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use chrono::Utc;
 use clap::Subcommand;
-use roomia_core::room::Room;
+use roomia_core::{meeting::Meeting, room::Room};
 
 use crate::human_command;
 
@@ -17,6 +18,21 @@ pub const NAME: &str = "meeting";
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// List the room's meetings, oldest first, as a JSON array.
+    List,
+    /// Show one meeting as JSON.
+    Show {
+        /// Meeting id.
+        meeting: String,
+    },
+    /// Create a draft meeting with a topic. It starts nothing.
+    Create {
+        /// Meeting title.
+        title: String,
+        /// What the meeting is about.
+        #[arg(long)]
+        topic: String,
+    },
     /// Ask the room's running leader to suggest the guests of a draft left to the leader. It
     /// starts nothing.
     RequestProposal {
@@ -66,7 +82,7 @@ pub enum Action {
 pub fn command() -> clap::Command {
     Action::augment_subcommands(
         clap::Command::new(NAME)
-            .about("Choose a meeting's guests with the leader and conduct its rounds")
+            .about("Create, list and show meetings, and choose guests and conduct rounds")
             .subcommand_required(true)
             .arg_required_else_help(true),
     )
@@ -76,6 +92,9 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
     human_command()?;
     let room = Room::open(room_path)?;
     let done = match action {
+        Action::List => list_command(room.path())?,
+        Action::Show { meeting } => show_command(room.path(), &meeting)?,
+        Action::Create { title, topic } => create_command(room.path(), &title, &topic)?,
         Action::RequestProposal { meeting } => propose::request_command(&room, &meeting)?,
         Action::ReturnProposal { meeting, request } => {
             propose::return_command(&room, &meeting, &request)?
@@ -89,4 +108,127 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
     };
     println!("{done}");
     Ok(())
+}
+
+/// The room's meetings oldest first, as JSON. Unreadable files are reported by `Meeting::list`.
+fn list_command(room: &Path) -> Result<String> {
+    let listing = Meeting::list(room)?;
+    Ok(serde_json::to_string_pretty(&listing.meetings)?)
+}
+
+/// One meeting as JSON.
+fn show_command(room: &Path, meeting: &str) -> Result<String> {
+    let meeting = Meeting::load(room, meeting)?;
+    Ok(serde_json::to_string_pretty(&meeting)?)
+}
+
+/// Saves a draft and returns its id. It never starts the meeting.
+fn create_command(room: &Path, title: &str, topic: &str) -> Result<String> {
+    let title = title.trim();
+    let topic = topic.trim();
+    ensure!(!title.is_empty(), "a meeting needs a title");
+    ensure!(!topic.is_empty(), "a meeting needs a topic");
+    let meeting = Meeting::create(room, title, topic, Utc::now())?;
+    Ok(meeting.id().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use roomia_core::meeting::Status;
+
+    #[test]
+    fn create_saves_a_draft_with_a_topic_and_starts_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+
+        let id = create_command(room, "  Atlas  ", "  What ships first?  ")?;
+        let meeting = Meeting::load(room, &id)?;
+        assert_eq!(meeting.status(), Status::Draft);
+        assert_eq!(meeting.title(), "Atlas");
+        assert_eq!(meeting.topic(), "What ships first?");
+        assert_eq!(meeting.round(), 0);
+        assert!(meeting.turns().is_empty());
+
+        assert!(create_command(room, "Atlas", "   ").is_err());
+        assert!(create_command(room, "   ", "Topic").is_err());
+        assert_eq!(Meeting::list(room)?.meetings.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn list_is_empty_for_a_room_without_meetings_and_oldest_first_after() -> Result<()> {
+        let empty = tempfile::tempdir()?;
+        assert_eq!(list_command(empty.path())?, "[]");
+
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let now = Utc::now();
+        let first = Meeting::create(room, "First", "Topic one", now)?;
+        let second = Meeting::create(
+            room,
+            "Second",
+            "Topic two",
+            now + chrono::TimeDelta::seconds(1),
+        )?;
+
+        let listed: Value = serde_json::from_str(&list_command(room)?)?;
+        let listed = listed.as_array().expect("list is a JSON array");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["id"], first.id());
+        assert_eq!(listed[0]["status"], "draft");
+        assert_eq!(listed[0]["title"], "First");
+        assert_eq!(listed[0]["topic"], "Topic one");
+        assert_eq!(listed[1]["id"], second.id());
+        assert_eq!(listed[1]["topic"], "Topic two");
+        Ok(())
+    }
+
+    #[test]
+    fn show_prints_one_meeting_and_refuses_an_unknown_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let meeting = Meeting::create(room, "Atlas", "What ships first?", Utc::now())?;
+
+        let shown: Value = serde_json::from_str(&show_command(room, meeting.id())?)?;
+        assert_eq!(shown["id"], meeting.id());
+        assert_eq!(shown["status"], "draft");
+        assert_eq!(shown["title"], "Atlas");
+        assert_eq!(shown["topic"], "What ships first?");
+
+        let missing = show_command(room, "20990101-000000-0").unwrap_err();
+        assert!(format!("{missing:#}").contains("no meeting"));
+        assert!(show_command(room, "../atlas").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn command_requires_a_topic_for_create() {
+        use clap::FromArgMatches;
+
+        let command = command();
+        assert!(command.clone().try_get_matches_from(["meeting", "list"]).is_ok());
+        assert!(
+            command
+                .clone()
+                .try_get_matches_from(["meeting", "show", "20990101-000000-0"])
+                .is_ok()
+        );
+        assert!(
+            command
+                .clone()
+                .try_get_matches_from(["meeting", "create", "Atlas"])
+                .is_err()
+        );
+        let matches = command
+            .try_get_matches_from(["meeting", "create", "Atlas", "--topic", "Ship it"])
+            .expect("valid create command");
+        let (_, action) = matches.subcommand().expect("subcommand");
+        assert!(matches!(
+            Action::from_arg_matches(action).expect("create action"),
+            Action::Create { title, topic } if title == "Atlas" && topic == "Ship it"
+        ));
+    }
 }
