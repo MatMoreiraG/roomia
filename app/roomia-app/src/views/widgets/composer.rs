@@ -1012,6 +1012,39 @@ impl Element for ComposerTextElement {
     }
 }
 
+/// The context meter: a ring with an accent arc for the used share, clockwise from the top.
+fn context_ring(percent: i64, track: Color, accent: Color) -> impl IntoElement {
+    let share = percent.clamp(0, 100) as f32 / 100.0;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            const WIDTH: f32 = 2.0;
+            let radius = (f32::from(bounds.size.width) - WIDTH) * 0.5;
+            let center = bounds.center();
+            let at = |turn: f32| {
+                let angle = (turn - 0.25) * std::f32::consts::TAU;
+                center + point(px(radius * angle.cos()), px(radius * angle.sin()))
+            };
+            let radii = point(px(radius), px(radius));
+            for (end, color) in [(1.0, track), (share, accent)] {
+                if end <= 0.0 {
+                    continue;
+                }
+                let mut p = PathBuilder::stroke(px(WIDTH));
+                p.move_to(at(0.0));
+                // Two arcs: one cannot draw a whole circle.
+                p.arc_to(radii, px(0.), false, true, at(end * 0.5));
+                p.arc_to(radii, px(0.), false, true, at(end));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, hsla(color));
+                }
+            }
+        },
+    )
+    .size(px(14.))
+    .flex_none()
+}
+
 /// Draws the send-arrow icon inside the primary send button.
 fn send_icon(size_px: f32, color: Color) -> impl IntoElement {
     let color = hsla(color);
@@ -1057,7 +1090,7 @@ impl Render for Composer {
         } else if focused {
             c.accent_2
         } else {
-            c.line
+            c.strong
         };
         let background = if disabled { c.sidebar } else { c.raised };
 
@@ -1088,7 +1121,10 @@ impl Render for Composer {
                 self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
-            .child(send_icon(14.0, if can_send { c.text } else { c.faint }));
+            .child(send_icon(
+                14.0,
+                if can_send { c.button_text } else { c.faint },
+            ));
 
         let tools_row = div()
             .w_full()
@@ -1159,18 +1195,7 @@ impl Render for Composer {
                         .gap(px(s.icon_gap))
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(
-                            div()
-                                .w(px(s.leader_context_bar_width))
-                                .h(px(s.leader_context_bar_height))
-                                .bg(hsla(c.line_soft))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(percent.clamp(0, 100) as f32 / 100.0))
-                                        .bg(hsla(c.accent_2)),
-                                ),
-                        )
+                        .child(context_ring(percent, c.line, c.accent_2))
                         .child(format!("{percent}%")),
                 )
             })
@@ -1191,7 +1216,7 @@ impl Render for Composer {
             .font(self.fonts.ui.clone())
             .when(motion::shadow(), |el| {
                 el.shadow(vec![
-                    BoxShadow::new(px(0.), px(4.), hsla(c.shadow.alpha(0.18))).blur_radius(px(14.)),
+                    BoxShadow::new(px(0.), px(4.), hsla(c.shadow.alpha(0.08))).blur_radius(px(14.)),
                 ])
             })
             .track_focus(&self.focus_handle)
