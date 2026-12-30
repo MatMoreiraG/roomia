@@ -57,7 +57,6 @@ use crate::{
 const SETUP_MAX_WIDTH: f32 = 704.0;
 const CARD_RADIUS: f32 = 9.0;
 const BUTTON_RADIUS: f32 = 6.5;
-const BOXED_RADIUS: f32 = 7.0;
 const SPINNER_PERIOD_S: f32 = 1.25;
 
 /// Which selector dropdown on a guest row is currently open.
@@ -872,6 +871,7 @@ impl RoomiaApp {
             .when_some(menu, |el, card| el.child(card))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn setup_model_selector(
         &self,
         room: &Path,

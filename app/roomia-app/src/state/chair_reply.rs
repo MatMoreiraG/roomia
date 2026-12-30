@@ -197,7 +197,7 @@ mod tests {
         let reply = reply(&facts);
         assert!(reply.composer);
         assert_eq!(reply.queued_label, Some("Queued"));
-        assert!(reply.retry == false);
+        assert!(!reply.retry);
     }
 
     #[test]

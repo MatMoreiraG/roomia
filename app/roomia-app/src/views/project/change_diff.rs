@@ -458,8 +458,10 @@ mod tests {
         let staged_key = ChangeKey::from_row(&staged);
         let unstaged_key = ChangeKey::from_row(&unstaged);
 
-        let mut pane = ChangeDiffPane::default();
-        pane.generation = 2;
+        let mut pane = ChangeDiffPane {
+            generation: 2,
+            ..ChangeDiffPane::default()
+        };
 
         // Wrong generation is dropped.
         assert!(!pane.apply_loaded(

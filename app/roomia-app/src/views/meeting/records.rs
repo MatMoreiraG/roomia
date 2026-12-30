@@ -243,7 +243,7 @@ fn parse_minutes(minutes: &str) -> Vec<Block> {
 
     fn flush(blocks: &mut Vec<Block>, paragraph: &mut String) {
         if !paragraph.is_empty() {
-            blocks.push(Block::Paragraph(clean(&paragraph)));
+            blocks.push(Block::Paragraph(clean(paragraph)));
             paragraph.clear();
         }
     }

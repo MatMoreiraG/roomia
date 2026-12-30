@@ -141,11 +141,12 @@ impl ChatProse {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mods = &event.keystroke.modifiers;
-        if (mods.control || mods.platform) && event.keystroke.key == "c" {
-            if let Some(text) = self.selected_source() {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
-                cx.stop_propagation();
-            }
+        if (mods.control || mods.platform)
+            && event.keystroke.key == "c"
+            && let Some(text) = self.selected_source()
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+            cx.stop_propagation();
         }
     }
 }

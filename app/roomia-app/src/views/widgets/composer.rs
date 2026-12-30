@@ -16,9 +16,9 @@ use gpui::{
     Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
     KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled,
-    TextAlign, TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
+    TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use super::{Fonts, Icon, hsla, icon, pill, tip};
@@ -183,8 +183,6 @@ pub struct Composer {
     theme: Arc<Theme>,
     fonts: Fonts,
     placeholder: SharedString,
-    send_tooltip: SharedString,
-    hint: Option<SharedString>,
     model: Option<String>,
     context_percent: Option<i64>,
     scroll_y: f32,
@@ -209,8 +207,6 @@ impl Composer {
             theme,
             fonts,
             placeholder: SharedString::from("Message…"),
-            send_tooltip: SharedString::from("Send message · Enter"),
-            hint: None,
             model: None,
             context_percent: None,
             scroll_y: 0.0,
@@ -251,16 +247,6 @@ impl Composer {
         cx.notify();
     }
 
-    pub fn set_send_tooltip(&mut self, tooltip: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.send_tooltip = tooltip.into();
-        cx.notify();
-    }
-
-    pub fn set_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
-        self.hint = hint;
-        cx.notify();
-    }
-
     pub fn set_disabled(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
         self.state.set_disabled(reason);
         if self.state.is_disabled() {
@@ -271,11 +257,6 @@ impl Composer {
 
     pub fn set_queued_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         self.state.set_queued_label(label);
-        cx.notify();
-    }
-
-    pub fn set_max_visible_lines(&mut self, lines: usize, cx: &mut Context<Self>) {
-        self.state.set_max_visible_lines(lines);
         cx.notify();
     }
 
@@ -293,19 +274,6 @@ impl Composer {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(ComposerEvent::Changed);
         cx.notify();
-    }
-
-    pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.state.clear();
-        self.scroll_y = 0.0;
-        self.keep_cursor_visible = true;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(ComposerEvent::Changed);
-        cx.notify();
-    }
-
-    pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus_handle, cx);
     }
 
     fn line_height_px(&self) -> f32 {
@@ -429,12 +397,7 @@ impl Composer {
         self.is_selecting = false;
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.last_layout.as_ref() else {
             return;
         };
@@ -671,6 +634,7 @@ fn build_text_runs(
 }
 
 /// Shapes `text` (or `placeholder` when empty) into paragraphs with cumulative vertical offsets.
+#[allow(clippy::too_many_arguments)]
 fn shape_paragraphs(
     text: &str,
     placeholder: &SharedString,
@@ -780,7 +744,7 @@ impl Element for ComposerTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -1096,7 +1060,6 @@ impl Render for Composer {
 
         let disabled_reason = self.state.disabled_reason().map(str::to_owned);
         let queued_label = self.state.queued_label().map(str::to_owned);
-        let hint = self.hint.clone();
 
         let send_button = div()
             .id(SharedString::from(format!(
@@ -1117,7 +1080,7 @@ impl Render for Composer {
             })
             .when(!can_send, |el| el.bg(hsla(c.hover)))
             .tooltip(tip(
-                self.send_tooltip.clone(),
+                "Send message · Enter".into(),
                 self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
@@ -1172,18 +1135,6 @@ impl Render for Composer {
                 el.when_some(queued_label, |el, label| {
                     el.child(pill(theme, label, c.warn, c.warn.alpha(theme.opacity.pill)))
                 })
-                .when_some(hint, |el, hint_text| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(hint_text),
-                    )
-                })
             })
             .child(div().flex_1())
             .when_some(self.context_percent, |el, percent| {
@@ -1234,7 +1185,7 @@ impl Render for Composer {
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                    .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+                    .on_scroll(cx.listener(Self::on_scroll))
                     .child(ComposerTextElement {
                         composer: cx.entity(),
                     }),

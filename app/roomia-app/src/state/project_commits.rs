@@ -70,11 +70,13 @@ impl CommitAttribution {
     }
 
     /// True when the commit is attributed to a Roomia job or Roomia leader.
+    #[cfg(test)]
     pub fn is_roomia(&self) -> bool {
         matches!(self.origin, Origin::Job { .. } | Origin::Leader { .. })
     }
 
     /// True when the commit is attributed to any AI source (Roomia or outside AI).
+    #[cfg(test)]
     pub fn is_ai(&self) -> bool {
         matches!(
             self.origin,
@@ -83,11 +85,13 @@ impl CommitAttribution {
     }
 
     /// The Roomia job id, when attributed to a job.
+    #[cfg(test)]
     pub fn job_id(&self) -> Option<&str> {
         self.origin.job_id()
     }
 
     /// Compact badge text for a commit row, or `None` for unmarked / uncommitted commits.
+    #[cfg(test)]
     pub fn badge(&self) -> Option<String> {
         match &self.origin {
             Origin::Job { id, .. } => match self.agent.as_deref() {
@@ -101,6 +105,7 @@ impl CommitAttribution {
     }
 
     /// Full human-readable attribution line for commit details.
+    #[cfg(test)]
     pub fn label(&self) -> String {
         match &self.origin {
             Origin::Job {
@@ -138,6 +143,7 @@ pub enum PublishStatus {
     LocalOnly,
 }
 
+#[cfg(test)]
 impl PublishStatus {
     /// True when the commit is not known to be on any upstream (`Unpublished` or `LocalOnly`).
     pub fn is_unpublished(self) -> bool {
@@ -191,6 +197,7 @@ impl CommitRow {
         self.summary.parents.len() > 1
     }
 
+    #[cfg(test)]
     pub fn is_unpublished(&self) -> bool {
         self.publish.is_unpublished()
     }
@@ -229,10 +236,12 @@ impl DetailState {
         }
     }
 
+    #[cfg(test)]
     pub fn is_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
     }
 
+    #[cfg(test)]
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::Failed { error, .. } => Some(error.as_str()),
@@ -334,18 +343,16 @@ impl ProjectCommitsState {
         self.max_diff_bytes
     }
 
-    pub fn set_max_diff_bytes(&mut self, max_diff_bytes: usize) {
-        self.max_diff_bytes = max_diff_bytes;
-    }
-
     pub fn commits(&self) -> &[CommitRow] {
         &self.commits
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.commits.is_empty()
     }
 
+    #[cfg(test)]
     pub fn has_more(&self) -> bool {
         self.has_more
     }
@@ -394,13 +401,10 @@ impl ProjectCommitsState {
         &self.detail
     }
 
-    pub fn detail_gen(&self) -> u64 {
-        self.detail_gen
-    }
-
     /// Number of unpublished commits when known (`Some(ahead)` for a tracked branch or explicit
     /// unpublished set; `Some(len)` for a fully loaded local-only branch; `None` if unknown or
     /// still paginated on a local-only branch).
+    #[cfg(test)]
     pub fn unpublished_count(&self) -> Option<usize> {
         if let Some(shas) = &self.unpublished_shas {
             return Some(shas.len());
@@ -626,6 +630,7 @@ impl ProjectCommitsState {
 
     /// Sets or clears an explicit set of unpublished commit SHAs (such as `@{u}..HEAD`),
     /// overriding the linear `ahead` fallback from [`RepoState`].
+    #[cfg(test)]
     pub fn set_unpublished_shas(&mut self, shas: Option<HashSet<String>>) {
         self.unpublished_shas = shas;
         self.recompute_publish_markers();
@@ -644,6 +649,7 @@ impl ProjectCommitsState {
 
     // ---- selection & navigation ----
 
+    #[cfg(test)]
     pub fn select_sha(&mut self, sha: &str) -> bool {
         if self.selected_sha.as_deref() == Some(sha) {
             return false;

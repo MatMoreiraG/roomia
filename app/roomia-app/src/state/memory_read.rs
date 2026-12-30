@@ -1772,7 +1772,7 @@ fn find_codex_rollout(codex_home: Option<&Path>, session_id: &str) -> Option<Pat
     let sessions = wake_codex::sessions_dir(codex_home)?;
     let mut files = Vec::new();
     collect_codex_rollouts(&sessions, &mut files);
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     for (_, path) in files {
         let Ok(file) = fs::File::open(&path) else {
             continue;

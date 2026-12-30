@@ -317,10 +317,9 @@ fn looks_like_file_path(normalized: &str) -> bool {
     if ext.is_empty() || ext.len() > 10 {
         return false;
     }
-    let ext_ok = ext.as_bytes()[0].is_ascii_alphabetic()
+    ext.as_bytes()[0].is_ascii_alphabetic()
         && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
-        && (ext.len() >= 2 || matches!(ext, "c" | "h" | "m" | "r" | "R" | "s" | "S"));
-    ext_ok
+        && (ext.len() >= 2 || matches!(ext, "c" | "h" | "m" | "r" | "R" | "s" | "S"))
 }
 
 fn split_location_suffix(raw: &str) -> (&str, Option<u32>, Option<u32>) {

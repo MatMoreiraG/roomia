@@ -624,6 +624,7 @@ impl NewPullForm {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_line_input(
         &self,
         theme: &Theme,

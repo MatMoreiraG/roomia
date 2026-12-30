@@ -112,11 +112,10 @@ impl RegionMap {
         let mut unique: BTreeMap<String, String> = BTreeMap::new();
         for folder in folders {
             let default = default_label(&folder.key);
-            let is_custom = !folder.label.is_empty() && folder.label != default;
             let entry = unique.entry(folder.key).or_default();
-            if is_custom && (entry.is_empty() || *entry == default) {
-                *entry = folder.label;
-            } else if entry.is_empty() && !folder.label.is_empty() {
+            if !folder.label.is_empty()
+                && (entry.is_empty() || (*entry == default && folder.label != default))
+            {
                 *entry = folder.label;
             }
         }
