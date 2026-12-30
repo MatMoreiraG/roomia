@@ -21,7 +21,10 @@ use roomia_core::{
 
 use super::{
     RoomiaApp, Tab, motion, widgets,
-    widgets::{Effect, Icon, button, disabled, hsla, menu_card, no_ligatures, note, pressable},
+    widgets::{
+        Effect, Icon, button, chat_prose::Prose, disabled, hsla, menu_card, no_ligatures, note,
+        pressable,
+    },
 };
 use crate::state::{
     Details,
@@ -1211,6 +1214,14 @@ impl RoomiaApp {
                 .text_color(hsla(c.text))
                 .child(value)
         };
+        // A part of the agent's report, formatted as chat prose.
+        let fonts = self.fonts.clone();
+        let prose = |part: &str, value: String| Prose {
+            key: format!("job-{}-{part}", job.id).into(),
+            text: value,
+            theme: theme.clone(),
+            fonts: fonts.clone(),
+        };
         let dash = || "–".to_owned();
         let agent = match &job.account {
             Some(account) if account != &job.agent => format!("{} ({account})", job.agent),
@@ -1440,13 +1451,16 @@ impl RoomiaApp {
                     .child(text(cost.line()))
             })
             .when_some(done, |el, done| {
-                el.child(section(text::section_done())).child(text(done))
+                el.child(section(text::section_done()))
+                    .child(prose("done", done))
             })
             .when_some(left, |el, left| {
-                el.child(section(text::section_left())).child(text(left))
+                el.child(section(text::section_left()))
+                    .child(prose("left", left))
             })
             .when_some(reply_preview, |el, reply| {
-                el.child(section(text::section_reply())).child(text(reply))
+                el.child(section(text::section_reply()))
+                    .child(prose("reply", reply))
             })
             .when(detail.reply.is_some(), |el| {
                 el.child(chat_link("job-reply-chat", id.clone(), cx))
