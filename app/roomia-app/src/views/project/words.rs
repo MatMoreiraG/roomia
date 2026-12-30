@@ -81,9 +81,6 @@ pub fn changes_empty() -> &'static str {
 pub fn prs_empty() -> &'static str {
     t("project.prs_empty", "Pull requests are not shown here yet.")
 }
-pub fn ci_empty() -> &'static str {
-    t("project.ci_empty", "CI runs are not shown here yet.")
-}
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
 }
