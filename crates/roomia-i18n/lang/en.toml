@@ -159,7 +159,7 @@
 "commits.badge_job" = "job {id}"
 "commits.badge_leader" = "leader ({account})"
 "commits.badge_local" = "local"
-"commits.badge_unpushed" = "unpushed"
+"commits.badge_unpushed" = "not pushed"
 "commits.empty" = "This repository has no commits yet."
 "commits.loading" = "Loading commits…"
 "commits.loading_more" = "Loading more commits…"
