@@ -108,12 +108,10 @@ impl SettingsWindow {
                                 .child(note.clone()),
                         );
                     }
-                    let mut visible_in_group = 0usize;
                     for row in &group.rows {
                         // The index counts every row, so both sub-tabs keep each row's id.
                         if row.field.advanced == advanced {
-                            list = list.child(self.misc_row(index, visible_in_group > 0, row, cx));
-                            visible_in_group += 1;
+                            list = list.child(self.misc_row(index, row, cx));
                         }
                         index += 1;
                     }
@@ -233,7 +231,6 @@ impl SettingsWindow {
     pub(super) fn misc_row(
         &self,
         index: usize,
-        divider: bool,
         row: &MiscRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -339,7 +336,7 @@ impl SettingsWindow {
             .min_w_0()
             .tooltip(tip)
             .child(text);
-        let frame = self.row_frame(divider, text, reset, control);
+        let frame = self.row_frame(text, reset, control);
         if let Some(menu) = &row.role {
             return div()
                 .flex()

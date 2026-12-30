@@ -292,11 +292,9 @@ impl SettingsWindow {
                         .child(note.clone()),
                 );
             }
-            let mut visible = 0usize;
             for (offset, row) in group.rows.iter().enumerate() {
                 if row.field.advanced == advanced {
-                    body = body.child(self.misc_row(base_index + offset, visible > 0, row, cx));
-                    visible += 1;
+                    body = body.child(self.misc_row(base_index + offset, row, cx));
                 }
             }
             if !advanced

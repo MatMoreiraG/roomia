@@ -78,7 +78,7 @@ mod sources;
 mod trust;
 mod words;
 
-pub(super) const FILE_PAGE_INSET: f32 = 24.0;
+pub(super) const FILE_PAGE_INSET: f32 = 20.0;
 
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
