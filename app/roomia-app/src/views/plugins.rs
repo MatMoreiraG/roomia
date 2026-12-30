@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use chrono::Utc;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, KeyDownEvent, SharedString, TitlebarOptions, WeakEntity, Window,
+    FontWeight, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
     ease_in_out, prelude::*, px, size,
 };
@@ -23,7 +23,10 @@ use super::{
     plugin_approval::ApprovalDialog,
     plugin_install,
     plugin_log::ActivityPanel,
-    widgets::{Fonts, Icon, apply_appearance, button, hsla, icon, note, tip, toggle},
+    widgets::{
+        Fonts, Icon, apply_appearance, button, disabled, focus_ring, hsla, icon, note, pill,
+        pressable, tip, toggle,
+    },
 };
 use crate::{
     state::{
@@ -74,6 +77,9 @@ mod words {
     }
     pub fn close() -> &'static str {
         t("plugins.close", "Close")
+    }
+    pub fn back() -> &'static str {
+        t("plugins.back", "Back")
     }
     pub fn refreshing() -> &'static str {
         t("plugins.refreshing", "Refreshing…")
@@ -209,6 +215,82 @@ enum Installed {
     Adopt(Box<AdoptionReview>),
 }
 
+/// Active nested layers inside the Plugins window that govern Escape and keyboard focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PluginsLayerState {
+    busy_import: bool,
+    adopt_open: bool,
+    review_open: bool,
+    import_open: bool,
+    activity_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginsEscapeAction {
+    Ignore,
+    CancelAdopt,
+    CancelReview,
+    CloseImport,
+    CloseActivity,
+    CloseWindow,
+}
+
+fn resolve_plugins_escape(state: PluginsLayerState) -> PluginsEscapeAction {
+    if state.busy_import {
+        PluginsEscapeAction::Ignore
+    } else if state.adopt_open {
+        PluginsEscapeAction::CancelAdopt
+    } else if state.review_open {
+        PluginsEscapeAction::CancelReview
+    } else if state.import_open {
+        PluginsEscapeAction::CloseImport
+    } else if state.activity_open {
+        PluginsEscapeAction::CloseActivity
+    } else {
+        PluginsEscapeAction::CloseWindow
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginsFocusTarget {
+    InstallModal,
+    ImportUrl,
+    Root,
+}
+
+fn resolve_plugins_focus(state: PluginsLayerState) -> PluginsFocusTarget {
+    if state.adopt_open || state.review_open {
+        PluginsFocusTarget::InstallModal
+    } else if state.import_open && !state.busy_import {
+        PluginsFocusTarget::ImportUrl
+    } else {
+        PluginsFocusTarget::Root
+    }
+}
+
+/// One tab in the Plugins navigation bar, matching the Settings tab strip.
+fn plugins_tab(theme: &Theme, id: &'static str, active: bool) -> gpui::Stateful<Div> {
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .h(px(theme.sizes.row_height))
+        .px(px(9.))
+        .rounded(px(theme.radii.button))
+        .flex()
+        .items_center()
+        .text_size(px(13.))
+        .cursor_pointer()
+        .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
+        .map(|el| {
+            if active {
+                el.bg(hsla(c.hover)).text_color(hsla(c.ink))
+            } else {
+                el.text_color(hsla(c.muted))
+                    .hover(|style| style.bg(hsla(c.quiet)).text_color(hsla(c.ink)))
+            }
+        })
+}
+
 impl RoomiaApp {
     pub(super) fn open_plugins(&mut self, cx: &mut Context<Self>) {
         self.dropdown.close();
@@ -216,9 +298,11 @@ impl RoomiaApp {
             && handle
                 .update(cx, |plugins, window, cx| {
                     window.activate_window();
+                    plugins.focus_pending = true;
                     if plugins.tab == Tab::Mine {
                         plugins.refresh(cx);
                     }
+                    cx.notify();
                 })
                 .is_ok()
         {
@@ -293,6 +377,8 @@ pub(super) struct PluginsWindow {
     import_moves: u64,
     import_moved_at: Option<Instant>,
     url: LineInput,
+    root_focus: FocusHandle,
+    focus_pending: bool,
     url_focus: FocusHandle,
     install_focus: FocusHandle,
     running: BTreeMap<String, JoinHandle<Result<()>>>,
@@ -331,6 +417,8 @@ impl PluginsWindow {
             import_moves: 0,
             import_moved_at: None,
             url: LineInput::default(),
+            root_focus: cx.focus_handle(),
+            focus_pending: true,
             url_focus: cx.focus_handle(),
             install_focus: cx.focus_handle(),
             running: BTreeMap::new(),
@@ -551,6 +639,59 @@ impl PluginsWindow {
         .detach();
     }
 
+    fn layer_state(&self) -> PluginsLayerState {
+        let busy_import = matches!(self.import, Import::Downloading | Import::Installing)
+            || (matches!(self.import, Import::Adopt(_)) && self.busy);
+        PluginsLayerState {
+            busy_import,
+            adopt_open: matches!(self.import, Import::Adopt(_)),
+            review_open: matches!(self.import, Import::Review(_)),
+            import_open: self.import_open && self.tab == Tab::Community,
+            activity_open: self.tab == Tab::Mine && self.activity.is_some(),
+        }
+    }
+
+    fn focus_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match resolve_plugins_focus(self.layer_state()) {
+            PluginsFocusTarget::InstallModal => self.install_focus.focus(window, cx),
+            PluginsFocusTarget::ImportUrl => self.url_focus.focus(window, cx),
+            PluginsFocusTarget::Root => self.root_focus.focus(window, cx),
+        }
+    }
+
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_pending {
+            self.focus_pending = false;
+            self.focus_topmost(window, cx);
+            return;
+        }
+        if window.focused(cx).is_none() {
+            self.focus_topmost(window, cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        cx.stop_propagation();
+        match resolve_plugins_escape(self.layer_state()) {
+            PluginsEscapeAction::Ignore => {}
+            PluginsEscapeAction::CancelAdopt => self.cancel_adoption(window, cx),
+            PluginsEscapeAction::CancelReview => self.cancel_install(window, cx),
+            PluginsEscapeAction::CloseImport => self.toggle_import(window, cx),
+            PluginsEscapeAction::CloseActivity => {
+                self.activity = None;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            PluginsEscapeAction::CloseWindow => {
+                self.close_approval(cx);
+                window.remove_window();
+            }
+        }
+    }
+
     fn toggle_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.import, Import::Idle) {
             return;
@@ -561,8 +702,8 @@ impl PluginsWindow {
         if self.import_open {
             self.import_error = None;
             self.url_focus.focus(window, cx);
-        } else if self.url_focus.is_focused(window) {
-            window.blur(cx);
+        } else {
+            self.root_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -667,7 +808,7 @@ impl PluginsWindow {
         };
         self.tab = Tab::Community;
         self.busy = true;
-        window.blur(cx);
+        self.root_focus.focus(window, cx);
         cx.notify();
         let install = cx.background_executor().spawn(async move {
             plugins::require_person()?;
@@ -702,6 +843,7 @@ impl PluginsWindow {
         self.import_moved_at = None;
         self.url = LineInput::default();
         self.tab = Tab::Mine;
+        self.focus_pending = true;
         let (rows, error) = match rows {
             Ok(rows) => (rows, None),
             Err(error) => (PluginRows::default(), Some(format!("{error:#}"))),
@@ -735,7 +877,7 @@ impl PluginsWindow {
             return;
         };
         self.busy = true;
-        window.blur(cx);
+        self.root_focus.focus(window, cx);
         cx.notify();
         let adopt = cx.background_executor().spawn(async move {
             plugins::require_person()?;
@@ -790,6 +932,55 @@ impl PluginsWindow {
         }
     }
 
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let close = pressable(
+            div()
+                .id("close-plugins")
+                .flex()
+                .flex_none()
+                .size(px(s.button))
+                .rounded(px(theme.radii.button))
+                .items_center()
+                .justify_center(),
+            theme,
+            theme.radii.button,
+        )
+        .tooltip(tip(
+            words::close().into(),
+            self.theme.clone(),
+            self.fonts.ui.clone(),
+        ))
+        .child(icon(Icon::Close, s.icon, c.faint))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_approval(cx);
+            window.remove_window();
+        }));
+        div()
+            .h(px(s.bar_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .px(px(s.pad))
+            .bg(hsla(theme.backdrop(c.bar)))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .child(icon(Icon::Plug, s.icon, c.muted))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(s.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(words::window_title()),
+            )
+            .child(div().flex_1())
+            .child(close)
+    }
+
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
@@ -799,25 +990,13 @@ impl PluginsWindow {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.tiny))
+            .gap(px(3.))
             .px(px(s.pad_small))
             .bg(hsla(theme.backdrop(c.bar)))
-            .border_b(px(s.card_border_width))
+            .border_b_1()
             .border_color(hsla(c.line))
             .children(Tab::ALL.map(|tab| {
-                let active = tab == self.tab;
-                div()
-                    .id(tab.id())
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(s.text_label))
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                plugins_tab(theme, tab.id(), tab == self.tab)
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if (this.tab == tab && this.activity.is_none())
@@ -825,50 +1004,34 @@ impl PluginsWindow {
                         {
                             return;
                         }
-                        if this.url_focus.is_focused(window) {
-                            window.blur(cx);
-                        }
                         this.import_moved_at = None;
                         this.tab = tab;
                         this.activity = None;
                         if tab == Tab::Mine {
                             this.refresh(cx);
                         }
+                        this.root_focus.focus(window, cx);
                         cx.notify();
                     }))
             }))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("close-plugins")
-                    .flex()
-                    .flex_none()
-                    .size(px(s.button))
-                    .rounded(px(theme.radii.button))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .tooltip(tip(
-                        words::close().into(),
-                        self.theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
-                    .child(icon(Icon::Close, s.icon, c.faint))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_approval(cx);
-                        window.remove_window();
-                    })),
-            )
     }
 
-    /// One feed: the refresh bar on top and the scrolling list below it.
-    fn market_tab(&self, id: &'static str, channel: Channel, cx: &mut Context<Self>) -> Div {
+    /// One feed: the pinned toolbar on top, optional collapsible import bar, and the bounded
+    /// scrolling list below so actions remain reachable regardless of list length.
+    fn market_tab(
+        &self,
+        id: &'static str,
+        channel: Channel,
+        import_panel: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(self.market_bar(channel, cx))
+            .children(import_panel)
             .child(
                 div()
                     .id(id)
@@ -884,39 +1047,71 @@ impl PluginsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let refreshing = self.market_refreshing;
+        let community = channel == Channel::Community;
+        let can_toggle_import = matches!(self.import, Import::Idle);
         div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(s.pad_small))
             .px(px(s.pad))
-            .pt(px(s.pad_small))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
             .child(
                 div()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(140.))
                     .truncate()
-                    .text_size(px(s.text_label))
-                    .text_color(hsla(c.faint))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
                     .child(self.market.listing(channel).refresh_line(refreshing)),
             )
             .child(
-                button(
-                    theme,
-                    SharedString::from(format!("refresh-{}", channel_name(channel))),
-                    if refreshing {
-                        words::refreshing()
-                    } else {
-                        words::refresh()
-                    },
-                    false,
-                )
-                .when(refreshing, |el| {
-                    el.cursor_default().opacity(theme.opacity.stopped)
-                })
-                .when(!refreshing, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| this.refresh_market(cx)))
-                }),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.small))
+                    .child(
+                        button(
+                            theme,
+                            SharedString::from(format!("refresh-{}", channel_name(channel))),
+                            if refreshing {
+                                words::refreshing()
+                            } else {
+                                words::refresh()
+                            },
+                            false,
+                        )
+                        .text_size(px(s.text_small))
+                        .when(refreshing, |el| disabled(el, theme, false))
+                        .when(!refreshing, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.refresh_market(cx)))
+                        }),
+                    )
+                    .when(community, |el| {
+                        let primary = !self.import_open;
+                        el.child(
+                            button(
+                                theme,
+                                "toggle-custom-import",
+                                words::import_custom(),
+                                primary,
+                            )
+                            .text_size(px(s.text_small))
+                            .when(!can_toggle_import, |el| disabled(el, theme, primary))
+                            .when(can_toggle_import, |el| {
+                                el.on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_import(window, cx)
+                                    }),
+                                )
+                            }),
+                        )
+                    }),
             )
     }
 
@@ -952,25 +1147,43 @@ impl PluginsWindow {
             .flex()
             .flex_col()
             .p(px(s.pad))
-            .gap(px(s.gap))
-            // Keep the last row clear of the import button.
-            .when(community, |el| el.pb(px(s.pad * 2. + s.bar_height)))
+            .gap(px(s.pad_small))
             .when(community, |el| {
                 el.child(
                     div()
-                        .text_size(px(s.text_label))
+                        .p(px(s.pad_small))
+                        .rounded(px(theme.radii.row))
+                        .border_1()
+                        .border_color(hsla(c.warn.fade(0.35)))
+                        .bg(hsla(c.warn.fade(theme.opacity.pill_soft)))
+                        .text_size(px(s.text_small))
                         .text_color(hsla(c.warn))
                         .child(words::community_notice()),
                 )
             })
             .when_some(self.market_error.clone(), |el, error| {
-                el.child(div().text_color(hsla(c.bad)).child(error))
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad))
+                        .child(error),
+                )
             })
             .when_some(revoked, |el, text| {
-                el.child(div().text_color(hsla(c.bad)).child(text))
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad))
+                        .child(text),
+                )
             })
             .when_some(status.warning(), |el, text| {
-                el.child(div().text_color(hsla(c.warn)).child(text))
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(text),
+                )
             })
             .when(status == Status::Pending, |el| {
                 el.child(note(
@@ -986,7 +1199,12 @@ impl PluginsWindow {
                 el.child(note(theme, words::what_a_plugin_does()))
             })
             .when_some(empty, |el, (text, color)| {
-                el.child(div().text_color(hsla(color)).child(text))
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(color))
+                        .child(text),
+                )
             })
             .children(
                 listing
@@ -1003,8 +1221,10 @@ impl PluginsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let verified = channel == Channel::Verified;
+        let badge_color = if verified { c.good } else { c.warn };
         let link = row.source.clone();
         div()
+            .flex_none()
             .flex()
             .flex_col()
             .p(px(s.pad))
@@ -1021,22 +1241,26 @@ impl PluginsWindow {
                     .gap(px(s.pad_small))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(s.text_title))
+                            .text_color(hsla(c.ink))
                             .child(row.name.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(if verified { c.good } else { c.warn }))
-                            .child(row.label),
-                    ),
+                    .child(pill(
+                        theme,
+                        row.label,
+                        badge_color,
+                        badge_color.fade(theme.opacity.pill_soft),
+                    )),
             )
             .child(
                 div()
+                    .truncate()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .child(format!("{} · {}", row.version, row.id)),
             )
@@ -1053,6 +1277,7 @@ impl PluginsWindow {
                                 channel_name(channel),
                                 row.id
                             )))
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .cursor_pointer()
@@ -1074,46 +1299,19 @@ impl PluginsWindow {
                         div()
                             .flex_none()
                             .font(self.fonts.mono.clone())
-                            .text_color(hsla(c.muted))
+                            .text_color(hsla(c.faint))
                             .child(format!("sha256 {}", row.hash)),
                     ),
             )
     }
 
     fn community(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(self.market_tab("community-plugin-list", Channel::Community, cx))
-            .children(self.import_form(window, cx))
-            .child(
-                div()
-                    .id("toggle-custom-import")
-                    .absolute()
-                    .bottom(px(s.pad))
-                    .right(px(s.pad))
-                    .size(px(s.bar_height))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(hsla(c.accent))
-                    .text_size(px(s.text_title))
-                    .text_color(hsla(c.text))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.accent_2)))
-                    .tooltip(tip(
-                        words::import_custom().into(),
-                        self.theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
-                    .child("+")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_import(window, cx))),
-            )
+        self.market_tab(
+            "community-plugin-list",
+            Channel::Community,
+            self.import_form(window, cx),
+            cx,
+        )
     }
 
     fn import_form(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1140,6 +1338,8 @@ impl PluginsWindow {
         };
         let field = div()
             .id("custom-plugin-url")
+            .flex_1()
+            .min_w(px(220.))
             .h(px(s.button + s.small))
             .px(px(s.pad_small))
             .flex()
@@ -1148,17 +1348,22 @@ impl PluginsWindow {
             .whitespace_nowrap()
             .rounded(px(theme.radii.button))
             .border(px(s.card_border_width))
-            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .border_color(hsla(if focused { c.accent_2 } else { c.line }))
+            .when(focused, |el| el.shadow(vec![focus_ring(theme)]))
             .bg(hsla(c.base))
             .font(self.fonts.mono.clone())
             .text_size(px(s.text_small))
             .when(editable, |el| {
                 el.cursor_text()
                     .track_focus(&self.url_focus)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.url_focus.focus(window, cx);
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.url_focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .on_key_down(cx.listener(Self::url_key))
             })
             .child(before)
@@ -1175,38 +1380,62 @@ impl PluginsWindow {
             .when(empty, |el| {
                 el.child(div().text_color(hsla(c.faint)).child(words::paste_url()))
             });
-        let bottom = s.pad + s.bar_height + s.pad_small;
         let form = div()
-            .absolute()
-            .bottom(px(bottom))
-            .right(px(s.pad))
-            .w(px(s.dialog_width))
-            .max_w_full()
-            .p(px(s.pad))
-            .rounded(px(theme.radii.row))
-            .border(px(s.card_border_width))
+            .flex_none()
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
             .border_color(hsla(c.line))
             .bg(hsla(c.raised))
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .when(open, |el| el.occlude())
-            .child(field)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div().flex().child(
-                    button(theme, "import-custom-plugin", import_label, true)
-                        .when(editable, |el| {
-                            el.on_click(
-                                cx.listener(|this, _, window, cx| this.download_plugin(window, cx)),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(field)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
+                            .child(
+                                button(theme, "close-custom-import", words::close(), false)
+                                    .text_size(px(s.text_small))
+                                    .when(!editable, |el| disabled(el, theme, false))
+                                    .when(editable, |el| {
+                                        el.on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_import(window, cx)
+                                        }))
+                                    }),
                             )
-                        })
-                        .when(!editable, |el| {
-                            el.cursor_default().opacity(theme.opacity.stopped)
-                        }),
-                ),
+                            .child(
+                                button(theme, "import-custom-plugin", import_label, true)
+                                    .text_size(px(s.text_small))
+                                    .when(editable, |el| {
+                                        el.on_click(cx.listener(|this, _, window, cx| {
+                                            this.download_plugin(window, cx)
+                                        }))
+                                    })
+                                    .when(!editable, |el| disabled(el, theme, true)),
+                            ),
+                    ),
             )
             .when_some(self.import_error.clone(), |el, error| {
-                el.child(div().text_color(hsla(c.bad)).child(error))
+                el.child(
+                    div()
+                        .id("custom-import-error")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad))
+                        .child(error),
+                )
             });
         Some(if animating {
             let offset = s.pad_small;
@@ -1215,7 +1444,7 @@ impl PluginsWindow {
                 Animation::new(duration).with_easing(ease_in_out),
                 move |el, t| {
                     let shown = if open { t } else { 1. - t };
-                    el.opacity(shown).bottom(px(bottom - offset * (1. - shown)))
+                    el.relative().top(px(-offset * (1. - shown))).opacity(shown)
                 },
             )
             .into_any_element()
@@ -1224,148 +1453,299 @@ impl PluginsWindow {
         })
     }
 
+    fn my_plugins_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let busy = self.busy;
+        let status = if busy {
+            words::reading_plugins()
+        } else if self.rows.readable.is_empty() && self.rows.broken.is_empty() {
+            words::no_installed()
+        } else {
+            words::what_a_plugin_does()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(status),
+            )
+            .child(
+                button(
+                    theme,
+                    "refresh-mine",
+                    if busy {
+                        words::refreshing()
+                    } else {
+                        words::refresh()
+                    },
+                    false,
+                )
+                .text_size(px(s.text_small))
+                .when(busy, |el| disabled(el, theme, false))
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+                }),
+            )
+    }
+
     fn my_plugins(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
         div()
-            .id("installed-plugins")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(self.my_plugins_bar(cx))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .p(px(s.pad))
-                    .gap(px(s.gap))
-                    .when_some(plugins::revoked_notice(&self.quarantined), |el, notice| {
-                        el.child(div().text_color(hsla(c.warn)).child(notice))
-                    })
-                    .when_some(self.quarantine_error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_color(hsla(c.bad))
-                                .child(words::revoked_grants_error(&error)),
-                        )
-                    })
-                    .when_some(self.renew_error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_color(hsla(c.bad))
-                                .child(words::renew_leases_error(&error)),
-                        )
-                    })
-                    .when_some(self.error.clone(), |el, error| {
-                        el.child(div().text_color(hsla(c.bad)).child(error))
-                    })
-                    .children(self.rows.broken.iter().map(|plugin| {
+                    .id("installed-plugins")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
                         div()
-                            .text_color(hsla(c.bad))
-                            .child(words::broken_plugin(&plugin.id, &plugin.reason))
-                    }))
-                    .when(
-                        self.rows.readable.is_empty()
-                            && self.rows.broken.is_empty()
-                            && self.error.is_none(),
-                        |el| {
-                            el.child(note(
-                                theme,
-                                if self.busy {
-                                    words::reading_plugins()
-                                } else {
-                                    words::no_installed()
-                                },
-                            ))
-                        },
-                    )
-                    .children(self.rows.readable.iter().map(|row| {
-                        let manifest = &row.manifest;
-                        let plugin = manifest.clone();
-                        let run_id = manifest.id.clone();
-                        let running = self.running.contains_key(&run_id);
-                        div()
-                            .id(SharedString::from(manifest.id.clone()))
                             .flex()
                             .flex_col()
                             .p(px(s.pad))
-                            .gap(px(s.small))
-                            .rounded(px(theme.radii.row))
-                            .border(px(s.card_border_width))
-                            .border_color(hsla(c.line))
-                            .bg(hsla(c.card_base))
-                            .child(
+                            .gap(px(s.pad_small))
+                            .when_some(plugins::revoked_notice(&self.quarantined), |el, notice| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.warn))
+                                        .child(notice),
+                                )
+                            })
+                            .when_some(self.quarantine_error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.bad))
+                                        .child(words::revoked_grants_error(&error)),
+                                )
+                            })
+                            .when_some(self.renew_error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.bad))
+                                        .child(words::renew_leases_error(&error)),
+                                )
+                            })
+                            .when_some(self.error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.bad))
+                                        .child(error),
+                                )
+                            })
+                            .children(self.rows.broken.iter().map(|plugin| {
                                 div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.bad))
+                                    .child(words::broken_plugin(&plugin.id, &plugin.reason))
+                            }))
+                            .when(
+                                self.rows.readable.is_empty()
+                                    && self.rows.broken.is_empty()
+                                    && self.error.is_none(),
+                                |el| {
+                                    el.child(note(
+                                        theme,
+                                        if self.busy {
+                                            words::reading_plugins()
+                                        } else {
+                                            words::no_installed()
+                                        },
+                                    ))
+                                },
+                            )
+                            .children(self.rows.readable.iter().map(|row| {
+                                let manifest = &row.manifest;
+                                let plugin = manifest.clone();
+                                let run_id = manifest.id.clone();
+                                let running = self.running.contains_key(&run_id);
+                                div()
+                                    .id(SharedString::from(manifest.id.clone()))
+                                    .flex_none()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(s.pad_small))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(s.text_title))
-                                            .child(manifest.name.clone()),
-                                    )
+                                    .flex_col()
+                                    .p(px(s.pad))
+                                    .gap(px(s.small))
+                                    .rounded(px(theme.radii.row))
+                                    .border(px(s.card_border_width))
+                                    .border_color(hsla(c.line))
+                                    .bg(hsla(c.card_base))
                                     .child(
                                         div()
                                             .flex()
-                                            .gap(px(s.small))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(s.pad_small))
                                             .child(
-                                                button(
-                                                    theme,
-                                                    "run-plugin",
-                                                    if running {
-                                                        words::running()
-                                                    } else {
-                                                        words::run()
-                                                    },
-                                                    false,
-                                                )
-                                                .when(running, |el| {
-                                                    el.cursor_default()
-                                                        .opacity(theme.opacity.stopped)
-                                                })
-                                                .when(!running, |el| {
-                                                    el.on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.run_plugin(&run_id, window, cx);
-                                                        },
-                                                    ))
-                                                }),
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_size(px(s.text_title))
+                                                            .text_color(hsla(c.ink))
+                                                            .child(manifest.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .font(self.fonts.mono.clone())
+                                                            .text_size(px(s.text_small))
+                                                            .text_color(hsla(c.muted))
+                                                            .child(format!(
+                                                                "{} · {}",
+                                                                manifest.version, manifest.id
+                                                            )),
+                                                    ),
                                             )
                                             .child(
-                                                button(
-                                                    theme,
-                                                    "plugin-activity",
-                                                    words::activity(),
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let theme = this.theme.clone();
-                                                    this.activity = Some(cx.new(|cx| {
-                                                        ActivityPanel::new(&plugin, theme, cx)
-                                                    }));
-                                                    cx.notify();
-                                                })),
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(s.small))
+                                                    .child(
+                                                        button(
+                                                            theme,
+                                                            SharedString::from(format!(
+                                                                "run-plugin-{}",
+                                                                manifest.id
+                                                            )),
+                                                            if running {
+                                                                words::running()
+                                                            } else {
+                                                                words::run()
+                                                            },
+                                                            false,
+                                                        )
+                                                        .text_size(px(s.text_small))
+                                                        .when(!running, |el| {
+                                                            el.text_color(hsla(c.ink)).on_click(
+                                                                cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.run_plugin(
+                                                                            &run_id, window, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                        })
+                                                        .when(running, |el| {
+                                                            disabled(el, theme, false)
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        button(
+                                                            theme,
+                                                            SharedString::from(format!(
+                                                                "plugin-activity-{}",
+                                                                manifest.id
+                                                            )),
+                                                            words::activity(),
+                                                            false,
+                                                        )
+                                                        .text_size(px(s.text_small))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let theme = this.theme.clone();
+                                                                this.activity =
+                                                                    Some(cx.new(|cx| {
+                                                                        ActivityPanel::new(
+                                                                            &plugin, theme, cx,
+                                                                        )
+                                                                    }));
+                                                                this.focus_pending = true;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_color(hsla(c.muted))
-                                    .child(format!("{} · {}", manifest.version, manifest.id)),
-                            )
-                            .when(row.lease_expired, |el| {
-                                el.child(
-                                    div().text_color(hsla(c.warn)).child(words::lease_expired()),
-                                )
-                            })
-                            .children(
-                                row.permissions
-                                    .iter()
-                                    .map(|permission| self.permission(manifest, permission, cx)),
-                            )
-                    })),
+                                    )
+                                    .when(row.lease_expired, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(s.text_small))
+                                                .text_color(hsla(c.warn))
+                                                .child(words::lease_expired()),
+                                        )
+                                    })
+                                    .when(!row.permissions.is_empty(), |el| {
+                                        el.child(div().flex().flex_col().pt(px(s.small)).children(
+                                            row.permissions.iter().map(|permission| {
+                                                self.permission(manifest, permission, cx)
+                                            }),
+                                        ))
+                                    })
+                            })),
+                    ),
+            )
+    }
+
+    fn activity_view(&self, activity: &Entity<ActivityPanel>, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .px(px(s.pad))
+                    .py(px(s.pad_small))
+                    .border_b_1()
+                    .border_color(hsla(c.line_soft))
+                    .child(
+                        button(theme, "plugin-activity-back", words::back(), false)
+                            .text_size(px(s.text_small))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activity = None;
+                                this.root_focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(activity.clone()),
             )
     }
 
@@ -1378,7 +1758,7 @@ impl PluginsWindow {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
-        let disabled = self.busy || permission.unavailable.is_some();
+        let disabled_switch = self.busy || permission.unavailable.is_some();
         let granted = permission.granted;
         let name = permission.name.clone();
         let net_scope = manifest
@@ -1393,41 +1773,50 @@ impl PluginsWindow {
                     net.megabytes_per_day,
                 )
             });
+        let manifest_id = manifest.id.clone();
         let manifest = manifest.clone();
-        let switch = toggle(theme, SharedString::from(name.clone()), granted)
-            .when(disabled, |el| {
-                el.cursor_default()
-                    .opacity(theme.opacity.stopped)
-                    .hover(|style| style.border_color(hsla(c.line)))
-            })
-            .when(!disabled, |el| {
-                el.on_click(cx.listener(move |this, _, _, cx| {
-                    let manifest = manifest.clone();
-                    let name = name.clone();
-                    this.update_rows(
-                        move |paths| {
-                            plugins::require_person()?;
-                            plugins::set_permission(paths, &manifest, &name, !granted, Utc::now())
-                        },
-                        cx,
-                    );
-                }))
-            });
+        let switch = toggle(
+            theme,
+            SharedString::from(format!("perm-{manifest_id}-{name}")),
+            granted,
+        )
+        .when(disabled_switch, |el| {
+            el.cursor_default()
+                .opacity(theme.opacity.disabled)
+                .hover(|style| style.border_color(hsla(c.line)))
+        })
+        .when(!disabled_switch, |el| {
+            el.on_click(cx.listener(move |this, _, _, cx| {
+                let manifest = manifest.clone();
+                let name = name.clone();
+                this.update_rows(
+                    move |paths| {
+                        plugins::require_person()?;
+                        plugins::set_permission(paths, &manifest, &name, !granted, Utc::now())
+                    },
+                    cx,
+                );
+            }))
+        });
         div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(s.pad))
             .px(px(s.pad_small))
-            .py(px(s.small))
-            .rounded(px(theme.radii.row))
+            .py(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line_soft))
             .when(permission.dangerous, |el| {
-                el.bg(hsla(c.warn.fade(theme.opacity.pill_soft)))
+                el.rounded(px(theme.radii.row))
+                    .bg(hsla(c.warn.fade(theme.opacity.pill_soft)))
             })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .text_size(px(s.text_label))
                     .text_color(hsla(if permission.dangerous { c.warn } else { c.text }))
                     .child(permission.name.clone())
                     .when_some(permission.unavailable, |el, reason| {
@@ -1453,30 +1842,42 @@ impl PluginsWindow {
 
 impl Render for PluginsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_focus(window, cx);
         let theme = &self.theme;
         let transparent = theme.transparency.enabled;
         apply_appearance(window, &mut self.applied_appearance, transparent);
         let content = match self.tab {
-            Tab::Marketplace => div()
-                .flex_1()
-                .min_h_0()
-                .child(self.market_tab("marketplace-plugin-list", Channel::Verified, cx))
+            Tab::Marketplace => self
+                .market_tab("marketplace-plugin-list", Channel::Verified, None, cx)
                 .into_any_element(),
             Tab::Community => self.community(window, cx).into_any_element(),
             Tab::Mine => match &self.activity {
-                Some(activity) => activity.clone().into_any_element(),
+                Some(activity) => self.activity_view(activity, cx).into_any_element(),
                 None => self.my_plugins(cx).into_any_element(),
             },
         };
         div()
+            .id("plugins-window")
             .relative()
             .size_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .font(self.fonts.ui.clone())
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if matches!(this.import, Import::Idle) && !this.import_open {
+                        this.root_focus.focus(window, cx);
+                    }
+                }),
+            )
+            .child(self.header(cx))
             .child(self.tabs(cx))
             .child(content)
             .children(match &self.import {
@@ -1495,5 +1896,101 @@ impl Render for PluginsWindow {
                 ),
                 _ => None,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_dismisses_only_the_topmost_plugins_layer() {
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState {
+                busy_import: true,
+                adopt_open: true,
+                review_open: true,
+                import_open: true,
+                activity_open: true,
+            }),
+            PluginsEscapeAction::Ignore
+        );
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState {
+                adopt_open: true,
+                review_open: true,
+                import_open: true,
+                activity_open: true,
+                ..Default::default()
+            }),
+            PluginsEscapeAction::CancelAdopt
+        );
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState {
+                review_open: true,
+                import_open: true,
+                activity_open: true,
+                ..Default::default()
+            }),
+            PluginsEscapeAction::CancelReview
+        );
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState {
+                import_open: true,
+                activity_open: true,
+                ..Default::default()
+            }),
+            PluginsEscapeAction::CloseImport
+        );
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState {
+                activity_open: true,
+                ..Default::default()
+            }),
+            PluginsEscapeAction::CloseActivity
+        );
+        assert_eq!(
+            resolve_plugins_escape(PluginsLayerState::default()),
+            PluginsEscapeAction::CloseWindow
+        );
+    }
+
+    #[test]
+    fn focus_target_tracks_topmost_plugins_layer() {
+        assert_eq!(
+            resolve_plugins_focus(PluginsLayerState {
+                adopt_open: true,
+                import_open: true,
+                ..Default::default()
+            }),
+            PluginsFocusTarget::InstallModal
+        );
+        assert_eq!(
+            resolve_plugins_focus(PluginsLayerState {
+                review_open: true,
+                import_open: true,
+                ..Default::default()
+            }),
+            PluginsFocusTarget::InstallModal
+        );
+        assert_eq!(
+            resolve_plugins_focus(PluginsLayerState {
+                import_open: true,
+                ..Default::default()
+            }),
+            PluginsFocusTarget::ImportUrl
+        );
+        assert_eq!(
+            resolve_plugins_focus(PluginsLayerState {
+                busy_import: true,
+                import_open: true,
+                ..Default::default()
+            }),
+            PluginsFocusTarget::Root
+        );
+        assert_eq!(
+            resolve_plugins_focus(PluginsLayerState::default()),
+            PluginsFocusTarget::Root
+        );
     }
 }

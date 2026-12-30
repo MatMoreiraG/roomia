@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    Styled, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, Styled, Subscription, Task, Window, div, prelude::*, px, relative,
 };
 use roomia_core::instances::{Agent, LoginCheck, LoginState};
 use roomia_term::{
@@ -18,12 +18,42 @@ use roomia_term::{
 use super::{
     RoomiaApp,
     terminal::{exit_text, terminal_config},
-    widgets::{button, hsla, modal_backdrop, modal_card, modal_title},
+    widgets::{
+        Icon, agent_icon, button, disabled, hsla, icon, modal_backdrop, modal_buttons, modal_card,
+        modal_title, pressable, tip,
+    },
 };
-use crate::state::{
-    login::{self, Flow, LoginLaunch, Phase, Provider, Scope, Target, WorkerLogin},
-    settings::ms,
+use crate::{
+    state::{
+        icon_style,
+        login::{self, Flow, LoginLaunch, Phase, Provider, Scope, Target, WorkerLogin},
+        settings::ms,
+    },
+    theme::{Color, Theme},
 };
+
+/// Width of the account-list dialog, matching the mockup's standard modal (`510px` with room for
+/// provider action labels without wrapping).
+const LIST_DIALOG_WIDTH: f32 = 540.0;
+/// Width of the terminal waiting view so login URLs and CLI prompts remain readable.
+const WAITING_DIALOG_WIDTH: f32 = 640.0;
+
+/// Accent colour of a provider icon, matching the sidebar quota palette roles.
+fn provider_color(theme: &Theme, program: &str) -> Color {
+    match program {
+        "claude" => theme.colors.coral,
+        "codex" => theme.colors.teal,
+        "agy" | "gemini" => theme.colors.blue,
+        "opencode" => theme.colors.purple,
+        _ => theme.tint(program),
+    }
+}
+
+/// Clicking the scrim or pressing Escape only dismisses the list view; while an embedded login
+/// terminal runs, dismissal requires an explicit Back or Close button click.
+fn can_dismiss_login(waiting: bool) -> bool {
+    !waiting
+}
 
 /// User-facing strings for the Sign in dialog, routed through `roomia_i18n::t`.
 mod text {
@@ -475,7 +505,7 @@ impl RoomiaApp {
         let Some(screen) = &self.login else {
             return;
         };
-        if screen.waiting.is_some() {
+        if !can_dismiss_login(screen.waiting.is_some()) {
             return;
         }
         cx.stop_propagation();
@@ -489,30 +519,81 @@ impl RoomiaApp {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let body = match &screen.waiting {
-            Some(waiting) => self.login_waiting(waiting, cx),
-            None => self.login_list(screen, cx),
+        let waiting = screen.waiting.as_ref();
+        let width = if waiting.is_some() {
+            WAITING_DIALOG_WIDTH
+        } else {
+            LIST_DIALOG_WIDTH
         };
-        let card = modal_card(theme, s.sidebar_width * 2.6)
+        let (title_text, title_signed) = match waiting {
+            Some(waiting) if waiting.phase == Phase::SignedIn => (login::SIGNED_IN_TITLE, true),
+            Some(_) => (login::WAITING_TITLE, false),
+            None => (login::TITLE, false),
+        };
+        let header = self.login_header(title_text, title_signed, cx);
+        let (body, footer) = match waiting {
+            Some(waiting) => (
+                self.login_waiting_body(waiting, cx),
+                self.login_waiting_footer(waiting, cx),
+            ),
+            None => {
+                let providers = screen
+                    .providers
+                    .clone()
+                    .unwrap_or_else(|| login::providers(&[]));
+                let can_continue = login::can_continue(&providers);
+                (
+                    self.login_list_body(screen, &providers, can_continue, cx),
+                    self.login_list_footer(can_continue, cx),
+                )
+            }
+        };
+        let focus = screen.focus.clone();
+        let focus_on_click = waiting.is_none();
+        let card = modal_card(theme, width)
             .max_w_full()
-            .max_h_full()
+            .max_h(relative(0.9))
+            .min_h_0()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if focus_on_click {
+                    focus.focus(window, cx);
+                }
+                cx.stop_propagation();
+            })
+            .child(header)
             .child(body)
             .when_some(screen.error.clone(), |el, error| {
                 el.child(
                     div()
+                        .id("login-error")
+                        .flex_none()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.bad))
                         .child(error),
                 )
-            });
+            })
+            .child(footer);
         Some(
             modal_backdrop(theme, "login-screen")
                 .p(px(s.pad))
                 .track_focus(&screen.focus)
                 .on_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.login_key(event, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        let waiting = this
+                            .login
+                            .as_ref()
+                            .is_some_and(|screen| screen.waiting.is_some());
+                        if can_dismiss_login(waiting) {
+                            this.close_login(cx);
+                        }
+                    }),
                 )
                 // Keep clicks and scrolls from reaching the window under the screen.
                 .occlude()
@@ -521,93 +602,158 @@ impl RoomiaApp {
         )
     }
 
-    fn login_title(&self, text: impl Into<SharedString>) -> gpui::Div {
-        modal_title(&self.theme, text.into())
-    }
-
-    fn login_list(&self, screen: &LoginScreen, cx: &mut Context<Self>) -> AnyElement {
+    fn login_header(
+        &self,
+        text: impl Into<SharedString>,
+        signed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let providers = screen.providers.clone().unwrap_or_else(|| {
-            // Before the first read: every provider, with no count yet.
-            login::providers(&[])
-        });
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(hsla(if signed { c.good } else { c.ink }))
+            .child(text.into());
+        let close = pressable(
+            div()
+                .id("login-header-close")
+                .flex_none()
+                .size(px(s.button))
+                .rounded(px(theme.radii.button))
+                .flex()
+                .items_center()
+                .justify_center(),
+            theme,
+            theme.radii.button,
+        )
+        .tooltip(tip(
+            text::close().into(),
+            self.theme.clone(),
+            self.fonts.ui.clone(),
+        ))
+        .child(icon(Icon::Close, s.icon, c.faint))
+        .on_click(cx.listener(|this, _, _, cx| this.close_login(cx)));
+        modal_title(theme, title)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad_small))
+            .child(close)
+    }
+
+    fn login_list_body(
+        &self,
+        screen: &LoginScreen,
+        providers: &[Provider],
+        can_continue: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
         let read = screen.providers.is_some();
         let rows = providers.iter().map(|provider| {
             let agent = provider.agent;
             let flow = provider.flow();
             let action = provider.action();
             let signed = provider.count.signed_in > 0;
+            let name = provider.name();
+            let mark = icon_style::icon(theme, name, name);
+            let status_color = if signed { c.good } else { c.faint };
             div()
-                .id(SharedString::from(format!("login-{}", provider.name())))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(s.pad_small))
-                .px(px(s.pad_small))
-                .py(px(s.small))
-                .rounded(px(theme.radii.button))
-                .border_1()
-                .border_color(hsla(if signed { c.good } else { c.line_soft }))
-                .when(action.is_some(), |el| {
-                    el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
-                })
+                .py(px(11.))
+                .border_b_1()
+                .border_color(hsla(c.line))
+                .child(agent_icon(mark, 18., provider_color(theme, name)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
-                                .font(self.fonts.mono.clone())
-                                .text_color(hsla(c.text))
-                                .child(provider.name()),
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(s.text))
+                                .text_color(hsla(c.ink))
+                                .child(name),
                         )
                         .child(
                             div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(if signed { c.good } else { c.faint }))
-                                .child(if read {
-                                    provider.count_line()
-                                } else {
-                                    text::checking().to_owned()
-                                }),
+                                .flex()
+                                .items_center()
+                                .gap(px(s.icon_gap))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(s.status_dot))
+                                        .rounded_full()
+                                        .bg(hsla(status_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(status_color))
+                                        .child(if read {
+                                            provider.count_line()
+                                        } else {
+                                            text::checking().to_owned()
+                                        }),
+                                ),
                         ),
                 )
                 .when_some(action, |el, action| {
                     el.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.accent))
-                            .child(action),
+                        button(
+                            theme,
+                            SharedString::from(format!("login-{name}")),
+                            action,
+                            false,
+                        )
+                        .text_size(px(s.text_small))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.start_login(agent, flow, window, cx),
+                        )),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_login(agent, flow, window, cx)
-                    }))
                 })
         });
-        let can_continue = login::can_continue(&providers);
-        // Everything above the buttons scrolls as one list, so a small window still reaches
-        // every provider and worker login.
-        let content = div()
+        // Everything between the pinned header and footer scrolls as one bounded list, so a
+        // small window or a long account list still reaches every provider, worker and action.
+        div()
             .id("login-list-content")
-            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .child(self.login_title(login::TITLE))
-            .child(text::intro())
+            .pt(px(s.small))
+            .child(
+                div()
+                    .text_size(px(s.text))
+                    .line_height(relative(1.5))
+                    .text_color(hsla(c.muted))
+                    .child(text::intro()),
+            )
             .child(
                 div()
                     .id("login-providers")
                     .flex()
                     .flex_col()
-                    .gap(px(s.small))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
                     .children(rows),
             )
             .child(
@@ -626,56 +772,49 @@ impl RoomiaApp {
             })
             .child(
                 div()
-                    .pt(px(s.small))
-                    .text_color(hsla(c.text))
+                    .pt(px(s.pad_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(s.text_title))
+                    .text_color(hsla(c.ink))
                     .child(text::worker_title()),
             )
             .child(
                 div()
                     .text_size(px(s.text_small))
+                    .line_height(relative(1.5))
+                    .text_color(hsla(c.muted))
                     .child(text::worker_intro()),
             )
-            .child(self.worker_logins(screen, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .min_h_0()
-            .child(content)
-            .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        button(theme, "login-refresh", text::check_again(), false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.read_login(LoginCheck::ForceRefresh, cx)
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button(theme, "login-close", text::close(), false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_login(cx))),
-                    )
-                    .child(
-                        button(
-                            theme,
-                            "login-continue",
-                            text::continue_label(),
-                            can_continue,
-                        )
-                        .when(!can_continue, |el| {
-                            el.cursor_default().text_color(hsla(c.faint))
-                        })
-                        .when(can_continue, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| this.close_login(cx)))
-                        }),
-                    ),
-            )
+            .child(self.worker_logins(screen, cx))
             .into_any_element()
+    }
+
+    fn login_list_footer(&self, can_continue: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = &self.theme;
+        modal_buttons(theme)
+            .items_center()
+            .child(
+                button(theme, "login-refresh", text::check_again(), false).on_click(
+                    cx.listener(|this, _, _, cx| this.read_login(LoginCheck::ForceRefresh, cx)),
+                ),
+            )
+            .child(div().flex_1())
+            .child(
+                button(theme, "login-close", text::close(), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_login(cx))),
+            )
+            .child(
+                button(
+                    theme,
+                    "login-continue",
+                    text::continue_label(),
+                    can_continue,
+                )
+                .when(!can_continue, |el| disabled(el, theme, false))
+                .when(can_continue, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.close_login(cx)))
+                }),
+            )
     }
 
     fn worker_logins(&self, screen: &LoginScreen, cx: &mut Context<Self>) -> AnyElement {
@@ -699,6 +838,9 @@ impl RoomiaApp {
                     .into_any_element();
             }
         };
+        if workers.is_empty() {
+            return div().id("login-workers").into_any_element();
+        }
         let rows = workers.iter().map(|worker| {
             let agent = worker.agent;
             let account = worker.account.clone();
@@ -707,47 +849,83 @@ impl RoomiaApp {
                 LoginState::LoggedOut => c.warn,
                 LoginState::Unknown => c.faint,
             };
+            let mark = icon_style::icon(theme, &worker.account, agent.name());
             div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(s.pad_small))
-                .px(px(s.pad_small))
-                .py(px(s.small))
-                .rounded(px(theme.radii.button))
-                .border_1()
-                .border_color(hsla(c.line_soft))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(hsla(c.line))
+                .child(agent_icon(mark, 16., provider_color(theme, agent.name())))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
-                                .font(self.fonts.mono.clone())
-                                .text_color(hsla(c.text))
-                                .child(format!("{} ({})", worker.shown, agent.name())),
+                                .flex()
+                                .items_baseline()
+                                .gap(px(s.icon_gap))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(s.text))
+                                        .text_color(hsla(c.ink))
+                                        .child(worker.shown.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.muted))
+                                        .child(agent.name()),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(color))
-                                .child(text::worker_state(worker.state)),
+                                .flex()
+                                .items_center()
+                                .gap(px(s.icon_gap))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(s.status_dot))
+                                        .rounded_full()
+                                        .bg(hsla(color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(color))
+                                        .child(text::worker_state(worker.state)),
+                                ),
                         ),
                 )
                 .when(worker.offers_login(), |el| {
                     el.child(
-                        div()
-                            .id(SharedString::from(format!("worker-login-{account}")))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.accent))
-                            .child(text::worker_sign_in())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button(
+                            theme,
+                            SharedString::from(format!("worker-login-{account}")),
+                            text::worker_sign_in(),
+                            false,
+                        )
+                        .text_size(px(s.text_small))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.start_worker_login(agent, &account, window, cx)
-                            })),
+                            },
+                        )),
                     )
                 })
         });
@@ -755,25 +933,18 @@ impl RoomiaApp {
             .id("login-workers")
             .flex()
             .flex_col()
-            .gap(px(s.small))
-            .min_h_0()
-            .max_h(px(s.sidebar_width * 0.7))
-            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(hsla(c.line))
             .children(rows)
             .into_any_element()
     }
 
-    fn login_waiting(&self, waiting: &Waiting, cx: &mut Context<Self>) -> AnyElement {
+    fn login_waiting_body(&self, waiting: &Waiting, _cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
         let signed = waiting.phase == Phase::SignedIn;
         let agent = waiting.agent;
-        let title = if signed {
-            login::SIGNED_IN_TITLE
-        } else {
-            login::WAITING_TITLE
-        };
         let worker = match &waiting.target {
             Target::Worker(account) => Some(account.as_str()),
             Target::Primary | Target::Account(_) => None,
@@ -784,72 +955,95 @@ impl RoomiaApp {
             (None, true) => text::signed_in_note(agent.name()),
             (None, false) => text::waiting_note(agent.name()),
         };
-        // A worker login belongs to an account that exists: it adds none.
-        let another = worker.is_none() && login::can_add_another(agent, signed);
         let exit = waiting.exit.as_ref().filter(|_| !signed).map(|exit| {
             div()
+                .flex_none()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.warn))
                 .child(text::exited_note(&exit_text(exit)))
         });
         div()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .child(
-                self.login_title(title)
-                    .when(signed, |el| el.text_color(hsla(c.good))),
-            )
-            .child(note)
+            .pt(px(s.small))
             .child(
                 div()
+                    .flex_none()
+                    .text_size(px(s.text))
+                    .line_height(relative(1.5))
+                    .text_color(hsla(c.muted))
+                    .child(note),
+            )
+            .child(
+                div()
+                    .id("login-command")
+                    .flex_none()
+                    .px(px(s.pad_small))
+                    .py(px(s.small))
+                    .rounded(px(theme.radii.button))
+                    .border_1()
+                    .border_color(hsla(c.line))
+                    .bg(hsla(c.base))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font(self.fonts.mono.clone())
                     .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
+                    .text_color(hsla(c.muted))
+                    .tooltip(tip(
+                        waiting.display.clone().into(),
+                        self.theme.clone(),
+                        self.fonts.mono.clone(),
+                    ))
                     .child(waiting.display.clone()),
             )
             .child(
                 div()
                     .h(px(s.sidebar_width * 1.3))
+                    .min_h(px(160.))
                     .min_w_0()
                     .rounded(px(theme.radii.row))
+                    .border_1()
+                    .border_color(hsla(c.line))
                     .overflow_hidden()
                     .bg(hsla(theme.terminal.background))
                     .child(waiting.view.clone()),
             )
             .children(exit)
+            .into_any_element()
+    }
+
+    fn login_waiting_footer(&self, waiting: &Waiting, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = &self.theme;
+        let signed = waiting.phase == Phase::SignedIn;
+        let agent = waiting.agent;
+        let worker = matches!(waiting.target, Target::Worker(_));
+        // A worker login belongs to an account that exists: it adds none.
+        let another = !worker && login::can_add_another(agent, signed);
+        modal_buttons(theme)
+            .items_center()
             .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        button(theme, "login-back", text::back(), false).on_click(
-                            cx.listener(|this, _, window, cx| this.login_back(window, cx)),
+                button(theme, "login-back", text::back(), false)
+                    .on_click(cx.listener(|this, _, window, cx| this.login_back(window, cx))),
+            )
+            .child(div().flex_1())
+            .when(signed, |el| {
+                el.when(another, |el| {
+                    el.child(
+                        button(theme, "login-another", text::add_another(), false).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.start_login(agent, Flow::Additional, window, cx)
+                            }),
                         ),
                     )
-                    .child(div().flex_1())
-                    .when(signed, |el| {
-                        el.when(another, |el| {
-                            el.child(
-                                button(theme, "login-another", text::add_another(), false)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_login(agent, Flow::Additional, window, cx)
-                                    })),
-                            )
-                        })
-                        .child(
-                            button(theme, "login-done", text::done(), true).on_click(
-                                cx.listener(|this, _, window, cx| this.login_back(window, cx)),
-                            ),
-                        )
-                    }),
-            )
-            .into_any_element()
+                })
+                .child(
+                    button(theme, "login-done", text::done(), true)
+                        .on_click(cx.listener(|this, _, window, cx| this.login_back(window, cx))),
+                )
+            })
     }
 }
 
@@ -875,6 +1069,12 @@ mod tests {
             }
         }
         keys
+    }
+
+    #[test]
+    fn login_dismissal_is_blocked_only_while_waiting_in_terminal() {
+        assert!(super::can_dismiss_login(false));
+        assert!(!super::can_dismiss_login(true));
     }
 
     #[test]
