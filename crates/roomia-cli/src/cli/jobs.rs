@@ -9,8 +9,9 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use roomia_core::{
     jobs::{Dismissal, Jobs, Status as JobStatus},
+    leaders::new_run_id,
     room::Room,
-    thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId, TurnId},
+    thread::{Author, OperationId, Thread, ThreadId, TurnId},
 };
 
 use super::{
@@ -151,6 +152,27 @@ fn parse_author(author: &str) -> Result<Author> {
     }
 }
 
+fn reply_to_job(
+    room: &Room,
+    thread: &str,
+    message: &str,
+    operation: Option<String>,
+    author: Author,
+    strict: bool,
+) -> Result<serde_json::Value> {
+    let operation = OperationId::new(operation.unwrap_or_else(new_run_id))?;
+    let mut receipt = Jobs::new(room)
+        .send_conversation_turn(room, thread, operation.clone(), author, message, strict)
+        .with_context(|| {
+            format!(
+                "no delivery receipt for reply to {thread} (if retrying, reuse operation ID {:?} with --operation)",
+                operation.as_str()
+            )
+        })?;
+    receipt["operation"] = operation.as_str().into();
+    Ok(receipt)
+}
+
 /// Handle `roomia jobs <action>` subcommands.
 /// `list_json` is `--json` given before the subcommand (`roomia jobs --json status ID`).
 pub(crate) fn jobs_action_command(
@@ -159,7 +181,6 @@ pub(crate) fn jobs_action_command(
     room_path: &Path,
 ) -> Result<()> {
     let room = Room::open(room_path)?;
-    let jobs = Jobs::new(&room);
     match action {
         JobsAction::Reply {
             thread,
@@ -168,46 +189,14 @@ pub(crate) fn jobs_action_command(
             author,
             strict,
         } => {
-            let op = operation
-                .map(OperationId::new)
-                .transpose()?
-                .unwrap_or_else(|| OperationId::new(&message).unwrap());
-            let author_enum = parse_author(&author)?;
-            // Try to use Jobs::send_conversation_turn for conversation threads (jobs with a conversation).
-            // This will enqueue the turn and launch it immediately if the chair is free.
-            // If the job doesn't have a conversation, fall back to Thread::append.
-            let result = jobs.send_conversation_turn(
+            let receipt = reply_to_job(
                 &room,
                 &thread,
-                op.clone(),
-                author_enum.clone(),
                 &message,
+                operation,
+                parse_author(&author)?,
                 strict,
-            );
-            let receipt = match result {
-                Ok(value) => value,
-                Err(_) => {
-                    // Fall back to direct thread append for non-conversation threads.
-                    let thread_id = ThreadId::new(thread.clone())?;
-                    let new_turn = NewTurn {
-                        operation: op,
-                        author: author_enum,
-                        text: message,
-                        state: DeliveryState::Queued,
-                        strict,
-                        job: Some(thread.clone()),
-                    };
-                    let appended = Thread::append(room.path(), &thread_id, new_turn, Utc::now())?;
-                    let turn = appended.turn();
-                    serde_json::json!({
-                        "thread": thread_id.as_str(),
-                        "turn": turn.id.0,
-                        "operation": turn.operation.as_str(),
-                        "state": turn.state,
-                        "started": false,
-                    })
-                }
-            };
+            )?;
             println!("{}", serde_json::to_string(&receipt)?);
         }
         JobsAction::Status { thread, json } => {
@@ -262,7 +251,7 @@ pub(crate) fn jobs_action_command(
         JobsAction::Cancel { thread, turn } => {
             let turn_id = TurnId(turn);
             // Use Jobs::cancel_turn which handles both queued and running turns for conversation threads.
-            let result = jobs.cancel_turn(&thread, turn_id)?;
+            let result = Jobs::new(&room).cancel_turn(&thread, turn_id)?;
             println!("{}", result);
         }
     }
@@ -604,6 +593,131 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    const CONVERSATION_JOB: &str = "chair-job";
+
+    fn save_conversation_job(room: &Room, status: &str) -> Result<PathBuf> {
+        let jobs_dir = room.path().join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        let job = json!({
+            "id": CONVERSATION_JOB,
+            "agent": "codex",
+            "task": "read-only conversation",
+            "status": status,
+            "chair": 1,
+            "pid": std::process::id(),
+            "started": Utc::now(),
+            "session": "session-1",
+            "conversation": {"round_trips": 1, "limit": 3, "on_limit": "ask"},
+        });
+        fs::write(jobs_dir.join("chair-job.json"), serde_json::to_vec(&job)?)?;
+        Ok(jobs_dir)
+    }
+
+    #[test]
+    fn job_reply_keeps_multiline_text_and_reuses_only_explicit_operation_ids() -> Result<()> {
+        use roomia_platform::fs::FileLock as _;
+
+        let (_state_dir, _state) = crate::cli::test_support::temp_state();
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs_dir = save_conversation_job(&room, "running")?;
+        let runner = fs::File::create(jobs_dir.join("chair-job.run"))?;
+        runner.lock_file()?;
+
+        let message = "First line\nSecond line";
+        let reply = |operation| {
+            reply_to_job(
+                &room,
+                CONVERSATION_JOB,
+                message,
+                operation,
+                Author::Person,
+                false,
+            )
+        };
+        let first = reply(None)?;
+        let second = reply(None)?;
+        assert_eq!(first["state"], "queued");
+        assert_eq!(second["state"], "queued");
+        assert_ne!(first["operation"], second["operation"]);
+        assert_ne!(first["turn"], second["turn"]);
+
+        let operation = first["operation"]
+            .as_str()
+            .context("missing operation ID")?;
+        assert_eq!(reply(Some(operation.into()))?, first);
+        let error = reply(None).unwrap_err();
+        assert!(format!("{error:#}").contains("conversation limit of 3 round trips"));
+        let thread = Thread::load(room.path(), &ThreadId::new(CONVERSATION_JOB)?)?
+            .context("missing conversation thread")?;
+        assert_eq!(thread.turns.len(), 2);
+        assert!(thread.turns.iter().all(|turn| turn.text == message));
+        Ok(())
+    }
+
+    #[test]
+    fn job_reply_rejection_creates_no_thread() -> Result<()> {
+        let (_state_dir, _state) = crate::cli::test_support::temp_state();
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let error = jobs_action_command(
+            JobsAction::Reply {
+                thread: "missing".into(),
+                message: "follow up".into(),
+                operation: Some("retry-id".into()),
+                author: "person".into(),
+                strict: false,
+            },
+            false,
+            room.path(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no job matches missing"));
+        assert!(Thread::load(room.path(), &ThreadId::new("missing")?)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn job_reply_reports_an_error_after_saving_and_identifies_the_retry() -> Result<()> {
+        let (_state_dir, _state) = crate::cli::test_support::temp_state();
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs_dir = save_conversation_job(&room, "done")?;
+        // Reading the previous reply fails after the new turn has been saved.
+        fs::create_dir(jobs_dir.join("chair-job.md"))?;
+        let reply = |operation| {
+            reply_to_job(
+                &room,
+                CONVERSATION_JOB,
+                "follow up",
+                operation,
+                Author::Person,
+                false,
+            )
+        };
+        let error = reply(None).unwrap_err();
+        let thread_id = ThreadId::new(CONVERSATION_JOB)?;
+        let thread = Thread::load(room.path(), &thread_id)?.context("missing saved turn")?;
+        assert_eq!(thread.turns.len(), 1);
+        let operation = thread.turns[0].operation.as_str();
+        let reported = format!("{error:#}");
+        assert!(
+            reported.contains("could not read the last reply"),
+            "{reported}"
+        );
+        assert!(reported.contains(operation), "{reported}");
+        assert!(reply(Some(operation.into())).is_err());
+        assert_eq!(
+            Thread::load(room.path(), &thread_id)?
+                .context("missing saved turn")?
+                .turns
+                .len(),
+            1
+        );
+        Ok(())
+    }
 
     /// #394: a kept checkout with nothing to save offers no recovery steps.
     #[test]
