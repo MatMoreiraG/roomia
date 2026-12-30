@@ -439,8 +439,6 @@ impl ProjectCommits {
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
             .into_any_element()
         } else if self.list_task.is_some() {
             message(labels::loading().into()).into_any_element()
@@ -514,7 +512,7 @@ impl ProjectCommits {
                     let program = blame::program(agent);
                     agent_icon(
                         icon_style::icon(theme, agent, &program),
-                        s.icon,
+                        16.,
                         theme.tint(&program),
                     )
                     .into_any_element()
@@ -525,75 +523,72 @@ impl ProjectCommits {
                         .child(owner_initial(row.author_name()))
                         .into_any_element()
                 };
-                div()
-                    .id(("project-commit", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .h(px(s.project_row_height))
-                    .px(px(s.pad_small))
-                    .gap(px(s.icon_gap))
-                    .whitespace_nowrap()
-                    .rounded(px(theme.radii.row))
-                    .text_size(px(s.project_list_text))
-                    .font_features(features.clone())
-                    .when(is_selected, |el| el.bg(hsla(c.raised)))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(s.icon))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mark),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(hsla(c.text))
-                            .child(row.subject().to_owned()),
-                    )
-                    .children(publish_label(row.publish).map(|label| {
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.warn))
-                            .child(label)
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(row.short_sha().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(age.clone()),
-                    )
-                    .child(
-                        revert_button(theme, ("project-commit-revert", ix), row.sha(), cx)
-                            .h(px(s.project_row_height - s.tiny))
-                            .text_size(px(s.text_small)),
-                    )
-                    .tooltip(wrapped_tip(
-                        commit_tooltip(row, &age).into(),
-                        theme.clone(),
-                        tooltip_font.clone(),
-                        s.project_list_width,
-                    ))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.commits.select_row(ix, cx);
-                    }))
-                    .into_any_element()
+                crate::views::project::list_row(
+                    div().id(("project-commit", ix)),
+                    theme,
+                    is_selected,
+                )
+                .items_center()
+                .gap(px(s.gap))
+                .py(px(11.))
+                .whitespace_nowrap()
+                .text_size(px(s.project_list_text))
+                .font_features(features.clone())
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(hsla(c.text))
+                        .child(row.subject().to_owned()),
+                )
+                .children(publish_label(row.publish).map(|label| {
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(label)
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .font(font.clone())
+                        .text_size(px(s.time))
+                        .text_color(hsla(c.faint))
+                        .child(row.short_sha().to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(age.clone()),
+                )
+                .child(
+                    revert_button(theme, ("project-commit-revert", ix), row.sha(), cx)
+                        .h(px(s.project_row_height - s.tiny))
+                        .text_size(px(s.text_small)),
+                )
+                .tooltip(wrapped_tip(
+                    commit_tooltip(row, &age).into(),
+                    theme.clone(),
+                    tooltip_font.clone(),
+                    s.project_list_width,
+                ))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.commits.select_row(ix, cx);
+                }))
+                .into_any_element()
             })
             .collect()
     }

@@ -830,8 +830,6 @@ impl ProjectIssues {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(s.pad_small))
-                .py(px(s.tiny))
                 .into_any_element()
             }
         };
@@ -1125,20 +1123,11 @@ impl ProjectIssues {
                     Work::Landed => c.good,
                     Work::NoCommit | Work::Closed => c.faint,
                 };
-                div()
-                    .id(("project-issue", ix))
-                    .w_full()
-                    .flex()
+                crate::views::project::list_row(div().id(("project-issue", ix)), theme, selected)
                     .items_center()
-                    .h(px(s.project_row_height))
-                    .px(px(s.pad_small))
-                    .gap(px(s.icon_gap))
+                    .gap(px(15.))
                     .whitespace_nowrap()
-                    .rounded(px(theme.radii.row))
                     .text_size(px(s.project_list_text))
-                    .when(selected, |el| el.bg(hsla(c.raised)))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
                     .child(div().flex_none().text_color(hsla(mark_color)).child(mark))
                     .child(
                         div()
@@ -1151,7 +1140,8 @@ impl ProjectIssues {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.text))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
                             .child(issue.title.clone()),
                     )
                     .child(

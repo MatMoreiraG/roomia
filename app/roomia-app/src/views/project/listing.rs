@@ -4,6 +4,53 @@ use crate::{
     views::widgets::{agent_icon, wrapped_tip},
 };
 
+fn search_icon(color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = 15. / 24.;
+            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+            let radius = point(px(7. * scale), px(7. * scale));
+            let mut path = gpui::PathBuilder::stroke(px(2. * scale));
+            path.move_to(at(17., 10.));
+            path.arc_to(radius, px(0.), false, true, at(3., 10.));
+            path.arc_to(radius, px(0.), false, true, at(17., 10.));
+            path.move_to(at(15., 15.));
+            path.line_to(at(21., 21.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(15.))
+    .flex_none()
+}
+
+fn disclosure(open: bool, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x: f32, y: f32| {
+                bounds.origin
+                    + if open {
+                        point(px(y), px(x))
+                    } else {
+                        point(px(x), px(y))
+                    }
+            };
+            let mut path = gpui::PathBuilder::stroke(px(1.2));
+            path.move_to(at(4.875, 3.25));
+            path.line_to(at(8.125, 6.5));
+            path.line_to(at(4.875, 9.75));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+    .flex_none()
+}
+
 impl ProjectView {
     pub(super) fn rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(Ok(read)) = &self.read else {
@@ -27,161 +74,173 @@ impl ProjectView {
                 } else {
                     read.index.change(&child.path).is_some()
                 };
-                let glyph = if child.is_dir {
-                    Icon::Folder
-                } else {
-                    Icon::File
-                };
                 // Beside an open file its row is the highlighted one; otherwise the keyboard's.
                 let highlighted = match open {
                     Some(open) => child.path == open,
                     None => ix == self.listing.selected(),
                 };
-                let name = if child.is_dir || highlighted {
-                    c.text
+                let depth = row.depth;
+                let name_width = if depth > 0 {
+                    99.
+                } else if child.is_dir {
+                    105.
                 } else {
-                    c.muted
+                    124.
                 };
-                div()
-                    .id(("project-row", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .h(px(self.list_row_height()))
-                    .px(px(s.pad_small))
-                    .gap(px(s.icon_gap))
-                    .rounded(px(theme.radii.row))
-                    .text_size(px(s.project_list_text))
-                    .when(highlighted, |el| el.bg(hsla(c.raised)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.icon_gap))
-                            .min_w_0()
-                            .when(last.is_some(), |el| el.flex_none().w(relative(0.4)))
-                            .pl(px(row.depth as f32 * s.icon))
+                let radius = if child.is_dir {
+                    theme.radii.card
+                } else {
+                    theme.radii.button
+                };
+                let entry =
+                    crate::views::widgets::pressable(div().id(("project-row", ix)), theme, radius)
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .h_full()
+                        .px(px(10.))
+                        .gap(px(9.))
+                        .rounded(px(radius))
+                        .text_size(px(s.project_list_text))
+                        .text_color(hsla(c.text))
+                        .when(highlighted, |el| {
+                            el.bg(hsla(c.blue.alpha(0.18))).shadow(vec![
+                                gpui::BoxShadow::new(px(s.marker), px(0.), hsla(c.blue)).inset(),
+                            ])
+                        })
+                        .when(child.is_dir, |el| {
+                            el.child(disclosure(row.open, hsla(c.muted)))
+                        })
+                        .child(if child.is_dir {
+                            icon(Icon::Folder, 17., c.blue)
+                        } else {
+                            icon(Icon::File, 15., c.muted)
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(child.is_dir, |el| {
+                                    el.font_weight(FontWeight::SEMIBOLD).text_color(hsla(c.ink))
+                                })
+                                .when(last.is_some(), |el| el.flex_none().w(px(name_width)))
+                                .child(child.name.clone()),
+                        )
+                        .when(changed, |el| {
+                            el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
+                        })
+                        .when_some(last, |el, last| {
+                            let who = last.agent.as_deref().unwrap_or(&last.author);
+                            let mark = if let Some(agent) = &last.agent {
+                                let program = blame::program(agent);
+                                agent_icon(
+                                    icon_style::icon(theme, agent, &program),
+                                    16.,
+                                    theme.tint(&program),
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .text_color(hsla(c.muted))
+                                    .child(
+                                        last.author
+                                            .trim()
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_uppercase()
+                                            .to_string(),
+                                    )
+                                    .into_any_element()
+                            };
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(hsla(c.muted))
+                                    .child(last.subject.clone()),
+                            )
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(s.icon))
+                                    .w(px(28.))
+                                    .font(self.code.font.clone())
+                                    .text_right()
+                                    .text_size(px(s.time))
                                     .text_color(hsla(c.faint))
-                                    .children(child.is_dir.then_some(if row.open {
-                                        "▾"
-                                    } else {
-                                        "▸"
-                                    })),
+                                    .child(wiki_parts::age(last.time, now)),
                             )
-                            .child(icon(
-                                glyph,
-                                s.icon,
-                                if child.is_dir { c.accent } else { c.faint },
-                            ))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(hsla(name))
-                                    .child(child.name.clone()),
-                            ),
-                    )
-                    .when(changed, |el| {
-                        el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
-                    })
-                    .when_some(last, |el, last| {
-                        let who = last.agent.as_deref().unwrap_or(&last.author);
-                        let mark = if let Some(agent) = &last.agent {
-                            let program = blame::program(agent);
-                            agent_icon(
-                                icon_style::icon(theme, agent, &program),
-                                s.icon,
-                                theme.tint(&program),
+                                    .flex_none()
+                                    .w(px(18.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(mark),
                             )
-                            .into_any_element()
-                        } else {
-                            div()
-                                .text_color(hsla(c.muted))
-                                .child(
-                                    last.author
-                                        .trim()
-                                        .chars()
-                                        .next()
-                                        .unwrap_or('?')
-                                        .to_uppercase()
-                                        .to_string(),
+                            .tooltip(wrapped_tip(
+                                format!(
+                                    "{} · {} · {}",
+                                    last.subject,
+                                    who,
+                                    relative_age((now - last.time).num_seconds())
                                 )
-                                .into_any_element()
-                        };
-                        el.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.muted))
-                                .child(last.subject.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(wiki_parts::age(last.time, now)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(s.icon))
-                                .flex()
-                                .justify_center()
-                                .child(mark),
-                        )
-                        .tooltip(wrapped_tip(
-                            format!(
-                                "{} · {} · {}",
-                                last.subject,
-                                who,
-                                relative_age((now - last.time).num_seconds())
-                            )
-                            .into(),
-                            theme.clone(),
-                            self.code.font.clone(),
-                            s.project_list_width,
-                        ))
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .on_click({
-                        let path = child.path.clone();
-                        let is_dir = child.is_dir;
-                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                            if is_dir {
-                                view.toggle_dir(ix, window, cx);
-                            } else {
-                                view.focus(window, cx);
-                                if event.click_count() >= 2 {
-                                    view.open_file(path.clone(), cx);
-                                } else {
-                                    view.loading = None;
-                                    view.notice = None;
-                                    view.preview = ProjectPreview::default();
-                                    if view.listing.file().is_some() {
-                                        view.listing.close_file();
-                                        view.drop_file();
-                                    }
-                                    view.listing.select(ix);
-                                    view.select_preview(cx);
-                                    cx.notify();
-                                }
-                            }
+                                .into(),
+                                theme.clone(),
+                                self.code.font.clone(),
+                                s.project_list_width,
+                            ))
                         })
-                    })
+                        .on_click({
+                            let path = child.path.clone();
+                            let is_dir = child.is_dir;
+                            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                                if is_dir {
+                                    view.toggle_dir(ix, window, cx);
+                                } else {
+                                    view.focus(window, cx);
+                                    if event.click_count() >= 2 {
+                                        view.open_file(path.clone(), cx);
+                                    } else {
+                                        view.loading = None;
+                                        view.notice = None;
+                                        view.preview = ProjectPreview::default();
+                                        if view.listing.file().is_some() {
+                                            view.listing.close_file();
+                                            view.drop_file();
+                                        }
+                                        view.listing.select(ix);
+                                        view.select_preview(cx);
+                                        cx.notify();
+                                    }
+                                }
+                            })
+                        });
+                // Each ancestor contributes its margin, guide and padding outside the selection.
+                div()
+                    .flex()
+                    .w_full()
+                    .h(px(self.list_row_height()))
+                    .overflow_hidden()
+                    .children((0..depth).map(|_| {
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .ml(px(16.))
+                            .border_l_1()
+                            .border_color(hsla(c.line))
+                            .pl(px(9.))
+                    }))
+                    .child(entry)
                     .into_any_element()
             })
             .collect()
     }
 
-    /// The room's name with the "Find a file" box beside it.
+    /// The room's name with the "Find a file" box below it.
     pub(super) fn tree_head(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
@@ -197,35 +256,44 @@ impl ProjectView {
         div()
             .flex_none()
             .flex()
-            .items_center()
-            .gap(px(s.pad))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
+            .flex_col()
+            .gap(px(s.tiny))
+            .mb(px(10.))
             .child(
                 div()
+                    .px(px(s.pad_small))
+                    .pb(px(s.pad))
+                    .text_size(px(19.))
+                    .text_color(hsla(c.ink))
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(self.title.clone()),
             )
             .child(
                 div()
                     .id("project-find")
                     .track_focus(&self.find_focus)
-                    .flex_1()
-                    .min_w(relative(0.4))
-                    .h(px(s.button + s.small))
-                    .px(px(s.pad_small))
+                    .flex_none()
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .gap(px(7.))
                     .flex()
                     .items_center()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .rounded(px(theme.radii.button))
+                    .bg(hsla(c.quiet))
+                    .rounded(px(theme.radii.input))
                     .border_1()
-                    .border_color(hsla(if focused { c.accent } else { c.line }))
+                    .border_color(hsla(c.line))
+                    .when(focused, |el| {
+                        el.shadow(vec![crate::views::widgets::focus_ring(theme)])
+                    })
                     .cursor_text()
-                    .text_size(px(s.text_label))
-                    .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
+                    .text_size(px(13.))
+                    .text_color(hsla(if empty && !focused { c.muted } else { c.text }))
+                    .child(search_icon(hsla(c.muted)))
                     .child(shown)
                     .on_mouse_down(
                         gpui::MouseButton::Left,

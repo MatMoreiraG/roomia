@@ -848,8 +848,11 @@ impl ProjectPrs {
     ) {
         let Some(repository) = self.repository.clone() else {
             if let Some((kind, _)) = self.actions.begin_confirmed_action(number) {
-                self.actions
-                    .finish_action(number, kind, Err(labels::no_github_remote().to_owned()));
+                self.actions.finish_action(
+                    number,
+                    kind,
+                    Err(labels::no_github_remote().to_owned()),
+                );
             }
             cx.notify();
             return;
@@ -1068,9 +1071,7 @@ impl ProjectPrs {
         .track_scroll(&self.list_scroll)
         .flex_1()
         .min_h_0()
-        .w_full()
-        .px(px(s.pad_small))
-        .py(px(s.tiny));
+        .w_full();
 
         let load_more_bar = self.state.has_more().then(|| {
             div()
@@ -1103,9 +1104,9 @@ impl ProjectPrs {
 
         let list_pane = div()
             .flex_none()
-            .w(relative(0.36))
-            .min_w(px(s.project_list_width * 0.85))
-            .max_w(px(420.0))
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
             .min_h_0()
             .flex()
             .flex_col()
@@ -1280,69 +1281,64 @@ impl ProjectPrs {
                 let state_fg = state_color(theme, pr.state);
                 let theme_click = theme.clone();
 
-                div()
-                    .id(("project-pr-row", ix))
-                    .w_full()
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_start()
-                    .gap(px(s.pad_small))
-                    .cursor_pointer()
-                    .font_features(features.clone())
-                    .when(is_selected, |el| el.bg(hsla(c.raised)))
-                    .hover(|el| el.bg(hsla(c.hover)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(5.0))
-                            .child(tint_dot(theme, dot_color, true)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(s.tiny))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(s.text_label))
-                                            .text_color(hsla(c.text))
-                                            .child(pr.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(s.text_small))
-                                            .text_color(hsla(state_fg))
-                                            .child(state_label(pr.state)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(c.faint))
-                                    .child(meta),
-                            ),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.prs.select_row(ix, &theme_click, &view.repo, cx);
-                    }))
-                    .into_any_element()
+                crate::views::project::list_row(
+                    div().id(("project-pr-row", ix)),
+                    theme,
+                    is_selected,
+                )
+                .items_start()
+                .gap(px(s.pad))
+                .font_features(features.clone())
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(5.0))
+                        .child(tint_dot(theme, dot_color, true)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(s.icon_gap))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(s.tiny))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(s.text_label))
+                                        .text_color(hsla(c.ink))
+                                        .child(pr.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(state_fg))
+                                        .child(state_label(pr.state)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(meta),
+                        ),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.prs.select_row(ix, &theme_click, &view.repo, cx);
+                }))
+                .into_any_element()
             })
             .collect()
     }
@@ -1406,7 +1402,10 @@ impl ProjectPrs {
 
         let actions_bar = match self.state.detail() {
             DetailState::Ready(detail) => {
-                Some(self.actions.render(theme, detail, self.repository.is_some(), cx))
+                Some(
+                    self.actions
+                        .render(theme, detail, self.repository.is_some(), cx),
+                )
             }
             DetailState::Idle | DetailState::Loading { .. } | DetailState::Failed { .. } => None,
         };
@@ -1491,13 +1490,11 @@ impl ProjectPrs {
 
         div()
             .flex_none()
-            .px(px(s.pad))
-            .py(px(s.pad_small))
+            .px(px(s.page_pad))
+            .pt(px(s.page_pad))
             .flex()
             .flex_col()
-            .gap(px(s.tiny))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .gap(px(s.gap))
             .child(
                 div()
                     .flex()
@@ -1516,8 +1513,8 @@ impl ProjectPrs {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(s.text_label))
-                                    .text_color(hsla(c.text))
+                                    .text_size(px(s.h1))
+                                    .text_color(hsla(c.ink))
                                     .child(pull.title.clone()),
                             )
                             .child(
@@ -1573,6 +1570,9 @@ impl ProjectPrs {
             .min_h_0()
             .flex()
             .flex_col()
+            .gap(px(theme.sizes.gap))
+            .pt(px(theme.sizes.gap))
+            .px(px(theme.sizes.page_pad))
             .children((!detail.checks.is_empty()).then(|| self.render_checks_box(theme, detail)))
             .child(self.render_changed_files(theme, detail, cx))
             .child(self.render_diff_section(theme, code, cx))
@@ -1581,17 +1581,11 @@ impl ProjectPrs {
     fn render_checks_box(&self, theme: &Theme, detail: &PullDetailData) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
-        div()
+        super::detail_box(theme)
             .flex_none()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
             .child(
                 div()
                     .flex_none()
-                    .px(px(s.pad))
-                    .py(px(s.tiny))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .child(format!(
@@ -1607,11 +1601,9 @@ impl ProjectPrs {
                     .track_scroll(&self.checks_scroll)
                     .overflow_y_scroll()
                     .max_h(px(CHECKS_MAX_HEIGHT))
-                    .px(px(s.pad))
-                    .pb(px(s.tiny))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(s.pad_small))
                     .children(detail.checks.iter().map(|check| {
                         let color = check_outcome_color(theme, check.outcome);
                         let label = match &check.workflow {
@@ -1621,7 +1613,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(s.icon_gap))
+                            .gap(px(9.))
                             .text_size(px(s.text_small))
                             .child(tint_dot(theme, color, true))
                             .child(
@@ -1654,8 +1646,6 @@ impl ProjectPrs {
 
         let header = div()
             .flex_none()
-            .px(px(s.pad))
-            .py(px(s.tiny))
             .text_size(px(s.text_small))
             .text_color(hsla(c.muted))
             .child(labels::files_count(detail.files.len()));
@@ -1663,8 +1653,6 @@ impl ProjectPrs {
         let list = if detail.files.is_empty() {
             div()
                 .flex_none()
-                .px(px(s.pad))
-                .pb(px(s.pad_small))
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.faint))
                 .child(labels::no_files())
@@ -1675,22 +1663,17 @@ impl ProjectPrs {
                 .track_scroll(&self.files_scroll)
                 .overflow_y_scroll()
                 .max_h(px(FILES_LIST_MAX_HEIGHT))
-                .px(px(s.pad_small))
-                .pb(px(s.tiny))
                 .flex()
                 .flex_col()
+                .gap(px(s.pad_small))
                 .children(detail.files.iter().enumerate().map(|(ix, file)| {
                     self.render_file_row(theme, ix, file, selected_file == Some(&file.path), cx)
                 }))
                 .into_any_element()
         };
 
-        div()
+        super::detail_box(theme)
             .flex_none()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
             .child(header)
             .child(list)
     }
@@ -1707,20 +1690,15 @@ impl ProjectPrs {
         let c = &theme.colors;
         let path = file.path.clone();
 
-        div()
-            .id(("pulls-detail-file", ix))
+        crate::views::widgets::pressable(div().id(("pulls-detail-file", ix)), theme, 0.)
             .w_full()
+            .flex_none()
             .flex()
             .items_center()
-            .h(px(s.project_row_height))
-            .px(px(s.pad_small))
-            .gap(px(s.icon_gap))
+            .gap(px(9.))
             .whitespace_nowrap()
-            .rounded(px(theme.radii.row))
-            .text_size(px(s.text_small))
-            .when(selected, |el| el.bg(hsla(c.raised)))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .text_size(px(s.text))
+            .when(selected, |el| super::selected_row(el, theme))
             .child(icon(Icon::File, s.icon, c.muted))
             .child(
                 div()
@@ -1874,20 +1852,18 @@ impl ProjectPrs {
                 .overflow_y_scroll()
                 .flex_none()
                 .max_h(px(CONVERSATION_MAX_HEIGHT))
-                .px(px(s.pad))
+                .px(px(s.page_pad))
                 .py(px(s.pad_small))
                 .border_b_1()
                 .border_color(hsla(c.line_soft))
                 .flex()
                 .flex_col()
-                .gap(px(s.pad_small))
-                .text_size(px(s.text_small))
+                .gap(px(s.gap))
+                .text_size(px(s.text))
                 .when(!detail.body.is_empty(), |el| {
                     el.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(s.tiny))
+                        super::detail_box(theme)
+                            .flex_none()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1902,7 +1878,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.tiny))
+                            .gap(px(s.gap))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1914,12 +1890,12 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                super::detail_box(theme)
+                                    .flex_none()
                                     .child(
                                         div()
-                                            .text_color(hsla(c.faint))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(hsla(c.text))
                                             .child(format!("{author} · {}", review.state)),
                                     )
                                     .when(!review.body.is_empty(), |el| {
@@ -1937,7 +1913,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.tiny))
+                            .gap(px(s.gap))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1949,12 +1925,12 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                super::detail_box(theme)
+                                    .flex_none()
                                     .child(
                                         div()
-                                            .text_color(hsla(c.faint))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(hsla(c.text))
                                             .child(format!("{author} · {}", comment.created_at)),
                                     )
                                     .child(

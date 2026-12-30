@@ -353,8 +353,6 @@ impl ProjectChanges {
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
             .into_any_element()
         } else if self.read_task.is_some() {
             message(labels::loading().into()).into_any_element()
@@ -387,7 +385,14 @@ impl ProjectChanges {
                     .clone()
                     .map(|error| message(error.into()).text_color(hsla(c.warn))),
             )
-            .child(body)
+            .child(
+                detail_box(theme)
+                    .mx(px(s.page_pad))
+                    .my(px(s.gap))
+                    .flex_1()
+                    .min_h_0()
+                    .child(body),
+            )
             .children(self.commit.render_form(theme, &self.state, window, cx));
 
         pane.child(self.summary_bar(theme, cx))
@@ -436,7 +441,9 @@ impl ProjectChanges {
                 .text_size(px(s.text_small))
                 .child(
                     div()
-                        .text_color(hsla(c.muted))
+                        .text_size(px(s.h1))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(c.ink))
                         .child(labels::files(totals.files)),
                 )
                 .child(
@@ -464,10 +471,8 @@ impl ProjectChanges {
             .items_center()
             .justify_between()
             .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .px(px(s.page_pad))
+            .pt(px(s.page_pad))
             .child(
                 div()
                     .flex()
@@ -534,17 +539,12 @@ impl ProjectChanges {
         let s = &theme.sizes;
         let c = &theme.colors;
         let (title, color) = section_meta(section, theme);
-        div()
-            .id(("project-changes-section", item_ix))
+        crate::views::widgets::pressable(div().id(("project-changes-section", item_ix)), theme, 0.)
             .w_full()
             .h(px(s.project_row_height))
-            .px(px(s.pad_small))
             .flex()
             .items_center()
-            .gap(px(s.icon_gap))
-            .rounded(px(theme.radii.row))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .gap(px(9.))
             .child(check_box(theme, self.state.section_checked_state(section)))
             .child(
                 div()
@@ -583,21 +583,15 @@ impl ProjectChanges {
         let added = row.change.added;
         let removed = row.change.removed;
 
-        div()
-            .id(("project-change-row", row_ix))
+        crate::views::widgets::pressable(div().id(("project-change-row", row_ix)), theme, 0.)
             .w_full()
             .h(px(s.project_row_height))
-            .px(px(s.pad_small))
-            .pl(px(s.pad_small + s.icon))
             .flex()
             .items_center()
-            .gap(px(s.icon_gap))
+            .gap(px(9.))
             .whitespace_nowrap()
-            .rounded(px(theme.radii.row))
             .text_size(px(s.project_list_text))
-            .when(is_selected, |el| el.bg(hsla(c.raised)))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .when(is_selected, |el| selected_row(el, theme))
             .child(
                 div()
                     .id(("project-change-check", row_ix))
@@ -613,6 +607,7 @@ impl ProjectChanges {
                         cx.stop_propagation();
                     })),
             )
+            .child(icon(Icon::File, 14., c.muted))
             .child(
                 div()
                     .flex_1()
@@ -630,7 +625,7 @@ impl ProjectChanges {
                 el.child(
                     div()
                         .flex_none()
-                        .text_size(px(s.text_small))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(hsla(c.diff_added))
                         .child(format!("+{count}")),
                 )
@@ -639,7 +634,7 @@ impl ProjectChanges {
                 el.child(
                     div()
                         .flex_none()
-                        .text_size(px(s.text_small))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(hsla(c.diff_removed))
                         .child(format!("-{count}")),
                 )
