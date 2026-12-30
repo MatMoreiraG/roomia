@@ -12,9 +12,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    AnyElement, Context, Div, ElementId, FocusHandle, Font, FontWeight, IntoElement, KeyDownEvent,
     Keystroke, MouseButton, ParentElement, ScrollHandle, ScrollStrategy, SharedString, Styled,
-    Task, UniformListScrollHandle, deferred, div, prelude::*, px, uniform_list,
+    Task, UniformListScrollHandle, deferred, div, prelude::*, px, relative, uniform_list,
 };
 use roomia_core::github;
 
@@ -22,6 +22,7 @@ use super::{
     project::{
         ProjectSource, ProjectView, git,
         issue_form::{IssueActions, NewIssueForm, words as form_words},
+        search_icon,
     },
     widgets::{button, hsla, menu_card},
 };
@@ -766,6 +767,7 @@ impl ProjectIssues {
     pub(super) fn render(
         &self,
         theme: &Arc<Theme>,
+        mono: &Font,
         source: &ProjectSource,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -821,10 +823,13 @@ impl ProjectIssues {
             }
             Some(_) => {
                 let theme = theme.clone();
+                let mono = mono.clone();
                 uniform_list(
                     "project-issues",
                     self.visible.len(),
-                    cx.processor(move |view, range, _, cx| view.issues.rows(&theme, range, cx)),
+                    cx.processor(move |view, range, _, cx| {
+                        view.issues.rows(&theme, &mono, range, cx)
+                    }),
                 )
                 .track_scroll(&self.scroll)
                 .flex_1()
@@ -864,30 +869,42 @@ impl ProjectIssues {
         let input = div()
             .id("issues-title-filter")
             .track_focus(&self.input_focus)
-            .flex_1()
-            .min_w(px(s.project_list_width * 0.5))
-            .h(px(s.button + s.small))
-            .px(px(s.pad_small))
+            .flex_none()
+            .w(relative(0.16))
+            .min_w(px(145.))
+            .max_w(px(270.))
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(7.))
             .flex()
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .rounded(px(theme.radii.button))
+            .bg(hsla(c.quiet))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(c.line))
             .focus(|style| style.border_color(hsla(c.accent)))
             .cursor_text()
-            .text_size(px(s.text_label))
-            .map(|el| {
-                if empty {
-                    el.text_color(hsla(c.faint))
-                        .child(words::filter_placeholder())
-                } else {
-                    el.child(before)
-                        .child(div().text_color(hsla(c.accent)).child("▏"))
-                        .child(after)
-                }
-            })
+            .text_size(px(13.))
+            .child(search_icon(hsla(c.muted)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .overflow_hidden()
+                    .map(|el| {
+                        if empty {
+                            el.text_color(hsla(c.faint))
+                                .child(words::filter_placeholder())
+                        } else {
+                            el.child(before)
+                                .child(div().text_color(hsla(c.accent)).child("▏"))
+                                .child(after)
+                        }
+                    }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _, window, cx| {
@@ -911,15 +928,17 @@ impl ProjectIssues {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
+            .min_h(px(50.))
+            .gap(px(7.))
+            .px(px(s.page_pad))
+            .py(px(10.))
             .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .border_color(hsla(c.line))
             .child(self.filter(theme, Menu::State, cx))
             .child(self.filter(theme, Menu::Category, cx))
             .child(self.filter(theme, Menu::Work, cx))
             .child(input)
+            .child(div().flex_1())
             .when(self.data.is_some(), |el| {
                 el.child(
                     div()
@@ -1100,6 +1119,7 @@ impl ProjectIssues {
     fn rows(
         &self,
         theme: &Theme,
+        mono: &Font,
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
@@ -1132,6 +1152,8 @@ impl ProjectIssues {
                     .child(
                         div()
                             .flex_none()
+                            .font(mono.clone())
+                            .text_size(px(s.time))
                             .text_color(hsla(c.faint))
                             .child(format!("#{number}")),
                     )
@@ -1215,10 +1237,12 @@ impl ProjectIssues {
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .p(px(s.pad))
+            .p(px(s.page_pad))
             .text_color(hsla(c.text))
             .child(
                 block()
+                    .text_size(px(s.h2))
+                    .text_color(hsla(c.ink))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(issue.title.clone()),
             )
@@ -1256,19 +1280,23 @@ impl ProjectIssues {
         };
         Some(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_none()
+                .w(relative(0.30))
+                .min_w(px(300.))
+                .max_w(px(510.))
                 .min_h_0()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                .bg(hsla(c.sidebar))
+                .text_size(px(13.))
                 .border_l_1()
                 .border_color(hsla(c.line))
                 .child(
                     div()
                         .flex_none()
                         .h(px(s.bar_height))
-                        .px(px(s.pad))
+                        .px(px(s.page_pad))
                         .flex()
                         .items_center()
                         .justify_between()

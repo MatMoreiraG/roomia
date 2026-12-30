@@ -59,29 +59,32 @@ impl ProjectView {
     /// The sub-tab switch at the left of the header bar, in the mockup's order.
     pub(super) fn sub_switch(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
-        let s = &theme.sizes;
         let c = &theme.colors;
         div()
             .flex()
             .flex_none()
-            .h(px(s.button))
-            .rounded(px(theme.radii.button))
-            .overflow_hidden()
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_small))
+            .flex_wrap()
+            .gap(px(3.))
+            .text_size(px(13.))
             .children(ProjectSub::ALL.into_iter().enumerate().map(|(ix, sub)| {
                 let active = self.sub == sub;
                 div()
                     .id(("project-sub-tab", ix))
                     .flex()
                     .items_center()
-                    .px(px(s.pad_small))
+                    .px(px(9.))
+                    .py(px(6.))
+                    .rounded(px(theme.radii.button))
+                    .whitespace_nowrap()
                     .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.muted }))
-                    .bg(hsla(if active { c.raised } else { c.bar }))
-                    .when(ix > 0, |el| el.border_l_1().border_color(hsla(c.line)))
-                    .hover(|el| el.bg(hsla(c.hover)))
+                    .map(|el| {
+                        if active {
+                            el.text_color(hsla(c.ink)).bg(hsla(c.hover))
+                        } else {
+                            el.text_color(hsla(c.muted))
+                                .hover(|el| el.text_color(hsla(c.ink)).bg(hsla(c.quiet)))
+                        }
+                    })
                     .child(sub_label(sub))
                     .on_click(cx.listener(move |view, _, window, cx| view.set_sub(sub, window, cx)))
             }))
@@ -92,12 +95,13 @@ impl ProjectView {
         let s = &self.theme.sizes;
         div()
             .flex_none()
-            .h(px(s.bar_height))
+            .min_h(px(50.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
+            .gap(px(7.))
+            .px(px(s.page_pad))
+            .py(px(10.))
             .border_b_1()
             .border_color(hsla(self.theme.colors.line))
     }
@@ -106,17 +110,26 @@ impl ProjectView {
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Div {
         self.header_bar()
             .child(self.sub_switch(cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(self.theme.sizes.text_small))
+                    .text_color(hsla(self.theme.colors.muted))
+                    .child(self.title.clone()),
+            )
+            .child(div().flex_1())
             .children(self.repo_summary())
             .children(self.remote_actions(cx))
     }
 
     /// The branch picker, Fetch and Push, shown for a readable repository.
     fn remote_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.repo.state()?;
+        let ahead = self.repo.state()?.ahead() > 0;
         let theme = &self.theme;
         let busy = self.remotes.busy();
-        let action = |id: &'static str, label: &'static str| {
-            button(theme, id, label, false)
+        let action = |id: &'static str, label: &'static str, primary: bool| {
+            button(theme, id, label, primary)
                 .h(px(theme.sizes.button))
                 .text_size(px(theme.sizes.text_small))
                 .when(busy, |el| el.text_color(hsla(theme.colors.faint)))
@@ -127,15 +140,15 @@ impl ProjectView {
                 .flex_none()
                 .gap(px(theme.sizes.icon_gap))
                 .child(
-                    action("project-branches", words::remotes_branches())
+                    action("project-branches", words::remotes_branches(), false)
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_branches(cx))),
                 )
                 .child(
-                    action("project-fetch", words::remotes_fetch())
+                    action("project-fetch", words::remotes_fetch(), false)
                         .on_click(cx.listener(|view, _, _, cx| view.start_fetch(cx))),
                 )
                 .child(
-                    action("project-push", words::remotes_push())
+                    action("project-push", words::remotes_push(), ahead)
                         .on_click(cx.listener(|view, _, _, cx| view.start_push(cx))),
                 ),
         )
