@@ -61,6 +61,9 @@ pub(super) const GHOST_ALPHA: f32 = 0.3;
 
 mod build;
 mod cache;
+// Not drawn yet: the World renderer that uses it is a later step.
+#[allow(dead_code)]
+mod flight;
 mod map;
 mod paint;
 mod paths;
