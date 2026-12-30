@@ -16,6 +16,7 @@
 
 pub mod events;
 pub mod hands;
+pub mod minutes;
 pub mod permissions;
 pub mod priority;
 pub mod rounds;
@@ -23,6 +24,7 @@ pub mod slots;
 mod store;
 #[cfg(test)]
 mod tests;
+pub mod usage;
 pub mod validate;
 
 use anyhow::{Context, Result, bail, ensure};
