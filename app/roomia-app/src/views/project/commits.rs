@@ -9,16 +9,16 @@ use chrono::Utc;
 use gpui::{FontFeatures, Keystroke};
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
-    project_git::{self, CommitPage, RepoState},
+    project_git::{self, CommitDetail, CommitPage, DiffText, RepoState},
 };
 
-use super::*;
+use super::{commit_detail::CommitDetailPane, *};
 use crate::{
     state::{
         icon_style,
         project_commits::{
-            CommitAttribution, CommitRow, DEFAULT_PAGE_SIZE, ListStatus, ProjectCommitsState,
-            PublishStatus,
+            CommitAttribution, CommitRow, DEFAULT_PAGE_SIZE, DetailState, ListStatus,
+            ProjectCommitsState, PublishStatus,
         },
     },
     theme::Theme,
@@ -74,6 +74,8 @@ pub(super) struct ProjectCommits {
     /// Attribution for the loaded commits. A newer run replaces an older one, and it covers
     /// every loaded commit, so nothing is lost by the replacement.
     attribution_task: Option<Task<()>>,
+    /// The selected commit's changed files and bounded diff pane.
+    detail: CommitDetailPane,
 }
 
 impl Default for ProjectCommits {
@@ -86,6 +88,7 @@ impl Default for ProjectCommits {
             scroll: UniformListScrollHandle::new(),
             list_task: None,
             attribution_task: None,
+            detail: CommitDetailPane::default(),
         }
     }
 }
@@ -101,6 +104,7 @@ impl ProjectCommits {
             self.error = None;
             self.list_task = None;
             self.attribution_task = None;
+            self.detail.reset();
         }
         let on_screen = shown && root.is_some();
         let opened = on_screen && (changed || !self.shown);
@@ -109,6 +113,7 @@ impl ProjectCommits {
             // Dropping the reads keeps them from publishing while the sub-tab is away.
             self.list_task = None;
             self.attribution_task = None;
+            self.detail.cancel_tasks();
         } else if opened {
             self.refresh(cx);
         }
@@ -161,6 +166,7 @@ impl ProjectCommits {
                 let request = self.state.begin_refresh();
                 self.state.apply_page(request.generation, page);
                 self.attribute(room, cx);
+                self.ensure_detail_loaded(cx);
             }
         }
     }
@@ -203,7 +209,71 @@ impl ProjectCommits {
     ) {
         if self.state.apply_page(generation, page) {
             self.attribute(room, cx);
+            self.ensure_detail_loaded(cx);
         }
+    }
+
+    /// Loads detail for the selected commit when nothing is loaded or in flight for it yet.
+    fn ensure_detail_loaded(&mut self, cx: &mut Context<ProjectView>) {
+        if self.state.selected_sha().is_none() {
+            self.detail.reset();
+            return;
+        }
+        let needs_detail = matches!(self.state.detail(), DetailState::Idle)
+            || (matches!(self.state.detail(), DetailState::Loading { .. })
+                && !self.detail.has_detail_task());
+        if needs_detail {
+            self.detail
+                .load_selected(self.root.as_deref(), &mut self.state, cx);
+        } else if let Some(path) = self.state.selected_file().cloned()
+            && self.detail.needs_file_diff(&self.state)
+        {
+            self.detail
+                .load_file_diff(self.root.as_deref(), &self.state, path, cx);
+        }
+    }
+
+    pub(super) fn detail_loaded(
+        &mut self,
+        generation: u64,
+        sha: &str,
+        result: Result<CommitDetail, String>,
+    ) {
+        self.detail
+            .apply_loaded(&mut self.state, generation, sha, result);
+    }
+
+    pub(super) fn select_file(&mut self, path: Option<PathBuf>, cx: &mut Context<ProjectView>) {
+        self.detail
+            .select_file(self.root.as_deref(), &mut self.state, path, cx);
+        cx.notify();
+    }
+
+    pub(super) fn file_diff_loaded(
+        &mut self,
+        generation: u64,
+        sha: &str,
+        path: &Path,
+        result: Result<DiffText, String>,
+    ) {
+        self.detail
+            .apply_file_diff(&self.state, generation, sha, path, result);
+    }
+
+    pub(super) fn clear_selection(&mut self, cx: &mut Context<ProjectView>) {
+        if self.state.clear_selection() {
+            self.detail.reset();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn diff_rows(
+        &self,
+        theme: &Theme,
+        code: &Code,
+        range: Range<usize>,
+    ) -> Vec<AnyElement> {
+        self.detail.diff_rows(theme, code, &self.state, range)
     }
 
     /// Resolves merge ancestry, room job facts, and outside-AI marks for every loaded commit
@@ -245,29 +315,23 @@ impl ProjectCommits {
         if stroke.modifiers.modified() {
             return false;
         }
-        match stroke.key.as_str() {
-            "up" => {
-                self.state.select_prev();
-            }
-            "down" => {
-                self.state.select_next();
-            }
-            "home" => {
-                self.state.select_first();
-            }
-            "end" => {
-                self.state.select_last();
-            }
-            "pageup" => {
-                self.state.select_page_up(PAGE_STEP);
-            }
-            "pagedown" => {
-                self.state.select_page_down(PAGE_STEP);
-            }
-            "escape" => {
-                self.state.clear_selection();
-            }
+        let changed = match stroke.key.as_str() {
+            "up" => self.state.select_prev(),
+            "down" => self.state.select_next(),
+            "home" => self.state.select_first(),
+            "end" => self.state.select_last(),
+            "pageup" => self.state.select_page_up(PAGE_STEP),
+            "pagedown" => self.state.select_page_down(PAGE_STEP),
+            "escape" => self.state.clear_selection(),
             _ => return false,
+        };
+        if changed {
+            if self.state.selected_sha().is_some() {
+                self.detail
+                    .load_selected(self.root.as_deref(), &mut self.state, cx);
+            } else {
+                self.detail.reset();
+            }
         }
         self.reveal_selection(cx);
         cx.notify();
@@ -275,7 +339,10 @@ impl ProjectCommits {
     }
 
     fn select_row(&mut self, index: usize, cx: &mut Context<ProjectView>) {
-        self.state.select_index(index);
+        if self.state.select_index(index) {
+            self.detail
+                .load_selected(self.root.as_deref(), &mut self.state, cx);
+        }
         self.reveal_selection(cx);
         cx.notify();
     }
@@ -293,10 +360,12 @@ impl ProjectCommits {
 
     // ---- drawing ----
 
-    /// The sub-tab's list, or the message that stands in for it.
+    /// The sub-tab's list (and selected commit detail pane beside it), or the message that stands
+    /// in for it.
     pub(super) fn render_list(
         &self,
         theme: &Arc<Theme>,
+        code: &Code,
         source: &ProjectSource,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -360,16 +429,40 @@ impl ProjectCommits {
         } else {
             div().into_any_element()
         };
-        pane.children(
-            self.state
-                .list_error()
-                .map(|error| warning(error.to_owned())),
-        )
-        .child(list)
-        .children(
-            self.state
-                .is_loading_more()
-                .then(|| message(labels::loading_more().into())),
+        let detail_pane = self.detail.render(theme, code, &self.state, cx);
+        let list_pane = div()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .map(|el| {
+                if detail_pane.is_some() {
+                    el.flex_none()
+                        .w(relative(0.42))
+                        .min_w(px(s.project_list_width))
+                        .max_w(px(720.0))
+                } else {
+                    el.flex_1().min_w_0()
+                }
+            })
+            .children(
+                self.state
+                    .list_error()
+                    .map(|error| warning(error.to_owned())),
+            )
+            .child(list)
+            .children(
+                self.state
+                    .is_loading_more()
+                    .then(|| message(labels::loading_more().into())),
+            );
+        pane.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(list_pane)
+                .children(detail_pane),
         )
     }
 
@@ -479,7 +572,7 @@ impl ProjectCommits {
 }
 
 /// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
-fn no_ligatures() -> FontFeatures {
+pub(super) fn no_ligatures() -> FontFeatures {
     FontFeatures(Arc::new(vec![
         ("calt".into(), 0),
         ("liga".into(), 0),
@@ -570,7 +663,7 @@ fn origins_of(
 }
 
 /// The unpublished marker of a row, translated when the row is drawn.
-fn publish_label(publish: PublishStatus) -> Option<String> {
+pub(super) fn publish_label(publish: PublishStatus) -> Option<String> {
     match publish {
         PublishStatus::Unpublished => Some(labels::badge_unpushed().to_owned()),
         PublishStatus::LocalOnly => Some(labels::badge_local().to_owned()),
@@ -579,7 +672,7 @@ fn publish_label(publish: PublishStatus) -> Option<String> {
 }
 
 /// The attribution badge of a row, translated when the row is drawn.
-fn attribution_label(attribution: &CommitAttribution) -> Option<String> {
+pub(super) fn attribution_label(attribution: &CommitAttribution) -> Option<String> {
     match &attribution.origin {
         Origin::Job { id, .. } => Some(match attribution.agent.as_deref() {
             Some(agent) if !agent.is_empty() => format!("{agent} · {id}"),

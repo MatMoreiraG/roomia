@@ -38,6 +38,7 @@ mod blame;
 mod changes;
 mod ci;
 mod claims;
+mod commit_detail;
 mod commits;
 mod file_view;
 mod header;
@@ -501,7 +502,7 @@ impl Render for ProjectView {
             ProjectSub::Ci => Some(self.ci.render(self, cx).into_any_element()),
             ProjectSub::Commits => Some(
                 self.commits
-                    .render_list(&theme, &self.source, cx)
+                    .render_list(&theme, &self.code, &self.source, cx)
                     .into_any_element(),
             ),
         };
