@@ -106,10 +106,39 @@ struct DiffLine {
 
 /// Pre-parsed diff lines cached for the virtualized diff list.
 #[derive(Default)]
-struct ParsedDiff {
+pub(super) struct ParsedDiff {
     lines: Vec<DiffLine>,
     max_cols: usize,
     truncated: bool,
+}
+
+impl ParsedDiff {
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(super) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// True when git emitted a binary-file marker and no text hunks.
+    pub(super) fn is_binary_only(&self) -> bool {
+        let mut saw_binary = false;
+        for line in &self.lines {
+            match line.kind {
+                DiffLineKind::Binary => saw_binary = true,
+                DiffLineKind::HunkHeader | DiffLineKind::Added | DiffLineKind::Removed => {
+                    return false;
+                }
+                DiffLineKind::FileHeader | DiffLineKind::Context => {}
+            }
+        }
+        saw_binary
+    }
 }
 
 /// Loading state for a single-file diff narrowed from the commit detail's file list.
@@ -768,16 +797,7 @@ impl CommitDetailPane {
 
         let truncated_banner = parsed.truncated.then(|| {
             let limit = project_file::human_bytes(state.max_diff_bytes() as u64);
-            div()
-                .flex_none()
-                .px(px(s.pad))
-                .py(px(s.tiny))
-                .bg(hsla(c.warn.fade(0.12)))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.warn))
-                .child(labels::truncated(&limit))
+            render_truncated_banner(theme, labels::truncated(&limit))
         });
 
         if parsed.lines.is_empty() {
@@ -820,42 +840,67 @@ impl CommitDetailPane {
         let Some(parsed) = self.active_diff(state) else {
             return Vec::new();
         };
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let cell = code.cell;
-        let row_w = s.pad + parsed.max_cols as f32 * cell.width + s.pad;
-
-        range
-            .filter_map(|ix| parsed.lines.get(ix).map(|line| (ix, line)))
-            .map(|(ix, line)| {
-                let (fg, bg, bold) = match line.kind {
-                    DiffLineKind::Added => (c.diff_added, Some(c.diff_added.fade(0.10)), false),
-                    DiffLineKind::Removed => {
-                        (c.diff_removed, Some(c.diff_removed.fade(0.10)), false)
-                    }
-                    DiffLineKind::HunkHeader => (c.accent, Some(c.accent.fade(0.08)), false),
-                    DiffLineKind::FileHeader => (c.muted, None, true),
-                    DiffLineKind::Binary => (c.warn, Some(c.warn.fade(0.10)), false),
-                    DiffLineKind::Context => (c.text, None, false),
-                };
-                div()
-                    .id(("commit-diff-line", ix))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(cell.height))
-                    .min_w_full()
-                    .w(px(row_w))
-                    .px(px(s.pad))
-                    .whitespace_nowrap()
-                    .text_color(hsla(fg))
-                    .when_some(bg, |el, bg| el.bg(hsla(bg)))
-                    .when(bold, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .child(line.text.clone())
-                    .into_any_element()
-            })
-            .collect()
+        render_diff_rows(theme, code, parsed, range, "commit-diff-line")
     }
+}
+
+/// Renders the warning banner shown when a diff was capped at its byte limit.
+pub(super) fn render_truncated_banner(theme: &Theme, message: String) -> Div {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    div()
+        .flex_none()
+        .px(px(s.pad))
+        .py(px(s.tiny))
+        .bg(hsla(c.warn.fade(0.12)))
+        .border_b_1()
+        .border_color(hsla(c.line_soft))
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.warn))
+        .child(message)
+}
+
+/// Renders `range` of lines from `parsed` for a virtualized unified-diff list.
+pub(super) fn render_diff_rows(
+    theme: &Theme,
+    code: &Code,
+    parsed: &ParsedDiff,
+    range: Range<usize>,
+    id_prefix: &'static str,
+) -> Vec<AnyElement> {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let cell = code.cell;
+    let row_w = s.pad + parsed.max_cols as f32 * cell.width + s.pad;
+
+    range
+        .filter_map(|ix| parsed.lines.get(ix).map(|line| (ix, line)))
+        .map(|(ix, line)| {
+            let (fg, bg, bold) = match line.kind {
+                DiffLineKind::Added => (c.diff_added, Some(c.diff_added.fade(0.10)), false),
+                DiffLineKind::Removed => (c.diff_removed, Some(c.diff_removed.fade(0.10)), false),
+                DiffLineKind::HunkHeader => (c.accent, Some(c.accent.fade(0.08)), false),
+                DiffLineKind::FileHeader => (c.muted, None, true),
+                DiffLineKind::Binary => (c.warn, Some(c.warn.fade(0.10)), false),
+                DiffLineKind::Context => (c.text, None, false),
+            };
+            div()
+                .id((id_prefix, ix))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(cell.height))
+                .min_w_full()
+                .w(px(row_w))
+                .px(px(s.pad))
+                .whitespace_nowrap()
+                .text_color(hsla(fg))
+                .when_some(bg, |el, bg| el.bg(hsla(bg)))
+                .when(bold, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .child(line.text.clone())
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// True when git reported no text line counts (`-\t-` in `--numstat`), which indicates a binary
@@ -879,7 +924,7 @@ fn file_status_badge(status: FileStatus, theme: &Theme) -> (&'static str, Color)
     }
 }
 
-fn parse_diff(diff: &DiffText) -> ParsedDiff {
+pub(super) fn parse_diff(diff: &DiffText) -> ParsedDiff {
     let mut lines = Vec::new();
     let mut max_cols = 0usize;
     for raw in diff.text.lines() {
@@ -904,6 +949,8 @@ fn classify_diff_line(line: &str) -> DiffLineKind {
     {
         DiffLineKind::Binary
     } else if line.starts_with("diff --git ")
+        || line.starts_with("diff --cc ")
+        || line.starts_with("diff --combined ")
         || line.starts_with("index ")
         || line.starts_with("--- ")
         || line.starts_with("+++ ")
