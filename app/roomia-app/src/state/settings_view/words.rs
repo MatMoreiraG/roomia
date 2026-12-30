@@ -19,6 +19,9 @@ pub fn chairs_everywhere_help() -> &'static str {
         "Most jobs this agent runs at once, counted over all rooms.",
     )
 }
+pub fn more_models(count: usize) -> String {
+    t("settings_view.more_models", "{count} more").replace("{count}", &count.to_string())
+}
 pub fn default_model() -> &'static str {
     t("settings_view.default_model", "Usual model")
 }
