@@ -41,7 +41,7 @@ const RESUMABLE: [&str; 7] = [
 ];
 
 /// One run of the check.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckRun {
     Passed {
         on_retry: bool,

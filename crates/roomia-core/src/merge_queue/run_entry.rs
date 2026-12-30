@@ -258,7 +258,7 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         {
             return Ok(review_outcome(&jobs, &step.entry.id, step.pending));
         }
-        if let Tested::SandboxUnavailable(reason) = &tested {
+        if let Tested::Unavailable(reason) = &tested {
             let mut outcome = step.tested(MergeState::Parked, reason.clone(), &tested, &policy);
             outcome.tested = commit;
             outcome.retests = retests;

@@ -27,6 +27,11 @@ thread_local! {
     pub(super) static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+#[cfg(unix)]
+thread_local! {
+    pub(super) static BATCH_FIX_LOCK: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+}
+
 /// Why a follow-up cannot use the recorded session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeRefusal {

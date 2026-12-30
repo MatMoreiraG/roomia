@@ -1020,3 +1020,104 @@ fn an_unanswered_review_that_lands_reads_not_reviewed() -> Result<()> {
     assert!(!review.tags.leader && !review.tags.user);
     Ok(())
 }
+
+#[test]
+fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() -> Result<()> {
+    for state in ["waiting", "running", "answered", "queued"] {
+        let fx = Fixture::new()?;
+        let seen = fix_config(&fx, "enabled = true")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = "repair";
+        let pending = fx.pending(id, "a", "fixed\n")?;
+        let records = fx.room.path().join("jobs");
+        fs::create_dir_all(&records)?;
+        let path = records.join(format!("{id}.json"));
+        let set_dead = |status: &str| -> Result<()> {
+            let mut job: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            job["status"] = status.into();
+            job["pid"] = (u32::MAX - 1).into();
+            job["birth"] = 1.into();
+            fs::write(&path, serde_json::to_vec(&job)?)?;
+            Ok(())
+        };
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "id": id, "status": "merging", "agent": "codex", "task": "Fix a",
+                "started": Utc::now(), "pid": process::id(), "birth": jobs::process_birth(process::id()),
+                "result": {"input_tokens": 10, "output_tokens": 5},
+            }))?,
+        )?;
+        let run = CheckRun::Failed {
+            digest: "the batch gate failed".into(),
+        };
+        assert!(jobs.save_batch_repair(
+            id,
+            None,
+            jobs::Repair::new(&pending.head, run.clone(), "at a:1:1".into())
+        )?);
+        let mut status = "merging";
+        if state != "waiting" {
+            let policy = RoomPolicy::load(fx.room.path())?;
+            let (next, rounds) = jobs.after_queue_test(id, &policy.check, None, run)?;
+            assert!(matches!(next, Next::Resume(_)));
+            jobs.begin_fix(id, rounds)?;
+            status = "running";
+            if state != "running" {
+                jobs.save_fix_result(
+                    id,
+                    pending.head.clone(),
+                    json!({"text": "No fix is needed."}),
+                )?;
+                if state == "queued" {
+                    jobs.enter_merge(id)?;
+                    status = "merging";
+                }
+            }
+        }
+        set_dead(status)?;
+        assert!(!seen.exists());
+        if state == "running" {
+            let lock = jobs
+                .try_batch_repair_lock(id)?
+                .context("could not take the repair lock")?;
+            assert!(jobs.begin_merge_retry(&fx.room, id).is_err());
+            drop(lock);
+        }
+        if state == "queued" {
+            let queue = fx.queue()?;
+            let turn = queue.try_turn()?.context("the turn is taken")?;
+            let mut entry = fx.dead_entry(id, EntryState::Queued, &pending.head, 0);
+            entry.alone = true;
+            entry.must_test = true;
+            let path = queue.append(&fx.room, &entry)?;
+            recover(&queue, &turn, &path, entry, fx.room.path())?;
+            assert_eq!(
+                jobs.finished_landing(id)
+                    .context("missing recovered landing")?
+                    .state,
+                MergeState::Accepted
+            );
+            assert_eq!(fs::read_to_string(&seen)?.lines().count(), 1);
+            assert!(jobs.batch_repair(id).is_none());
+            continue;
+        }
+        let (_, pending) = jobs.begin_merge_retry(&fx.room, id)?;
+        let calls = std::cell::Cell::new(0);
+        let settled = settle(&fx, id, pending, None, &|_, _, prompt| {
+            assert!(!seen.exists());
+            assert!(prompt.contains("fix round 1"), "{prompt}");
+            calls.set(calls.get() + 1);
+            fix_turn()
+        })?;
+        assert_eq!(settled.outcome.state, MergeState::Accepted, "{state}");
+        assert_eq!(
+            calls.get(),
+            usize::from(matches!(state, "waiting" | "running")),
+            "{state}"
+        );
+        assert_eq!(fs::read_to_string(&seen)?.lines().count(), 1, "{state}");
+        assert!(jobs.batch_repair(id).is_none(), "{state}");
+    }
+    Ok(())
+}

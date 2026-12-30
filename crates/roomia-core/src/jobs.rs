@@ -66,7 +66,9 @@ pub use record::{
     BeforeOrAfter, Conversation, Dismissal, FreshSession, LimitedConversation, REVIEW_PHASE,
     ReviewWork, StageTimes, Status, Stop, StopKind, TestCommandTime,
 };
-pub(crate) use record::{ParentState, PreparedVault, REVIEW_HINT, tokens_short};
+pub(crate) use record::{
+    ParentState, PreparedVault, REVIEW_HINT, Repair, RepairAnswer, tokens_short,
+};
 use review::*;
 use review_policy::*;
 pub use reviewed::{
@@ -322,6 +324,9 @@ pub(crate) struct Job {
     /// The fix rounds after failed merge queue tests (#350); a leader's send-back starts over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fix_rounds: Option<Rounds>,
+    /// The fix round the job still has to go through or is in (#339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair: Option<Repair>,
     /// Fixed, write-once timestamps for each stage of the job (#350 slice 1a); `started` still
     /// shifts past review and merge waits for runtime and estimate callers.
     #[serde(default, skip_serializing_if = "StageTimes::is_empty")]

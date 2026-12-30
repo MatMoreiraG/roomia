@@ -4,7 +4,8 @@
 //! `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until head, tests the candidate merge commit in the
 //! integration checkout, and fast-forwards the room branch only when tests passed and the branch has not moved since
 //! the candidate was built. With `[merge] batch`, up to four jobs (head and joinable followers) are tested once and
-//! landed as one merge commit ([`run_batch`], #350); a failed batch is reduced until the breaking job tests alone.
+//! landed as one merge commit ([`run_batch`], #350). If a failure names one job, that job can go
+//! directly to repair (#339). The remaining jobs are tested together again.
 //!
 //! Layout: `seq` (last number, under `queue.lock`); `queue.lock` (brief append/remove); `turn.lock` (held by the one
 //! process on the head entry or recovering a dead holder; records its PID, polled so waits cancel; the Git branch move
@@ -121,3 +122,7 @@ use queue::*;
 use run_entry::*;
 use step::*;
 use turn::*;
+
+pub(crate) fn note_repair_recovery(room: &Room, id: &str, message: &str) {
+    MergeLog::new(room, id).line(message);
+}

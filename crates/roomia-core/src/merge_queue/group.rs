@@ -150,7 +150,7 @@ fn next_member(
     if entry.room.path(path)? != room.path() {
         return no("it comes from another room");
     }
-    if !entry.holder_alive(room.path()) {
+    if !entry.holder_alive(room.path()) && !(entry.must_test && entry.part.is_some()) {
         return no("its queue process is not running");
     }
     let pending = PendingMerge::new(Worktree::load(room, &entry.id)?, entry.head.clone());
@@ -188,9 +188,9 @@ pub(super) enum Batched {
 
 /// Tests the first entry together with those behind it that fit and lands them as one merge
 /// commit (#350). When the tests fail, the entries say what follows: the job the failure points to
-/// is tested by itself after the others, which stay together; without such a job the batch is cut
-/// in half. After any other end each job merges alone. An error means the queue could not be put
-/// in order again.
+/// goes to its agent for a fix round (#339), or without `[check]` is tested by itself after the
+/// others, which stay together; without such a job the batch is cut in half. After any other end
+/// each job merges alone. An error means the queue could not be put in order again.
 pub(super) fn run_batch(
     queue: &Queue,
     turn: &Turn,
@@ -244,7 +244,14 @@ pub(super) fn run_batch(
                 stop_note()
             ));
             let culprit = name_culprit(step, &run);
-            running.split(culprit).inspect_err(|error| {
+            let failed = policy
+                .check
+                .enabled
+                .then(|| {
+                    check::from_outcome(&run, policy.check.error_lines, policy.merge.test_timeout)
+                })
+                .filter(|run| matches!(run, CheckRun::Failed { .. }));
+            running.split(culprit, failed).inspect_err(|error| {
                 step.line(format!(
                     "the runner stops: could not put the jobs of the batch back: {error:#}{}",
                     stop_note()
@@ -318,7 +325,7 @@ fn test_and_land(
     let unverified = match &tested {
         Tested::Ran { .. } => None,
         Tested::Unverified(reason) => Some(reason.as_str()),
-        Tested::SandboxUnavailable(reason) => bail!("{reason}"),
+        Tested::Unavailable(reason) => bail!("{reason}"),
         Tested::Nothing => bail!("there was nothing to test"),
     };
     if policy.merge.land_when_dirty == LandWhenDirty::Never {

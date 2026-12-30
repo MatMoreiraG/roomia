@@ -67,6 +67,12 @@ pub(super) fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> boo
     {
         if job.stopping {
             job.stopping = false;
+        } else if job.repair.is_some() {
+            job.status = Status::Blocked;
+            job.error = Some(MERGE_INTERRUPTED_ERROR.into());
+            job.mark_finished(now);
+            job.stages.record_ended(now);
+            job.stale = true;
         } else if job.in_revision() {
             job.interrupt_revision(now);
             job.stale = true;

@@ -157,6 +157,7 @@ impl Job {
             merge_started: None,
             merge_seconds: None,
             fix_rounds: None,
+            repair: None,
             stages: StageTimes::called(now),
             provisional: None,
             merge_retried: false,

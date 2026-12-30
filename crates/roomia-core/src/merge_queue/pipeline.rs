@@ -93,11 +93,13 @@ fn queue_and_run(
         alone: jobs.merges_alone(id),
         part: None,
         blamed: None,
+        must_test: jobs.batch_repair(id).is_some(),
     };
     let path = queue.append(room, &entry)?;
-    let guard = EntryGuard {
+    let mut guard = EntryGuard {
         queue: &queue,
         path: path.clone(),
+        keep: false,
     };
     let _beat = heartbeat(path.clone());
     log.line(format!("queued as {}", file_name(&path)));
@@ -109,6 +111,12 @@ fn queue_and_run(
     loop {
         let turn = match wait_turn(&queue, room, &path, &entry.head, jobs, cancel)? {
             Waited::Turn(turn) => turn,
+            Waited::Repair => {
+                return Ok(MergeOutcome::new(
+                    MergeState::TestsFailed,
+                    "the batch failed and the job is waiting for its agent to repair it",
+                ));
+            }
             Waited::Landed(outcome) => {
                 log.line("another queue process landed and recorded this job");
                 return Ok(*outcome);
@@ -145,6 +153,7 @@ fn queue_and_run(
                 entry.alone |= current.alone;
                 entry.part = current.part;
                 entry.blamed = current.blamed;
+                entry.must_test |= current.must_test;
             }
             // A batch could not mark this entry, so it would be formed again and again.
             _ => entry.alone = true,
@@ -160,11 +169,15 @@ fn queue_and_run(
             partners: Vec::new(),
             resolve,
         };
-        match run_batch(&queue, &turn, &mut step, jobs)? {
-            Batched::Landed(outcome) => return Ok(*outcome),
+        match run_batch(&queue, &turn, &mut step, jobs) {
+            Ok(Batched::Landed(outcome)) => return Ok(*outcome),
             // Another job may be next now, so the turn goes free.
-            Batched::Again => continue,
-            Batched::No => {}
+            Ok(Batched::Again) => continue,
+            Ok(Batched::No) => {}
+            Err(error) => {
+                guard.keep = true;
+                return Err(error);
+            }
         }
         let outcome = run_entry(step);
         let outcome = finish(jobs, log, pending, cancel, outcome, false);

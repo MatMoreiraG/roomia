@@ -109,10 +109,12 @@ pub(super) struct Entry {
     /// The failed batch the job was taken out of, because the failure pointed to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blamed: Option<Blamed>,
+    /// A failed batch must be followed by a verified gate before this job can move the branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) must_test: bool,
 }
 
-/// Why a job was taken out of a failed batch. Its own test run, after the other jobs', decides
-/// whether it failed.
+/// Why a job was taken out of a failed batch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Blamed {
     /// The other jobs of the batch.
@@ -510,11 +512,14 @@ pub(crate) fn prepare_rename<'a>(
 pub(super) struct EntryGuard<'a> {
     pub(super) queue: &'a Queue,
     pub(super) path: PathBuf,
+    pub(super) keep: bool,
 }
 
 impl Drop for EntryGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.remove(&self.path);
+        if !self.keep {
+            let _ = self.queue.remove(&self.path);
+        }
     }
 }
 
