@@ -45,8 +45,20 @@ const ROW_RADIUS: f32 = 6.5;
 const BRAND_BUTTON: f32 = 26.0;
 /// One rise or fall of the selected room's bars.
 const WAVE_PERIOD: Duration = Duration::from_millis(1250);
+/// The height below which the mockup gives Quota a little more and the vault a little less.
+const SHORT_WINDOW: f32 = 780.0;
 /// The height from which the mockup gives Quota a little less and the vault a little more.
 const TALL_WINDOW: f32 = 950.0;
+
+fn sidebar_shares(viewport_height: f32) -> (f32, f32) {
+    if viewport_height <= SHORT_WINDOW {
+        (0.36, 0.20)
+    } else if viewport_height >= TALL_WINDOW {
+        (0.34, 0.24)
+    } else {
+        (0.35, 0.22)
+    }
+}
 
 /// The mockup's line icons that `widgets` has none of, on its 24 by 24 grid.
 #[derive(Clone, Copy)]
@@ -434,11 +446,10 @@ impl RoomiaApp {
                 .text_size(px(s.text_label))
                 .when(picking, |el| disabled(el, theme, false))
                 .when(!picking, |el| {
-                    pressable(el, theme, 0.0)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_dropdown(cx);
-                            this.pick_room_folder(pick, window, cx);
-                        }))
+                    pressable(el, theme, 0.0).on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_dropdown(cx);
+                        this.pick_room_folder(pick, window, cx);
+                    }))
                 })
                 .child(label)
         };
@@ -488,63 +499,64 @@ impl RoomiaApp {
             .when(rooms_open && !picking, |el| {
                 el.child(deferred(self.rooms_menu(cx)).with_priority(1))
             });
-        let head = div()
-            .h(px(s.top_bar_height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(1.))
-            .pl(px(GAP))
-            .pr(px(10.))
-            .child(logo::logo(s.sidebar_logo, theme.icon_colors()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .ml(px(8.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(s.sidebar_title))
-                    .text_color(hsla(c.ink))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    // GPUI has no letter spacing: each letter is pulled 0.55px onto the last.
-                    .children("roomia".chars().map(|letter| {
-                        div().flex_none().mr(px(-0.55)).child(letter.to_string())
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(1.))
-                    .child(rooms_button)
-                    .child(
-                        self.head_button("open-accounts", Icon::Lock, text::accounts(), false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_login(cx))),
-                    )
-                    .child(self.settings_button(cx))
-                    .child(
-                        self.head_button(
-                            "open-plugins",
-                            Icon::Plug,
-                            text::plugins(),
-                            self.plugins_window
-                                .is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok()),
+        let head =
+            div()
+                .h(px(s.top_bar_height))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .pl(px(GAP))
+                .pr(px(10.))
+                .child(logo::logo(s.sidebar_logo, theme.icon_colors()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .ml(px(8.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(s.sidebar_title))
+                        .text_color(hsla(c.ink))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        // GPUI has no letter spacing: each letter is pulled 0.55px onto the last.
+                        .children("roomia".chars().map(|letter| {
+                            div().flex_none().mr(px(-0.55)).child(letter.to_string())
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .child(rooms_button)
+                        .child(
+                            self.head_button("open-accounts", Icon::Lock, text::accounts(), false)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_login(cx))),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
-                    )
-                    .child(
-                        self.head_button(
-                            "close-sidebar",
-                            Icon::Side,
-                            text::collapse_sidebar(),
-                            false,
+                        .child(self.settings_button(cx))
+                        .child(
+                            self.head_button(
+                                "open-plugins",
+                                Icon::Plug,
+                                text::plugins(),
+                                self.plugins_window
+                                    .is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    ),
-            );
+                        .child(
+                            self.head_button(
+                                "close-sidebar",
+                                Icon::Side,
+                                text::collapse_sidebar(),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        ),
+                );
 
         let filter_row = {
             let (before, after) = self.sidebar_state.filter.split();
@@ -771,8 +783,8 @@ impl RoomiaApp {
                 .child(self.vault_preview_last_note(cx))
                 .into_any_element(),
         };
-        let tall = f32::from(window.viewport_size().height) >= TALL_WINDOW;
-        let (quota_share, vault_share) = if tall { (0.34, 0.24) } else { (0.35, 0.22) };
+        let viewport_height = f32::from(window.viewport_size().height);
+        let (quota_share, vault_share) = sidebar_shares(viewport_height);
         let open_graph = div()
             .id("sidebar-open-graph")
             .flex()
@@ -853,7 +865,7 @@ impl RoomiaApp {
             );
 
         let quota = theme.layout.quota_card.then(|| {
-            self.quota_section(tall, cx)
+            self.quota_section(viewport_height, cx)
                 .h(relative(quota_share))
                 .min_h_0()
                 .border_t_1()
@@ -1059,16 +1071,13 @@ impl RoomiaApp {
                 }
                 .into();
                 let path = row.path.clone();
-                let dot = div()
-                    .rounded_full()
-                    .flex_none()
-                    .map(|el| {
-                        if running {
-                            el.size(px(6.)).bg(hsla(c.good))
-                        } else {
-                            el.size(px(7.)).border(px(1.4)).border_color(hsla(c.faint))
-                        }
-                    });
+                let dot = div().rounded_full().flex_none().map(|el| {
+                    if running {
+                        el.size(px(6.)).bg(hsla(c.good))
+                    } else {
+                        el.size(px(7.)).border(px(1.4)).border_color(hsla(c.faint))
+                    }
+                });
                 let name = div()
                     .flex_1()
                     .min_w_0()
@@ -1340,5 +1349,14 @@ mod tests {
         assert!(!slide_plays(Some(5_000), 180, true));
         assert!(!slide_plays(Some(0), 180, false));
         assert!(!slide_plays(Some(0), 0, true));
+    }
+
+    #[test]
+    fn sidebar_shares_follow_the_mockups_height_tiers() {
+        assert_eq!(sidebar_shares(780.0), (0.36, 0.20));
+        assert_eq!(sidebar_shares(781.0), (0.35, 0.22));
+        assert_eq!(sidebar_shares(900.0), (0.35, 0.22));
+        assert_eq!(sidebar_shares(949.0), (0.35, 0.22));
+        assert_eq!(sidebar_shares(950.0), (0.34, 0.24));
     }
 }
