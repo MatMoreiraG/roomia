@@ -95,10 +95,7 @@ fn preview(root: &Path) -> Result<PushPreview> {
         !remote.is_empty() && remote != "." && !remote.starts_with('-'),
         "invalid remote"
     );
-    ensure!(
-        destination.starts_with("refs/heads/"),
-        "expected a branch"
-    );
+    ensure!(destination.starts_with("refs/heads/"), "expected a branch");
     git(root, &["check-ref-format", &destination])?;
 
     let urls = git(root, &["remote", "get-url", "--push", "--all", &remote])?;

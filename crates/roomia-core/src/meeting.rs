@@ -16,6 +16,7 @@
 
 pub mod events;
 pub mod hands;
+pub mod minutes;
 pub mod permissions;
 pub mod priority;
 pub mod rounds;
