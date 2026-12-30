@@ -97,7 +97,9 @@ impl LeaderChats {
 impl RoomiaApp {
     /// Whether the pane of `room` shows the chat view instead of its terminal.
     pub(super) fn shows_leader_chat(&self, room: &Path) -> bool {
-        self.wants_leader_chat(room) && self.leader_chat_fallback(room).is_none()
+        !self.shows_planning(room)
+            && self.wants_leader_chat(room)
+            && self.leader_chat_fallback(room).is_none()
     }
 
     /// Why the pane of `room` cannot show the chat of its current transcript.
@@ -446,6 +448,7 @@ impl RoomiaApp {
         } else {
             LeaderViewMode::Chat
         };
+        self.leave_planning(room);
         self.leader_chats.chosen.insert(room.to_owned(), next);
         // Asking for the chat again reads the transcript anew.
         if next == LeaderViewMode::Chat {

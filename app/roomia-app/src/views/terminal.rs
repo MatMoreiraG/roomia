@@ -776,7 +776,10 @@ impl RoomiaApp {
         });
         // The former session's transcript is not this one's.
         self.leader_chats.forget(&room);
-        if self.shell.selected() == Some(room.as_path()) && self.shown_tab() == Tab::Leader {
+        if self.shell.selected() == Some(room.as_path())
+            && self.shown_tab() == Tab::Leader
+            && !self.shows_planning(&room)
+        {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
         // A restart replaces the exited pane; dropping it reaps its program.
@@ -811,8 +814,8 @@ impl RoomiaApp {
         if let Some(old_generation) = replaced.and_then(|pane| pane.wake_generation) {
             self.revoke_wake_async(&room, old_generation, cx);
         }
-        // A pane that opens as a chat takes the keyboard off its terminal.
-        if self.shows_leader_chat(&room) {
+        // A pane that opens as a chat or planning view takes the keyboard off its terminal.
+        if self.shows_leader_chat(&room) || self.shows_planning(&room) {
             self.focus_pending = true;
         }
         if let Some(pid) = pid {
