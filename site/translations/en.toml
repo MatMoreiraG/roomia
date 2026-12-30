@@ -1,6 +1,6 @@
-# Generated from the English texts in app/roomia-app/src. Do not edit by hand.
-# Regenerate with: ROOMIA_UPDATE_LANG=1 cargo test -p roomia-i18n --test catalog
-# Translators: copy this file to lang/<code>.toml (see docs/translations.md).
+# Generated from the English texts in the roomia source. Do not edit by hand.
+# Regenerate with: cargo run -p roomia-i18n --example catalog -- site/translations/en.toml
+# Translators: copy this file to crates/roomia-i18n/lang/<code>.toml (see docs/translations.md).
 
 "approvals.apply_to_all" = "Apply to all pending ({count})"
 "approvals.approve" = "Approve"
