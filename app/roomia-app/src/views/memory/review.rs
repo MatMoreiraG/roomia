@@ -1,3 +1,5 @@
+use roomia_core::vault::garden::ReviewSelection;
+
 use super::*;
 
 impl RoomiaApp {
@@ -35,10 +37,50 @@ impl RoomiaApp {
                     .child(faint(words::computing_plan().into()))
                     .child(self.vault_buttons(None, cx));
             }
-            NoteReview::Planned { plan, .. } => {
+            NoteReview::Planned {
+                plan, selection, ..
+            } => {
+                let selection = *selection;
+                let empty_selection = !selection.never && !selection.changed;
                 card = card
-                    .child(self.vault_count(words::never_checked(), plan.never))
-                    .child(self.vault_count(words::changed_since_check(), plan.changed));
+                    .child(
+                        self.vault_category(
+                            "memory-review-never",
+                            words::never_checked(),
+                            plan.never,
+                            selection.never,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.memory.note_review.set_selection(ReviewSelection {
+                                never: !selection.never,
+                                ..selection
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.vault_category(
+                            "memory-review-changed",
+                            words::changed_since_check(),
+                            plan.changed,
+                            selection.changed,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.memory.note_review.set_selection(ReviewSelection {
+                                changed: !selection.changed,
+                                ..selection
+                            });
+                            cx.notify();
+                        })),
+                    );
+                if empty_selection {
+                    let start = button(&theme, "memory-review-run", words::start_checking(), false)
+                        .text_color(hsla(c.faint));
+                    return card
+                        .child(faint(words::select_category().into()))
+                        .child(self.vault_buttons(Some(start), cx))
+                        .into_any_element();
+                }
                 if state.nothing_to_review() {
                     return card
                         .child(line(words::nothing_to_review().into()))

@@ -1,5 +1,8 @@
+use roomia_core::vault::RebuildSelection;
+
 use super::*;
 use crate::state::memory::PageRebuild;
+use crate::views::room_menu::check_box;
 use crate::views::widgets::{modal_backdrop, modal_buttons, modal_card, modal_title};
 
 impl RoomiaApp {
@@ -189,13 +192,33 @@ impl RoomiaApp {
             .child(div().child(about))
     }
 
-    /// One real count of a dialog: what it counts, and how many.
-    pub(super) fn vault_count(&self, name: &'static str, count: usize) -> gpui::Div {
+    /// One selectable category row of a dialog: a checkbox, its label, and its count.
+    pub(super) fn vault_category(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        count: usize,
+        checked: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
         div()
+            .id(id)
             .flex()
-            .justify_between()
-            .gap(px(self.theme.sizes.pad_small))
-            .child(div().text_color(hsla(self.theme.colors.text)).child(name))
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.tiny))
+            .py(px(s.tiny))
+            .rounded(px(self.theme.radii.row))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .child(check_box(&self.theme, Some(checked)))
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(hsla(if checked { c.text } else { c.muted }))
+                    .child(name),
+            )
             .child(thousands(count as u64))
     }
 
@@ -226,26 +249,66 @@ impl RoomiaApp {
             words::update_summaries(),
             words::about_summaries(),
         );
-        let Some((days, agents)) = self.memory.page_rebuild.counts() else {
+        let PageRebuild::Planned { selection, .. } = self.memory.page_rebuild else {
             return card
                 .child(words::computing_plan())
                 .child(self.vault_buttons(None, cx))
                 .into_any_element();
         };
-        let start = self.memory.page_rebuild.run_selection().is_some().then(|| {
-            button(
-                &self.theme,
-                "memory-summaries-run",
-                words::start_rebuild(),
-                true,
+        let (days, agents) = self.memory.page_rebuild.counts().unwrap_or_default();
+        let can_run = self.memory.page_rebuild.run_selection().is_some();
+        let start = button(
+            &self.theme,
+            "memory-summaries-run",
+            words::start_rebuild(),
+            can_run,
+        );
+        let start = if can_run {
+            start.on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
+        } else {
+            start.text_color(hsla(self.theme.colors.faint))
+        };
+        card.child(
+            self.vault_category(
+                "memory-summaries-days",
+                words::day_pages(),
+                days,
+                selection.days,
             )
-            .on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
-        });
-        card.child(self.vault_count(words::day_pages(), days))
-            .child(self.vault_count(words::agent_pages(), agents))
-            .child(self.vault_cost(words::free().to_owned()))
-            .child(self.vault_buttons(start, cx))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.memory.page_rebuild.select(RebuildSelection {
+                    days: !selection.days,
+                    ..selection
+                });
+                cx.notify();
+            })),
+        )
+        .child(
+            self.vault_category(
+                "memory-summaries-agents",
+                words::agent_pages(),
+                agents,
+                selection.agents,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.memory.page_rebuild.select(RebuildSelection {
+                    agents: !selection.agents,
+                    ..selection
+                });
+                cx.notify();
+            })),
+        )
+        .when(!can_run, |el| {
+            el.child(
+                div()
+                    .text_size(px(self.theme.sizes.text_small))
+                    .text_color(hsla(self.theme.colors.faint))
+                    .child(words::select_category()),
+            )
+        })
+        .child(self.vault_cost(words::free().to_owned()))
+        .child(self.vault_buttons(Some(start), cx))
+        .into_any_element()
     }
 
     /// A click on "Update summaries": opens the dialog and counts the pages on a background
