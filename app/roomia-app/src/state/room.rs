@@ -47,9 +47,6 @@ mod words {
     pub fn quota_unavailable() -> &'static str {
         t("room_state.quota_unavailable", "Quota unavailable")
     }
-    pub fn free_tier() -> &'static str {
-        t("room_state.free_tier", "Free tier")
-    }
     pub fn not_available_until(time: &str) -> String {
         t(
             "room_state.not_available_until",
@@ -507,9 +504,15 @@ impl QuotaRow {
         last_try_failed: bool,
         now: &DateTime<impl TimeZone<Offset: Display>>,
     ) -> Self {
+        // Display only: the tile is narrow, so a free tier reads as free.
         let class = match class {
-            ProviderClass::FreeTier => words::free_tier(),
-            _ => class.label(),
+            ProviderClass::FreeTier => ProviderClass::Free,
+            _ => class,
+        }
+        .label();
+        let shown = match name {
+            "cloudflare-workers-ai" => "Cloudflare AI".to_owned(),
+            _ => capitalize(name),
         };
         let (available, text) = match state {
             ProviderState::Until(until) if *until > now.to_utc() => {
@@ -525,7 +528,7 @@ impl QuotaRow {
             }
         };
         Self {
-            account: format!("{} · {class}", capitalize(name)),
+            account: format!("{shown} · {class}"),
             program: "opencode".into(),
             status: QuotaStatus::Availability(Availability { available, text }),
         }
@@ -2156,13 +2159,9 @@ mod tests {
             blocks,
             [
                 ("Zen", true, "Available"),
-                (
-                    "Cloudflare-workers-ai · Free tier",
-                    false,
-                    "Not available until 14:00"
-                ),
-                ("Google · Free tier", false, "Not available"),
-                ("Groq · Free tier", true, "Available · 4.2M tokens today"),
+                ("Cloudflare AI · Free", false, "Not available until 14:00"),
+                ("Google · Free", false, "Not available"),
+                ("Groq · Free", true, "Available · 4.2M tokens today"),
             ]
         );
     }
