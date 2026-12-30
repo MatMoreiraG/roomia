@@ -680,13 +680,15 @@ refusal is one record. The broker writes it; the runtime process cannot.
 - Grants change in the app and the CLI, also while the plugin does not run, but only the broker
   writes the log. It records the grants in effect when the plugin starts, and each one that starts
   or ends while it runs. A grant given and taken away between two runs leaves no record.
-- `fuel` and what the plugin answers come from the runtime, which is not trusted.
+- `fuel` and the plugin's answers come from the runtime, which is not trusted. The words of a
+  failed export stand after `error:`.
 - A storage call keeps the size and digest of its key and value, not the key itself.
-- A plugin must not be able to fill the disk. Calls and exports have a record each up to 600 at
-  once and 2 a second after that. Over that rate, a `log.merged` record stands for one minute of
-  them, with their number, how many failed, and a SHA-256 over the name, `args_sha256` and result of
-  each (`session_log.rs`). Failed exports, `net.fetch`, grants, loads and limits hit by an export
-  are never merged. A session keeps 256 refusals, then one that says the rest was dropped.
+- A plugin must not be able to fill the disk quickly. Calls and exports have a record each, up to
+  600 at once and one more every 10 seconds. Over that rate, one `log.merged` record a second
+  counts them by function, with the failed ones in `result` (`session_log.rs`). Grants, loads,
+  failed exports and every `net.fetch` that reaches the network are never merged. A session keeps
+  256 refusals, then one that says the rest was dropped. A plugin that never stops calling still
+  writes about 45 MB a day, and old segments are never deleted.
 - A refusal that comes before the broker opens the log leaves no record: an ID, manifest or
   revocation that the CLI or the app already refuses.
 
@@ -705,12 +707,12 @@ Record fields, in this order (the order is part of the hash input):
 | `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
 | `call` | `interface.function`, such as `net.fetch` or `guest.init`; the permission for `grant` and `revoke` |
 | `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `asked-session`, `unavailable` |
-| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes |
+| `args` | short summary: for `net.fetch` method, host and request bytes, without the path, which can hold a secret; for `files.write` path and bytes |
 | `args_sha256` | SHA-256 of the full argument bytes |
-| `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
+| `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` goes to the network, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
 | `micros` | time spent in the host |
-| `fuel` | fuel the guest used, on `export` records |
+| `fuel` | fuel the guest used, on records of exports that did not fail |
 | `installed` | install time, on the first record of each chain only |
 | `prev` | `hash` of the previous record |
 | `hash` | hex SHA-256 |
@@ -725,7 +727,8 @@ Truncation: a chain alone cannot show a cut tail. Two guards:
 - `ID.head` holds `{seq, hash}` of the last record, replaced atomically after each batch.
 - Every 1,000 records, every hour and at the end of a session, the broker appends
   `{plugin, seq, hash}` to `anchors.jsonl`, which is itself a hash chain over all plugins. When
-  that file cannot be used, the plugin goes on without anchors and `verify` reports the file.
+  that file cannot be used, the plugin goes on, the broker tries again after 10 minutes, and
+  `verify` reports the file.
 
 Writes are buffered and flushed with `fsync` at most once per second. A crash can lose up to one
 second of records. At the next start the broker notices the unclean exit and writes a `load`

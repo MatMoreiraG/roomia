@@ -366,10 +366,12 @@ impl Writer {
                 count += 1;
             }
             if count > 0 {
-                self.file
-                    .write_all(&chunk)
-                    .and_then(|()| self.file.sync_data())
-                    .map_err(io_err(&self.current))?;
+                let written = self.file.write_all(&chunk);
+                if let Err(error) = written.and_then(|()| self.file.sync_data()) {
+                    // The records still wait. The next flush must not write after half of one.
+                    let _ = self.file.set_len(self.file_len);
+                    return Err(io_err(&self.current)(error));
+                }
                 self.file_len += chunk.len() as u64;
                 let last = &self.pending[count - 1];
                 self.durable = Head {

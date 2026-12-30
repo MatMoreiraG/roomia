@@ -1,26 +1,33 @@
 //! What the broker writes to a plugin's activity log during one session (design section 7).
 
 use std::{
+    collections::BTreeMap,
     fmt,
+    fs::TryLockError,
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::platform::os::fs::FileLock as _;
 use roomia_plugin_host::frames::BrokerWait;
-use roomia_plugin_log::{Anchors, Decision, Entry, Kind, LogError, Options, Plugin, Writer};
-use sha2::{Digest, Sha256};
+use roomia_plugin_log::{Anchors, Entry, Kind, LogError, Options, Plugin, Writer};
 
 /// Refusal records kept per session before further ones are dropped.
 pub(crate) const MAX_REFUSALS: usize = 256;
 /// Calls and exports with a record of their own: this many at once...
 const CALL_BURST: u32 = 600;
 /// ...and one more after each interval. More would let a plugin fill the disk.
-const CALL_INTERVAL: Duration = Duration::from_millis(500);
-/// Once over that rate, every call of this long goes into one record.
-const MERGE_WINDOW: Duration = Duration::from_secs(60);
+const CALL_INTERVAL: Duration = Duration::from_secs(10);
+/// Once over that rate, every call of this long goes into one record. It is as long as records
+/// may wait for the disk, so a crash loses no more than that.
+const MERGE_WINDOW: Duration = Duration::from_secs(1);
+/// Time to wait for another plugin's broker to write its anchor.
+const ANCHOR_WAIT: Duration = Duration::from_secs(1);
+/// Time before the next try after anchors could not be read or written.
+const ANCHOR_RETRY: Duration = Duration::from_secs(10 * 60);
 /// `call` of the record that stands for several calls.
 const MERGED_CALLS: &str = "log.merged";
 /// Characters of a plugin's or the runtime's own words kept in a record.
@@ -38,8 +45,9 @@ pub(crate) fn one_line(text: impl fmt::Display) -> String {
 pub(crate) struct SessionLog {
     writer: Writer,
     dir: PathBuf,
-    /// The anchors as this session last saw them. None once they could not be read or written.
+    /// The anchors as this session last saw them. None while they cannot be read or written.
     anchors: Option<Anchors>,
+    anchors_tried: Instant,
     refusals: usize,
     budget: Budget,
     merged: Option<Merged>,
@@ -55,7 +63,7 @@ impl Budget {
     fn take(&mut self, now: Instant) -> bool {
         let earned = now.duration_since(self.since).as_millis() / CALL_INTERVAL.as_millis();
         let earned = u32::try_from(earned).unwrap_or(u32::MAX);
-        self.since += CALL_INTERVAL * earned.min(CALL_BURST);
+        self.since += CALL_INTERVAL.saturating_mul(earned);
         self.left = self.left.saturating_add(earned).min(CALL_BURST);
         if self.left == 0 {
             return false;
@@ -65,12 +73,11 @@ impl Budget {
     }
 }
 
-/// Several calls in one record, with a digest that pins what each one was.
+/// Several calls in one record.
 struct Merged {
     since: Instant,
-    calls: u64,
-    failed: u64,
-    digest: Sha256,
+    /// How often each function was called, and how often that failed.
+    calls: BTreeMap<String, (u64, u64)>,
     bytes_in: u64,
     bytes_out: u64,
     micros: u64,
@@ -81,9 +88,7 @@ impl Merged {
     fn new(since: Instant) -> Self {
         Self {
             since,
-            calls: 0,
-            failed: 0,
-            digest: Sha256::new(),
+            calls: BTreeMap::new(),
             bytes_in: 0,
             bytes_out: 0,
             micros: 0,
@@ -91,13 +96,10 @@ impl Merged {
         }
     }
 
-    fn add(&mut self, entry: &Entry) {
-        self.calls += 1;
-        self.failed += u64::from(entry.result != "ok");
-        for part in [&entry.call, &entry.args_sha256, &entry.result] {
-            self.digest.update(part);
-            self.digest.update([0]);
-        }
+    fn add(&mut self, entry: Entry) {
+        let (calls, failed) = self.calls.entry(entry.call).or_default();
+        *calls += 1;
+        *failed += u64::from(entry.result != "ok");
         self.bytes_in += entry.bytes_in;
         self.bytes_out += entry.bytes_out;
         self.micros += entry.micros;
@@ -106,14 +108,25 @@ impl Merged {
     }
 
     fn entry(self) -> Entry {
-        let mut entry = Entry::new(Kind::Call, MERGED_CALLS)
-            .decision(Decision::Allowed)
+        let mut calls = Vec::new();
+        let mut failures = Vec::new();
+        for (call, (count, failed)) in &self.calls {
+            calls.push(format!("{call}={count}"));
+            if *failed > 0 {
+                failures.push(format!("{call}={failed}"));
+            }
+        }
+        let calls = calls.join(" ");
+        Entry::new(Kind::Call, MERGED_CALLS)
+            .args(calls.as_str(), calls.as_bytes())
+            .result(if failures.is_empty() {
+                "ok".into()
+            } else {
+                format!("failed: {}", failures.join(" "))
+            })
             .bytes(self.bytes_in, self.bytes_out)
             .micros(self.micros)
-            .fuel(self.fuel);
-        entry.args = format!("calls={} failed={}", self.calls, self.failed);
-        entry.args_sha256 = format!("{:x}", self.digest.finalize());
-        entry
+            .fuel(self.fuel)
     }
 }
 
@@ -124,6 +137,7 @@ impl SessionLog {
             writer,
             dir: dir.to_owned(),
             anchors: None,
+            anchors_tried: Instant::now(),
             refusals: 0,
             budget: Budget {
                 left: CALL_BURST,
@@ -157,7 +171,7 @@ impl SessionLog {
         } else {
             self.merged
                 .get_or_insert_with(|| Merged::new(now))
-                .add(&entry);
+                .add(entry);
         }
         Ok(())
     }
@@ -191,21 +205,25 @@ impl SessionLog {
     pub(crate) fn tick(&mut self) -> Result<()> {
         self.end_merge(Instant::now())?;
         self.writer.tick()?;
-        let due = self
-            .anchors
-            .as_ref()
-            .is_some_and(|anchors| self.writer.anchor_due(anchors, Utc::now()));
+        let due = match &self.anchors {
+            Some(anchors) => self.writer.anchor_due(anchors, Utc::now()),
+            None => self.anchors_tried.elapsed() >= ANCHOR_RETRY,
+        };
         if due {
-            self.anchor();
+            self.anchor()?;
         }
         Ok(())
     }
 
-    fn anchor(&mut self) {
+    fn anchor(&mut self) -> Result<()> {
+        // Only a problem with the anchors may be passed over, not one with the log.
+        self.writer.flush()?;
         self.anchors = self.with_anchors(|writer, anchors| {
             writer.anchor(anchors, Utc::now())?;
             Ok(())
         });
+        self.writer.flush()?;
+        Ok(())
     }
 
     /// Every plugin's broker adds to the same anchor chain, so read it and write under a lock.
@@ -214,9 +232,17 @@ impl SessionLog {
         &mut self,
         change: impl FnOnce(&mut Writer, &mut Anchors) -> Result<(), LogError>,
     ) -> Option<Anchors> {
+        self.anchors_tried = Instant::now();
         let result = (|| {
             let lock = crate::open_lock_file(self.dir.join("anchors.lock"))?;
-            lock.lock_file()?;
+            while let Err(error) = lock.try_lock_file() {
+                ensure!(
+                    matches!(error, TryLockError::WouldBlock)
+                        && self.anchors_tried.elapsed() < ANCHOR_WAIT,
+                    "locking the anchors: {error}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             let mut anchors = Anchors::open(&self.dir)?;
             change(&mut self.writer, &mut anchors)?;
             anyhow::Ok(anchors)
@@ -231,9 +257,7 @@ impl SessionLog {
         if let Some(merged) = self.merged.take() {
             self.writer.append(merged.entry())?;
         }
-        if self.anchors.is_some() {
-            self.anchor();
-        }
+        self.anchor()?;
         self.writer.close()?;
         Ok(())
     }
@@ -262,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn calls_over_the_rate_share_one_record_per_minute() {
+    fn calls_over_the_rate_share_one_record_per_second() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = open(dir.path(), "hello");
         let entry = |n: u64| {
@@ -274,10 +298,11 @@ mod tests {
         for n in 0..u64::from(CALL_BURST) + 50 {
             log.call_at(entry(n), start).unwrap();
         }
-        // Still in the window, although the rate allows single records again.
         let later = start + MERGE_WINDOW / 2;
         log.call_at(entry(0).result("invalid key"), later).unwrap();
-        log.call_at(entry(0), start + MERGE_WINDOW).unwrap();
+        let export = Entry::new(Kind::Export, "guest.on-event").fuel(u64::MAX);
+        log.call_at(export, later).unwrap();
+        log.call_at(entry(0), start + CALL_INTERVAL).unwrap();
         log.close().unwrap();
         assert_eq!(
             calls(dir.path(), "storage.set").len(),
@@ -285,7 +310,8 @@ mod tests {
         );
         let merged = calls(dir.path(), MERGED_CALLS);
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].args, "calls=51 failed=1");
+        assert_eq!(merged[0].args, "guest.on-event=1 storage.set=51");
+        assert_eq!(merged[0].result, "failed: storage.set=1");
         assert_eq!(merged[0].bytes_in, 51);
     }
 
@@ -300,7 +326,7 @@ mod tests {
         let taken = (0..day * 8)
             .filter(|n| budget.take(start + Duration::from_millis(125 * n)))
             .count();
-        assert!(taken <= CALL_BURST as usize + day as usize * 2, "{taken}");
+        assert!(taken <= CALL_BURST as usize + day as usize / 10, "{taken}");
     }
 
     #[test]
@@ -310,7 +336,7 @@ mod tests {
         let mut other = open(dir.path(), "other");
         for log in [&mut hello, &mut other] {
             log.append(Entry::new(Kind::Load, "runtime.load")).unwrap();
-            log.anchor();
+            log.anchor().unwrap();
         }
         hello.close().unwrap();
         other.close().unwrap();

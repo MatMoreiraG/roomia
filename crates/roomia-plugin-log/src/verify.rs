@@ -10,8 +10,8 @@ use crate::files::{
     Head, HeadState, LogError, Segment, check_id, io_err, plugin_ids, read_head, read_segments,
     split_lines,
 };
-use crate::record::{Kind, Record, genesis, hex_decode32};
-use crate::writer::UNCLEAN_EXIT;
+use crate::record::{Record, genesis, hex_decode32};
+use crate::writer::{RECOVER_CALL, UNCLEAN_EXIT};
 
 /// Why a seq (or an anchor) is bad.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl<'a> Walker<'a> {
             Some(bytes) if hash == record.hash => self.hashes.push(bytes),
             _ => return Err((seq, Reason::HashMismatch)),
         }
-        if record.kind == Kind::Load && record.result == UNCLEAN_EXIT {
+        if record.call == RECOVER_CALL && record.result == UNCLEAN_EXIT {
             self.notes.push(Note::UncleanExit { seq });
         }
         self.prev = record.hash;
