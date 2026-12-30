@@ -95,6 +95,8 @@ pub struct Writer {
     durable: Head,
     /// Half a record may stand after `file_len`.
     dirty: bool,
+    /// `current` became a segment, and the new file is not open yet.
+    moved: bool,
     /// `ID.head` is older than `durable`.
     head_due: bool,
     pending: Vec<Pending>,
@@ -134,21 +136,27 @@ impl Writer {
             HeadState::Present(h) => h.seq,
             _ => 0,
         };
-        let (mut lines, _) = split_lines(&current_bytes);
-        lines.truncate(kept_lines(&lines, head_seq));
-        let kept_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
-        let torn_bytes = (current_bytes.len() - kept_bytes) as u64;
-        let mut tail_line: Option<Vec<u8>> = lines.last().map(|l| l.to_vec());
-        if tail_line.is_none() {
+        // The last line of the segments before, read only when it is needed.
+        let line_before = || {
             for n in rotated.iter().rev() {
                 let path = segment_path(dir, id, *n);
                 let bytes = fs::read(&path).map_err(io_err(&path))?;
                 if let Some(last) = split_lines(&bytes).0.last() {
-                    tail_line = Some(last.to_vec());
-                    break;
+                    return Ok(Some(last.to_vec()));
                 }
             }
+            Ok(None)
+        };
+        let (mut lines, _) = split_lines(&current_bytes);
+        if matches!(head, HeadState::Present(_)) {
+            lines.truncate(kept_lines(&lines, id, head_seq, line_before)?);
         }
+        let kept_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+        let torn_bytes = (current_bytes.len() - kept_bytes) as u64;
+        let tail_line = match lines.last() {
+            Some(line) => Some(line.to_vec()),
+            None => line_before()?,
+        };
 
         let tip = match tail_line {
             None => None,
@@ -183,7 +191,8 @@ impl Writer {
                     reason: Reason::HeadMalformed(why.clone()),
                 });
             }
-            (HeadState::Missing, Some(_)) => {
+            // A log gets its head before its first record.
+            (HeadState::Missing, tip) if tip.is_some() || torn_bytes > 0 => {
                 return Err(LogError::Broken {
                     seq: tip_seq + 1,
                     reason: Reason::HeadMissing,
@@ -249,6 +258,7 @@ impl Writer {
                 hash: last_hash,
             },
             dirty: false,
+            moved: false,
             head_due: false,
             pending: Vec::new(),
             last_flush: Instant::now(),
@@ -256,7 +266,7 @@ impl Writer {
             recovery: None,
             closed: false,
         };
-        if unclean && last_seq > 0 {
+        if unclean && (last_seq > 0 || torn_bytes > 0) {
             let entry = Entry::new(Kind::Load, RECOVER_CALL)
                 .args(
                     format!("torn_bytes={torn_bytes} head_seq={head_seq} last_seq={last_seq}"),
@@ -355,6 +365,9 @@ impl Writer {
         if self.pending.is_empty() && !self.head_due {
             return Ok(());
         }
+        if self.moved {
+            self.reopen()?;
+        }
         // The next record must not stand after half of one.
         if self.dirty {
             cut(&self.current, self.file_len).map_err(io_err(&self.current))?;
@@ -404,8 +417,14 @@ impl Writer {
         let target = segment_path(&self.dir, &self.plugin.id, self.next_segment);
         fs::rename(&self.current, &target).map_err(io_err(&target))?;
         self.next_segment += 1;
+        self.moved = true;
+        self.reopen()
+    }
+
+    fn reopen(&mut self) -> Result<(), LogError> {
         self.file = open_append(&self.current)?;
         self.file_len = 0;
+        self.moved = false;
         sync_dir(&self.dir)
     }
 
@@ -471,39 +490,44 @@ impl Writer {
     }
 }
 
-/// How many of the lines to keep. The head is written after the lines up to it are on the disk. The
-/// ones after it may not have been when the power went, so they end at the first bad one.
-fn kept_lines(lines: &[&[u8]], head_seq: u64) -> usize {
+/// How many lines of the current file to keep. The head is written after the lines up to it are on
+/// the disk. The ones after it may not have been when the power went, so they end at the first one
+/// that does not follow. `line_before` gives the last line of the segments before.
+fn kept_lines(
+    lines: &[&[u8]],
+    id: &str,
+    head_seq: u64,
+    line_before: impl FnOnce() -> Result<Option<Vec<u8>>, LogError>,
+) -> Result<usize, LogError> {
     let record = |line: &[u8]| {
         serde_json::from_slice::<Record>(line)
             .ok()
             .filter(|record| record.compute_hash().as_ref() == Some(&record.hash))
     };
-    let after_head = |line: &&[u8]| record(line).is_none_or(|record| record.seq > head_seq);
-    let mut kept = lines.len()
-        - lines
-            .iter()
-            .rev()
-            .take_while(|line| after_head(line))
-            .count();
-    if head_seq == 0 {
-        kept = 0;
-    } else if kept == 0 {
-        // The head's own line is damaged or in the segment before. `open` checks that.
-        let first = lines.first().and_then(|line| record(line));
-        if first.is_none_or(|first| first.seq != head_seq + 1) {
-            return lines.len();
-        }
+    let up_to_head = lines.iter().enumerate().rev().find_map(|(n, line)| {
+        let record = record(line).filter(|record| record.seq <= head_seq)?;
+        Some((n + 1, record))
+    });
+    let (mut kept, mut last) = match up_to_head {
+        Some((kept, record)) => (kept, Some(record)),
+        None => (0, line_before()?.and_then(|line| record(&line))),
+    };
+    // The head's own line is damaged. That is no power cut, and `open` reports it.
+    if last.as_ref().map_or(0, |last| last.seq) < head_seq {
+        return Ok(lines.len());
     }
-    let mut last: Option<Record> = kept.checked_sub(1).and_then(|n| record(lines[n]));
     while let Some(next) = lines.get(kept).and_then(|line| record(line)) {
-        if last.is_some_and(|last| next.seq != last.seq + 1 || next.prev != last.hash) {
+        let follows = match &last {
+            Some(last) => next.seq == last.seq + 1 && next.prev == last.hash,
+            None => next.seq == 1 && next.installed.is_some(),
+        };
+        if !follows || next.plugin != id {
             break;
         }
         last = Some(next);
         kept += 1;
     }
-    kept
+    Ok(kept)
 }
 
 /// Shorten a file. Windows allows it only on a handle that was not opened to append.
@@ -527,6 +551,10 @@ mod tests {
     use crate::{Note, current_path, head_path, verify};
 
     fn open(dir: &Path) -> Writer {
+        try_open(dir, Options::default().max_segment_bytes).unwrap()
+    }
+
+    fn try_open(dir: &Path, max_segment_bytes: u64) -> Result<Writer, LogError> {
         let plugin = Plugin {
             id: "hello".into(),
             version: "1.0.0".into(),
@@ -534,9 +562,10 @@ mod tests {
         };
         let options = Options {
             flush_interval: Duration::MAX,
+            max_segment_bytes,
             ..Options::default()
         };
-        Writer::open(dir, plugin, Utc::now(), options).unwrap()
+        Writer::open(dir, plugin, Utc::now(), options)
     }
 
     fn write(writer: &mut Writer, count: usize) {
@@ -621,6 +650,97 @@ mod tests {
             assert!(report.is_intact(), "{}", report.summary());
             assert_eq!(report.notes, [Note::UncleanExit { seq: 8 }]);
         }
+    }
+
+    /// Damage at any place after the head is a power cut, in one file or right after a rotation.
+    #[test]
+    fn a_power_cut_anywhere_after_the_head_never_locks_the_log() {
+        for (max_segment_bytes, before) in
+            [(1 << 20, 3), (1500, 0), (1500, 3), (1500, 4), (1500, 5)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut writer = try_open(&tmp.path().join("log"), max_segment_bytes).unwrap();
+            write(&mut writer, before);
+            writer.flush().unwrap();
+            let dir = tmp.path().join("log");
+            let head = fs::read(head_path(&dir, "hello")).unwrap();
+            // Whole segments are on the disk before the next one starts.
+            let path = current_path(&dir, "hello");
+            let (from, after) = if before == 4 || max_segment_bytes > 1500 {
+                (fs::read(&path).unwrap().len(), 2)
+            } else {
+                (0, 6)
+            };
+            write(&mut writer, after);
+            writer.flush().unwrap();
+            drop(writer);
+            fs::write(head_path(&dir, "hello"), head).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            for at in (from.min(bytes.len())..bytes.len()).step_by(37) {
+                let copy = tmp.path().join(format!("{at}"));
+                fs::create_dir(&copy).unwrap();
+                for file in fs::read_dir(&dir).unwrap() {
+                    let file = file.unwrap();
+                    fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+                }
+                let mut damaged = bytes.clone();
+                damaged[at] ^= 1;
+                fs::write(current_path(&copy, "hello"), damaged).unwrap();
+                let report = verify(&copy, "hello").unwrap();
+                assert!(report.is_intact(), "{at}: {}", report.summary());
+                let mut writer = try_open(&copy, max_segment_bytes).unwrap();
+                assert!(writer.recovery().is_some());
+                write(&mut writer, 3);
+                writer.close().unwrap();
+                let report = verify(&copy, "hello").unwrap();
+                assert!(report.is_intact(), "{at}: {}", report.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_without_its_head_is_never_cut_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut writer = open(dir);
+        write(&mut writer, 5);
+        writer.close().unwrap();
+        fs::remove_file(head_path(dir, "hello")).unwrap();
+        let path = current_path(dir, "hello");
+        let whole = fs::read(&path).unwrap();
+        for damaged_until in [0, 10, whole.len() - 1, whole.len()] {
+            let mut bytes = whole.clone();
+            bytes[..damaged_until].fill(0);
+            fs::write(&path, &bytes).unwrap();
+            let opened = try_open(dir, 1 << 20);
+            assert!(
+                matches!(opened, Err(LogError::Broken { .. })),
+                "{damaged_until}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_rotation_that_stopped_halfway_goes_on_with_the_next_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut writer = open(dir);
+        write(&mut writer, 3);
+        writer.flush().unwrap();
+        // What `rotate` leaves when the new file cannot be opened.
+        fs::rename(
+            &writer.current,
+            segment_path(dir, "hello", writer.next_segment),
+        )
+        .unwrap();
+        writer.next_segment += 1;
+        writer.moved = true;
+        write(&mut writer, 3);
+        writer.close().unwrap();
+        let report = verify(dir, "hello").unwrap();
+        assert!(report.is_intact(), "{}", report.summary());
+        assert_eq!((report.records, report.segments.len()), (6, 2));
     }
 
     #[test]
