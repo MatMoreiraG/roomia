@@ -1,20 +1,24 @@
 //! Meeting setup page (plan row M06): compact configuration form for an empty meeting room slot.
 //!
 //! Layout:
-//! - Topic single-line input
-//! - Fixed room leader display
-//! - Guest list (1 to 3 guests) with compact Account / Model / Effort selectors on one row
-//!   (unavailable choices stay visible and disabled with their reason) and add/remove controls
-//! - Instructions button per guest, opening the editor in [`super::instructions`]
+//! - One card with the topic input over the fixed room leader
+//! - Guest list (1 to 3 guests): agent mark, model over account and effort pickers (unavailable
+//!   choices stay visible and disabled with their reason), role and remove control
+//! - Role button per guest, opening the editor in [`super::instructions`]
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use chrono::{Local, Utc};
 use gpui::{
     AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, deferred, div, prelude::FluentBuilder, px,
+    KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle,
+    SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, canvas, deferred,
+    div, point, prelude::FluentBuilder, px, relative,
 };
 use roomia_core::{
     adapter::Effort,
@@ -29,13 +33,14 @@ use roomia_core::{
 use super::{
     super::{
         Details, RoomiaApp, hsla,
-        widgets::{Icon, button, disabled, icon, menu_card, note, pressable, wrapped_tip},
+        widgets::{MenuCard, agent_icon, button, disabled, menu_card, note, pressable, wrapped_tip},
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
 };
 use crate::{
     state::{
+        icon_style,
         line_input::{self, LineInput, Outcome},
         meeting::{SetupDraft, StartBlocker},
         meeting_catalog::{
@@ -43,14 +48,15 @@ use crate::{
         },
         room::Leader,
     },
-    theme::Theme,
+    theme::{Color, Theme},
 };
 
-const SETUP_MAX_WIDTH: f32 = 760.0;
-const QUIET_ALPHA: f32 = 0.06;
-const ACCOUNT_COL_MIN: f32 = 112.0;
-const MODEL_COL_MIN: f32 = 168.0;
-const EFFORT_COL_MIN: f32 = 88.0;
+// Sizes of the mockup's `.setup` page.
+const SETUP_MAX_WIDTH: f32 = 704.0;
+const CARD_RADIUS: f32 = 9.0;
+const BUTTON_RADIUS: f32 = 6.5;
+const BOXED_RADIUS: f32 = 7.0;
+const SPINNER_PERIOD_S: f32 = 1.25;
 
 /// Which selector dropdown on a guest row is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +144,7 @@ impl RoomiaApp {
         let start_error = ui.and_then(|state| state.start_error.as_deref());
         let open_menu = ui.and_then(|state| state.open_menu);
 
-        // Header: slot name + subtle draft/proposed status pill.
+        // Header: "New meeting · slot" and the subtle draft/proposed status pill.
         let status_badge = match draft.status {
             Some(Status::Proposed) => Some(words::status_proposed()),
             Some(Status::Draft) => Some(words::status_draft()),
@@ -147,17 +153,23 @@ impl RoomiaApp {
         let header = div()
             .flex()
             .items_center()
-            .gap(px(s.pad_small))
+            .gap(px(8.0))
             .min_w_0()
             .child(
                 div()
+                    .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(s.text_title))
-                    .text_color(hsla(c.text))
+                    .text_size(px(17.0))
+                    .text_color(hsla(c.ink))
+                    .child(words::new_meeting()),
+            )
+            .child(small_text(theme, "·"))
+            .child(
+                small_text(theme, slot.to_owned())
+                    .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(slot.to_owned()),
+                    .text_ellipsis(),
             )
             .when_some(status_badge, |el, label| {
                 el.child(
@@ -166,18 +178,25 @@ impl RoomiaApp {
                         .px(px(s.pad_small * 0.75))
                         .py(px(s.tiny * 0.5))
                         .rounded(px(theme.radii.pill))
-                        .bg(hsla(c.text.alpha(QUIET_ALPHA)))
+                        .bg(hsla(c.quiet))
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
                         .child(label),
                 )
             });
 
-        // Topic input row.
-        let topic_section = self.setup_topic_field(room, slot, draft, ui, cx);
-
-        // Fixed leader row.
-        let leader_section = self.setup_leader_row(draft, room_leader);
+        // One card: the topic input over the fixed leader.
+        let topic_focused = ui
+            .is_some_and(|state| state.topic_focused && state.topic_slot.as_deref() == Some(slot));
+        let topic_card = div()
+            .flex()
+            .flex_col()
+            .bg(hsla(c.raised))
+            .border_1()
+            .border_color(hsla(if topic_focused { c.accent_2 } else { c.line }))
+            .rounded(px(CARD_RADIUS))
+            .child(self.setup_topic_field(room, slot, draft, ui, cx))
+            .child(self.setup_leader_row(room, draft, room_leader, catalog));
 
         // Guest list section.
         let guests_section = self.setup_guests_section(room, slot, draft, catalog, open_menu, cx);
@@ -186,21 +205,24 @@ impl RoomiaApp {
         let footer = self.setup_footer(room, slot, draft, blocker.as_deref(), starting, cx);
 
         let mut content = div()
-            .w_full()
+            .w(relative(0.96))
             .max_w(px(SETUP_MAX_WIDTH))
             .mx_auto()
+            .px(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(s.pad))
+            .text_size(px(14.0))
+            .line_height(relative(1.42))
+            .font_weight(FontWeight(450.0))
             .child(header)
-            .child(inert(topic_section, pending))
-            .child(leader_section)
+            .child(div().mt(px(12.0)).child(inert(topic_card, pending, 1.0)))
             .child(guests_section)
             .child(footer);
 
         if let Some(error) = start_error {
             content = content.child(
                 div()
+                    .mt(px(s.pad_small))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
                     .child(error.to_owned()),
@@ -217,8 +239,7 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(s.pad))
-            .py(px(s.pad))
+            .py(px(20.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -256,7 +277,6 @@ impl RoomiaApp {
     ) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
 
         let focused = ui
             .is_some_and(|state| state.topic_focused && state.topic_slot.as_deref() == Some(slot));
@@ -276,26 +296,47 @@ impl RoomiaApp {
         let room_key = room.to_owned();
         let slot_key = slot.to_owned();
 
+        let group = SharedString::from(format!("planning-setup-topic-{}", room.display()));
         let mut field = div()
-            .id(SharedString::from(format!(
-                "planning-setup-topic-{}",
-                room.display()
-            )))
+            .id(group.clone())
+            .group(group.clone())
             .w_full()
-            .h(px(s.button + s.small + s.tiny))
-            .px(px(s.pad_small))
             .flex()
             .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .rounded(px(theme.radii.button))
-            .border_1()
-            .border_color(hsla(if focused { c.accent } else { c.line }))
-            .bg(hsla(c.text.alpha(QUIET_ALPHA)))
+            .pr(px(15.0))
             .cursor_text()
-            .text_size(px(s.text))
-            .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
-            .child(shown)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(15.0))
+                    .py(px(12.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(if empty && !focused {
+                        c.faint.mix(c.text, 0.78)
+                    } else {
+                        c.ink
+                    }))
+                    .child(shown),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "planning-setup-topic-note-{}",
+                        room.display()
+                    )))
+                    .flex_none()
+                    .tooltip(wrapped_tip(
+                        words::topic().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                        theme.sizes.chair_tooltip_width,
+                    ))
+                    .child(hover_glyph(group, Glyph::Note, 17.0, c.faint, c.ink)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -323,12 +364,7 @@ impl RoomiaApp {
             field = field.track_focus(&state.focus);
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(s.tiny))
-            .child(section_label(theme, words::topic()))
-            .child(field)
+        div().child(field)
     }
 
     fn setup_topic_key(
@@ -406,75 +442,91 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    fn setup_leader_row(&self, draft: &SetupDraft, room_leader: Option<&Leader>) -> Div {
+    fn setup_leader_row(
+        &self,
+        room: &Path,
+        draft: &SetupDraft,
+        room_leader: Option<&Leader>,
+        catalog: &ParticipantCatalog,
+    ) -> Stateful<Div> {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
 
-        let (leader_text, is_missing) = match (&draft.leader, room_leader) {
-            (Some(seat), Some(Leader::Configured { account, program }))
-                if account == &seat.account && program != account =>
-            {
-                (format!("{} ({program})", seat.account), false)
-            }
-            (Some(seat), _) => {
-                let mut label = seat.account.clone();
-                if let Some(model) = &seat.model {
-                    label.push_str(" · ");
-                    label.push_str(model);
-                }
-                if let Some(effort) = seat.effort {
-                    label.push_str(" · ");
-                    label.push_str(effort.name());
-                }
-                (label, false)
-            }
-            (None, Some(Leader::Problem(problem))) => (problem.clone(), true),
-            (None, _) => (words::leader_none().to_owned(), true),
+        let row = div()
+            .id(SharedString::from(format!(
+                "planning-setup-leader-{}",
+                room.display()
+            )))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .mx(px(15.0))
+            .py(px(9.0))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(13.0))
+            .text_color(hsla(c.muted))
+            .tooltip(wrapped_tip(
+                format!("{} · {}", words::meeting_chair(), words::leader_fixed()).into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                s.chair_tooltip_width,
+            ));
+
+        let Some(seat) = &draft.leader else {
+            let problem = match room_leader {
+                Some(Leader::Problem(problem)) => problem.clone(),
+                _ => words::leader_none().to_owned(),
+            };
+            return row.child(div().min_w_0().text_color(hsla(c.bad)).child(problem));
         };
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad_small))
-            .py(px(s.small + s.tiny))
-            .rounded(px(theme.radii.row))
-            .bg(hsla(c.text.alpha(QUIET_ALPHA)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(c.muted))
-                            .child(words::leader()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(s.text_label))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(if is_missing { c.bad } else { c.text }))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(leader_text),
-                    ),
-            )
-            .child(
+        let program = match room_leader {
+            Some(Leader::Configured { account, program }) if account == &seat.account => {
+                program.clone()
+            }
+            _ => program_of(catalog, &seat.account),
+        };
+        let model = seat.model.as_ref().map(|model| {
+            catalog
+                .find(&seat.account, Some(model))
+                .map_or_else(|| model.clone(), |entry| entry.label.clone())
+        });
+        let mut details: Vec<String> = model.into_iter().collect();
+        details.extend(seat.effort.map(|effort| effort.name().to_owned()));
+        if details.is_empty() && program != seat.account {
+            details.push(program.clone());
+        }
+
+        row.child(agent_icon(
+            icon_style::icon(theme, &seat.account, &program),
+            17.0,
+            theme.tint(&program),
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.ink))
+                .child(seat.account.clone()),
+        )
+        .child(words::leader())
+        .when(!details.is_empty(), |el| {
+            el.child(
                 div()
                     .flex_none()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
-                    .child(words::leader_fixed()),
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(5.0))
+                    .bg(hsla(c.line)),
             )
+            .child(details.join(" · "))
+        })
     }
 
     fn setup_guests_section(
@@ -493,85 +545,95 @@ impl RoomiaApp {
         let pending = self.proposal_pending(room, slot);
         let at_limit = draft.guests.len() >= MAX_GUESTS;
         let has_selectable = catalog.selectable().next().is_some();
-        let can_add = !at_limit && has_selectable && !pending;
-        let add_tip = if at_limit {
-            Some(words::guests_limit_reached(MAX_GUESTS))
-        } else if !has_selectable {
-            Some(words::guests_none_available().to_owned())
-        } else {
-            None
-        };
+        let can_add = has_selectable && !pending;
 
         let room_add = room.to_owned();
         let slot_add = slot.to_owned();
-        let add_btn = div()
-            .id(SharedString::from(format!(
-                "planning-setup-add-guest-{}",
-                room.display()
-            )))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.tiny))
-            .h(px(s.button + s.tiny))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.button))
-            .border_1()
-            .border_color(hsla(if can_add { c.line } else { c.line_soft }))
-            .text_size(px(s.text_small))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if can_add { c.text } else { c.muted }))
-            .when(!can_add, |el| disabled(el, theme, false))
-            .when(can_add, |el| {
-                pressable(el, theme, theme.radii.button)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.setup_add_guest(&room_add, &slot_add, cx);
-                    }))
-            })
-            .when_some(add_tip, |el, tip| {
-                el.tooltip(wrapped_tip(
-                    tip.into(),
-                    theme.clone(),
-                    self.fonts.ui.clone(),
-                    s.chair_tooltip_width,
-                ))
-            })
-            .child(icon(
-                Icon::Plus,
-                s.icon_small,
-                if can_add { c.text } else { c.muted },
+        let add_id = SharedString::from(format!("planning-setup-add-guest-{}", room.display()));
+        // Hidden once the guest list is full.
+        let add_btn = (!at_limit).then(|| {
+            div()
+                .id(add_id.clone())
+                .group(add_id.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(BUTTON_RADIUS))
+                .text_size(px(13.0))
+                .text_color(hsla(c.muted))
+                .when(!can_add, |el| disabled(el, theme, false))
+                .when(can_add, |el| {
+                    pressable(el, theme, BUTTON_RADIUS)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.setup_add_guest(&room_add, &slot_add, cx);
+                        }))
+                })
+                .when(!has_selectable, |el| {
+                    el.tooltip(wrapped_tip(
+                        words::guests_none_available().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                        s.chair_tooltip_width,
+                    ))
+                })
+                .child(if can_add {
+                    hover_glyph(add_id, Glyph::Plus, 15.0, c.muted, c.ink)
+                } else {
+                    div().child(glyph(Glyph::Plus, 15.0, c.muted))
+                })
+                .child(words::add_guest())
+        });
+
+        let count = small_text(
+            theme,
+            words::guests_count(draft.guests.len(), MAX_GUESTS).replace('/', " / "),
+        )
+        .id(SharedString::from(format!(
+            "planning-setup-guest-count-{}",
+            room.display()
+        )))
+        .when(at_limit, |el| {
+            el.tooltip(wrapped_tip(
+                words::guests_limit_reached(MAX_GUESTS).into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                s.chair_tooltip_width,
             ))
-            .child(words::add_guest());
+        });
 
         let header = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
+            .gap(px(8.0))
+            .pt(px(17.0))
+            .pb(px(10.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.icon_gap))
-                    .child(section_label(theme, words::guests()))
-                    .child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(words::guests_count(draft.guests.len(), MAX_GUESTS)),
-                    ),
+                    .flex_none()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(words::guests()),
             )
+            .child(count)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(add_btn)
-                    .child(self.proposal_button(room, slot, draft, cx)),
-            );
+                    .flex_1()
+                    .min_w_0()
+                    .children(self.proposal_status(room, slot, draft, cx)),
+            )
+            .children(add_btn)
+            .child(self.proposal_button(room, slot, draft, cx));
 
-        let mut list = div().flex().flex_col().gap(px(s.small));
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(hsla(c.line));
 
         if draft.guests.is_empty() {
             let empty_text = if has_selectable {
@@ -589,10 +651,8 @@ impl RoomiaApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(s.small))
             .child(header)
-            .children(self.proposal_status(room, slot, draft, cx))
-            .child(inert(list, pending))
+            .child(inert(list, pending, 0.55))
     }
 
     fn setup_guest_row(
@@ -640,18 +700,21 @@ impl RoomiaApp {
 
         let room_rm = room.to_owned();
         let slot_rm = slot.to_owned();
+        let remove_id = SharedString::from(format!(
+            "planning-setup-remove-{seat}-{}",
+            room.display()
+        ));
         let remove_btn = div()
-            .id(SharedString::from(format!(
-                "planning-setup-remove-{seat}-{}",
-                room.display()
-            )))
+            .id(remove_id.clone())
+            .group(remove_id.clone())
             .flex_none()
-            .size(px(s.button + s.small))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(theme.radii.button))
-            .map(|el| pressable(el, theme, theme.radii.button))
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(BUTTON_RADIUS))
+            .map(|el| pressable(el, theme, BUTTON_RADIUS))
             .tooltip(wrapped_tip(
                 words::remove_guest().into(),
                 theme.clone(),
@@ -662,45 +725,68 @@ impl RoomiaApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.setup_remove_guest(&room_rm, &slot_rm, seat, cx);
             }))
-            .child(icon(Icon::Close, s.icon_small, c.muted));
+            .child(hover_glyph(remove_id, Glyph::Close, 17.0, c.faint, c.bad));
 
-        let row = div()
-            .w_full()
+        let program = current_entry.map_or_else(
+            || program_of(catalog, &guest.runs_on.account),
+            |entry| entry.program.clone(),
+        );
+
+        // The model is the headline, the agent and effort sit under it.
+        let mut config = div()
+            .flex_1()
+            .min_w_0()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(s.small))
-            .p(px(s.small))
-            .rounded(px(theme.radii.row))
-            .bg(hsla(c.text.alpha(QUIET_ALPHA)))
+            .flex_col()
+            .items_start()
+            .child(model_selector)
             .child(
                 div()
-                    .flex_none()
-                    .w(px(22.0))
-                    .text_size(px(s.text_small))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(c.faint))
-                    .child(format!("#{seat}")),
-            )
-            .child(account_selector)
-            .child(model_selector)
-            .child(effort_selector)
-            .child(self.setup_instructions_button(room, slot, guest, cx))
-            .child(remove_btn);
-
-        let mut container = div().flex().flex_col().gap(px(s.tiny)).child(row);
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .max_w_full()
+                    .text_size(px(13.0))
+                    .text_color(hsla(c.muted))
+                    .child(account_selector)
+                    .child(div().flex_none().text_color(hsla(c.faint)).child("·"))
+                    .child(effort_selector),
+            );
 
         if let Err(rejection) = validation {
-            container = container.child(
+            config = config.child(
                 div()
-                    .pl(px(s.pad))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
                     .child(seat_rejection_reason(&rejection)),
             );
         }
 
-        container
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .py(px(9.0))
+            .pl(px(5.0))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .child(agent_icon(
+                icon_style::icon(theme, &guest.runs_on.account, &program),
+                23.0,
+                theme.tint(&program),
+            ))
+            .child(config)
+            .child(
+                div()
+                    .flex_none()
+                    .w(relative(0.36))
+                    .min_w_0()
+                    .flex()
+                    .justify_start()
+                    .child(self.setup_instructions_button(room, slot, guest, cx)),
+            )
+            .child(remove_btn)
     }
 
     fn setup_account_selector(
@@ -713,8 +799,6 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let c = &theme.colors;
-        let s = &theme.sizes;
         let seat = guest.seat;
         let current_account = guest.runs_on.account.clone();
         let has_error = matches!(
@@ -723,13 +807,14 @@ impl RoomiaApp {
         );
 
         let room_toggle = room.to_owned();
-        let trigger = selector_trigger(
+        let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-account-{seat}-{}", room.display())),
             &current_account,
             open,
             has_error,
             true,
+            false,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -738,13 +823,10 @@ impl RoomiaApp {
 
         let menu = open.then(|| {
             let accounts = catalog.accounts();
-            let mut card = menu_card(
+            let mut card = seat_menu(
                 theme,
                 SharedString::from(format!("setup-account-menu-{seat}-{}", room.display())),
-            )
-            .right_auto()
-            .min_w_full()
-            .whitespace_nowrap();
+            );
 
             for (index, account) in accounts.into_iter().enumerate() {
                 let selectable = catalog
@@ -760,16 +842,7 @@ impl RoomiaApp {
                     let slot_pick = slot.to_owned();
                     let picked_account = account.to_owned();
                     card = card.child(
-                        div()
-                            .id(row_id)
-                            .flex_none()
-                            .px(px(s.pad_small))
-                            .py(px(s.tiny))
-                            .cursor_pointer()
-                            .text_size(px(s.text_label))
-                            .text_color(hsla(if selected { c.accent_2 } else { c.text }))
-                            .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|style| style.bg(hsla(c.hover)))
+                        menu_row(theme, row_id, account, selected)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.setup_pick_account(
@@ -779,8 +852,7 @@ impl RoomiaApp {
                                     &picked_account,
                                     cx,
                                 );
-                            }))
-                            .child(account.to_owned()),
+                            })),
                     );
                 } else {
                     let reason = account_unavailability_reason(catalog, account);
@@ -792,8 +864,7 @@ impl RoomiaApp {
 
         div()
             .relative()
-            .flex_1()
-            .min_w(px(ACCOUNT_COL_MIN))
+            .min_w_0()
             .child(trigger)
             .when_some(menu, |el, card| el.child(card))
     }
@@ -812,8 +883,15 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let seat = guest.seat;
-        let entries: Vec<&ParticipantOption> =
+        let mut entries: Vec<&ParticipantOption> =
             catalog.for_account(&guest.runs_on.account).collect();
+        // OpenCode lists its models under their providers, in the order they first appear.
+        let providers: Vec<Option<&str>> = entries.iter().map(|entry| provider_of(entry)).collect();
+        entries.sort_by_key(|entry| {
+            providers
+                .iter()
+                .position(|provider| *provider == provider_of(entry))
+        });
 
         let shown_label: String = match current_entry {
             Some(entry) if entry.model.is_some() => entry.label.clone(),
@@ -835,13 +913,14 @@ impl RoomiaApp {
         );
 
         let room_toggle = room.to_owned();
-        let trigger = selector_trigger(
+        let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-model-{seat}-{}", room.display())),
             &shown_label,
             open && !only_default,
             has_error,
             !only_default,
+            true,
         )
         .when(!only_default, |el| {
             el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -851,15 +930,29 @@ impl RoomiaApp {
         });
 
         let menu = (open && !only_default).then(|| {
-            let mut card = menu_card(
+            let mut card = seat_menu(
                 theme,
                 SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
-            )
-            .right_auto()
-            .min_w_full()
-            .whitespace_nowrap();
+            );
+            let mut group: Option<&str> = None;
 
             for (index, entry) in entries.iter().enumerate() {
+                if let Some(provider) = provider_of(entry)
+                    && group != Some(provider)
+                {
+                    let separated = group.is_some();
+                    group = Some(provider);
+                    card = card.child(
+                        small_text(theme, provider.to_owned())
+                            .flex_none()
+                            .px(px(9.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .when(separated, |el| {
+                                el.mt(px(4.0)).border_t_1().border_color(hsla(c.line))
+                            }),
+                    );
+                }
                 let label = if entry.model.is_some() {
                     entry.label.as_str()
                 } else {
@@ -881,20 +974,7 @@ impl RoomiaApp {
                         _ => None,
                     };
                     card = card.child(
-                        div()
-                            .id(row_id)
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(s.pad_small))
-                            .px(px(s.pad_small))
-                            .py(px(s.tiny))
-                            .cursor_pointer()
-                            .text_size(px(s.text_label))
-                            .text_color(hsla(if selected { c.accent_2 } else { c.text }))
-                            .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|style| style.bg(hsla(c.hover)))
+                        menu_row(theme, row_id, label, selected)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.setup_pick_model(
@@ -905,7 +985,6 @@ impl RoomiaApp {
                                     cx,
                                 );
                             }))
-                            .child(label.to_owned())
                             .when_some(degraded, |el, note_text| {
                                 el.child(
                                     div()
@@ -925,10 +1004,8 @@ impl RoomiaApp {
 
         div()
             .relative()
-            .flex_grow(2.0)
-            .flex_shrink(1.0)
-            .flex_basis(px(MODEL_COL_MIN))
-            .min_w(px(MODEL_COL_MIN))
+            .max_w_full()
+            .min_w_0()
             .child(trigger)
             .when_some(menu, |el, card| el.child(card))
     }
@@ -943,16 +1020,16 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let c = &theme.colors;
         let s = &theme.sizes;
         let seat = guest.seat;
 
         let takes_effort = current_entry.is_some_and(ParticipantOption::takes_effort);
         if !takes_effort {
-            let pill = selector_trigger(
+            let pill = seat_pick(
                 theme,
                 SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
                 words::no_effort(),
+                false,
                 false,
                 false,
                 false,
@@ -963,11 +1040,7 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
                 s.chair_tooltip_width,
             ));
-            return div()
-                .relative()
-                .flex_none()
-                .w(px(EFFORT_COL_MIN))
-                .child(pill);
+            return div().relative().flex_none().child(pill);
         }
 
         let shown_label = guest
@@ -984,13 +1057,14 @@ impl RoomiaApp {
         });
 
         let room_toggle = room.to_owned();
-        let trigger = selector_trigger(
+        let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
             shown_label,
             open,
             has_error,
             true,
+            false,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -999,13 +1073,10 @@ impl RoomiaApp {
 
         let menu = open.then(|| {
             let efforts = current_entry.map_or(&[][..], |entry| entry.efforts.as_slice());
-            let mut card = menu_card(
+            let mut card = seat_menu(
                 theme,
                 SharedString::from(format!("setup-effort-menu-{seat}-{}", room.display())),
-            )
-            .right_auto()
-            .min_w_full()
-            .whitespace_nowrap();
+            );
 
             for (index, option) in efforts.iter().enumerate() {
                 let selected = option.effort.is_some() && option.effort == guest.runs_on.effort;
@@ -1018,16 +1089,7 @@ impl RoomiaApp {
                     let slot_pick = slot.to_owned();
                     let picked_effort = option.effort;
                     card = card.child(
-                        div()
-                            .id(row_id)
-                            .flex_none()
-                            .px(px(s.pad_small))
-                            .py(px(s.tiny))
-                            .cursor_pointer()
-                            .text_size(px(s.text_label))
-                            .text_color(hsla(if selected { c.accent_2 } else { c.text }))
-                            .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|style| style.bg(hsla(c.hover)))
+                        menu_row(theme, row_id, &option.id, selected)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.setup_pick_effort(
@@ -1037,8 +1099,7 @@ impl RoomiaApp {
                                     picked_effort,
                                     cx,
                                 );
-                            }))
-                            .child(option.id.clone()),
+                            })),
                     );
                 } else {
                     let reason = effort_unavailability_reason(option);
@@ -1051,7 +1112,6 @@ impl RoomiaApp {
         div()
             .relative()
             .flex_none()
-            .w(px(EFFORT_COL_MIN))
             .child(trigger)
             .when_some(menu, |el, card| el.child(card))
     }
@@ -1080,10 +1140,9 @@ impl RoomiaApp {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.icon_gap))
-            .py(px(s.tiny))
+            .gap(px(8.0))
+            .py(px(6.0))
             .cursor_pointer()
-            .text_size(px(s.text_label))
             .text_color(hsla(c.text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1119,6 +1178,10 @@ impl RoomiaApp {
                 start_label,
                 true,
             )
+            .gap(px(8.0))
+            .px(px(13.0))
+            .py(px(8.0))
+            .child(glyph(Glyph::Right, 14.0, c.button_text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.setup_start_meeting(&room_start, &slot_start, cx);
@@ -1129,7 +1192,11 @@ impl RoomiaApp {
                 "planning-setup-start-disabled-{}",
                 room.display()
             ));
-            let start = disabled(button(theme, id, start_label, true), theme, true);
+            let start = disabled(button(theme, id, start_label, true), theme, true)
+                .gap(px(8.0))
+                .px(px(13.0))
+                .py(px(8.0))
+                .child(glyph(Glyph::Right, 14.0, c.button_text));
             match blocker {
                 Some(reason) => start
                     .tooltip(wrapped_tip(
@@ -1144,34 +1211,14 @@ impl RoomiaApp {
         };
 
         div()
-            .pt(px(s.pad_small))
-            .border_t_1()
-            .border_color(hsla(c.line_soft))
+            .mt(px(16.0))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(s.pad_small))
+            .gap(px(8.0))
             .child(include_me)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .min_w_0()
-                    .when_some(blocker, |el, reason| {
-                        el.child(
-                            div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(reason.to_owned()),
-                        )
-                    })
-                    .child(start_control),
-            )
+            .child(start_control)
     }
 
     // ---- setup actions ----
@@ -1482,23 +1529,164 @@ impl RoomiaApp {
 // Small drawing helpers.
 // ---------------------------------------------------------------------------------------------
 
-/// Dims `content` and keeps the mouse off it while `inert`.
-fn inert(content: Div, inert: bool) -> Div {
+/// Keeps the mouse off `content`, at `opacity`, while `inert`.
+fn inert(content: Div, inert: bool, opacity: f32) -> Div {
     if !inert {
         return content;
     }
     div()
         .relative()
-        .child(content.opacity(0.5))
+        .child(content.opacity(opacity))
         .child(div().absolute().top_0().left_0().size_full().occlude())
 }
 
-fn section_label(theme: &Theme, text: &'static str) -> Div {
+/// The mockup's `small`: 12px muted.
+fn small_text(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(theme.sizes.text_small))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(12.0))
         .text_color(hsla(theme.colors.muted))
-        .child(text)
+        .child(text.into())
+}
+
+/// The mockup's line icons that the shared set does not have, on its 24x24 grid.
+#[derive(Clone, Copy)]
+pub(super) enum Glyph {
+    Check,
+    Close,
+    Down,
+    Note,
+    Plus,
+    Right,
+    Spark,
+}
+
+pub(super) fn glyph(kind: Glyph, size: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let o = |x: f32, y: f32| {
+                bounds.origin + point(px(x * size / 24.0), px(y * size / 24.0))
+            };
+            let width = 1.7 * size / 24.0;
+            let mut path = line_path(width);
+            let lines: &[&[(f32, f32)]] = match kind {
+                Glyph::Check => &[&[(4., 12.), (9., 17.), (20., 6.)]],
+                Glyph::Close => &[&[(6., 6.), (18., 18.)], &[(6., 18.), (18., 6.)]],
+                Glyph::Down => &[&[(6., 9.), (12., 15.), (18., 9.)]],
+                Glyph::Note => &[
+                    &[(4., 18.), (4., 5.), (13., 5.)],
+                    &[(4., 18.), (4., 20.), (8., 18.), (17., 18.), (17., 12.)],
+                    &[
+                        (10., 13.),
+                        (11., 9.),
+                        (18., 2.),
+                        (21., 5.),
+                        (14., 12.),
+                        (10., 13.),
+                    ],
+                ],
+                Glyph::Plus => &[&[(12., 5.), (12., 19.)], &[(5., 12.), (19., 12.)]],
+                Glyph::Right => &[&[(9., 6.), (15., 12.), (9., 18.)]],
+                Glyph::Spark => &[&[(18., 2.), (18., 8.)], &[(15., 5.), (21., 5.)]],
+            };
+            for line in lines {
+                path.move_to(o(line[0].0, line[0].1));
+                for &(x, y) in &line[1..] {
+                    path.line_to(o(x, y));
+                }
+            }
+            if matches!(kind, Glyph::Spark) {
+                path.move_to(o(10., 4.));
+                path.curve_to(o(18., 13.), o(10., 13.));
+                path.curve_to(o(10., 21.), o(10., 13.));
+                path.curve_to(o(2., 13.), o(10., 13.));
+                path.curve_to(o(10., 4.), o(10., 13.));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+}
+
+fn line_path(width: f32) -> PathBuilder {
+    PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.,
+    }))
+}
+
+/// A [`glyph`] in `base` that turns `over` while the pointer is on the group.
+pub(super) fn hover_glyph(
+    group: SharedString,
+    kind: Glyph,
+    size: f32,
+    base: Color,
+    over: Color,
+) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(
+            div()
+                .group_hover(group.clone(), |style| style.invisible())
+                .child(glyph(kind, size, base)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .invisible()
+                .group_hover(group, |style| style.visible())
+                .child(glyph(kind, size, over)),
+        )
+}
+
+/// The 14px ring whose top and right turn once per period.
+pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
+    let track = hsla(theme.colors.line);
+    let arc = hsla(theme.colors.blue);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            static START: OnceLock<Instant> = OnceLock::new();
+            let turn = if super::super::motion::moving() {
+                window.request_animation_frame();
+                let elapsed = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+                (elapsed / SPINNER_PERIOD_S).fract()
+            } else {
+                0.0
+            };
+            // `from` and `sweep` are in turns, clockwise from three o'clock.
+            let mut ring = |from: f32, sweep: f32, color: gpui::Hsla| {
+                let mut path = line_path(2.0);
+                for step in 0..=24 {
+                    let angle = (from + sweep * step as f32 / 24.0) * std::f32::consts::TAU;
+                    let at = bounds.origin
+                        + point(px(7.0 + 6.0 * angle.cos()), px(7.0 + 6.0 * angle.sin()));
+                    if step == 0 {
+                        path.move_to(at);
+                    } else {
+                        path.line_to(at);
+                    }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            ring(0.0, 1.0, track);
+            ring(turn - 0.375, 0.5, arc);
+        },
+    )
+    .size(px(14.0))
+    .flex_none()
 }
 
 fn check_box(theme: &Theme, checked: bool) -> Div {
@@ -1519,45 +1707,41 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
         .when(checked, |el| el.child("✓"))
 }
 
-fn selector_trigger(
+/// A borderless picker of a guest line; `headline` is the model's larger one.
+fn seat_pick(
     theme: &Theme,
-    id: impl Into<ElementId>,
+    id: SharedString,
     label: &str,
     open: bool,
     has_error: bool,
     enabled: bool,
+    headline: bool,
 ) -> Stateful<Div> {
     let c = &theme.colors;
-    let s = &theme.sizes;
-    let border = if open {
-        c.accent
-    } else if has_error {
-        c.bad
-    } else if enabled {
-        c.line
-    } else {
-        c.line_soft
-    };
     div()
-        .id(id)
-        .w_full()
-        .h(px(s.button + s.small))
-        .px(px(s.pad_small))
+        .id(id.clone())
+        .group(id.clone())
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(s.tiny))
-        .rounded(px(theme.radii.button))
-        .border_1()
-        .border_color(hsla(border))
-        .text_size(px(s.text_label))
-        .text_color(hsla(if enabled { c.text } else { c.faint }))
+        .gap(px(5.0))
+        .px(px(5.0))
+        .py(px(2.0))
+        .mx(px(-5.0))
+        .max_w_full()
+        .min_w_0()
+        .rounded(px(BUTTON_RADIUS))
+        .when(headline, |el| {
+            el.text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.ink))
+        })
+        .when(has_error, |el| el.text_color(hsla(c.bad)))
+        .when(open, |el| el.bg(hsla(c.hover)))
         .when(enabled, |el| {
             el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
         })
         .child(
             div()
-                .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1565,14 +1749,54 @@ fn selector_trigger(
                 .child(label.to_owned()),
         )
         .when(enabled, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
-                    .child(if open { "▴" } else { "▾" }),
-            )
+            el.child(hover_glyph(id, Glyph::Down, 13.0, c.faint, c.text))
         })
+}
+
+/// The popover under a picker.
+fn seat_menu(theme: &Theme, id: SharedString) -> MenuCard {
+    menu_card(theme, id)
+        .right_auto()
+        .min_w(px(180.0))
+        .max_h(px(340.0))
+        .mt(px(3.0))
+        .rounded(px(CARD_RADIUS))
+        .whitespace_nowrap()
+}
+
+/// A selectable row of a [`seat_menu`].
+fn menu_row(theme: &Theme, id: ElementId, label: &str, selected: bool) -> Stateful<Div> {
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(BUTTON_RADIUS))
+        .cursor_pointer()
+        .text_size(px(13.0))
+        .text_color(hsla(if selected { c.highlight } else { c.text }))
+        .when(selected, |el| el.bg(hsla(c.wash)))
+        .hover(|style| style.bg(hsla(c.hover)))
+        .child(div().flex_1().child(label.to_owned()))
+        .when(selected, |el| {
+            el.child(glyph(Glyph::Check, 15.0, c.highlight))
+        })
+}
+
+fn provider_of(entry: &ParticipantOption) -> Option<&str> {
+    entry.opencode_provider.as_ref()?.name.as_deref()
+}
+
+/// The CLI behind `account`, or the account name when the catalog does not know it.
+fn program_of(catalog: &ParticipantCatalog, account: &str) -> String {
+    catalog
+        .for_account(account)
+        .next()
+        .map_or_else(|| account.to_owned(), |entry| entry.program.clone())
 }
 
 fn disabled_menu_row(
@@ -1590,11 +1814,11 @@ fn disabled_menu_row(
         .items_center()
         .justify_between()
         .gap(px(s.pad))
-        .px(px(s.pad_small))
-        .py(px(s.tiny))
-        .text_size(px(s.text_label))
-        .text_color(hsla(c.muted))
-        .opacity(theme.opacity.disabled_menu)
+        .px(px(9.0))
+        .py(px(6.0))
+        .text_size(px(13.0))
+        .text_color(hsla(c.text))
+        .opacity(0.5)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label.to_owned())
         .child(
@@ -1839,6 +2063,12 @@ mod words {
     }
     pub fn leader_fixed() -> &'static str {
         t("meeting.setup_leader_fixed", "Fixed")
+    }
+    pub fn meeting_chair() -> &'static str {
+        t("meeting.chat_chair", "Meeting chair")
+    }
+    pub fn new_meeting() -> &'static str {
+        t("meeting.new_meeting", "New meeting")
     }
     pub fn leader_none() -> &'static str {
         t("meeting.setup_leader_none", "No leader configured")
