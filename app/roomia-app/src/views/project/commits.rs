@@ -600,7 +600,7 @@ fn row_agent(attribution: &CommitAttribution) -> Option<&str> {
         .agent
         .as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| match &attribution.origin {
+        .or(match &attribution.origin {
             Origin::Leader { account } if !account.is_empty() => Some(account.as_str()),
             Origin::OutsideAi { tool } if !tool.is_empty() => Some(tool.as_str()),
             _ => None,

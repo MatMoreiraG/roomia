@@ -127,7 +127,8 @@ fn by_agent_with(
     totals
 }
 
-/// The tab bar text, or `None` when no free agent ran a job.
+/// Joins the styled label parts for assertions.
+#[cfg(test)]
 pub fn label(by_agent: &[(String, u64)]) -> Option<String> {
     label_parts(by_agent).map(|(free, amount, tokens)| format!("{free}{amount}{tokens}"))
 }

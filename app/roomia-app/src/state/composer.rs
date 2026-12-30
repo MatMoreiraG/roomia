@@ -6,8 +6,6 @@
 
 use std::{borrow::Cow, ops::Range};
 
-pub use super::line_input::typed;
-
 /// Default maximum number of visual lines the composer grows to before scrolling.
 pub const DEFAULT_MAX_VISIBLE_LINES: usize = 5;
 
@@ -157,10 +155,7 @@ impl ComposerState {
         self.queued_label = label;
     }
 
-    pub fn max_visible_lines(&self) -> usize {
-        self.max_visible_lines
-    }
-
+    #[cfg(test)]
     pub fn set_max_visible_lines(&mut self, lines: usize) {
         self.max_visible_lines = lines.max(1);
     }
@@ -173,10 +168,6 @@ impl ComposerState {
 
     pub fn selection_reversed(&self) -> bool {
         self.selection_reversed
-    }
-
-    pub fn has_selection(&self) -> bool {
-        !self.selection.is_empty()
     }
 
     pub fn selected_text(&self) -> &str {
@@ -751,6 +742,7 @@ impl ComposerState {
     // ---- layout / growing height math ----
 
     /// Number of logical lines separated by `\n` (at least 1).
+    #[cfg(test)]
     pub fn line_count(&self) -> usize {
         self.text.split('\n').count().max(1)
     }
@@ -761,6 +753,7 @@ impl ComposerState {
     }
 
     /// Total pixel height of the shaped text content.
+    #[cfg(test)]
     pub fn content_height(&self, wrapped_line_count: usize, line_height: f32) -> f32 {
         wrapped_line_count.max(1) as f32 * line_height.max(1.0)
     }
@@ -771,6 +764,7 @@ impl ComposerState {
     }
 
     /// Whether the wrapped content exceeds `max_visible_lines` and needs scrolling.
+    #[cfg(test)]
     pub fn needs_scroll(&self, wrapped_line_count: usize) -> bool {
         wrapped_line_count > self.max_visible_lines
     }

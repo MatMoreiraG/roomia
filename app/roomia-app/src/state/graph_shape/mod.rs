@@ -948,7 +948,7 @@ mod tests {
             let p = cloud.note_position(i % BASE_REGIONS, &format!("notes/n{i}.md"));
             let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
             assert!(
-                r >= GLOBE_RADIUS - 1e-3 && r <= GLOBE_RADIUS * 1.045 + 1e-3,
+                (GLOBE_RADIUS - 1e-3..=GLOBE_RADIUS * 1.045 + 1e-3).contains(&r),
                 "world note radius {r} out of range"
             );
         }

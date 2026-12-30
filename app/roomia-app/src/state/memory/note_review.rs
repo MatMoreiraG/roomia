@@ -30,7 +30,7 @@ pub enum NoteReview {
     /// `plan.agents` and a model (`None`: no model is named), or `automatic`: routing picks
     /// the agent. `plan` is `full` cut to the notes `selection` takes.
     Planned {
-        full: ReviewPlan,
+        full: Box<ReviewPlan>,
         plan: ReviewPlan,
         selection: ReviewSelection,
         count: usize,
@@ -79,7 +79,7 @@ impl NoteReview {
                 let reviewer = cheap_reviewer(&plan.agents);
                 let model = reviewer.and_then(|index| plan.agents[index].model.clone());
                 Self::Planned {
-                    full,
+                    full: Box::new(full),
                     plan,
                     selection,
                     count,

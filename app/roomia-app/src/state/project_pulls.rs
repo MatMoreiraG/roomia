@@ -442,11 +442,6 @@ impl ProjectPullsState {
         self.max_diff_bytes
     }
 
-    #[cfg(test)]
-    pub fn set_max_diff_bytes(&mut self, bytes: usize) {
-        self.max_diff_bytes = bytes;
-    }
-
     // ---- paginated list ----
 
     pub fn list_status(&self) -> &ListStatus {

@@ -307,13 +307,11 @@ impl ShapeBuffer {
         &'a self,
         visible_mask: &'a [bool],
     ) -> impl Iterator<Item = &'a NotePoint> + 'a {
-        self.notes_by_importance.iter().filter_map(move |&node| {
-            visible_mask
-                .get(node)
-                .copied()
-                .unwrap_or(true)
-                .then(|| &self.notes[node])
-        })
+        self.notes_by_importance
+            .iter()
+            .copied()
+            .filter(move |&node| visible_mask.get(node).copied().unwrap_or(true))
+            .map(|node| &self.notes[node])
     }
 
     /// Number of visible notes under `visible_mask`.
@@ -402,6 +400,7 @@ pub struct PreparedGraph {
 impl PreparedGraph {
     /// The graph of `notes` (already filtered); `indices[i]` is where `notes[i]` sits in the
     /// snapshot it was taken from. `map_seed` is the vault's (`Snapshot::map_seed`).
+    #[cfg(test)]
     pub fn build(
         notes: &[impl GraphFacts],
         critical: &[String],
@@ -411,7 +410,7 @@ impl PreparedGraph {
         Self::build_with_shape(notes, critical, indices, map_seed, GraphShape::default())
     }
 
-    /// Like [`Self::build`], preparing the immutable 3D [`ShapeBuffer`] for `shape`.
+    /// Builds the filtered graph and its immutable 3D [`ShapeBuffer`] for `shape`.
     pub fn build_with_shape(
         notes: &[impl GraphFacts],
         critical: &[String],
