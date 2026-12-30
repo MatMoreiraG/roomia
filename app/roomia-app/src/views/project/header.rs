@@ -99,6 +99,38 @@ impl ProjectView {
         self.header_bar()
             .child(self.sub_switch(cx))
             .children(self.repo_summary())
+            .children(self.remote_actions(cx))
+    }
+
+    /// The branch picker, Fetch and Push, shown for a readable repository.
+    fn remote_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.repo.state()?;
+        let theme = &self.theme;
+        let busy = self.remotes.busy();
+        let action = |id: &'static str, label: &'static str| {
+            button(theme, id, label, false)
+                .h(px(theme.sizes.button))
+                .text_size(px(theme.sizes.text_small))
+                .when(busy, |el| el.text_color(hsla(theme.colors.faint)))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(theme.sizes.icon_gap))
+                .child(
+                    action("project-branches", words::remotes_branches())
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_branches(cx))),
+                )
+                .child(
+                    action("project-fetch", words::remotes_fetch())
+                        .on_click(cx.listener(|view, _, _, cx| view.start_fetch(cx))),
+                )
+                .child(
+                    action("project-push", words::remotes_push())
+                        .on_click(cx.listener(|view, _, _, cx| view.start_push(cx))),
+                ),
+        )
     }
 
     fn repo_summary(&self) -> Option<AnyElement> {
