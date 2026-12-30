@@ -62,13 +62,15 @@ pub(crate) use fix::record_shell;
 use follow_up::call_role;
 #[cfg(all(test, unix))]
 pub(crate) use follow_up::resolve_merge_conflict_with;
+#[cfg(test)]
+pub(crate) use follow_up::run_conversation_turn_with;
 use follow_up::{CONFLICT_CHECKOUT, MERGE_FIX, REVIEW_REVISION};
 pub(crate) use follow_up::{
-    call_reviewer_with, cannot_fix, fix_failed_merge, resolve_merge_conflict,
+    TurnRefused, call_reviewer_with, cannot_fix, fix_failed_merge, resolve_merge_conflict,
 };
 pub use follow_up::{
-    conversation_turn, hand_off_send_back, hand_off_send_back_by, run_handed_off_send_back,
-    send_back_for_review,
+    conversation_turn, hand_off_send_back, hand_off_send_back_by, run_conversation_turn,
+    run_handed_off_send_back, send_back_for_review,
 };
 use prompt::{
     JOB_FACTS, capabilities_footer, gate_commands_block, prepend_prompt_part, record_prompt_append,

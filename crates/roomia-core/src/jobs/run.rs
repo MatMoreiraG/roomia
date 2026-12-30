@@ -116,16 +116,6 @@ impl Jobs {
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
         let run = with_output(id, log, true, || {
             self.await_chair(id)?;
-            if plan.get("conversation_turn").is_some() {
-                let turn = self.claim_conversation_turn(id)?;
-                let room = Room::open(self.0.parent().context("missing room")?)?;
-                return Config::execute_conversation_turn(
-                    &room,
-                    turn.thread.as_str(),
-                    &turn.target_session,
-                    &turn.message,
-                );
-            }
             execute(&task, plan)
         });
         self.finish(id, run.as_ref().map(Value::clone))
@@ -360,6 +350,8 @@ impl Jobs {
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
+                    // Nothing was sent, so a file the task names is from an earlier turn.
+                    && !error.is::<crate::adapter::TurnRefused>()
                     && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })

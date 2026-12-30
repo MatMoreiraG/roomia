@@ -262,46 +262,108 @@ fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
 /// `call_agent`/`roomia call` `conversation` turn (#249): a follow-up on a job holding an open
 /// conversation re-runs the agent on the same job record with the job's session, the way a
 /// review revision does. The record keeps its chair and the turn's reply becomes its new
-/// result. `task` is the leader's next message; the session carries the earlier turns.
-pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Value> {
+/// result. `task` is the leader's next message; the session carries the earlier turns. `strict`
+/// is the quota check the runner makes, as in the plan of a fresh call.
+pub fn conversation_turn(room: &Room, selector: &str, task: &str, strict: bool) -> Result<Value> {
     let jobs = Jobs::new(room);
-    let id = jobs.submit_conversation_turn(room, selector, task)?;
+    let id = jobs.submit_conversation_turn(room, selector, task, strict)?;
     jobs.wait(&format!("id {id}"), None)
 }
 
-impl Config {
-    pub(crate) fn execute_conversation_turn(
-        room: &Room,
-        job: &str,
-        target_session: &str,
-        message: &str,
-    ) -> Result<Value> {
-        let jobs = Jobs::new(room);
-        let (agent, mut config) = jobs.conflict_author(job)?;
-        config.read_only = true;
-        let (instance, config) =
-            checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
-        let adapter = instance.adapter().name();
-        let saved = previous_session(room, &jobs, job, &agent, adapter, &config)?;
-        anyhow::ensure!(
-            saved.session == target_session,
-            "conversation session changed"
-        );
-        if let Err(reason) =
-            config.resume_eligibility(room, adapter, Some(&saved), config.role.as_deref())?
-        {
-            bail!("cannot resume conversation session: {reason:?}");
+/// A recorded conversation turn refused before anything was sent to the agent. The error under
+/// it says why.
+#[derive(Debug)]
+pub(crate) struct TurnRefused;
+
+impl std::fmt::Display for TurnRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("conversation turn refused, nothing was sent to the agent")
+    }
+}
+
+/// The runner's part of [`conversation_turn`]: claims the turn recorded on job `id` and runs it
+/// in the session it names. `check` makes the policy and quota checks of a fresh call on the
+/// instance, the call's configuration and the message, after the session checks. A refusal is
+/// the returned error, which `Jobs::run` records on the job.
+pub fn run_conversation_turn(
+    room: &Room,
+    id: &str,
+    check: impl FnOnce(&Instance, &mut Config, &str) -> Result<()>,
+) -> Result<Value> {
+    run_conversation_turn_with(room, id, check, |instance, config, message| {
+        instance.adapter().adapter(config).call(room, message)
+    })
+}
+
+pub(crate) fn run_conversation_turn_with(
+    room: &Room,
+    id: &str,
+    check: impl FnOnce(&Instance, &mut Config, &str) -> Result<()>,
+    run: impl FnOnce(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let prepare = || -> Result<_> {
+        let turn = jobs.claim_conversation_turn(id)?;
+        let (instance, mut config) = conversation_call(room, &jobs, id, &turn.target_session)?;
+        check(&instance, &mut config, &turn.message)?;
+        Ok((instance, config, turn.message))
+    };
+    let (instance, config, message) = prepare().context(TurnRefused)?;
+    crate::jobs::check_cancelled()?;
+    let turn = run(&instance, config.clone(), &message)?;
+    let mut result = turn.result(instance.adapter().name(), &config);
+    result["id"] = id.into();
+    Ok(result)
+}
+
+/// The call that resumes `target_session` for a turn of the conversation on `job`, or why that
+/// session cannot take it.
+fn conversation_call(
+    room: &Room,
+    jobs: &Jobs,
+    job: &str,
+    target_session: &str,
+) -> Result<(Instance, Config)> {
+    let (agent, mut config) = jobs.conflict_author(job)?;
+    config.read_only = true;
+    let (instance, mut config) =
+        checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    // Unlike a round that finishes the job's own changes, a turn keeps to the agent's context
+    // limit, like any other call that continues a job (#375).
+    let limits = Settings::load(room.path())?
+        .call_sessions(instance.name(), &RoomPolicy::load(room.path())?);
+    config.sessions.max_context = limits.max_context;
+    config.sessions.on_max_context = limits.on_max_context;
+    let adapter = instance.adapter().name();
+    let saved = previous_session(room, jobs, job, &agent, adapter, &config)?;
+    anyhow::ensure!(
+        saved.session == target_session,
+        "the session of job {job} changed since the turn was recorded"
+    );
+    if let Err(refusal) =
+        config.resume_eligibility(room, adapter, Some(&saved), config.role.as_deref())?
+    {
+        bail!("{}", session_refusal(refusal, job, adapter));
+    }
+    Ok((instance, config))
+}
+
+fn session_refusal(refusal: ResumeRefusal, job: &str, adapter: &str) -> String {
+    match refusal {
+        ResumeRefusal::SessionGone => format!("job {job} has no session"),
+        ResumeRefusal::OtherAccount => format!("job {job} belongs to a different account"),
+        ResumeRefusal::OtherWorkerLogin => {
+            format!("the session of job {job} was saved under another login folder of its account")
         }
-        crate::jobs::check_cancelled()?;
-        instance
-            .adapter()
-            .adapter(config.clone())
-            .call(room, message)
-            .map(|turn| {
-                let mut result = turn.result(adapter, &config);
-                result["id"] = job.into();
-                result
-            })
+        ResumeRefusal::OtherRole => {
+            format!("the role of job {job} changed or cannot continue a session")
+        }
+        ResumeRefusal::UnsupportedAdapter => format!("{adapter} cannot resume a headless session"),
+        ResumeRefusal::ContextOverLimit(limit) => format!(
+            "the last context of the session of job {job} ({} tokens) exceeds max_context ({}); \
+             to go on, continue the job without conversation and pass max_context or fresh",
+            limit.fresh.last_context, limit.fresh.max_context
+        ),
     }
 }
 

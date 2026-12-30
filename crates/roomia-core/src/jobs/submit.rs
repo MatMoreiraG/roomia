@@ -595,9 +595,10 @@ impl Jobs {
         room: &Room,
         selector: &str,
         message: &str,
+        strict: bool,
     ) -> Result<String> {
         let _lock = self.lock()?;
-        let mut job = self.prepare_conversation_turn(selector, message)?;
+        let mut job = self.prepare_conversation_turn(selector, message, strict)?;
         let runner = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
