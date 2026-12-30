@@ -75,7 +75,13 @@ impl ProjectView {
                 }
                 return;
             }
-            ProjectSub::Changes | ProjectSub::Prs | ProjectSub::Ci => return,
+            ProjectSub::Ci => {
+                if self.ci.key(&event.keystroke, &self.repo, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Changes | ProjectSub::Prs => return,
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {

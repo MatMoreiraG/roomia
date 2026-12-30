@@ -27,6 +27,10 @@ pub struct Job {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
     pub url: String,
     pub steps: Vec<Step>,
 }
