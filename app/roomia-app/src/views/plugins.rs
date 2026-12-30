@@ -25,7 +25,7 @@ use super::{
     plugin_log::ActivityPanel,
     widgets::{
         Fonts, Icon, apply_appearance, button, disabled, focus_ring, hsla, icon, note, pill,
-        pressable, tip, toggle,
+        pressable, tip, toggle_enabled,
     },
 };
 use crate::{
@@ -1775,16 +1775,12 @@ impl PluginsWindow {
             });
         let manifest_id = manifest.id.clone();
         let manifest = manifest.clone();
-        let switch = toggle(
+        let switch = toggle_enabled(
             theme,
             SharedString::from(format!("perm-{manifest_id}-{name}")),
             granted,
+            !disabled_switch,
         )
-        .when(disabled_switch, |el| {
-            el.cursor_default()
-                .opacity(theme.opacity.disabled)
-                .hover(|style| style.border_color(hsla(c.line)))
-        })
         .when(!disabled_switch, |el| {
             el.on_click(cx.listener(move |this, _, _, cx| {
                 let manifest = manifest.clone();
@@ -1902,6 +1898,17 @@ impl Render for PluginsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_switch_builds_with_one_hover_style() {
+        // A second hover style trips a GPUI debug assertion while the element is built.
+        let theme = Theme::default();
+        for on in [false, true] {
+            for enabled in [false, true] {
+                let _ = toggle_enabled(&theme, "perm", on, enabled);
+            }
+        }
+    }
 
     #[test]
     fn escape_dismisses_only_the_topmost_plugins_layer() {
