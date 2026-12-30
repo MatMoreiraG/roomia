@@ -1,6 +1,25 @@
 use super::*;
 
 impl RoomiaApp {
+    /// The account of the leader running for `room`: this app's live pane, else one running
+    /// elsewhere.
+    pub(in crate::views) fn active_leader_account<'a>(
+        &'a self,
+        room: &Path,
+        details: Option<&'a Details>,
+    ) -> Option<&'a String> {
+        self.leaders
+            .get(room)
+            .filter(|pane| pane.live())
+            .map(|pane| &pane.launch.account)
+            .or_else(|| match details {
+                Some(Details::Ready(details)) => {
+                    details.existing.first().map(|other| &other.record.account)
+                }
+                _ => None,
+            })
+    }
+
     pub(super) fn pane_tint(&self, room: Option<&Path>, details: Option<&Details>) -> Color {
         if let Some(pane) = room.and_then(|room| self.leaders.get(room)) {
             return self.theme.tint(&pane.program);
@@ -106,10 +125,7 @@ impl RoomiaApp {
         let other = ready.and_then(|details| details.existing.first());
         let elsewhere = other.is_some() || row.is_some_and(|row| row.leaders > 0);
         let running = row.is_some_and(|row| row.running) || elsewhere || lead == Some(true);
-        let active_account = terminal
-            .filter(|pane| pane.live())
-            .map(|pane| &pane.launch.account)
-            .or_else(|| other.map(|other| &other.record.account));
+        let active_account = self.active_leader_account(selected, details);
         let leader: SharedString = active_account
             .or_else(|| terminal.map(|pane| &pane.launch.account))
             .map(|account| account.clone().into())

@@ -175,17 +175,21 @@ impl RoomiaApp {
     }
 
     pub(super) fn sync_planning_leader(&mut self, room: &Path) {
-        let leader = match self.pane_details(room) {
+        let details = self.pane_details(room);
+        let configured = match details {
             Some(Details::Ready(details)) => match &details.leader {
-                Leader::Configured { account, .. } => Some(Seat {
-                    account: account.clone(),
-                    model: None,
-                    effort: None,
-                }),
+                Leader::Configured { account, .. } => Some(account),
                 Leader::None | Leader::Problem(_) => None,
             },
             _ => None,
         };
+        let leader = configured
+            .or_else(|| self.active_leader_account(room, details))
+            .map(|account| Seat {
+                account: account.clone(),
+                model: None,
+                effort: None,
+            });
         if let Some(tab) = self.meetings.tab_mut(room) {
             tab.set_default_leader(leader.clone());
             if let Some(draft) = tab.selected_draft_mut()
