@@ -186,6 +186,69 @@ pub struct VaultResult {
     pub failed: bool,
 }
 
+/// One flattened tree row paired with its note index in [`MemoryTab::notes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedTreeRow {
+    pub row: note_tree::Row,
+    /// Index into `MemoryTab::notes()` for this snapshot generation (`None` for folders).
+    pub note_index: Option<usize>,
+}
+
+/// Per-snapshot path-to-index map, rebuilt lazily on first lookup after `generation` changes.
+#[derive(Debug, Default)]
+struct PathIndex {
+    generation: u64,
+    ready: bool,
+    by_path: HashMap<String, usize>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl PathIndex {
+    fn clear(&mut self) {
+        self.ready = false;
+        self.by_path.clear();
+    }
+}
+
+/// Minimum note count at which metadata search builds a per-generation lowercased index.
+const SEARCH_META_THRESHOLD: usize = 64;
+
+/// Per-snapshot lowercased `(path, title)` entries for metadata search without per-keystroke
+/// allocations across thousands of notes.
+#[derive(Debug, Default)]
+struct SearchMetaIndex {
+    generation: u64,
+    ready: bool,
+    entries: Vec<(String, String)>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl SearchMetaIndex {
+    fn clear(&mut self) {
+        self.ready = false;
+        self.entries.clear();
+    }
+}
+
+/// Cache key for indexed tree rows: snapshot generation, normalized query, active body-search
+/// revision and open-folders revision.
+type TreeRowsKey = (u64, String, u64, u64);
+
+#[derive(Debug, Default)]
+struct IndexedTreeCache {
+    key: Option<TreeRowsKey>,
+    rows: Arc<Vec<IndexedTreeRow>>,
+}
+
+impl IndexedTreeCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.rows = Arc::new(Vec::new());
+    }
+}
+
 #[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
@@ -202,6 +265,12 @@ pub struct MemoryTab {
     folders_rev: u64,
     /// Per-snapshot caches of what the views used to recompute every render.
     derived: RefCell<Derived>,
+    /// Per-snapshot path -> note index map for O(1) tree row and selection lookup.
+    path_index: RefCell<PathIndex>,
+    /// Per-snapshot lowercased path and title metadata for fast filtering.
+    search_meta: RefCell<SearchMetaIndex>,
+    /// Flattened tree rows paired with their snapshot note indices.
+    indexed_rows: RefCell<IndexedTreeCache>,
     /// Starts graph rebuilds, ten a second at most.
     pub(super) gate: RebuildGate,
     /// Counts rooms shown, so a rebuild for a left room is dropped.
@@ -342,6 +411,9 @@ impl Default for MemoryTab {
             generation: 0,
             folders_rev: 0,
             derived: RefCell::default(),
+            path_index: RefCell::default(),
+            search_meta: RefCell::default(),
+            indexed_rows: RefCell::default(),
             gate: RebuildGate::default(),
             epoch: 0,
             selected: None,
@@ -493,6 +565,12 @@ impl MemoryTab {
         self.graph = GraphState::default();
         self.graph.set_initial_shape(self.graph_shape);
         self.shape_switch_in_flight = None;
+        self.open_folders.clear();
+        self.revealed = None;
+        self.folders_rev += 1;
+        self.path_index.get_mut().clear();
+        self.search_meta.get_mut().clear();
+        self.indexed_rows.get_mut().clear();
         self.bodies.get_mut().clear();
         self.body_search.clear();
         self.staleness_at = None;
@@ -586,9 +664,7 @@ impl MemoryTab {
     /// not a note of the snapshot, or there is no vault.
     pub fn request_body(&self, path: &str) -> Option<BodyRequest> {
         let root = self.vault_root()?.to_owned();
-        if !self.notes().iter().any(|note| note.path == path) {
-            return None;
-        }
+        self.note_index(path)?;
         self.bodies
             .borrow_mut()
             .begin_load(path)
@@ -669,15 +745,20 @@ impl MemoryTab {
     /// Takes one chunk's hits. Returns `(alive, changed)`; a job whose search is no longer the
     /// current one gets `alive == false` and stops.
     pub fn add_body_hits(&mut self, key: &SearchKey, hits: Vec<usize>) -> (bool, bool) {
-        // The text may have changed since the last render, before anything followed it.
+        // The text or snapshot may have changed since the last render, before anything followed it.
         if self.search_key().as_ref() != Some(key) {
             return (false, false);
         }
+        let len = self.notes().len();
+        let hits = hits.into_iter().filter(|&index| index < len).collect();
         self.body_search.add(key, hits)
     }
 
     /// The job for `key` read every candidate. Returns whether that is news.
     pub fn finish_body_search(&mut self, key: &SearchKey) -> bool {
+        if self.search_key().as_ref() != Some(key) {
+            return false;
+        }
         self.body_search.finish(key)
     }
 
@@ -808,15 +889,11 @@ impl MemoryTab {
     fn update_temp_revealed_for(&mut self, path: &str) {
         let now = Utc::now();
         let prev = self.graph_filter.temp_revealed.take();
-        let hidden = self
-            .notes()
-            .iter()
-            .position(|note| note.path == path)
-            .is_some_and(|index| {
-                let land = self.graph.lands.key_of(index);
-                let land = land.unwrap_or_else(|| note_folder(path));
-                !(self.graph_filter).is_visible_in(&self.notes()[index], land, now)
-            });
+        let hidden = self.note_index(path).is_some_and(|index| {
+            let land = self.graph.lands.key_of(index);
+            let land = land.unwrap_or_else(|| note_folder(path));
+            !(self.graph_filter).is_visible_in(&self.notes()[index], land, now)
+        });
         self.graph_filter.temp_revealed = prev;
         self.set_temp_revealed(hidden.then(|| path.to_owned()));
     }
@@ -1012,13 +1089,72 @@ impl MemoryTab {
         }
     }
 
+    /// Snapshot generation counter; increments whenever the active snapshot or room changes.
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn ensure_path_index(&self) {
+        let mut index = self.path_index.borrow_mut();
+        if index.ready && index.generation == self.generation {
+            return;
+        }
+        let notes = self.notes();
+        index.by_path.clear();
+        index.by_path.reserve(notes.len());
+        for (i, note) in notes.iter().enumerate() {
+            // Keep the first note for a path, matching `iter().find(...)`.
+            index.by_path.entry(note.path.clone()).or_insert(i);
+        }
+        index.generation = self.generation;
+        index.ready = true;
+        #[cfg(test)]
+        {
+            index.builds += 1;
+        }
+    }
+
+    fn ensure_search_meta(&self) {
+        let mut index = self.search_meta.borrow_mut();
+        if index.ready && index.generation == self.generation {
+            return;
+        }
+        let notes = self.notes();
+        index.entries.clear();
+        index.entries.reserve(notes.len());
+        for note in notes {
+            index
+                .entries
+                .push((note.path.to_lowercase(), note_title(note).to_lowercase()));
+        }
+        index.generation = self.generation;
+        index.ready = true;
+        #[cfg(test)]
+        {
+            index.builds += 1;
+        }
+    }
+
+    /// Index of the first note at `path` in [`Self::notes`], cached per snapshot generation.
+    pub fn note_index(&self, path: &str) -> Option<usize> {
+        self.ensure_path_index();
+        self.path_index.borrow().by_path.get(path).copied()
+    }
+
+    /// The note at `path` in [`Self::notes`], resolved in O(1) from the per-generation path index.
+    pub fn note_by_path(&self, path: &str) -> Option<&MemoryNote> {
+        let index = self.note_index(path)?;
+        self.notes().get(index).filter(|note| note.path == path)
+    }
+
     pub fn selected(&self) -> Option<&MemoryNote> {
         let path = self.selected.as_deref()?;
-        self.notes().iter().find(|note| note.path == path)
+        self.note_by_path(path)
     }
 
     pub fn select(&mut self, path: &str) {
-        if self.notes().iter().any(|note| note.path == path) {
+        if self.note_index(path).is_some() {
             self.selected = Some(path.to_owned());
             self.recents.touch(path);
             self.update_temp_revealed_for(path);
@@ -1032,7 +1168,7 @@ impl MemoryTab {
 
     /// Opens `path` in place, recording the previous note or Bulletin view for [`Self::go_back`].
     pub fn open_link(&mut self, path: &str) -> bool {
-        if !self.notes().iter().any(|note| note.path == path) {
+        if self.note_index(path).is_none() {
             return false;
         }
         let previous = match self.view {
@@ -1071,7 +1207,7 @@ impl MemoryTab {
                     return true;
                 }
                 NavTarget::Note(path) => {
-                    if self.notes().iter().any(|note| note.path == path) {
+                    if self.note_index(&path).is_some() {
                         self.selected = Some(path.clone());
                         self.update_temp_revealed_for(&path);
                         self.editor = None;
@@ -1187,16 +1323,56 @@ impl MemoryTab {
         self.visible_cached().as_ref().clone()
     }
 
-    /// The notes the stub part of the search keeps (no file read), per snapshot and text.
+    /// Active body-search revision for `(self.generation, query)`, or `0` when no body hits
+    /// apply to the current snapshot generation and query.
+    fn body_hits_rev(&self, query: &str) -> u64 {
+        if query.is_empty() {
+            return 0;
+        }
+        let key = SearchKey {
+            generation: self.generation,
+            query: query.to_owned(),
+        };
+        match self.body_search.hits_for(&key) {
+            Some(hits) if !hits.is_empty() => self.body_search.rev(),
+            _ => 0,
+        }
+    }
+
+    fn tree_key(&self) -> (u64, String, u64) {
+        let query = note_body::query_key(&self.search);
+        let body_rev = self.body_hits_rev(&query);
+        (self.generation, query, body_rev)
+    }
+
+    /// The notes the stub part of the search keeps (no file read), per snapshot generation and
+    /// normalized query.
     fn meta_cached(&self) -> Arc<Vec<usize>> {
-        let key = (self.generation, self.search.clone());
+        let query = note_body::query_key(&self.search);
+        let key = (self.generation, query.clone());
         self.derived.borrow_mut().meta.get(&key, || {
-            let query = note_body::query_key(&self.search);
+            let notes = self.notes();
+            if query.is_empty() {
+                return Arc::new((0..notes.len()).collect());
+            }
+            if notes.len() < SEARCH_META_THRESHOLD {
+                return Arc::new(
+                    notes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, note)| note_body::meta_matches(note, &query))
+                        .map(|(index, _)| index)
+                        .collect(),
+                );
+            }
+            self.ensure_search_meta();
+            let search_meta = self.search_meta.borrow();
             Arc::new(
-                self.notes()
+                search_meta
+                    .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, note)| note_body::meta_matches(note, &query))
+                    .filter(|(_, (path, title))| path.contains(&query) || title.contains(&query))
                     .map(|(index, _)| index)
                     .collect(),
             )
@@ -1205,7 +1381,7 @@ impl MemoryTab {
 
     /// The search's notes in vault order: the stub matches plus the body hits streamed so far.
     fn visible_cached(&self) -> Arc<Vec<usize>> {
-        let key = (self.generation, self.search.clone(), self.body_search.rev());
+        let key = self.tree_key();
         let cached = self.derived.borrow().search.get_hit(&key);
         if let Some(visible) = cached {
             return visible;
@@ -1227,7 +1403,7 @@ impl MemoryTab {
     /// snapshot, search text and set of open folders.
     pub fn tree_rows(&mut self) -> Arc<Vec<note_tree::Row>> {
         self.reveal_selected();
-        let tree_key = (self.generation, self.search.clone(), self.body_search.rev());
+        let tree_key = self.tree_key();
         let key = (tree_key.clone(), self.folders_rev);
         let cached = self.derived.borrow().rows.get_hit(&key);
         if let Some(rows) = cached {
@@ -1237,15 +1413,53 @@ impl MemoryTab {
         let tree = cached.unwrap_or_else(|| {
             let visible = self.visible_cached();
             let notes = self.notes();
-            let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
+            let paths: Vec<String> = visible
+                .iter()
+                .filter_map(|&i| notes.get(i).map(|note| note.path.clone()))
+                .collect();
             let tree = Arc::new(note_tree::build_tree(&paths));
             self.derived.borrow_mut().tree.put(&tree_key, tree.clone());
             tree
         });
-        let filtering = !self.search.trim().is_empty();
+        let filtering = !tree_key.1.is_empty();
         let rows = Arc::new(note_tree::flatten(&tree, &self.open_folders, filtering));
         self.derived.borrow_mut().rows.put(&key, rows.clone());
         rows
+    }
+
+    /// Flattened tree rows paired with their snapshot note indices, cached per snapshot
+    /// generation, normalized search query, active body hits and open folders.
+    pub fn indexed_tree_rows(&mut self) -> Arc<Vec<IndexedTreeRow>> {
+        self.reveal_selected();
+        let (generation, query, body_rev) = self.tree_key();
+        let key = (generation, query, body_rev, self.folders_rev);
+        {
+            let cache = self.indexed_rows.borrow();
+            if cache.key.as_ref() == Some(&key) {
+                return Arc::clone(&cache.rows);
+            }
+        }
+        let rows = self.tree_rows();
+        self.ensure_path_index();
+        let path_index = self.path_index.borrow();
+        let indexed = Arc::new(
+            rows.iter()
+                .map(|row| {
+                    let note_index = (!row.is_folder)
+                        .then(|| path_index.by_path.get(&row.path).copied())
+                        .flatten();
+                    IndexedTreeRow {
+                        row: row.clone(),
+                        note_index,
+                    }
+                })
+                .collect(),
+        );
+        drop(path_index);
+        let mut cache = self.indexed_rows.borrow_mut();
+        cache.key = Some(key);
+        cache.rows = Arc::clone(&indexed);
+        indexed
     }
 
     #[cfg(test)]
@@ -1260,8 +1474,13 @@ impl MemoryTab {
             return;
         }
         if let Some(path) = &self.selected {
-            self.open_folders.extend(note_tree::ancestors(path));
-            self.folders_rev += 1;
+            let mut changed = false;
+            for folder in note_tree::ancestors(path) {
+                changed |= self.open_folders.insert(folder);
+            }
+            if changed {
+                self.folders_rev += 1;
+            }
         }
         self.revealed = self.selected.clone();
     }
@@ -1424,5 +1643,233 @@ impl MemoryTab {
             .take()
             .filter(|editor| editor.is_new)
             .map(|editor| editor.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::*;
+    use super::*;
+
+    #[test]
+    fn path_index_builds_once_per_generation_and_tracks_updates() {
+        let room = Path::new("/tmp/room-f26-index");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        let mut notes = synthetic_notes(3_000, 3);
+        notes.push(note("files/dup.md", "first", "summary: First"));
+        notes.push(note("files/dup.md", "second", "summary: Second"));
+        tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.settle_graph();
+        let gen1 = tab.generation();
+
+        assert_eq!(
+            tab.path_index.borrow().builds,
+            0,
+            "path index builds lazily so apply_graph stays O(1)"
+        );
+        assert_eq!(tab.note_index("modules/n-0.md"), Some(0));
+        assert_eq!(tab.note_index("files/n-2997.md"), Some(2_997));
+        assert_eq!(tab.note_index("files/dup.md"), Some(3_000));
+        assert_eq!(
+            tab.note_by_path("files/dup.md")
+                .and_then(|note| note.note.summary()),
+            Some("First")
+        );
+        assert_eq!(tab.note_index("missing/note.md"), None);
+        assert_eq!(tab.path_index.borrow().builds, 1);
+
+        let rows = tab.indexed_tree_rows();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            tab.path_index.borrow().builds,
+            1,
+            "same generation reuses path index"
+        );
+
+        // New snapshot replaces the generation and invalidates the old index.
+        let mut updated = synthetic_notes(3_000, 3);
+        updated.remove(0);
+        updated.push(note("files/added.md", "fresh", "summary: Fresh"));
+        tab.set_snapshot(room, Ok(snapshot(updated)));
+        tab.settle_graph();
+        assert_eq!(tab.generation(), gen1 + 1);
+        assert_eq!(tab.note_index("modules/n-0.md"), None);
+        assert_eq!(tab.note_index("files/added.md"), Some(2_999));
+        assert_eq!(tab.path_index.borrow().builds, 2);
+
+        tab.show_room(Path::new("/tmp/room-f26-other"));
+        assert_eq!(tab.note_index("files/added.md"), None);
+    }
+
+    #[test]
+    fn indexed_tree_rows_stay_cached_across_idle_search_polls_and_same_folder_selection() {
+        let (mut tab, _) = tab_with(3_000);
+        tab.toggle_folder("files");
+        let first = tab.indexed_tree_rows();
+        let plain = tab.tree_rows();
+        assert_eq!(first.len(), plain.len());
+        let notes = tab.notes();
+        for (entry, raw) in first.iter().zip(plain.iter()) {
+            assert_eq!(entry.row, *raw);
+            if entry.row.is_folder {
+                assert_eq!(entry.note_index, None);
+            } else {
+                let index = entry.note_index.expect("note row carries index");
+                assert_eq!(notes[index].path, entry.row.path);
+            }
+        }
+
+        // Calling search_job on every render with an empty search must not invalidate the cache.
+        for _ in 0..5 {
+            assert!(tab.search_job().is_none());
+            assert!(Arc::ptr_eq(&first, &tab.indexed_tree_rows()));
+            assert!(Arc::ptr_eq(&plain, &tab.tree_rows()));
+        }
+
+        // Selecting another note inside an already-open folder reuses the cached rows.
+        tab.select("files/n-1.md");
+        assert!(Arc::ptr_eq(&first, &tab.indexed_tree_rows()));
+        tab.select("files/n-2997.md");
+        assert!(Arc::ptr_eq(&first, &tab.indexed_tree_rows()));
+
+        // Selecting a note in a closed folder opens that folder and refreshes the rows.
+        tab.select("settings/n-3.md");
+        let after = tab.indexed_tree_rows();
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert!(
+            after
+                .iter()
+                .any(|entry| !entry.row.is_folder && entry.row.path == "settings/n-3.md")
+        );
+    }
+
+    #[test]
+    fn search_filters_by_snapshot_generation_and_rejects_stale_body_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, stubbed) = stub_vault(dir.path(), 70);
+        let room = Path::new("/tmp/room-f26-search");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        tab.set_snapshot(room, Ok(stubbed.clone()));
+        tab.settle_graph();
+
+        // Normalized queries share the cached filter results and match meta_matches exactly.
+        tab.search = "heading 7".into();
+        let exact = tab.indexed_tree_rows();
+        let expected: Vec<usize> = tab
+            .notes()
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note_body::meta_matches(note, "heading 7"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(tab.visible_indices(), expected);
+        tab.search = "  HEADING 7  ".into();
+        assert!(Arc::ptr_eq(&exact, &tab.indexed_tree_rows()));
+        assert_eq!(tab.search_meta.borrow().builds, 1);
+
+        // Stream body hits for generation 1, then advance to generation 2.
+        tab.search = "secret1".into();
+        let mut job = tab.search_job().expect("body search job");
+        let old_key = job.key.clone();
+        let chunk = job.next_chunk(20).unwrap();
+        let hits = note_body::scan_bodies(&job.root, &chunk, &job.key.query);
+        assert_eq!(tab.add_body_hits(&old_key, hits), (true, true));
+        // Out-of-bounds indices are dropped safely without panicking tree indexing.
+        assert_eq!(tab.add_body_hits(&old_key, vec![99_999]), (true, false));
+        let gen1_rows = tab.indexed_tree_rows();
+        assert!(
+            gen1_rows
+                .iter()
+                .any(|entry| !entry.row.is_folder && entry.note_index.is_some())
+        );
+
+        let mut next_snapshot = stubbed;
+        next_snapshot.stamp ^= 1;
+        tab.set_snapshot(room, Ok(next_snapshot));
+        tab.settle_graph();
+        assert_eq!(tab.generation(), old_key.generation + 1);
+        assert!(
+            tab.visible_indices().is_empty(),
+            "old generation body hits must not leak into the new snapshot"
+        );
+        assert_eq!(tab.add_body_hits(&old_key, vec![0]), (false, false));
+        assert!(!tab.finish_body_search(&old_key));
+
+        let fresh_job = tab
+            .search_job()
+            .expect("new snapshot starts a new body search");
+        assert_eq!(fresh_job.key.generation, tab.generation());
+        assert_eq!(full.len(), tab.notes().len());
+    }
+
+    #[test]
+    fn selection_and_open_folders_stay_stable_across_refresh_and_reset_on_room_change() {
+        let room_a = Path::new("/tmp/room-f26-a");
+        let room_b = Path::new("/tmp/room-f26-b");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room_a);
+        let base = synthetic_notes(2_000, 7);
+        tab.set_snapshot(room_a, Ok(snapshot(base.clone())));
+        tab.settle_graph();
+
+        tab.toggle_folder("files");
+        tab.toggle_folder("commands");
+        tab.select("files/n-1501.md");
+        let before = tab.indexed_tree_rows();
+        assert_eq!(tab.selected_path(), Some("files/n-1501.md"));
+        assert!(
+            before
+                .iter()
+                .any(|entry| entry.row.path == "files/n-1501.md")
+        );
+
+        // Refreshing with extra notes keeps selection and open folders intact.
+        let mut extended = base.clone();
+        extended.push(note("files/n-2001.md", "new", "summary: New"));
+        tab.set_snapshot(room_a, Ok(snapshot(extended)));
+        tab.settle_graph();
+        assert_eq!(tab.selected_path(), Some("files/n-1501.md"));
+        assert!(tab.open_folders.contains("files"));
+        assert!(tab.open_folders.contains("commands"));
+        let refreshed = tab.indexed_tree_rows();
+        let selected_row = refreshed
+            .iter()
+            .find(|entry| entry.row.path == "files/n-1501.md")
+            .expect("selected note remains in tree");
+        assert_eq!(
+            selected_row
+                .note_index
+                .map(|i| tab.notes()[i].path.as_str()),
+            Some("files/n-1501.md")
+        );
+
+        // Removing the selected note falls back cleanly.
+        let remaining: Vec<MemoryNote> = base
+            .into_iter()
+            .filter(|note| note.path != "files/n-1501.md")
+            .collect();
+        tab.set_snapshot(room_a, Ok(snapshot(remaining)));
+        tab.settle_graph();
+        assert_ne!(tab.selected_path(), Some("files/n-1501.md"));
+        assert!(tab.selected().is_some());
+
+        // Switching rooms clears open folders and revealed state so the new room reveals cleanly.
+        tab.show_room(room_b);
+        assert!(tab.open_folders.is_empty());
+        assert_eq!(tab.revealed, None);
+        tab.set_snapshot(
+            room_b,
+            Ok(snapshot(vec![note("files/n-1501.md", "b", "summary: B")])),
+        );
+        tab.settle_graph();
+        let rows_b = tab.indexed_tree_rows();
+        assert!(tab.open_folders.contains("files"));
+        assert!(
+            rows_b
+                .iter()
+                .any(|entry| !entry.row.is_folder && entry.row.path == "files/n-1501.md")
+        );
     }
 }
