@@ -601,13 +601,15 @@ pub(super) fn read_routing_with(
                             };
                             MiscRow {
                                 marker,
-                                resettable: field.advanced && raw.is_some(),
+                                resettable: adapter.is_some() && field.advanced && raw.is_some(),
                                 role: role_menu,
                                 ..MiscRow::plain(
                                     field,
                                     key,
                                     value,
-                                    effective_adapter.is_some()
+                                    // Without a table in routing.toml, a save would write
+                                    // one with no `adapter` and the file would not load.
+                                    adapter.is_some()
                                         && !matches!(field.key, "adapter" | "config_dir"),
                                 )
                             }
