@@ -126,6 +126,40 @@ fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn only_a_corrupt_or_abandoned_unreadable_entry_is_removed() -> Result<()> {
+    let fx = Fixture::new()?;
+    let queue = fx.queue()?;
+    let mut entry = fx.dead_entry("a", EntryState::Queued, &fx.base, 0);
+    let path = queue.append(&fx.room, &entry)?;
+    let keeps = || -> Result<bool> {
+        let error = read_entry(&path).err().context("the entry was read")?;
+        Ok(keep_unreadable(&path, &error))
+    };
+
+    fs::write(&path, "{")?;
+    assert!(!keeps()?, "corrupt JSON");
+
+    let newer = |entry: &Entry| -> Result<()> {
+        let mut record = serde_json::to_value(entry)?;
+        record["state"] = json!("a_newer_state");
+        Ok(fs::write(&path, serde_json::to_vec(&record)?)?)
+    };
+    newer(&entry)?;
+    assert!(!keeps()?, "a newer state with a dead holder");
+
+    entry.pid = process::id();
+    entry.birth = jobs::process_birth(entry.pid);
+    newer(&entry)?;
+    assert!(keeps()?, "a newer state with a live holder");
+
+    // A link to itself fails to read with an I/O error.
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&path, &path)?;
+    assert!(keeps()?, "an I/O error");
+    Ok(())
+}
+
 /// A job whose merging process died while testing: its record still says `merging`, its
 /// checkout is kept and its entry waits in the queue.
 fn interrupted_merge(fx: &Fixture) -> Result<()> {

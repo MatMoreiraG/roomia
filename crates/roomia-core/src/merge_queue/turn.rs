@@ -64,8 +64,10 @@ pub(super) fn wait_turn(
                 match read_entry(head) {
                     // Removed between the listing and the read.
                     Ok(None) => continue,
+                    // Try again later: the entry may be valid and its owner alive.
+                    Err(error) if keep_unreadable(head, &error) => break,
                     Err(_) => {
-                        // An unreadable entry would block the queue forever.
+                        // A corrupt entry would block the queue forever.
                         queue.remove(head)?;
                         continue;
                     }
@@ -120,6 +122,40 @@ pub(super) fn wait_turn(
             }
         }
         thread::sleep(POLL);
+    }
+}
+
+/// Whether the entry at `path`, which [`read_entry`] failed on with `error`, stays queued: after
+/// an I/O error, and when it does not parse, for instance with a state of a newer version, but
+/// names a holder that is alive.
+fn keep_unreadable(path: &Path, error: &anyhow::Error) -> bool {
+    /// What it takes to check the holder of an entry.
+    #[derive(Deserialize)]
+    struct Holder {
+        room: EntryRoom,
+        id: String,
+        pid: u32,
+        birth: Option<u64>,
+        #[serde(default)]
+        boot: Option<u64>,
+    }
+
+    if error.is::<io::Error>() {
+        return true;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    let Ok(holder) = serde_json::from_slice::<Holder>(&bytes) else {
+        return false;
+    };
+    let birth = jobs::birth_here(holder.birth, holder.boot);
+    match holder.room.path(path) {
+        Ok(room) => {
+            valid_id(&holder.id)
+                && jobs::runner_alive(&room.join("jobs"), &holder.id, holder.pid, birth)
+        }
+        Err(_) => jobs::same_process(holder.pid, birth),
     }
 }
 
