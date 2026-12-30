@@ -874,6 +874,14 @@ impl RoomiaApp {
             cx.notify();
             return;
         }
+        if let ChatEvent::Open(target) = event {
+            let Some(chat) = self.chat.as_ref() else {
+                return;
+            };
+            let room = chat.state.room.clone();
+            self.open_tag(&room, target, cx);
+            return;
+        }
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -905,10 +913,7 @@ impl RoomiaApp {
                 let text = text::cancel_in_jobs_tab(&chat.state.job_id);
                 self.chat_toast(text, cx);
             }
-            ChatEvent::Open(target) => {
-                let room = chat.state.room.clone();
-                self.open_tag(&room, target, cx);
-            }
+            ChatEvent::Open(_) => {}
             ChatEvent::ToggleHideContent => {}
         }
     }

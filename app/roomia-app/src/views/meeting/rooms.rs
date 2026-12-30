@@ -104,6 +104,7 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(6.))
             .pt(px(11.))
+            .pl(px(10.))
             .pr(px(10.))
             .border_r_1()
             .border_color(hsla(c.line))
