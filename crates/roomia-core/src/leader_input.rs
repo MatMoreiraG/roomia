@@ -10,6 +10,7 @@
 //! yet acknowledged, and that was not dismissed, returns that request instead of making another.
 
 pub mod codex;
+pub mod opencode;
 
 use std::{
     fmt, fs, io,
