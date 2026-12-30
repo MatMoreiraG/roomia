@@ -43,13 +43,14 @@ pub struct Step {
     pub conclusion: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rerun {
     Failed,
     All,
 }
 
 /// Plain text for display only. Avoid logging or forwarding CI output.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobLog {
     pub text: String,
     pub truncated: bool,
