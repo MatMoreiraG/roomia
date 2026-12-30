@@ -32,6 +32,7 @@ use serde::Deserialize;
 use super::{
     checks,
     guest::{self, quote, remark},
+    plain_text,
     propose::{calling_leader, live_leader, newest, read_answer, store_request},
 };
 use crate::shell_quote;
@@ -178,7 +179,7 @@ fn conduct(
             {
                 if let Err(error) = call(&session, seat) {
                     session.ensure_finished().context(error.to_string())?;
-                    eprintln!("Guest {seat}: {error:#}");
+                    eprintln!("Guest {seat}: {}", plain_text(&format!("{error:#}")));
                     skip(room, id, seat, &error)?;
                 }
             }
@@ -247,6 +248,17 @@ fn ask(
     deliver: impl FnOnce(&Store, &str, &Target) -> Result<Request, leader_input::Error>,
 ) -> Result<Request> {
     let store = Store::new(room);
+    store.expire(now)?;
+    // A question already sent stays when only the time limit ran out since: `apply` then accepts
+    // nothing but a conclusion.
+    if let Some(last) = newest(&store, &id_prefix(meeting))?
+        && !last.dismissed
+        && last.target.same_session(live)
+        && !matches!(last.state, State::Queued | State::Unavailable { .. })
+        && last.text == request_text(room, meeting, &last.id, last.created)
+    {
+        return Ok(last);
+    }
     let text = |id: &str| request_text(room, meeting, id, now);
     let stored = store_request(&store, &id_prefix(meeting), live, text, now)?;
     if matches!(stored.state, State::Queued | State::Unavailable { .. }) {
@@ -433,7 +445,6 @@ fn check_current(
     room: &Path,
     meeting: &Meeting,
     id: &str,
-    now: DateTime<Utc>,
 ) -> Result<()> {
     ensure!(meeting.phase().is_some(), "the meeting is not running");
     let request = newest(store, &id_prefix(meeting))?
@@ -446,7 +457,8 @@ fn check_current(
         })?;
     ensure!(!request.dismissed, "question {id} was withdrawn");
     ensure!(
-        request.text == request_text(room, meeting, id, now),
+        // As asked: a time limit that ran out since is `apply`'s to enforce.
+        request.text == request_text(room, meeting, id, request.created),
         "the meeting changed after question {id}"
     );
     Ok(())
@@ -462,11 +474,11 @@ fn store_decision(
     now: DateTime<Utc>,
 ) -> Result<Meeting> {
     let store = Store::new(room);
-    check_current(&store, room, &Meeting::load(room, meeting)?, id, now)?;
+    check_current(&store, room, &Meeting::load(room, meeting)?, id)?;
     // Refuses another session. An answer proves receipt.
     store.acknowledge(id, from, now)?;
     let (meeting, ()) = Meeting::update(room, meeting, now, |meeting| {
-        check_current(&store, room, meeting, id, now)?;
+        check_current(&store, room, meeting, id)?;
         apply(meeting, id, decision, now)
     })?;
     Ok(meeting)
@@ -812,6 +824,26 @@ mod tests {
             Some(NextAction::Planned(Phase::Guest(1)))
         );
         assert!(decide(room, &id, &second.id, open).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_conclusion_is_accepted_when_the_time_ran_out_after_the_question() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let limits = Limits {
+            rounds: None,
+            minutes: Some(1),
+        };
+        let id = started(room, limits)?;
+        let request = question(room, &id)?;
+        let later = Utc::now() + chrono::TimeDelta::minutes(2);
+        let meeting = Meeting::load(room, &id)?;
+        let again = ask(room, &meeting, &leader("s"), later, hand_over)?;
+        assert_eq!(again, request);
+        let done = serde_json::from_str(r#"{"message": "Done.", "next": "conclude"}"#)?;
+        let meeting = store_decision(room, &id, &request.id, &leader("s"), &done, later)?;
+        assert_eq!(meeting.status(), Status::Concluded);
         Ok(())
     }
 
