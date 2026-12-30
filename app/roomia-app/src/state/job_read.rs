@@ -23,6 +23,7 @@ use roomia_core::{
 };
 
 use super::{
+    chat::ChatTurn,
     jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
     merge::Diff,
 };
@@ -32,6 +33,19 @@ pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
 
 fn open(path: &Path) -> Result<Room, String> {
     super::read::open_room(path, &RoomPaths::read())
+}
+
+/// Blocking session read for rich chat. A missing or unreadable part list
+/// must not cost the session its task, revisions or other turns.
+#[allow(dead_code)]
+pub fn chat_history(room: &Room, job_id: &str) -> anyhow::Result<Vec<ChatTurn>> {
+    Ok(view::session_history(room, job_id)?
+        .into_iter()
+        .map(|entry| ChatTurn {
+            provenance: entry.prompt_provenance(room).ok().flatten(),
+            entry,
+        })
+        .collect())
 }
 
 /// Every job of the room, newest first.
@@ -370,6 +384,18 @@ mod tests {
         assert_eq!(history(&room).unwrap()[0].stage, Some(Stage::Landed));
         fs::write(jobs.join("old.md"), "Reply text").unwrap();
         fs::write(jobs.join("old.log"), "{}").unwrap();
+
+        let opened = open(&room).unwrap();
+        assert!(
+            chat_history(&opened, "old").unwrap()[0]
+                .provenance
+                .is_none()
+        );
+        let turns = chat_history(&opened, "new").unwrap();
+        let parts = turns[0].provenance.as_ref().unwrap();
+        assert_eq!(parts.caller.len(), 2);
+        assert_eq!(parts.additions.len(), 3);
+        assert_eq!(parts.additions[1].name, "unknown");
 
         let rows = history(&room).unwrap();
         assert_eq!(

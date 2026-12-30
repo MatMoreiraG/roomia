@@ -9,8 +9,8 @@ use std::{
 };
 
 use roomia_core::{
-    chat::{ChatItem, ChatKind, CommandStatus, FileOp},
-    view::HistoryEntry,
+    chat::{ChatItem, ChatKind, CommandStatus, FileOp, PromptProvenance},
+    view::{HistoryEntry, PromptPartView},
 };
 
 use super::job_read::{ReadOutcome, retain_items};
@@ -106,7 +106,48 @@ pub const BALLOON_LINE_CHARS: usize = 70;
 /// Most lines of a balloon message.
 pub const BALLOON_LINES: usize = 2;
 
-/// The author of a message.
+/// A job turn loaded off the UI thread. Missing provenance leaves the task intact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatTurn {
+    pub entry: HistoryEntry,
+    pub provenance: Option<PromptProvenance>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAuthor {
+    You,
+    Leader,
+    Roomia,
+    Agent,
+}
+
+/// Roomia records section metadata only. Never slice the original task to reconstruct it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthoredItem {
+    Item(ChatItem),
+    Additions {
+        job_id: String,
+        /// Hidden sections keep their place without revealing names or sizes.
+        parts: Option<Vec<PromptPartView>>,
+    },
+}
+
+impl AuthoredItem {
+    /// The leader transcript uses the same prompt/reply kinds as a job log.
+    #[allow(dead_code)] // Used by the rich chat renderer.
+    pub fn author(&self) -> ChatAuthor {
+        let Self::Item(item) = self else {
+            return ChatAuthor::Roomia;
+        };
+        match (item.job_id == super::leader_chat::LEADER_JOB, &item.kind) {
+            (true, ChatKind::LeaderMessage { .. }) => ChatAuthor::You,
+            (true, _) | (false, ChatKind::LeaderMessage { .. }) => ChatAuthor::Leader,
+            (false, _) => ChatAuthor::Agent,
+        }
+    }
+}
+
+/// The two sides of the chair preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     Leader,
@@ -172,7 +213,7 @@ pub struct ChatState {
     /// Items read from the log, capped by `retain_items`.
     items: Vec<ChatItem>,
     /// Jobs of the session: tasks and revisions.
-    history: Vec<HistoryEntry>,
+    history: Vec<ChatTurn>,
     expanded: HashSet<String>,
 }
 
@@ -245,7 +286,19 @@ impl ChatState {
 
     /// Sets the jobs and revisions of the session.
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
-        self.history = entries;
+        self.set_turns(
+            entries
+                .into_iter()
+                .map(|entry| ChatTurn {
+                    entry,
+                    provenance: None,
+                })
+                .collect(),
+        );
+    }
+
+    pub fn set_turns(&mut self, turns: Vec<ChatTurn>) {
+        self.history = turns;
     }
 
     /// The view reports its scroll position; `at_bottom` tells whether it shows the end.
@@ -293,20 +346,37 @@ impl ChatState {
             .is_some_and(|item| matches!(item.kind, ChatKind::Thinking))
     }
 
-    /// All items in order, with history tasks and revisions merged in. Not masked.
-    fn merged(&self) -> Vec<ChatItem> {
+    /// The full timeline, including separate Roomia additions for each recorded turn.
+    pub fn authored_items(&self) -> Vec<AuthoredItem> {
+        let visible = |item: &ChatItem| {
+            AuthoredItem::Item(if self.hide_content {
+                mask_item(item)
+            } else {
+                item.clone()
+            })
+        };
         if self.history.is_empty() {
-            return self.items.clone();
+            return self.items.iter().map(visible).collect();
         }
         let mut out = Vec::with_capacity(self.items.len() + self.history.len());
         let mut used = vec![false; self.items.len()];
-        for entry in &self.history {
-            out.push(leader_item(
+        for ChatTurn { entry, provenance } in &self.history {
+            out.push(visible(&leader_item(
                 &entry.job_id,
                 0,
                 format!("task-{}", entry.job_id),
                 entry.task.clone(),
-            ));
+            )));
+            if let Some(parts) = provenance
+                .as_ref()
+                .map(|p| &p.additions)
+                .filter(|parts| !parts.is_empty())
+            {
+                out.push(AuthoredItem::Additions {
+                    job_id: entry.job_id.clone(),
+                    parts: (!self.hide_content).then(|| parts.clone()),
+                });
+            }
             let mine: Vec<usize> = (0..self.items.len())
                 .filter(|&i| self.items[i].job_id == entry.job_id)
                 .collect();
@@ -318,31 +388,42 @@ impl ChatState {
                 while let Some((n, rev)) =
                     pending.next_if(|(_, r)| r.at_offset.is_some_and(|o| o <= self.items[i].offset))
                 {
-                    out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
+                    out.push(visible(&revision_item(
+                        entry,
+                        n,
+                        rev.reason.clone(),
+                        rev.at_offset,
+                    )));
                 }
                 used[i] = true;
-                out.push(self.items[i].clone());
+                out.push(visible(&self.items[i]));
             }
             for (n, rev) in pending {
-                out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
+                out.push(visible(&revision_item(
+                    entry,
+                    n,
+                    rev.reason.clone(),
+                    rev.at_offset,
+                )));
             }
         }
         for (i, item) in self.items.iter().enumerate() {
             if !used[i] {
-                out.push(item.clone());
+                out.push(visible(item));
             }
         }
         out
     }
 
-    /// The items to show, masked when `hide_content` is on.
+    /// Plain log and chair previews have no row for section metadata.
     pub fn display_items(&self) -> Vec<ChatItem> {
-        let items = self.merged();
-        if self.hide_content {
-            items.iter().map(mask_item).collect()
-        } else {
-            items
-        }
+        self.authored_items()
+            .into_iter()
+            .filter_map(|row| match row {
+                AuthoredItem::Item(item) => Some(item),
+                AuthoredItem::Additions { .. } => None,
+            })
+            .collect()
     }
 
     /// The rows to show: consecutive commands and file changes fold into one summary until
@@ -445,7 +526,7 @@ impl ChatState {
     /// The last `n` messages, each cut to two lines of 70 chars, oldest first.
     pub fn recent_messages(&self, n: usize) -> Vec<(Who, String)> {
         let mut out: Vec<(Who, String)> = self
-            .merged()
+            .display_items()
             .into_iter()
             .rev()
             .filter_map(|item| match item.kind {
@@ -454,14 +535,7 @@ impl ChatState {
                 _ => None,
             })
             .take(n)
-            .map(|(who, text)| {
-                let text = if self.hide_content {
-                    MASK.to_owned()
-                } else {
-                    balloon_text(&text)
-                };
-                (who, text)
-            })
+            .map(|(who, text)| (who, balloon_text(&text)))
             .collect();
         out.reverse();
         out
@@ -905,6 +979,80 @@ mod tests {
                 vec![rev(None, "late"), rev(Some(100), "fix it")],
             ),
         ]
+    }
+
+    #[test]
+    fn transcript_distinguishes_you_from_the_leader_even_when_hidden() {
+        let id = super::super::leader_chat::LEADER_JOB;
+        let mut s = ChatState::new("/room", id, "");
+        let mut reply = agent("reply", "answer");
+        reply.job_id = id.into();
+        s.apply(read(vec![
+            leader_item(id, 0, "prompt".into(), "question".into()),
+            reply,
+        ]));
+        s.hide_content = true;
+        let rows = s.authored_items();
+        assert_eq!(
+            rows.iter().map(AuthoredItem::author).collect::<Vec<_>>(),
+            [ChatAuthor::You, ChatAuthor::Leader]
+        );
+        assert!(
+            matches!(&rows[0], AuthoredItem::Item(ChatItem {kind: ChatKind::LeaderMessage {text}, ..}) if text == MASK)
+        );
+        assert!(
+            matches!(&rows[1], AuthoredItem::Item(ChatItem {kind: ChatKind::AgentMessage {text, ..}, ..}) if text == MASK)
+        );
+    }
+
+    #[test]
+    fn only_the_recorded_turn_gets_separate_maskable_additions() {
+        let mut s = state();
+        let part = PromptPartView {
+            name: "worktree".into(),
+            author: "roomia".into(),
+            bytes: 123,
+        };
+        s.set_turns(
+            history()
+                .into_iter()
+                .map(|entry| ChatTurn {
+                    provenance: (entry.job_id == "j1").then(|| PromptProvenance {
+                        caller: vec![],
+                        additions: vec![part.clone()],
+                    }),
+                    entry,
+                })
+                .collect(),
+        );
+        s.apply(read(vec![agent("reply", "answer")]));
+        let rows = s.authored_items();
+        use ChatAuthor::{Agent, Leader, Roomia};
+        assert_eq!(
+            rows.iter().map(AuthoredItem::author).collect::<Vec<_>>(),
+            [Leader, Leader, Roomia, Agent, Leader, Leader]
+        );
+        assert!(
+            matches!(&rows[1], AuthoredItem::Item(ChatItem {kind: ChatKind::LeaderMessage {text}, ..}) if text == "second task")
+        );
+        assert_eq!(
+            rows[2],
+            AuthoredItem::Additions {
+                job_id: "j1".into(),
+                parts: Some(vec![part])
+            }
+        );
+        s.hide_content = true;
+        assert_eq!(
+            s.authored_items()[2],
+            AuthoredItem::Additions {
+                job_id: "j1".into(),
+                parts: None
+            }
+        );
+        assert!(s.recent_messages(6).iter().all(|(_, text)| text == MASK));
+        s.hide_content = false;
+        assert_eq!(s.authored_items(), rows);
     }
 
     #[test]
