@@ -1,6 +1,8 @@
 use roomia_core::vault::garden::ReviewSelection;
 
+use super::refresh::leader_words;
 use super::*;
+use crate::state::memory_read::{self, LeaderPickKind};
 
 impl RoomiaApp {
     /// The progress card while the run goes on, otherwise the "Verify notes" dialog.
@@ -51,6 +53,9 @@ impl RoomiaApp {
                             selection.never,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
                             this.memory.note_review.set_selection(ReviewSelection {
                                 never: !selection.never,
                                 ..selection
@@ -66,6 +71,9 @@ impl RoomiaApp {
                             selection.changed,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
                             this.memory.note_review.set_selection(ReviewSelection {
                                 changed: !selection.changed,
                                 ..selection
@@ -101,21 +109,39 @@ impl RoomiaApp {
                 );
                 let chosen = state.reviewer();
                 let picked_agent = chosen.map(|(agent, _)| agent.agent.clone());
+                let leader_pick = self
+                    .shell
+                    .selected()
+                    .map(|room| memory_read::leader_pick_state(room, LeaderPickKind::Review))
+                    .unwrap_or_default();
                 let automatic = button(
                     &theme,
                     "memory-review-agent-routed",
                     words::writer_routed(),
-                    state.is_automatic(),
+                    state.is_automatic() && !leader_pick.is_active(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(room) = this.shell.selected() {
+                        memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                    }
                     this.memory.note_review.set_automatic();
                     cx.notify();
+                }));
+                let leader_choose = button(
+                    &theme,
+                    "memory-review-agent-leader",
+                    leader_words::choose(),
+                    leader_pick.is_active(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.request_leader_worker(LeaderPickKind::Review, cx);
                 }));
                 let agents = div()
                     .flex()
                     .flex_wrap()
                     .gap(px(s.tiny))
                     .child(automatic)
+                    .child(leader_choose)
                     .children(plan.agents.iter().enumerate().map(|(index, agent)| {
                         let mut label = if agent.quota_left {
                             agent.agent.clone()
@@ -129,42 +155,54 @@ impl RoomiaApp {
                             &theme,
                             ElementId::NamedInteger("memory-review-agent".into(), index as u64),
                             label,
-                            picked_agent.as_deref() == Some(agent.agent.as_str()),
+                            picked_agent.as_deref() == Some(agent.agent.as_str())
+                                && !leader_pick.blocks_start(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
                             this.memory.note_review.set_reviewer(index);
                             cx.notify();
                         }))
                     }));
-                let models = chosen.map(|(agent, model)| {
-                    let mut listed: Vec<Option<String>> = vec![None];
-                    for model in agent.model.iter().chain(&agent.models) {
-                        if !listed.iter().flatten().any(|seen| seen == model) {
-                            listed.push(Some(model.clone()));
-                        }
-                    }
-                    let current = model.map(str::to_owned);
-                    div().flex().flex_wrap().gap(px(s.tiny)).children(
-                        listed.into_iter().enumerate().map(|(index, choice)| {
-                            let label = choice
-                                .clone()
-                                .unwrap_or_else(|| words::model_default().to_owned());
-                            let picked = choice == current;
-                            button(
-                                &theme,
-                                ElementId::NamedInteger("memory-review-model".into(), index as u64),
-                                label,
-                                picked,
+                let leader_panel = self.leader_pick_panel(LeaderPickKind::Review, &leader_pick, cx);
+                let models = (!leader_pick.blocks_start())
+                    .then(|| {
+                        chosen.map(|(agent, model)| {
+                            let mut listed: Vec<Option<String>> = vec![None];
+                            for model in agent.model.iter().chain(&agent.models) {
+                                if !listed.iter().flatten().any(|seen| seen == model) {
+                                    listed.push(Some(model.clone()));
+                                }
+                            }
+                            let current = model.map(str::to_owned);
+                            div().flex().flex_wrap().gap(px(s.tiny)).children(
+                                listed.into_iter().enumerate().map(|(index, choice)| {
+                                    let label = choice
+                                        .clone()
+                                        .unwrap_or_else(|| words::model_default().to_owned());
+                                    let picked = choice == current;
+                                    button(
+                                        &theme,
+                                        ElementId::NamedInteger(
+                                            "memory-review-model".into(),
+                                            index as u64,
+                                        ),
+                                        label,
+                                        picked,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.memory.note_review.set_model(choice.clone());
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.memory.note_review.set_model(choice.clone());
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                    )
-                });
+                        })
+                    })
+                    .flatten();
                 let tokens = thousands(summary.tokens);
                 let calls = thousands(summary.batches as u64);
                 let checked = thousands(summary.notes as u64);
@@ -173,13 +211,14 @@ impl RoomiaApp {
                 } else {
                     words::review_estimate(&checked, &calls, &tokens)
                 };
+                let can_start = state.can_run() && !leader_pick.blocks_start();
                 let start = button(
                     &theme,
                     "memory-review-run",
                     words::start_checking(),
-                    state.can_run(),
+                    can_start,
                 );
-                let start = if state.can_run() {
+                let start = if can_start {
                     start.on_click(cx.listener(|this, _, _, cx| this.run_note_review(cx)))
                 } else {
                     start.text_color(hsla(c.faint))
@@ -198,6 +237,7 @@ impl RoomiaApp {
                             el.child(agents)
                         }
                     })
+                    .when_some(leader_panel, |el, panel| el.child(panel))
                     .when_some(models, |el, models| {
                         el.child(faint(words::model().into())).child(models)
                     })
@@ -230,6 +270,7 @@ impl RoomiaApp {
         if self.memory.note_refresh.card_open() || !self.memory.note_review.open() {
             return;
         }
+        memory_read::clear_leader_pick(&room, LeaderPickKind::Review);
         self.vault_dialog_focus.focus(window, cx);
         let plan_room = room.clone();
         cx.spawn(async move |this, cx| {
@@ -258,9 +299,13 @@ impl RoomiaApp {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
+        if memory_read::leader_pick_state(&room, LeaderPickKind::Review).blocks_start() {
+            return;
+        }
         let Some(run) = self.memory.note_review.run() else {
             return;
         };
+        memory_read::clear_leader_pick(&room, LeaderPickKind::Review);
         let binary = self.roomia.clone();
         cx.spawn(async move |this, cx| {
             let log_room = room.clone();
