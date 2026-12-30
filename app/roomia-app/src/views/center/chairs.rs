@@ -1,9 +1,25 @@
 use roomia_core::jobs::Status;
 
+use gpui::{linear_color_stop, linear_gradient};
+
 use super::*;
 
-/// Bars of a working chair's waveform.
+/// The waveform of a working chair: its bars and its size in pixels.
 const WAVE_BARS: usize = 12;
+const WAVE_HEIGHT: f32 = 20.0;
+/// One sweep of a bar, and how far each bar runs ahead of the one before it, in seconds.
+const WAVE_PERIOD: f64 = 1.25;
+const WAVE_DELAY: f64 = 0.17;
+
+/// The dock cards of the mockup, in pixels.
+const COLUMNS: usize = 5;
+const CARD_HEIGHT: f32 = 97.0;
+const CARD_GAP: f32 = 10.0;
+const CARD_RADIUS: f32 = 9.0;
+const CARD_GLYPH: f32 = 19.0;
+/// How far a card rises under the pointer, and how long that takes.
+const HOVER_LIFT: f32 = 2.0;
+const HOVER_MS: f32 = 180.0;
 
 impl RoomiaApp {
     /// `toggle` raises the chairs; it ends the card's head.
@@ -43,11 +59,6 @@ impl RoomiaApp {
                 if details.unread > 0 {
                     meta.push_str(&words::unread_suffix(details.unread));
                 }
-                let row_height = if details.chairs.iter().any(|chair| chair.job.is_some()) {
-                    s.busy_chair_height()
-                } else {
-                    s.free_chair_height()
-                };
                 let foreign = self
                     .center
                     .busy_elsewhere
@@ -57,14 +68,6 @@ impl RoomiaApp {
                 let body = if tile_count == 0 {
                     self.chairs_note(words::no_chairs_configured())
                 } else {
-                    let tile = || {
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .h(px(row_height))
-                            .min_w(px(s.chair_min_width))
-                    };
                     div()
                         .id(SharedString::from(format!(
                             "chairs-{}",
@@ -73,29 +76,35 @@ impl RoomiaApp {
                         .w_full()
                         .min_w_0()
                         .overflow_y_scroll()
+                        // Room for the card that rises under the pointer.
+                        .pt(px(HOVER_LIFT))
                         .child(
                             div()
-                                .flex()
-                                .flex_wrap()
+                                .grid()
+                                .grid_cols(COLUMNS as u16)
                                 .flex_none()
                                 .min_w_0()
-                                .gap(px(s.icon_gap))
-                                .children(details.chairs.iter().map(|chair| {
-                                    tile().child(self.chair(
-                                        &details.room,
-                                        &details.workspace,
-                                        chair,
-                                        cx,
-                                    ))
-                                }))
-                                .children(
-                                    foreign
-                                        .map(|chair| tile().child(self.foreign_chair(chair, cx))),
-                                ),
+                                .gap(px(CARD_GAP))
+                                .children(details.chairs.iter().enumerate().map(
+                                    |(index, chair)| {
+                                        self.chair(
+                                            &details.room,
+                                            &details.workspace,
+                                            (index, chair),
+                                            cx,
+                                        )
+                                    },
+                                ))
+                                .children(foreign.enumerate().map(|(index, chair)| {
+                                    self.foreign_chair(details.chairs.len() + index, chair, cx)
+                                })),
                         )
                         .into_any_element()
                 };
-                let mut body_height = s.chair_tiles_height(tile_count, row_height);
+                let rows = tile_count.div_ceil(COLUMNS);
+                let mut body_height = HOVER_LIFT
+                    + s.chair_tiles_height(rows, CARD_HEIGHT)
+                    + (rows.clamp(1, 4) - 1) as f32 * (CARD_GAP - s.icon_gap);
                 let body = match details.load_error.as_deref() {
                     Some(error) => {
                         let error_height = s.free_chair_height() * 2.0;
@@ -151,9 +160,91 @@ impl RoomiaApp {
         .max_h(px(s.card_height_with_body(body_height)))
     }
 
-    fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
+    /// One cell of the grid. `paint` draws the card for the hover progress (0 to 1); the cell
+    /// keeps its place while the card rises under the pointer or arrives as the dock lowers.
+    fn dock_card(
+        &self,
+        key: String,
+        index: usize,
+        paint: impl FnOnce(f32) -> AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let moving = super::motion::moving();
+        let (hover, hovering) = self
+            .center
+            .motion
+            .borrow()
+            .hover(&key, moving.then_some(HOVER_MS));
+        let (arrival, arriving) = self.center.motion.borrow().card_arrival(index);
+        let scale = 0.8 + 0.2 * arrival;
+        let lift = if moving { HOVER_LIFT * hover } else { 0.0 };
+        let top = 0.65 * CARD_HEIGHT * (1.0 - arrival) + CARD_HEIGHT * (1.0 - scale) * 0.5 - lift;
+        div()
+            .id(SharedString::from(format!("card-{key}")))
+            .relative()
+            .min_w_0()
+            .h(px(CARD_HEIGHT))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                this.center
+                    .motion
+                    .borrow_mut()
+                    .set_hover(&key, *hovered, HOVER_MS);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(gpui::relative((1.0 - scale) * 0.5))
+                    .w(gpui::relative(scale))
+                    .h(px(CARD_HEIGHT * scale))
+                    .flex()
+                    .flex_col()
+                    .opacity(arrival.clamp(0.0, 1.0))
+                    .child(paint(hover)),
+            )
+            .when(hovering || arriving, |el| el.child(super::motion::frames()))
+            .into_any_element()
+    }
+
+    /// The card of an occupied chair, at `hover` progress of its pointer transition.
+    fn card_base(&self, hover: f32) -> Div {
         let theme = &self.theme;
-        let s = &theme.sizes;
+        let c = &theme.colors;
+        let mix = super::motion::mix;
+        let lower = mix(c.raised, c.base, 0.4);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(4.0))
+            .pt(px(12.0))
+            .px(px(14.0))
+            .pb(px(10.0))
+            .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                145.0,
+                linear_color_stop(hsla(mix(c.raised, c.hover, hover)), 0.0),
+                linear_color_stop(hsla(mix(lower, c.hover, hover)), 1.0),
+            ))
+            .border_1()
+            .border_color(hsla(mix(c.line, c.accent_2, hover)))
+            .text_color(hsla(mix(c.muted, self.ink(), hover)))
+            .line_height(gpui::relative(1.42))
+            .whitespace_nowrap()
+    }
+
+    /// The mockup's `--ink`: the colour of names and of hovered text.
+    fn ink(&self) -> Color {
+        let c = &self.theme.colors;
+        super::motion::mix(c.text, c.accent_3, 0.27)
+    }
+
+    fn foreign_chair(&self, index: usize, chair: &BusyChair, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
         let mut name = self.room_name(&chair.room);
         if let Some(hint) = self
             .shell
@@ -163,7 +254,6 @@ impl RoomiaApp {
         {
             name.push_str(&format!(" ({hint})"));
         }
-        let label = format!("{name} #{} · {}", chair.number, chair.agent);
         let identity = format!(
             "{} #{} · {}",
             self.short(&chair.room),
@@ -173,35 +263,55 @@ impl RoomiaApp {
         let messages = self.chat_recent(&chair.room, &chair.job_id, chat_preview::HOVER_MESSAGES);
         let (room, job_id) = (chair.room.clone(), chair.job_id.clone());
         let origin = self.shown_tab();
-        div()
-            .id(SharedString::from(format!(
-                "foreign-chair-{}-{}",
-                chair.room.display(),
-                chair.number
-            )))
+        let id = SharedString::from(format!(
+            "foreign-chair-{}-{}",
+            chair.room.display(),
+            chair.number
+        ));
+        let card = self
+            .card_base(0.0)
+            .id(id.clone())
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_chat(room.clone(), job_id.clone(), origin, cx);
             }))
-            .h(px(s.free_chair_height()))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.chair))
-            .border_1()
-            .border_color(hsla(theme.colors.line))
-            .bg(hsla(theme.colors.raised))
-            .line_height(px(s.chair_line_height()))
-            .text_size(px(s.text_label))
-            .text_color(hsla(theme.colors.muted))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
             .tooltip(chat_preview::balloon(
                 identity,
                 messages,
                 theme.clone(),
                 self.fonts.ui.clone(),
-            ))
-            .child(label)
+            ));
+        let number = chair.number;
+        let agent = chair.agent.clone();
+        let ink = self.ink();
+        let (raised, hover_bg, base) = (theme.colors.raised, theme.colors.hover, theme.colors.base);
+        let (line, accent, muted) = (theme.colors.line, theme.colors.accent_2, theme.colors.muted);
+        self.dock_card(
+            id.to_string(),
+            index,
+            move |hover| {
+                let mix = super::motion::mix;
+                card.bg(linear_gradient(
+                    145.0,
+                    linear_color_stop(hsla(mix(raised, hover_bg, hover)), 0.0),
+                    linear_color_stop(hsla(mix(mix(raised, base, 0.4), hover_bg, hover)), 1.0),
+                ))
+                .border_color(hsla(mix(line, accent, hover)))
+                .text_color(hsla(mix(muted, ink, hover)))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(ink))
+                        .truncate()
+                        .child(agent),
+                )
+                .child(div().text_size(px(13.0)).truncate().child(name))
+                .child(div().text_size(px(11.5)).child(format!("#{number}")))
+                .into_any_element()
+            },
+            cx,
+        )
     }
 
     /// Why the room cannot be read. The error names the file it came from.
@@ -236,7 +346,7 @@ impl RoomiaApp {
         &self,
         room: &Path,
         workspace: &Path,
-        chair: &Chair,
+        (index, chair): (usize, &Chair),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
@@ -251,44 +361,50 @@ impl RoomiaApp {
         let glyph = chair.job.as_ref().map_or(glyph, |job| {
             ChairGlyph::Agent(icon_style::icon(theme, &job.agent, &job.program))
         });
-        let base = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .rounded(px(theme.radii.chair))
-            .overflow_hidden()
-            .bg(hsla(c.raised))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_label))
-            .line_height(px(s.chair_line_height()))
-            .whitespace_nowrap();
-        let content = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .px(px(s.pad_small))
-            .py(px(s.tiny));
+        let key = format!("{}-{}", room.display(), chair.number);
+        let ink = self.ink();
         let Some(job) = &chair.job else {
-            return base
-                .h(px(s.free_chair_height()))
-                .opacity(theme.opacity.free_chair)
-                .child(
-                    content
+            let tip = format!(
+                "{} · {}",
+                words::chair_number(chair.number),
+                words::chair_free()
+            );
+            let id = SharedString::from(format!("chair-free-{key}"));
+            let (faint, hover_bg, line, accent) = (c.faint, c.hover, c.line, c.accent_2);
+            let theme = theme.clone();
+            let font = self.fonts.ui.clone();
+            let width = s.chair_tooltip_width;
+            return self.dock_card(
+                key,
+                index,
+                move |hover| {
+                    let mix = super::motion::mix;
+                    let color = mix(faint, ink, hover);
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_h_0()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .gap(px(s.icon_gap))
-                        .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
-                        .child(words::chair_number(chair.number))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(words::chair_free()),
-                        ),
-                )
-                .into_any_element();
+                        .justify_center()
+                        .gap(px(6.0))
+                        .rounded(px(CARD_RADIUS))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(hsla(mix(line, accent, hover)))
+                        .bg(hsla(hover_bg.fade(hover)))
+                        .text_size(px(13.0))
+                        .text_color(hsla(color))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(icon(Icon::Plus, 18.0, color))
+                        .child(words::chair_available())
+                        .tooltip(wrapped_tip(tip.into(), theme, font, width))
+                        .into_any_element()
+                },
+                cx,
+            );
         };
         let (fg, _) = state_colors(theme, job.state);
         let chair_group = SharedString::from(format!("chair-{}", chair.number));
@@ -322,6 +438,12 @@ impl RoomiaApp {
             .filter(|phase| job.state == JobState::Review && !phase.is_empty())
             .unwrap_or_else(|| job.state_text())
             .to_owned();
+        let blue = super::motion::blue(c);
+        let fg = if job.state == JobState::Working {
+            blue
+        } else {
+            fg
+        };
         let status_color = if over {
             c.warn
         } else if job.testing() || job.state == JobState::Review {
@@ -375,12 +497,14 @@ impl RoomiaApp {
         // Bars that move while the job is worked on or merged; a tick once it is done.
         let mark = match job.state {
             JobState::Working | JobState::Merging => {
-                Some(self.waveform(chair.number, if over { c.warn } else { fg }))
+                let color = if over { c.warn } else { blue };
+                Some(self.waveform(chair.number.saturating_sub(1), color))
             }
             JobState::Finished(Status::Done) => Some(
                 div()
                     .flex_none()
-                    .text_color(hsla(fg))
+                    .text_size(px(16.0))
+                    .text_color(hsla(c.good))
                     .child("✓")
                     .into_any_element(),
             ),
@@ -439,30 +563,33 @@ impl RoomiaApp {
         let line = || {
             div()
                 .flex_none()
-                .h(px(s.chair_line_height()))
                 .flex()
                 .items_center()
-                .gap(px(s.small))
+                .gap(px(8.0))
                 .min_w_0()
                 .overflow_hidden()
         };
         let name = line()
-            .gap(px(s.icon_gap))
-            .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
+            .h(px(WAVE_HEIGHT))
+            .child(chair_glyph(theme, glyph, CARD_GLYPH, icon_color))
             .child(
                 div()
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(ink))
                     .child(job.agent.clone()),
             )
             .when_some(job.role.clone(), |el, role| {
                 el.child(
                     div()
-                        .flex_none()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(hsla(c.muted.fade(0.8)))
                         .child(role),
                 )
             })
@@ -478,8 +605,7 @@ impl RoomiaApp {
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.text))
+                .text_size(px(13.0))
                 .tooltip(wrapped_tip(
                     tooltip.into(),
                     theme.clone(),
@@ -501,7 +627,7 @@ impl RoomiaApp {
                     },
                 ),
         );
-        let state = line().text_size(px(s.text_small));
+        let state = line().gap(px(6.0)).text_size(px(11.5));
         let state = match notice {
             Some(notice) => state
                 .text_color(hsla(if command_error.is_some() {
@@ -513,10 +639,10 @@ impl RoomiaApp {
             None => state
                 .child(
                     div()
-                        .size(px(s.tint_dot))
+                        .size(px(6.0))
                         .flex_none()
                         .rounded_full()
-                        .bg(hsla(fg)),
+                        .bg(hsla(status_color)),
                 )
                 .child(
                     div()
@@ -529,9 +655,12 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
-                        .text_color(hsla(c.faint))
+                        .text_size(px(11.0))
+                        .text_color(hsla(c.muted))
                         .when_some(model, |el, model| {
                             el.child(
                                 div()
@@ -548,8 +677,8 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex_none()
-                        .font(self.fonts.mono.clone())
-                        .text_color(hsla(status_color))
+                        .text_size(px(12.0))
+                        .text_color(hsla(if over { c.warn } else { c.muted }))
                         .child(if finished {
                             duration(job.elapsed_seconds)
                         } else {
@@ -557,33 +686,25 @@ impl RoomiaApp {
                         }),
                 ),
         };
-        base.h(px(s.busy_chair_height()))
+        let card = self
+            .card_base(0.0)
             .relative()
             .group(chair_group)
-            .hover(|style| style.border_color(hsla(c.accent_2)))
-            .child(
-                content
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(name)
-                    .when(asking, |el| el.child(self.chair_question(room, job, cx)))
-                    .when(!asking, |el| el.child(task).child(state)),
-            )
+            .child(name)
+            .when(asking, |el| el.child(self.chair_question(room, job, cx)))
+            .when(!asking, |el| el.child(task).child(state))
             .when_some(x, |el, x| el.child(x))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(s.progress))
-                    .bg(hsla(c.line_soft))
-                    .when_some(progress, |el, fraction| {
-                        el.child(div().h_full().w(gpui::relative(fraction)).bg(hsla(if over {
-                            c.warn
-                        } else {
-                            c.accent_2
-                        })))
-                    }),
-            )
+            .when_some(progress, |el, fraction| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .h(px(s.progress))
+                        .w(gpui::relative(fraction))
+                        .bg(hsla(if over { c.warn } else { c.accent_2 })),
+                )
+            })
             .id(SharedString::from(format!("chair-tile-{}", job.id)))
             .cursor_pointer()
             // While the cancel question shows, a click on the tile must not open the chat.
@@ -602,16 +723,31 @@ impl RoomiaApp {
                 self.chat_recent(room, &job.id, chat_preview::HOVER_MESSAGES),
                 theme.clone(),
                 self.fonts.ui.clone(),
-            ))
-            .into_any_element()
+            ));
+        let lower = super::motion::mix(c.raised, c.base, 0.4);
+        let (raised, hover_bg, line_color, accent, muted) =
+            (c.raised, c.hover, c.line, c.accent_2, c.muted);
+        self.dock_card(
+            key,
+            index,
+            move |hover| {
+                let mix = super::motion::mix;
+                card.bg(linear_gradient(
+                    145.0,
+                    linear_color_stop(hsla(mix(raised, hover_bg, hover)), 0.0),
+                    linear_color_stop(hsla(mix(lower, hover_bg, hover)), 1.0),
+                ))
+                .border_color(hsla(mix(line_color, accent, hover)))
+                .text_color(hsla(mix(muted, ink, hover)))
+                .into_any_element()
+            },
+            cx,
+        )
     }
 
     /// The bars beside a working chair's name. They move only where repeating animations may run
     /// (`motion::pulsing`), and stand still elsewhere.
     fn waveform(&self, seed: usize, color: Color) -> AnyElement {
-        let theme = &self.theme;
-        let height = theme.sizes.chair_line_height() * 0.8;
-        let period = Duration::from_millis(theme.motion.merge_pulse_ms.max(1)).as_secs_f64();
         let frame = self.motion_frame.clone();
         let moving = super::motion::pulsing();
         let color = hsla(color);
@@ -620,7 +756,7 @@ impl RoomiaApp {
             .id(ElementId::NamedInteger("chair-wave".into(), seed as u64))
             .flex_none()
             .w(px(WAVE_BARS as f32 * 3.0))
-            .h(px(height))
+            .h(px(WAVE_HEIGHT))
             .child(
                 canvas(
                     |_, window, cx| {
@@ -633,18 +769,16 @@ impl RoomiaApp {
                         }
                         let now = Instant::now();
                         let elapsed = now.duration_since(start).as_secs_f64();
-                        let ease = pulsating_between(0.35, 1.0);
                         for bar in 0..WAVE_BARS {
                             let i = bar as f32;
                             let seed = seed as f32;
                             let shape = (i * 1.74 + seed).sin() * (i * 0.28 + seed).cos();
-                            let mut tall = height * (3.0 + 14.0 * shape.abs()) / 17.0;
+                            let mut tall = 3.0 + 14.0 * shape.abs();
                             if moving {
-                                let phase = (elapsed / period + f64::from(i) * 0.11) % 1.0;
-                                tall *= ease(phase as f32);
+                                tall *= wave_scale(elapsed + f64::from(i) * WAVE_DELAY);
                             }
                             let origin =
-                                bounds.origin + point(px(i * 3.0), px((height - tall) * 0.5));
+                                bounds.origin + point(px(i * 3.0), px((WAVE_HEIGHT - tall) * 0.5));
                             window.paint_quad(
                                 fill(
                                     gpui::Bounds {
@@ -653,7 +787,7 @@ impl RoomiaApp {
                                     },
                                     color,
                                 )
-                                .corner_radii(px(0.8)),
+                                .corner_radii(px(1.0)),
                             );
                         }
                         if moving && window.is_visible() {
@@ -732,6 +866,20 @@ impl RoomiaApp {
                     ),
             )
     }
+}
+
+/// The mockup's `pulse`, `seconds` into it: it holds at 0.45, rises and holds at full height,
+/// then runs backwards (`infinite alternate`).
+fn wave_scale(seconds: f64) -> f32 {
+    let sweeps = seconds / WAVE_PERIOD;
+    let phase = sweeps.fract() as f32;
+    let phase = if (sweeps as u64).is_multiple_of(2) {
+        phase
+    } else {
+        1.0 - phase
+    };
+    let rise = super::motion::bezier(super::motion::EASE_IN_OUT, (phase - 0.25) / 0.45);
+    0.45 + 0.55 * rise
 }
 
 /// The Chairs card title. Every held chair counts as working, and those waiting for review or

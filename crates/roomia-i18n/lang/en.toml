@@ -21,6 +21,7 @@
 "center.cancel_job_question" = "Cancel this job?"
 "center.cancel_job_tip" = "Cancel this job"
 "center.cancelling" = "cancelling…"
+"center.chair_available" = "Available"
 "center.chair_free" = "free"
 "center.chair_number" = "chair {number}"
 "center.chairs_busy_of_total" = "{busy} of {total} busy"

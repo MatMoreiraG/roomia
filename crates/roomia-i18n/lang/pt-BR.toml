@@ -776,6 +776,7 @@
 "center.cancel_job_question" = "Cancelar esta tarefa?"
 "center.cancel_job_tip" = "Cancelar esta tarefa"
 "center.cancelling" = "cancelando…"
+"center.chair_available" = "Disponível"
 "center.chair_free" = "livre"
 "center.chair_number" = "cadeira {number}"
 "center.chairs_busy_of_total" = "{busy} de {total} ocupadas"

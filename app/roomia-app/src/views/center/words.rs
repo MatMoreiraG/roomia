@@ -363,6 +363,9 @@ pub fn select_room_chairs() -> &'static str {
 pub fn chair_number(number: usize) -> String {
     t("center.chair_number", "chair {number}").replace("{number}", &number.to_string())
 }
+pub fn chair_available() -> &'static str {
+    t("center.chair_available", "Available")
+}
 pub fn chair_free() -> &'static str {
     t("center.chair_free", "free")
 }
