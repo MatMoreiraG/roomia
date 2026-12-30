@@ -58,7 +58,7 @@ use crate::{
     theme::{Color, CursorShape, Theme},
 };
 
-mod words {
+pub(super) mod words {
     use crate::state::leader_status::{MessageStage, Uncertain};
     use roomia_i18n::t;
 
@@ -825,7 +825,6 @@ impl RoomiaApp {
     }
 
     /// The exact Claude Code session the pane of `room` runs, once it reported itself.
-    #[allow(dead_code)] // For the chat composer (plan row C15), as `deliver_to_claude`.
     pub(super) fn claude_target(&self, room: &Path) -> Option<Target> {
         let pane = self
             .leaders
@@ -843,7 +842,6 @@ impl RoomiaApp {
     /// in the input, the pane shows its terminal, and the request is ambiguous until the person
     /// submits it. [`LeaderPane::message`] tells how far it got. An error means that nothing was
     /// started and the request is untouched.
-    #[allow(dead_code)] // For the chat composer (plan row C15).
     pub(super) fn deliver_to_claude(
         &mut self,
         room: &Path,
@@ -968,6 +966,8 @@ impl RoomiaApp {
         stage: MessageStage,
         cx: &mut Context<Self>,
     ) {
+        // The originating pane may have been replaced while the request was in flight.
+        self.leader_chat_delivery(room, id, &stage, cx);
         if let Some(pane) = self.leaders.get_mut(room)
             && pane.pid == pid
             && let Some(message) = pane.message.as_mut().filter(|message| message.id == id)
@@ -1560,7 +1560,10 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .children(self.leader_chat_fallback_line(room))
-                .children(self.leader_message_line(pane))
+                .when(
+                    !self.shows_leader_chat(room) || !self.leader_chats.has_error(room),
+                    |el| el.children(self.leader_message_line(pane)),
+                )
                 .child(self.leader_chat_body(room, cx).unwrap_or_else(|| {
                     // The padding is outside the view, so the grid is sized to what is left and
                     // nothing covers a cell. A click in the padding focuses the terminal too.
