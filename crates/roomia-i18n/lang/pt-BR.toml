@@ -1588,7 +1588,6 @@
 "leader_chat.fallback.too_long" = "Uma mensagem é longa demais para mostrar inteira"
 "leader_chat.fallback.unknown_content" = "Uma mensagem tem um conteúdo que o chat não conhece"
 "leader_chat.fallback.unknown_record" = "A transcrição tem um registro que o chat não conhece"
-"leader_chat.older_hidden" = "Mensagens anteriores não são mostradas"
 "leader_chat.placeholder" = "Mensagem para o líder…"
 "leader_chat.queued" = "Na fila"
 "leader_chat.show_chat" = "Mostrar como chat"
