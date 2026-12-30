@@ -14,6 +14,7 @@
 //! [`Actor`] is what the caller says it is: a surface that serves agents (CLI, MCP) must pass
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
+pub mod checks;
 pub mod events;
 pub mod hands;
 pub mod minutes;

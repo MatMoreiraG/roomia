@@ -1,5 +1,6 @@
 //! `roomia meeting`: the meetings of a room.
 
+mod checks;
 mod conduct;
 mod guest;
 mod propose;
@@ -52,6 +53,13 @@ pub enum Action {
         /// Request id, as in the question.
         request: String,
     },
+    /// For the leader: report the result of a guest's command request, as one JSON object on stdin.
+    ReportCheck {
+        /// Meeting id, as in the request.
+        meeting: String,
+        /// Request id, as in the request.
+        request: String,
+    },
 }
 
 /// The `meeting` command with its actions.
@@ -75,6 +83,9 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
         Action::GuestTurn { meeting, seat } => guest::turn_command(&room, &meeting, seat)?,
         Action::Conduct { meeting } => conduct::conduct_command(&room, &meeting)?,
         Action::Decide { meeting, request } => conduct::decide_command(&room, &meeting, &request)?,
+        Action::ReportCheck { meeting, request } => {
+            checks::report_command(&room, &meeting, &request)?
+        }
     };
     println!("{done}");
     Ok(())
