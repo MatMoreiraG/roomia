@@ -38,7 +38,6 @@ impl RoomiaApp {
     }
 
     fn open_seat(&mut self, seat: Seat, cx: &mut Context<Self>) {
-        self.center.dock.remember(&seat.room, &seat.job_id);
         self.open_chat(seat.room, seat.job_id, Tab::Leader, cx);
     }
 
