@@ -344,6 +344,15 @@ fn routing_summary_reads_common_and_advanced_fields() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_long_allowed_model_list_is_summarized() {
+    assert_eq!(model_list_summary("any"), "any");
+    assert_eq!(model_list_summary(r#"["a","b","c"]"#), r#"["a","b","c"]"#);
+    let many: Vec<String> = (0..300).map(|index| format!("m{index}")).collect();
+    let value = serde_json::to_string(&many).unwrap();
+    assert_eq!(model_list_summary(&value), "m0, m1, m2, 297 more");
+}
+
+#[test]
 fn an_account_without_a_routing_table_shows_read_only_rows() -> anyhow::Result<()> {
     if isolated_profile_test(
         "state::settings_view::tests::misc::an_account_without_a_routing_table_shows_read_only_rows",
