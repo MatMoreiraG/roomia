@@ -26,7 +26,7 @@ use super::{
     MOTION_FRAME, RoomiaApp, Tab, marquee, motion, terminal,
     widgets::{
         Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
-        note, pill, strip_card, tint_dot, wrapped_tip,
+        note, pill, tint_dot, wrapped_tip,
     },
 };
 use crate::{
