@@ -334,6 +334,9 @@ pub struct RoomiaApp {
     reloads: HashMap<(PathBuf, bool), LastRead>,
     /// The Jobs tab: history rows, the open panel and loaded details.
     jobs: JobsTab,
+    job_changes: HashMap<String, Instant>,
+    toast: Option<(u64, String)>,
+    toast_sequence: u64,
     /// The chair tile asking "Cancel this job?" after its X was pressed.
     chair_prompt: ChairPrompt,
     /// The chair chat while it is open: in the Leader tab's chairs dock, or over the tab content
@@ -605,6 +608,9 @@ impl RoomiaApp {
             room_read_revision: 0,
             reloads: HashMap::new(),
             jobs: JobsTab::default(),
+            job_changes: HashMap::new(),
+            toast: None,
+            toast_sequence: 0,
             chair_prompt: ChairPrompt::default(),
             chat: None,
             chat_generation: 0,
@@ -1526,6 +1532,28 @@ impl RoomiaApp {
             if app.jobs_read_revision != revision || app.shell.selected() != Some(path.as_path()) {
                 return;
             }
+            if app.jobs.rows() != Some(&rows) && motion::moving() {
+                let previous: HashMap<_, _> = app
+                    .jobs
+                    .row_list()
+                    .iter()
+                    .map(|row| (row.id.as_str(), row))
+                    .collect();
+                let now = Instant::now();
+                app.job_changes
+                    .retain(|_, at| now.duration_since(*at) < Duration::from_millis(670));
+                for row in rows.iter().flatten() {
+                    if previous.get(row.id.as_str()).is_some_and(|old| {
+                        old.status != row.status
+                            || old.stage != row.stage
+                            || old.review != row.review
+                            || old.landed_outside != row.landed_outside
+                            || old.state_text() != row.state_text()
+                    }) {
+                        app.job_changes.insert(row.id.clone(), now);
+                    }
+                }
+            }
             if app.jobs.set_rows(&path, rows) {
                 app.refresh_open_job(cx);
                 cx.notify();
@@ -2230,6 +2258,56 @@ fn relative_width(fraction: f32) -> gpui::DefiniteLength {
     gpui::relative(fraction)
 }
 
+impl RoomiaApp {
+    fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.toast_sequence += 1;
+        let sequence = self.toast_sequence;
+        self.toast = Some((sequence, message));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3200))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_sequence == sequence {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toast_overlay(&self) -> Option<gpui::Div> {
+        let (sequence, message) = self.toast.as_ref()?;
+        let theme = &self.theme;
+        let toast = div()
+            .max_w(gpui::relative(0.7))
+            .px(px(16.))
+            .py(px(11.))
+            .rounded(px(9.))
+            .text_size(px(13.))
+            .text_color(widgets::hsla(theme.colors.text))
+            .bg(widgets::hsla(theme.colors.hover))
+            .map(|el| widgets::card_shadow(el, theme))
+            .child(message.clone());
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(24.))
+                .flex()
+                .justify_center()
+                .child(widgets::enter(
+                    toast,
+                    gpui::ElementId::NamedInteger("notice".into(), *sequence),
+                    theme,
+                )),
+        )
+    }
+}
+
 impl Render for RoomiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
@@ -2339,6 +2417,7 @@ impl Render for RoomiaApp {
             .children(self.room_menu_overlay(cx))
             .children(self.room_dialog_overlay(cx))
             .children(self.closing_overlay(cx))
+            .children(self.toast_overlay())
             .children(self.fps_overlay(frame_started))
             .children({
                 // Last: the render's time is known once the tree is built.
