@@ -242,6 +242,8 @@ pub(super) struct ProjectView {
     blame_save: Option<Task<()>>,
     claims: LineClaimsState,
     claims_task: Option<Task<()>>,
+    /// Too narrow for the tree and the file side by side: one of them shows.
+    narrow: bool,
     /// Why the last file could not be opened, or what the last `o` / `c` did.
     notice: Option<String>,
     goto: Option<GoTo>,
@@ -295,6 +297,7 @@ impl ProjectView {
             blame_save: None,
             claims: LineClaimsState::default(),
             claims_task: None,
+            narrow: false,
             notice: None,
             goto: None,
             open_line: None,
@@ -576,6 +579,48 @@ impl ProjectView {
         self.preview.select(root, path, cx);
     }
 
+    /// Shows Code and Blame for the selected file; the tree keeps the selection and the keys.
+    fn show_selected(&mut self, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.notice = None;
+        let path = self
+            .listing
+            .selected_child()
+            .filter(|child| !child.is_dir)
+            .map(|child| child.path.clone());
+        let Some(path) = path else {
+            self.select_preview(cx);
+            return;
+        };
+        self.preview = ProjectPreview::default();
+        if self.listing.file().map(OpenFile::path) != Some(path.as_str()) {
+            self.open_file(path, cx);
+        }
+        self.listing.set_tree_keys(true);
+    }
+
+    /// A file row was clicked. `into_file` (a double click) hands the keys to the code.
+    fn click_file(&mut self, row: usize, into_file: bool, cx: &mut Context<Self>) {
+        self.listing.select(row);
+        self.show_selected(cx);
+        if into_file || self.narrow {
+            self.listing.set_tree_keys(false);
+        }
+        cx.notify();
+    }
+
+    fn set_narrow(&mut self, narrow: bool, cx: &mut Context<Self>) {
+        if self.narrow == narrow {
+            return;
+        }
+        self.narrow = narrow;
+        if narrow {
+            // The tree is hidden beside an open file, so it cannot keep the keys.
+            self.listing.set_tree_keys(false);
+        }
+        cx.notify();
+    }
+
     /// Frees what the open file held once the state no longer has it open.
     fn drop_file(&mut self) {
         self.data = None;
@@ -616,6 +661,7 @@ impl ProjectView {
         };
         let root = root.clone();
         let limits = self.limits;
+        self.listing.set_tree_keys(false);
         self.notice = None;
         self.open_line = None;
         self.loading = Some(cx.spawn(async move |this, cx| {
@@ -629,7 +675,16 @@ impl ProjectView {
                 view.loading = None;
                 match result {
                     Ok(loaded) => view.file_loaded(loaded, cx),
-                    Err(error) => view.notice = Some(error),
+                    Err(error) => {
+                        // The tree moved on: the file shown before is not the selected one.
+                        if !view.listing.keys_in_file()
+                            && view.listing.file().is_some_and(|file| file.path() != path)
+                        {
+                            view.listing.close_file();
+                            view.drop_file();
+                        }
+                        view.notice = Some(error);
+                    }
                 }
                 cx.notify();
             })
@@ -756,7 +811,8 @@ impl Render for ProjectView {
             .then(|| self.notice.clone())
             .flatten()
             .map(|notice| self.message(notice).text_color(hsla(c.warn)));
-        let preview_pane = (file_view.is_none() && index.is_some()).then(|| {
+        let narrow = self.narrow;
+        let preview_pane = (file_view.is_none() && index.is_some() && !narrow).then(|| {
             let actions = self.preview_actions(cx);
             self.preview
                 .render(&theme, &self.code.font, self.code.cell, actions, cx)
@@ -774,7 +830,7 @@ impl Render for ProjectView {
             .flex_col()
             .overflow_hidden()
             .map(|el| {
-                if file_view.is_some() || preview_pane.is_some() {
+                if (file_view.is_some() && !narrow) || preview_pane.is_some() {
                     el.flex_none()
                         .w(relative(0.42))
                         .min_w(px(s.project_list_width))
@@ -786,6 +842,7 @@ impl Render for ProjectView {
             .children(index.map(|_| self.tree_head(window, cx)))
             .children(listing_notice)
             .child(list);
+        let list_pane = (file_view.is_none() || !narrow).then_some(list_pane);
         // Beside the listing, split from it by a line: the file's bar and its body.
         let file_pane = file_view.map(|(bar, body)| {
             div()
@@ -800,6 +857,24 @@ impl Render for ProjectView {
                 .child(bar)
                 .child(body)
         });
+        // Measures the pane: the sidebar takes part of the window's width.
+        let measure = {
+            let view = cx.entity().downgrade();
+            let limit = px(2. * s.project_list_width);
+            canvas(
+                move |bounds, _, cx| {
+                    let now = bounds.size.width < limit;
+                    if now != narrow {
+                        cx.defer(move |cx| {
+                            view.update(cx, |view, cx| view.set_narrow(now, cx)).ok();
+                        });
+                    }
+                },
+                |_, (), _, _| (),
+            )
+            .w_full()
+            .h(px(0.))
+        };
         let frame = self.frames.clone().map(|log| {
             canvas(
                 |_, _, _| (),
@@ -834,9 +909,10 @@ impl Render for ProjectView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(list_pane)
+                    .children(list_pane)
                     .children(file_pane.or(preview_pane)),
             )
+            .child(measure)
             .children(frame)
     }
 }
