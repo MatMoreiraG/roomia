@@ -24,6 +24,7 @@ pub use push::{PushCommit, PushPreview, preview_push, push};
 pub mod branches;
 pub mod commit;
 pub mod commit_plan;
+pub mod revert;
 pub mod sync;
 pub mod write_guard;
 
