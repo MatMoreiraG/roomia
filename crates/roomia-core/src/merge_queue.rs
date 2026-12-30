@@ -90,7 +90,7 @@ mod view;
 mod batch;
 
 pub use git::adds_nothing;
-pub(crate) use git::is_landing;
+pub(crate) use git::{is_landing, landed_candidate};
 pub(crate) use land::{Settled, process_and_fix};
 pub use land::{
     approve_review, approve_review_by, land, park_unfinished, process, revert_job,

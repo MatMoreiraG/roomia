@@ -342,8 +342,8 @@ pub(super) fn review_outcome(jobs: &Jobs, id: &str, pending: &PendingMerge) -> M
     outcome
 }
 
-/// Parks the job of an agent that declared its work unfinished: nothing is queued or landed,
-/// the checkout stays for the leader (`roomia merge retry` lands it after review).
+/// Both the initial reply and a fix round can declare unfinished work. Only park a
+/// checkout with something to review, or one we cannot safely classify as empty.
 pub fn park_unfinished(
     room: &Room,
     jobs: &Jobs,
@@ -352,6 +352,28 @@ pub fn park_unfinished(
     left: &str,
 ) -> MergeOutcome {
     let log = MergeLog::new(room, id);
+    let worktree = &pending.worktree;
+    if worktree
+        .sealed_paths(&pending.head)
+        .is_ok_and(|paths| paths.is_empty())
+        && worktree
+            .deliverable_paths(&jobs.declared_paths(id))
+            .is_ok_and(|files| files.is_empty())
+        && worktree.ensure_no_untracked_files(&[]).is_ok()
+    {
+        // finish() adds recovery instructions for a retained checkout.
+        let mut outcome = MergeOutcome::new(MergeState::Blocked, format!("unfinished: {left}"));
+        outcome.log = Some(log.path.clone());
+        if worktree
+            .cleanup_with_deliverables(&pending.head, &[])
+            .is_some()
+        {
+            outcome.recovery = Some(worktree.recovery());
+        }
+        record_again(jobs, id, &outcome, &log);
+        workspace::build_cache::release(room, id);
+        return outcome;
+    }
     let cancel = Cancel {
         room: room.path(),
         id,

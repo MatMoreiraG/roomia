@@ -131,6 +131,11 @@ pub(super) fn project_landed_outside(job: &mut Job, jobs_dir: &Path, now: DateTi
     else {
         return false;
     };
+    // Recovery owns a landing while its candidate is on the branch. Recording
+    // it as external here would prevent record_queue_run from saving the result.
+    if crate::merge_queue::landed_candidate(&room, &job.id).unwrap_or(true) {
+        return false;
+    }
     let mut outcome = landing.outcome(head);
     outcome.log = serde_json::from_value(previous["log"].clone()).ok();
     outcome.source = source;
