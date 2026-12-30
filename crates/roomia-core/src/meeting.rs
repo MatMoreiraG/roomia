@@ -349,6 +349,13 @@ impl Meeting {
         Ok(())
     }
 
+    /// Back to a draft, so the person can ask the leader for other guests.
+    pub fn reopen(&mut self) -> Result<()> {
+        self.before_start("reopen the draft")?;
+        self.status = Status::Draft;
+        Ok(())
+    }
+
     /// The leader fills the guests and leaves the meeting for the person to check and start.
     pub fn propose(&mut self, guests: Vec<Guest>) -> Result<()> {
         self.before_start("propose a setup")?;
