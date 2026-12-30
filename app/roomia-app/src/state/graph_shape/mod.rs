@@ -6,8 +6,6 @@
 //! sphere for [`GraphShape::World`]), and [`ShapeCloud::note_position`] returns a stable 3D
 //! position for any note given its region and identity.
 
-#![allow(dead_code, unused_imports)]
-
 mod world;
 
 use std::{f32::consts::TAU, sync::OnceLock};
@@ -112,6 +110,7 @@ impl ShapeCloud {
     }
 
     /// Stable 3D position for a note given its region index and string identity (e.g. vault path).
+    #[allow(dead_code)]
     pub fn note_position(&self, region: usize, identity: &str) -> Vec3 {
         self.note_position_id(region, identity_hash(identity))
     }

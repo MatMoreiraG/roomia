@@ -13,8 +13,6 @@
 //!   remaining note's 3D position;
 //! - switching between Brain, World and Galaxy preserves every folder's and note's region index.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 
 use super::graph_shape::{
@@ -63,6 +61,7 @@ impl FolderSpec {
         Self { key, label }
     }
 
+    #[allow(dead_code)]
     pub fn from_key(key: impl Into<String>) -> Self {
         let key = key.into();
         let label = default_label(&key);
@@ -148,16 +147,19 @@ impl RegionMap {
     }
 
     /// True when the vault has no folders (empty vault).
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
     /// Total number of distinct folder keys registered (including any overflow beyond 14).
+    #[allow(dead_code)]
     pub fn folder_count(&self) -> usize {
         self.by_key.len()
     }
 
     /// Number of dedicated folder region slots (`0..=MAX_REGIONS`).
+    #[allow(dead_code)]
     pub fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -178,6 +180,7 @@ impl RegionMap {
     }
 
     /// Returns the assigned region index for `folder_key`, if registered in this map.
+    #[allow(dead_code)]
     pub fn region_of_folder(&self, folder_key: &str) -> Option<usize> {
         self.by_key.get(folder_key).copied()
     }
@@ -275,6 +278,7 @@ impl ShapePlacement {
     ///
     /// Any folder key referenced by `notes` that is absent from `folders` is automatically
     /// included in the [`RegionMap`] so no note is orphaned.
+    #[allow(dead_code)]
     pub fn build(shape: GraphShape, folders: &[FolderSpec], notes: &[NoteSpec]) -> Self {
         let mut all_folders = Vec::with_capacity(folders.len());
         all_folders.extend(folders.iter().cloned());
@@ -315,21 +319,25 @@ impl ShapePlacement {
     }
 
     /// Returns the assigned region index for `folder_key`, if present.
+    #[allow(dead_code)]
     pub fn region_of_folder(&self, folder_key: &str) -> Option<usize> {
         self.region_map.region_of_folder(folder_key)
     }
 
     /// Returns metadata for region `index`, if in range.
+    #[allow(dead_code)]
     pub fn region(&self, index: usize) -> Option<&PlacedRegion> {
         self.regions.get(index)
     }
 
     /// Finds the first placed note matching `identity`.
+    #[allow(dead_code)]
     pub fn note_by_identity(&self, identity: &str) -> Option<&PlacedNote> {
         self.notes.iter().find(|note| note.identity == identity)
     }
 
     /// Stable 3D position for `(region, identity)` on this placement's [`ShapeCloud`].
+    #[allow(dead_code)]
     pub fn note_position(&self, region: usize, identity: &str) -> Vec3 {
         self.cloud.note_position(region, identity)
     }

@@ -482,7 +482,6 @@ impl GraphState {
     }
 
     /// Immutable 3D shape and note buffers prepared off the UI thread for the whole vault.
-    #[allow(dead_code)]
     pub fn shape_buffer(&self) -> Option<&Arc<ShapeBuffer>> {
         self.region
             .as_ref()
@@ -650,6 +649,24 @@ impl GraphState {
             .flatten();
         let moving = self.camera.tick(dt, fit);
         let wanted = awake || moving || resized;
+        self.last_tick = wanted.then_some(now);
+        wanted
+    }
+
+    /// [`GraphState::advance`] for the 3D shape view: no physics, and fitting means the
+    /// shape's overview. Returns whether another frame is wanted.
+    pub fn advance_shape(&mut self, now: Instant) -> bool {
+        let viewport = self.viewport.get();
+        let resized = viewport.size != self.seen_viewport.size;
+        if resized {
+            self.seen_viewport = viewport;
+            self.camera.viewport = [viewport.size[0].max(1.0), viewport.size[1].max(1.0)];
+        }
+        let dt = self
+            .last_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        let fit = self.camera.follow.then_some(([0.0, 0.0], 1.0));
+        let wanted = self.camera.tick(dt, fit) || resized;
         self.last_tick = wanted.then_some(now);
         wanted
     }
