@@ -45,6 +45,7 @@ mod commit_detail;
 mod commits;
 mod file_view;
 mod header;
+pub(super) mod issue_form;
 mod keys;
 mod listing;
 mod pull_threads;
