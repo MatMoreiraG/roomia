@@ -13,12 +13,22 @@ use super::*;
 use crate::state::{
     graph_camera::{CameraProjection, GraphCamera},
     graph_prepare::ShapeBuffer,
+    graph_shape::{GraphShape, galaxy_point},
 };
 
 /// Strength of the dot's glow for this top share of the notes, by importance.
 const GLOW_WEIGHT: f32 = 0.955;
 /// Opacity of the backing behind a label.
 const BACKING_ALPHA: f32 = 0.85;
+
+/// The Galaxy's radius over the projection's scale; its glows are sized by it.
+const GALAXY_RADIUS: f32 = 0.95;
+/// Glows along each arm of the Galaxy, their distance apart in shape space, and their radius
+/// (a share of the Galaxy's) and alpha.
+const ARM_GLOWS: usize = 32;
+const ARM_GLOW_STEP: f32 = 0.034;
+const ARM_GLOW_RADIUS: f32 = 0.106;
+const ARM_GLOW_ALPHA: f32 = 0.039;
 
 /// Everything a shape frame is made from.
 #[derive(PartialEq)]
@@ -149,6 +159,43 @@ impl SceneCache {
         let region = self.shape.as_ref()?.buffer.regions().get(id as usize)?;
         Some((&region.label, region.note_count))
     }
+}
+
+/// The glows along the Galaxy's arms, each arm in its region's colour. Under a hovered region
+/// only its own arm glows.
+fn arm_glows(
+    projection: &CameraProjection,
+    colors: &[Color],
+    hover_region: Option<u8>,
+) -> Vec<Halo> {
+    let radius = projection.scale * GALAXY_RADIUS * ARM_GLOW_RADIUS;
+    let [width, height] = projection.viewport;
+    let mut glows = Vec::with_capacity(colors.len() * ARM_GLOWS);
+    for (arm, color) in colors.iter().enumerate() {
+        if hover_region.is_some_and(|region| region as usize != arm) {
+            continue;
+        }
+        for step in 1..=ARM_GLOWS {
+            // The `u` that puts `galaxy_point` this far out, on the middle line of the arm.
+            let distance = step as f32 * ARM_GLOW_STEP;
+            let u = ((distance - 0.012) / 1.12).powf(1.0 / 0.84);
+            let at = projection
+                .project(galaxy_point(arm, colors.len(), u, 0.5, 0.5, 0.5))
+                .screen();
+            let on_screen = at[0] + radius > 0.0
+                && at[1] + radius > 0.0
+                && at[0] - radius < width
+                && at[1] - radius < height;
+            if on_screen {
+                glows.push(Halo {
+                    at,
+                    radius,
+                    color: color.alpha(ARM_GLOW_ALPHA),
+                });
+            }
+        }
+    }
+    glows
 }
 
 fn build_shape_scene(
@@ -315,11 +362,66 @@ fn build_shape_scene(
         })
         .collect();
 
+    let (core_glows, arm_glows) = if buffer.shape == GraphShape::Galaxy {
+        let glow = |radius: f32, color: Color| Halo {
+            at: projection.center,
+            radius: projection.scale * GALAXY_RADIUS * radius,
+            color,
+        };
+        // The theme's purple is the colour of the `programs` folder.
+        let core = vec![
+            glow(0.46, c.folder_color("programs").alpha(0.40)),
+            glow(0.12, c.accent_3.alpha(0.75)),
+        ];
+        (
+            core,
+            arm_glows(projection, &region_colors, key.hover_region),
+        )
+    } else {
+        Default::default()
+    };
+
     let scene = Scene {
+        sky: Some(SkyDraw {
+            edge: theme.backdrop(c.sidebar),
+            star: c.muted,
+        }),
+        core_glows,
+        arm_glows,
         edges,
         nodes,
         labels,
         ..Scene::default()
     };
     (scene, points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_arm_glows_from_the_core_out_and_a_hovered_one_glows_alone() {
+        let projection = GraphCamera::overview(GraphShape::Galaxy)
+            .projection(GraphShape::Galaxy, [1200.0, 800.0]);
+        let colors = [Color::rgb(0x7aa2f7); 8];
+        let glows = arm_glows(&projection, &colors, None);
+        assert_eq!(glows.len(), 8 * ARM_GLOWS);
+        for glow in &glows {
+            assert!((glow.radius - 0.106 * 0.95 * projection.scale).abs() < 1e-3);
+            assert_eq!(glow.color.a, 0.039);
+        }
+        // `graph.js`: r = .034, angle = r * 3.25 for the first glow of the first arm.
+        let (r, angle) = (0.034_f32, 0.034_f32 * 3.25);
+        let first = projection
+            .project([
+                r * angle.cos(),
+                0.034 * (2.0 * angle).sin() * r,
+                r * angle.sin(),
+            ])
+            .screen();
+        assert!((glows[0].at[0] - first[0]).abs() < 0.05);
+        assert!((glows[0].at[1] - first[1]).abs() < 0.05);
+        assert_eq!(arm_glows(&projection, &colors, Some(3)).len(), ARM_GLOWS);
+    }
 }

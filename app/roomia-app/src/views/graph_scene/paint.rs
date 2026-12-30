@@ -17,6 +17,23 @@ pub(in crate::views) fn paint_scene(
 ) {
     let origin = bounds.origin;
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        if let Some(sky) = &scene.sky {
+            paint_radial(Radial::sky(sky.edge), bounds, window, cx);
+            paint_stars(sky.star, bounds, window);
+        }
+        for glow in &scene.core_glows {
+            let area = disc(origin, glow.at, glow.radius);
+            paint_radial(Radial::glow(glow.color), area, window, cx);
+        }
+        // One layer, so the many overlapping glows stay one draw call.
+        if !scene.arm_glows.is_empty() {
+            window.paint_layer(|window| {
+                for glow in &scene.arm_glows {
+                    let area = disc(origin, glow.at, glow.radius);
+                    paint_radial(Radial::glow(glow.color), area, window, cx);
+                }
+            });
+        }
         // Links first, so a continent fill fades them and its border, the dots and the
         // names stay readable on top.
         let paths = scene.paths_at(origin);
@@ -93,6 +110,222 @@ pub(in crate::views) fn paint_scene(
         }
     });
     LABEL_LINES.with_borrow_mut(LabelLines::end_frame);
+    for image in RADIALS.with_borrow_mut(RadialImages::end_frame) {
+        cx.drop_image(image, Some(&mut *window));
+    }
+}
+
+/// Texels across a radial image, without its border. The gradients are linear, so stretching a
+/// small image with the GPU's linear filter stays smooth at any zoom.
+const RADIAL_TEXELS: usize = 128;
+/// Radial images kept before the ones a frame did not use are dropped: the sky, the two core
+/// glows and up to 14 arms fit, with room for a theme change.
+const RADIAL_KEEP: usize = 32;
+
+/// A radial gradient of one colour, which GPUI has no fill for: its alpha runs linearly from
+/// `inner` at the centre to `outer` at `end` (`1.0` is the middle of a side) and stays there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Radial {
+    pub(super) color: Color,
+    pub(super) inner: f32,
+    pub(super) outer: f32,
+    pub(super) end: f32,
+}
+
+impl Radial {
+    /// CSS `radial-gradient(ellipse at center, transparent, edge)`, whose ellipse reaches the
+    /// corners. Over the view's base colour it is the gradient from that colour to `edge`.
+    pub(super) fn sky(edge: Color) -> Self {
+        Self {
+            color: edge,
+            inner: 0.0,
+            outer: edge.a,
+            end: std::f32::consts::SQRT_2,
+        }
+    }
+
+    /// A glow of `color`, strongest at the centre and gone at the rim.
+    pub(super) fn glow(color: Color) -> Self {
+        Self {
+            color,
+            inner: color.a,
+            outer: 0.0,
+            end: 1.0,
+        }
+    }
+
+    fn alpha_at(&self, distance: f32) -> f32 {
+        self.inner + (self.outer - self.inner) * (distance / self.end).min(1.0)
+    }
+
+    /// The gradient as a PAM file, the plainest format GPUI decodes with straight alpha. A
+    /// border of one texel continues the gradient (see [`paint_radial`]).
+    pub(super) fn pam(&self) -> Vec<u8> {
+        let side = RADIAL_TEXELS + 2;
+        let mut bytes = format!(
+            "P7\nWIDTH {side}\nHEIGHT {side}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+        )
+        .into_bytes();
+        bytes.reserve(side * side * 4);
+        let from_centre = |texel: usize| (texel as f32 - 0.5) * 2.0 / RADIAL_TEXELS as f32 - 1.0;
+        for row in 0..side {
+            for column in 0..side {
+                let alpha = self.alpha_at(from_centre(column).hypot(from_centre(row)));
+                bytes.extend([
+                    self.color.r,
+                    self.color.g,
+                    self.color.b,
+                    (alpha * 255.0).round() as u8,
+                ]);
+            }
+        }
+        bytes
+    }
+}
+
+struct RadialImage {
+    radial: Radial,
+    /// `None` when it could not be made, so it is not tried again every frame.
+    image: Option<Arc<RenderImage>>,
+    used: bool,
+}
+
+/// The images of the gradients on screen, so a frame only paints sprites.
+#[derive(Default)]
+struct RadialImages(Vec<RadialImage>);
+
+impl RadialImages {
+    fn image(&mut self, radial: Radial, cx: &gpui::App) -> Option<Arc<RenderImage>> {
+        if let Some(kept) = self.0.iter_mut().find(|kept| kept.radial == radial) {
+            kept.used = true;
+            return kept.image.clone();
+        }
+        let image = Image::from_bytes(ImageFormat::Pnm, radial.pam())
+            .to_image_data(cx.svg_renderer())
+            .inspect_err(|problem| eprintln!("graph gradient: {problem:#}"))
+            .ok();
+        self.0.push(RadialImage {
+            radial,
+            image: image.clone(),
+            used: true,
+        });
+        image
+    }
+
+    /// Ends a frame and takes out the images to remove from the GPU: those it did not use, once
+    /// there are more than [`RADIAL_KEEP`].
+    fn end_frame(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut dropped = Vec::new();
+        if self.0.len() > RADIAL_KEEP {
+            self.0.retain(|kept| {
+                if !kept.used {
+                    dropped.extend(kept.image.clone());
+                }
+                kept.used
+            });
+        }
+        for kept in &mut self.0 {
+            kept.used = false;
+        }
+        dropped
+    }
+}
+
+/// Paints `radial` stretched over `area`. The image's border falls outside `area`, so the GPU's
+/// linear filter never reads a neighbour in the sprite atlas at the edges.
+fn paint_radial(radial: Radial, area: Bounds<Pixels>, window: &mut Window, cx: &gpui::App) {
+    let Some(image) = RADIALS.with_borrow_mut(|images| images.image(radial, cx)) else {
+        return;
+    };
+    let texel = size(
+        px(f32::from(area.size.width) / RADIAL_TEXELS as f32),
+        px(f32::from(area.size.height) / RADIAL_TEXELS as f32),
+    );
+    let image_bounds = Bounds {
+        origin: area.origin - point(texel.width, texel.height),
+        size: area.size + size(texel.width * 2.0, texel.height * 2.0),
+    };
+    let _ = window.paint_image(area, image_bounds, Corners::default(), image, 0, false);
+}
+
+/// Stars in the sky.
+const STARS: usize = 370;
+/// Coverage times alpha below which a star's edge pixel would not change the screen.
+const STAR_MIN_ALPHA: f32 = 0.002;
+
+/// A star: its place as a share of the view, its side in pixels and its alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Star {
+    pub(super) at: Vec2,
+    pub(super) side: f32,
+    pub(super) alpha: f32,
+}
+
+/// The mockup's `random(seed)` (`graph.js`), so the stars are where it has them.
+fn mockup_random(seed: usize) -> f32 {
+    let n = ((seed as f64 + 4.0) * 43.12).sin() * 15236.24;
+    (n - n.floor()) as f32
+}
+
+pub(super) fn stars() -> &'static [Star] {
+    static SKY: std::sync::OnceLock<Vec<Star>> = std::sync::OnceLock::new();
+    SKY.get_or_init(|| {
+        (0..STARS)
+            .map(|i| Star {
+                at: [mockup_random(i + 30), mockup_random(i + 600)],
+                side: if i % 7 == 0 { 1.6 } else { 1.0 },
+                alpha: 0.07 + 0.29 * mockup_random(1000 + i),
+            })
+            .collect()
+    })
+}
+
+/// The pixels `start..end` touches, as `(first, count, coverage)` runs: a part of a pixel, the
+/// whole ones, a part of a pixel.
+pub(super) fn pixel_runs(start: f32, end: f32) -> impl Iterator<Item = (f32, f32, f32)> {
+    let (first, last) = (start.floor(), end.floor());
+    let runs = if first == last {
+        [(first, 1.0, end - start), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    } else {
+        [
+            (first, 1.0, first + 1.0 - start),
+            (first + 1.0, last - first - 1.0, 1.0),
+            (last, 1.0, end - last),
+        ]
+    };
+    runs.into_iter()
+        .filter(|&(_, count, coverage)| count > 0.0 && coverage > 0.0)
+}
+
+/// Paints the stars anti-aliased, as a browser's canvas does. GPUI snaps quads to whole pixels,
+/// which would make a 1.6 pixel star one or two pixels wide by chance, so each star is split
+/// into the pixels it covers.
+fn paint_stars(color: Color, bounds: Bounds<Pixels>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let left = (f32::from(bounds.origin.x) * scale).round();
+    let top = (f32::from(bounds.origin.y) * scale).round();
+    let width = f32::from(bounds.size.width) * scale;
+    let height = f32::from(bounds.size.height) * scale;
+    let color = hsla(color);
+    window.paint_layer(|window| {
+        for star in stars() {
+            let side = star.side * scale;
+            let (x, y) = (star.at[0] * width, star.at[1] * height);
+            for (row, rows, cover_y) in pixel_runs(y, y + side) {
+                for (column, columns, cover_x) in pixel_runs(x, x + side) {
+                    let alpha = star.alpha * cover_x * cover_y;
+                    if alpha < STAR_MIN_ALPHA {
+                        continue;
+                    }
+                    let area = Bounds {
+                        origin: point(px((left + column) / scale), px((top + row) / scale)),
+                        size: size(px(columns / scale), px(rows / scale)),
+                    };
+                    window.paint_quad(fill(area, color.opacity(alpha)));
+                }
+            }
+        }
+    });
 }
 
 /// What a shaped label line depends on.
@@ -166,6 +399,7 @@ impl LabelLines {
 thread_local! {
     /// The paint runs on the UI thread only; one cache serves every graph view.
     pub(super) static LABEL_LINES: std::cell::RefCell<LabelLines> = std::cell::RefCell::default();
+    static RADIALS: std::cell::RefCell<RadialImages> = std::cell::RefCell::default();
 }
 
 /// The shaped label lines kept now and the distinct font sizes among them (each size fills the
