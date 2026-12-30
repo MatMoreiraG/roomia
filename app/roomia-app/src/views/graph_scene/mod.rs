@@ -64,6 +64,9 @@ mod cache;
 mod map;
 mod paint;
 mod paths;
+// Not wired to the pointer yet: the shape view that uses it is a later step.
+#[allow(dead_code)]
+mod shape_pick;
 // Not drawn yet: the shape renderer that uses it is a later step.
 #[allow(dead_code)]
 mod shape_points;
