@@ -167,7 +167,7 @@ pub struct CommitDetail {
 }
 
 /// Which side of the working tree to diff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffScope {
     /// Index compared to `HEAD` (or the empty tree in an empty repository).
@@ -344,21 +344,61 @@ pub fn working_diff(
     path: Option<&Path>,
     max_bytes: usize,
 ) -> Result<DiffText> {
+    working_diff_paths(repo, scope, path, None, true, max_bytes)
+}
+
+/// Diff a single listed change. Git needs both names to detect a rename after path filtering.
+pub fn working_change_diff(
+    repo: &Path,
+    scope: DiffScope,
+    change: &WorkingChange,
+    max_bytes: usize,
+) -> Result<DiffText> {
+    let source = if change.status == FileStatus::Renamed {
+        Some(
+            change
+                .old_path
+                .as_deref()
+                .context("rename has no source path")?,
+        )
+    } else {
+        None
+    };
+    working_diff_paths(
+        repo,
+        scope,
+        Some(&change.path),
+        source,
+        change.status == FileStatus::Untracked,
+        max_bytes,
+    )
+}
+
+fn working_diff_paths(
+    repo: &Path,
+    scope: DiffScope,
+    path: Option<&Path>,
+    source: Option<&Path>,
+    include_untracked: bool,
+    max_bytes: usize,
+) -> Result<DiffText> {
     let root = repo_root(repo)?;
-    if let Some(p) = path {
-        validate_relative_path(p)?;
-    }
     let mut cmd = git_cmd(&root);
     cmd.arg("diff");
     if scope == DiffScope::Staged {
         cmd.arg("--cached");
     }
+    if source.is_some() {
+        cmd.arg("-M");
+    }
     cmd.args(["--no-ext-diff", "--no-textconv", "--no-color", "--"]);
-    if let Some(p) = path {
-        cmd.arg(p.as_os_str());
+    for path in source.into_iter().chain(path) {
+        validate_relative_path(path)?;
+        cmd.arg(path.as_os_str());
     }
     let out = run_git_bounded(cmd, max_bytes, true, false)?;
-    if scope == DiffScope::Unstaged
+    if include_untracked
+        && scope == DiffScope::Unstaged
         && out.stdout.is_empty()
         && !out.truncated
         && let Some(p) = path
@@ -1251,6 +1291,57 @@ mod tests {
         assert_eq!(bounded.text.len(), 24);
 
         assert!(commit_files(temp.path(), "--all").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selected_rename_uses_both_names_and_only_the_requested_scope() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        init_repo(root);
+        fs::write(root.join("old.txt"), "base\n")?;
+        commit_all(root, "seed", 1_700_000_000);
+        git_ok(root, &["mv", "old.txt", "new.txt"]);
+        fs::write(root.join("new.txt"), "working copy\n")?;
+
+        let changes = working_changes(root)?;
+        let staged = working_change_diff(
+            root,
+            DiffScope::Staged,
+            &changes.staged[0],
+            DEFAULT_MAX_DIFF_BYTES,
+        )?;
+        assert!(staged.text.contains("rename from old.txt"));
+        assert!(staged.text.contains("rename to new.txt"));
+        assert!(!staged.text.contains("working copy"));
+        let unstaged = working_change_diff(
+            root,
+            DiffScope::Unstaged,
+            &changes.unstaged[0],
+            DEFAULT_MAX_DIFF_BYTES,
+        )?;
+        assert!(unstaged.text.contains("+working copy"));
+        assert!(!unstaged.text.contains("old.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_tracked_selection_does_not_show_an_untracked_replacement() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        init_repo(root);
+        fs::write(root.join("file"), "base\n")?;
+        commit_all(root, "seed", 1_700_000_000);
+        fs::write(root.join("file"), "edit\n")?;
+        let changes = working_changes(root)?;
+        git_ok(root, &["rm", "--cached", "file"]);
+        let diff = working_change_diff(
+            root,
+            DiffScope::Unstaged,
+            &changes.unstaged[0],
+            DEFAULT_MAX_DIFF_BYTES,
+        )?;
+        assert!(diff.text.is_empty());
         Ok(())
     }
 
