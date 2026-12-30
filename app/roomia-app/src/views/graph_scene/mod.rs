@@ -67,18 +67,11 @@ mod flight;
 mod map;
 mod paint;
 mod paths;
-// Not drawn yet: the shape renderer that uses it is a later step.
-#[allow(dead_code)]
 mod shape_edges;
-// Not drawn yet: the shape renderer that uses it is a later step.
-#[allow(dead_code)]
 mod shape_labels;
-// Not wired to the pointer yet: the shape view that uses it is a later step.
-#[allow(dead_code)]
 mod shape_pick;
-// Not drawn yet: the shape renderer that uses it is a later step.
-#[allow(dead_code)]
 mod shape_points;
+mod shape_scene;
 // Not drawn yet: the shape renderer that uses it is a later step.
 #[allow(dead_code)]
 mod streets;

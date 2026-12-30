@@ -1,4 +1,6 @@
 //! The Memory tab's graph view: the element, its pointer handlers and the sidebar preview.
+//! The view draws the 3D shape (`graph_scene::shape_scene`); `ROOMIA_GRAPH_2D=1` brings back
+//! the 2D graph while the new one is evaluated.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -21,6 +23,7 @@ use super::{
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
+use crate::state::graph_camera::{ZOOM_MAX, ZOOM_MIN};
 use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
@@ -138,19 +141,29 @@ impl RoomiaApp {
         let level = self.hardware.effective_level();
         let s = &theme.sizes;
         let c = &theme.colors;
-        if self.memory.graph.len() == 0 {
+        let flat = flat_graph();
+        // The shape shows with no notes at all; it waits only for the vault's first read.
+        let waiting = if flat {
+            (self.memory.graph.len() == 0).then(words::no_notes_to_graph)
+        } else {
+            (self.memory.graph.shape_buffer().is_none()).then(words::preview_reading)
+        };
+        if let Some(message) = waiting {
             self.memory.graph.hide();
             return div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(note_message(&theme, words::no_notes_to_graph()))
+                .child(note_message(&theme, message))
                 .into_any_element();
         }
-        self.memory.graph.show();
+        // The shape's places are fixed: no physics, and no lens over it.
+        if flat {
+            self.memory.graph.show();
+        }
         self.memory.graph.lens = Lens {
-            d: theme.graph.lens,
+            d: if flat { theme.graph.lens } else { 0.0 },
         };
         self.memory.graph.set_density(theme.graph.density);
         self.memory.graph.set_knobs(*self.auto.knobs());
@@ -158,8 +171,13 @@ impl RoomiaApp {
         // The previous paint's cost goes to Auto before the density takes it.
         self.auto.note_graph_ms(self.memory.graph.frame_ms.get());
         self.memory.graph.take_frame_time();
-        let wants_frame = self.memory.graph.advance(Instant::now());
-        self.prepare_map_level();
+        let wants_frame = if flat {
+            let wants_frame = self.memory.graph.advance(Instant::now());
+            self.prepare_map_level();
+            wants_frame
+        } else {
+            self.memory.graph.advance_shape(Instant::now())
+        };
         let graph_state = &self.memory.graph;
         let nodes_moving = graph_state.awake();
         let selected = self
@@ -170,9 +188,18 @@ impl RoomiaApp {
         // A repaint with nothing changed (the globe's ticker, another part of the window)
         // keeps the scene and the paths it tessellated; panning, zooming, a hover or moving
         // nodes build a new one.
-        let (scene, _) =
+        let budget = graph_state.budget();
+        let shape_scene = (!flat)
+            .then(|| {
+                self.graph_scene
+                    .shape_scene(graph_state, selected, &theme, &budget)
+            })
+            .flatten();
+        let scene = shape_scene.unwrap_or_else(|| {
             self.graph_scene
-                .scene(graph_state, selected, &theme, &graph_state.budget());
+                .scene(graph_state, selected, &theme, &budget)
+                .0
+        });
         let built = started.elapsed();
         let viewport = graph_state.viewport.clone();
         let frame_ms = graph_state.frame_ms.clone();
@@ -270,6 +297,13 @@ impl RoomiaApp {
             )
         {
             status = words::status_hover(&region.label, &notes.notes, &status);
+        }
+        if !flat
+            && let Some((label, notes)) = graph_state
+                .hover_region
+                .and_then(|id| self.graph_scene.shape_region(id))
+        {
+            status = words::status_hover(label, &notes, &status);
         }
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),
@@ -686,10 +720,27 @@ impl RoomiaApp {
 
     fn graph_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let at = self.graph_point(event.position);
+        let flat = flat_graph();
+        if !flat
+            && event.click_count >= 2
+            && let Some(point) = self
+                .graph_scene
+                .shape_note_at(at)
+                .and_then(|node| self.graph_scene.shape_note_point(node))
+        {
+            // A double click centres the note; the pending single click is dropped.
+            let graph = &mut self.memory.graph;
+            graph.click += 1;
+            graph.drag = Drag::None;
+            graph.camera.center_on(graph.camera.to_world(point));
+            cx.notify();
+            return;
+        }
         let graph = &mut self.memory.graph;
         // The Map level and nested sub-region maps have no note hit-test: a press there pans
-        // (and a still click drills into the land under the pointer).
-        let node = if graph.level() == Level::Map || graph.is_subregion_map() {
+        // (and a still click drills into the land under the pointer). Nor has the shape a
+        // note to hold: a press on it pans, and a still click opens the note.
+        let node = if !flat || graph.level() == Level::Map || graph.is_subregion_map() {
             None
         } else {
             graph.node_at(at)
@@ -782,7 +833,7 @@ impl RoomiaApp {
                 cx.notify();
             }
             Drag::None => {
-                if graph.hover_at(at) {
+                if self.graph_hover(at) {
                     cx.notify();
                 }
             }
@@ -805,8 +856,10 @@ impl RoomiaApp {
                 moved,
                 ..
             } => {
-                // A still click on a land at the Map level opens that region.
-                if moved < CLICK_SLOP && graph.click_map(at) {
+                // A still click opens the note on the shape, or in the 2D graph the region
+                // of a land at the Map level.
+                let still = moved < CLICK_SLOP;
+                if still && flat_graph() && graph.click_map(at) {
                     cx.notify();
                     return;
                 }
@@ -815,11 +868,34 @@ impl RoomiaApp {
                 graph
                     .camera
                     .fling(if recent { velocity } else { [0.0, 0.0] });
-                graph.hover_at(at);
+                self.graph_hover(at);
+                if still
+                    && !flat_graph()
+                    && let Some(node) = self.graph_scene.shape_note_at(at)
+                {
+                    self.graph_click(node, cx);
+                }
             }
             Drag::None => return,
         }
         cx.notify();
+    }
+
+    /// Updates the hover for the pointer at `at`. Returns whether it changed.
+    fn graph_hover(&mut self, at: Vec2) -> bool {
+        if flat_graph() {
+            return self.memory.graph.hover_at(at);
+        }
+        let node = self.graph_scene.shape_note_at(at);
+        let region = match node {
+            Some(_) => None,
+            None => self.graph_scene.shape_region_at(at),
+        };
+        let graph = &mut self.memory.graph;
+        let changed = node != graph.hover || region != graph.hover_region;
+        graph.hover = node;
+        graph.hover_region = region;
+        changed
     }
 
     /// Opens the note after the double-click time, unless a second click came first.
@@ -855,8 +931,17 @@ impl RoomiaApp {
         let graph = &mut self.memory.graph;
         let anchor = graph.lens.inverse(graph.camera.viewport, at);
         graph.camera.zoom_at(anchor, (amount * 0.0087).exp());
+        if !flat_graph() {
+            graph.camera.limit_zoom(ZOOM_MIN, ZOOM_MAX);
+        }
         cx.notify();
     }
+}
+
+/// `ROOMIA_GRAPH_2D=1`: the graph view draws the 2D graph instead of the 3D shape. Read once.
+fn flat_graph() -> bool {
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAT.get_or_init(|| std::env::var_os("ROOMIA_GRAPH_2D").is_some_and(|value| value == "1"))
 }
 
 /// A press that moves less than this (pixels, summed) is a click.

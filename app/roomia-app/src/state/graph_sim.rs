@@ -1417,6 +1417,11 @@ impl Camera {
         self.velocity = [0.0, 0.0];
     }
 
+    /// Keeps the zoom the camera is heading for between `lo` and `hi`.
+    pub fn limit_zoom(&mut self, lo: f32, hi: f32) {
+        self.target_zoom = self.target_zoom.clamp(lo, hi);
+    }
+
     /// The zoom the camera is heading for: a glide's, else the current one.
     pub fn resting_zoom(&self) -> f32 {
         self.glide.map_or(self.zoom, |(_, zoom)| zoom)

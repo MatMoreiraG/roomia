@@ -76,7 +76,6 @@ fn graph_map(
 
 /// One decorative 3D point in a shape's point cloud, paired with its region index.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct ShapeDot {
     pub position: Vec3,
     pub region: u8,
@@ -88,7 +87,6 @@ pub struct ShapeDot {
 /// (`edges`, `neighbours`, `incident`, `degree`), `info`, `importance` and `visible_mask` all
 /// address the same node index without indirection.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct NotePoint {
     /// Node index in the vault graph (`0..notes.len()`).
     pub node: usize,
@@ -119,7 +117,6 @@ pub struct NotePoint {
 /// in O(1) via `Arc` without touching real adjacency or filtering: every vault note is present
 /// at its graph node index, and toggling [`GraphFilter`] updates only `visible_mask`.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct ShapeBuffer {
     /// The 3D shape these coordinates belong to (`Brain`, `World`, or `Galaxy`).
     pub shape: GraphShape,
@@ -155,7 +152,6 @@ fn build_decorative(placement: &ShapePlacement) -> (Vec<ShapeDot>, Vec<Range<usi
     (decorative, region_dot_ranges)
 }
 
-#[allow(dead_code)]
 impl ShapeBuffer {
     /// Complete immutable shape buffer for an empty vault (zero notes, `BASE_REGIONS` sections).
     pub fn empty(shape: GraphShape) -> Self {
@@ -275,6 +271,7 @@ impl ShapeBuffer {
     }
 
     /// Shape-independent folder-to-region assignment.
+    #[allow(dead_code)]
     pub fn region_map(&self) -> &RegionMap {
         &self.placement.region_map
     }
@@ -285,6 +282,7 @@ impl ShapeBuffer {
     }
 
     /// Decorative dots belonging to region `region`.
+    #[allow(dead_code)]
     pub fn region_dots(&self, region: usize) -> &[ShapeDot] {
         self.region_dot_ranges
             .get(region)
@@ -293,6 +291,7 @@ impl ShapeBuffer {
     }
 
     /// Importance-ordered node indices belonging to region `region`.
+    #[allow(dead_code)]
     pub fn region_notes(&self, region: usize) -> &[usize] {
         self.region_notes.get(region).map_or(&[], Vec::as_slice)
     }
@@ -318,6 +317,7 @@ impl ShapeBuffer {
     }
 
     /// Number of visible notes under `visible_mask`.
+    #[allow(dead_code)]
     pub fn visible_note_count(&self, visible_mask: &[bool]) -> usize {
         if visible_mask.is_empty() {
             return self.notes.len();
@@ -328,6 +328,7 @@ impl ShapeBuffer {
     }
 
     /// Per-region counts of visible notes under `visible_mask`.
+    #[allow(dead_code)]
     pub fn visible_region_counts(&self, visible_mask: &[bool]) -> Vec<usize> {
         let mut counts = vec![0usize; self.placement.regions.len()];
         for (node, note) in self.notes.iter().enumerate() {
