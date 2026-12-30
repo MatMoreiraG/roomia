@@ -314,7 +314,10 @@ impl ChatDrafts {
     /// prepended with a newline so neither message is lost. Returns `false` if the send is
     /// missing or currently `Sending`.
     pub fn restore_to_composer(&mut self, key: &DraftKey, id: SendId) -> bool {
-        let Some(slot) = self.slots.get_mut(key) else {
+        let Some(key) = self.key_of(key, id) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(&key) else {
             return false;
         };
         let Some(index) = slot.pending.iter().position(|send| send.id == id) else {
@@ -335,8 +338,9 @@ impl ChatDrafts {
 
     /// Removes a pending send once it has been acknowledged by the session/timeline.
     pub fn acknowledge(&mut self, key: &DraftKey, id: SendId) -> Option<PendingSend> {
-        let removed = self.remove_pending_matching(key, |send| send.id == id);
-        self.prune_key(key);
+        let key = self.key_of(key, id)?;
+        let removed = self.remove_pending_matching(&key, |send| send.id == id);
+        self.prune_key(&key);
         removed
     }
 
@@ -355,8 +359,9 @@ impl ChatDrafts {
 
     /// Discards a pending send without restoring it to the composer.
     pub fn dismiss(&mut self, key: &DraftKey, id: SendId) -> Option<PendingSend> {
-        let removed = self.remove_pending_matching(key, |send| send.id == id);
-        self.prune_key(key);
+        let key = self.key_of(key, id)?;
+        let removed = self.remove_pending_matching(&key, |send| send.id == id);
+        self.prune_key(&key);
         removed
     }
 
@@ -394,25 +399,38 @@ impl ChatDrafts {
             .cloned()
             .collect();
         for old_key in moving {
-            let Some(slot) = self.slots.remove(&old_key) else {
-                continue;
-            };
-            if slot.is_empty() {
-                continue;
-            }
-            let new_key = DraftKey::new(to, old_key.session);
-            match self.slots.get_mut(&new_key) {
-                Some(existing) => {
-                    if existing.composer.is_empty() && !slot.composer.is_empty() {
-                        existing.composer = slot.composer;
-                    }
-                    existing.pending.extend(slot.pending);
-                }
-                None => {
-                    self.slots.insert(new_key, slot);
-                }
-            }
+            let new_key = DraftKey::new(to, old_key.session.clone());
+            self.adopt(&old_key, &new_key);
         }
+    }
+
+    /// Moves the draft and pending sends of `from` to `to`, two names of the same chat (for
+    /// example a job before and after it recorded its session). Where both hold a draft, the
+    /// moved text follows the one of `to`. Pending sends stay in submission order.
+    pub fn adopt(&mut self, from: &DraftKey, to: &DraftKey) {
+        if from == to {
+            return;
+        }
+        let Some(slot) = self.slots.remove(from) else {
+            return;
+        };
+        if slot.is_empty() {
+            return;
+        }
+        let Some(existing) = self.slots.get_mut(to) else {
+            self.slots.insert(to.clone(), slot);
+            return;
+        };
+        if existing.composer.is_empty() {
+            if !slot.composer.is_empty() {
+                existing.composer = slot.composer;
+            }
+        } else if !slot.composer.is_empty() {
+            let combined = format!("{}\n{}", existing.composer.text(), slot.composer.text());
+            existing.composer.set_text(combined);
+        }
+        existing.pending.extend(slot.pending);
+        existing.pending.sort_by_key(|send| send.id);
     }
 
     /// Drops the draft and pending sends for one `(room, session)`. Returns whether a slot existed.
@@ -441,11 +459,25 @@ impl ChatDrafts {
     }
 
     fn pending_mut(&mut self, key: &DraftKey, id: SendId) -> Option<&mut PendingSend> {
+        let key = self.key_of(key, id)?;
         self.slots
-            .get_mut(key)?
+            .get_mut(&key)?
             .pending
             .iter_mut()
             .find(|send| send.id == id)
+    }
+
+    /// The slot of `key`'s room that holds send `id`: `key`, or where [`Self::adopt`] moved
+    /// the send while its delivery was running. Ids are unique across the store.
+    fn key_of(&self, key: &DraftKey, id: SendId) -> Option<DraftKey> {
+        let holds = |slot: &SessionSlot| slot.pending.iter().any(|send| send.id == id);
+        if self.slots.get(key).is_some_and(holds) {
+            return Some(key.clone());
+        }
+        self.slots
+            .iter()
+            .find(|(other, slot)| other.room == key.room && holds(slot))
+            .map(|(other, _)| other.clone())
     }
 
     fn remove_pending_matching(
@@ -682,5 +714,36 @@ mod tests {
 
         // Other room is untouched.
         assert_eq!(drafts.draft_text(&b1), Some("other"));
+    }
+
+    #[test]
+    fn adopting_a_session_key_keeps_both_drafts_and_follows_outstanding_sends() {
+        let mut drafts = ChatDrafts::new();
+        let session = key("/rooms/a", "root");
+        let job = key("/rooms/a", "later");
+        let other = key("/rooms/a", "other");
+
+        drafts.composer_mut(&session).set_text("older");
+        drafts.composer_mut(&job).set_text("newer");
+        drafts.composer_mut(&other).set_text("other session");
+        let first = drafts.enqueue(&job, "one").unwrap();
+        let second = drafts.enqueue(&session, "two").unwrap();
+        assert!(drafts.set_operation_id(&job, first.id, "op-1"));
+
+        drafts.adopt(&job, &session);
+        assert_eq!(drafts.composer(&job), None);
+        assert_eq!(drafts.draft_text(&session), Some("older\nnewer"));
+        assert_eq!(drafts.draft_text(&other), Some("other session"));
+        let ids: Vec<SendId> = drafts.pending(&session).iter().map(|s| s.id).collect();
+        assert_eq!(ids, [first.id, second.id]);
+
+        // A delivery that still holds the old key reaches its send, in its own room only.
+        assert!(!drafts.mark_queued(&key("/rooms/b", "later"), first.id));
+        assert!(drafts.mark_ambiguous(&job, first.id, "no receipt"));
+        let sent = drafts.pending_by_id(&session, first.id).unwrap();
+        assert_eq!(sent.operation_id.as_deref(), Some("op-1"));
+        assert!(sent.status.can_retry());
+        assert!(drafts.acknowledge(&job, first.id).is_some());
+        assert_eq!(drafts.pending(&session).len(), 1);
     }
 }
