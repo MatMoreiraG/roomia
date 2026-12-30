@@ -382,7 +382,7 @@ impl RoomiaApp {
             return;
         };
         if save {
-            ui.start_error = None;
+            self.meetings.dismiss_start_error(room);
         }
         if let Some(draft) = self
             .meetings
