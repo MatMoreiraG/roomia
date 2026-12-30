@@ -354,8 +354,6 @@ type FolderHistory = HashMap<String, Arc<LastCommit>>;
 
 pub(super) struct LastCommit {
     pub subject: String,
-    #[allow(dead_code)]
-    // Preserved alongside the resolved task title for detail/tooltip views (F32).
     pub original_subject: String,
     pub author: String,
     pub agent: Option<String>,
