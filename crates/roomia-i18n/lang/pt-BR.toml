@@ -6,6 +6,7 @@
 "chat.could_not_read_job" = "Não foi possível ler a tarefa {job_id}: {error}"
 "chat.log_truncated" = "Apenas a parte final de um log longo é mantida; o log completo está na pasta da tarefa"
 "chat.cancel_in_jobs_tab" = "A tarefa {job_id} pode ser cancelada na aba Tarefas"
+"chair_reply.queued" = "Na fila"
 
 # Jobs view
 "jobs.nothing_to_save" = "O job não alterou nenhum arquivo, então não há nada a salvar."
