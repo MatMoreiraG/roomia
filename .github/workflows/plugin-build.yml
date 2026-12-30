@@ -1,0 +1,61 @@
+# The marketplace build service must give the same module on every machine (docs/plugin-design.md,
+# section 8). Two machines build the example plugin, and their results must match.
+name: plugin build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/plugin-build.yml
+      - scripts/plugin-build/**
+      - examples/plugins/hello/**
+      - crates/roomia-plugin-sdk/**
+      - wit/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    outputs:
+      ubuntu-22_04: ${{ steps.build.outputs.ubuntu-22_04 }}
+      ubuntu-24_04: ${{ steps.build.outputs.ubuntu-24_04 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: What a hostile source cannot do
+        run: python3 scripts/plugin-build/test_build.py
+      - name: Build the example plugin from GitHub
+        id: build
+        env:
+          SOURCE: ${{ github.event.pull_request.head.repo.clone_url || format('{0}/{1}', github.server_url, github.repository) }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          MACHINE: ${{ matrix.os }}
+        run: |
+          sha256=$(python3 scripts/plugin-build/build.py "$SOURCE" "$COMMIT" \
+            --folder examples/plugins/hello)
+          echo "$MACHINE: $sha256"
+          echo "${MACHINE//./_}=$sha256" >> "$GITHUB_OUTPUT"
+
+  same:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Both machines built the same module
+        env:
+          FIRST: ${{ needs.build.outputs.ubuntu-22_04 }}
+          SECOND: ${{ needs.build.outputs.ubuntu-24_04 }}
+        run: |
+          echo "$FIRST"
+          echo "$SECOND"
+          [ -n "$FIRST" ] && [ "$FIRST" = "$SECOND" ]

@@ -827,9 +827,10 @@ with an error that names the other form, and a refused input does not use a gene
 Verification of one plugin version:
 
 1. The author opens a request with the source URL and commit.
-2. The build service clones at `commit`, checks `Cargo.lock` (or the language's lock file), and
-   builds with `build.command` in a container image pinned by digest, with
-   `RUSTFLAGS="--remap-path-prefix=$PWD=/src"`, no network after dependencies are fetched.
+2. The build service (`scripts/plugin-build/build.py`) fetches `commit`, fetches the dependencies
+   that `Cargo.lock` names, and runs `build.command` in a container whose image, Rust version and
+   `wasm-tools` are pinned by SHA-256. The command has no network and no privileges. The source is
+   always at `/src` and Cargo's folder at `/cargo`, because paths end up in the module.
 3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection.
 4. Automated checks: manifest valid, imports match the manifest, no never permission, size under
    8 MiB, every data file decodes within limits.
@@ -837,9 +838,13 @@ Verification of one plugin version:
    the review record.
 6. The entry is signed into `verified.toml`.
 
-I am not sure Rust `wasm32` builds are byte-for-byte reproducible across machines with the same
-toolchain and lock file. They usually are with the path remap, but this must be tested in
-milestone 10 before the verified index promises it.
+The workflow `plugin-build.yml` builds `hello` on two machines and compares the SHA-256, so the
+service is tested for equal modules on x86-64 Linux. An author runs the same script to learn the
+`module_sha256` to publish; a build outside the container gives another module. The service knows one
+Rust version, the one in its `Dockerfile`, and refuses a manifest that names another. It reads
+`[build]` from the manifest in the source, but not `build.rev`: a source cannot name its own commit,
+so the published package does. It handles steps 2 and 3. Step 4 as one command is `not built yet`: the install
+checks the manifest and the size, and the runtime checks the imports.
 
 Install from a URL (porting a plugin from outside):
 

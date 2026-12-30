@@ -1,0 +1,94 @@
+"""What a hostile plugin source cannot do to the build service. Needs Docker, like build.py."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import build
+
+MANIFEST = f"""
+[build]
+toolchain = "{build.TOOLCHAIN}"
+target = "{build.TARGET}"
+command = "sh build.sh"
+output = "out/plugin.wasm"
+"""
+CRATE = {
+    "Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\n[lib]\npath = "x.rs"\n',
+    "Cargo.lock": 'version = 4\n[[package]]\nname = "x"\nversion = "0.1.0"\n',
+    "x.rs": "",
+}
+
+
+class Build(unittest.TestCase):
+    def build(self, script, folder=".", links=(), **files):
+        """Commit a small source and build it."""
+        with tempfile.TemporaryDirectory() as repository:
+            root = Path(repository)
+            named = {name.replace("__", "."): text for name, text in files.items()}
+            content = {"manifest.toml": MANIFEST, **CRATE, "build.sh": f"mkdir out\n{script}\n"}
+            for name, text in (content | named).items():
+                if text is not None:
+                    (root / name).write_text(text)
+            for name, target in links:
+                (root / name).unlink(missing_ok=True)
+                (root / name).symlink_to(target)
+            for command in (
+                ["init", "--quiet"],
+                ["add", "--all"],
+                ["-c", "user.name=x", "-c", "user.email=x", "commit", "--quiet", "-m", "x"],
+            ):
+                subprocess.run(["git", *command], cwd=root, check=True)
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True)
+            return build.build(f"file://{root}", commit.strip(), folder, transport="file")
+
+    def refused(self, reason, *args, **kwargs):
+        with self.assertRaisesRegex(build.Refused, reason):
+            self.build(*args, **kwargs)
+
+    def test_the_command_has_no_network_no_privileges_and_nothing_of_the_machine(self):
+        script = (
+            "ls /sys/class/net > out/plugin.wasm\n"
+            "grep CapEff /proc/self/status >> out/plugin.wasm\n"
+            "grep NoNewPrivs /proc/self/status >> out/plugin.wasm\n"
+            "test ! -e /var/run/docker.sock\n"
+            "if touch /usr/x; then exit 1; fi\n"
+        )
+        words = self.build(script).decode().split()
+        self.assertEqual(words, ["lo", "CapEff:", "0" * 16, "NoNewPrivs:", "1"])
+
+    def test_the_module_must_be_a_file_of_the_source(self):
+        self.refused("not a plain path", "ln -s /etc/passwd out/plugin.wasm")
+        self.refused("not a plain path", "rmdir out; ln -s /etc out; true")
+        self.refused("is not a file", "mkfifo out/plugin.wasm")
+        self.refused("cannot be read", "true")
+        self.refused("is larger than", "truncate -s 8388609 out/plugin.wasm")
+        outside = MANIFEST.replace("out/plugin.wasm", "../cargo/plugin.wasm")
+        self.refused("not a plain path", "touch /cargo/plugin.wasm", manifest__toml=outside)
+
+    def test_a_link_in_the_source_leads_nowhere(self):
+        self.refused("no complete", "", links=[("manifest.toml", "/etc/hostname")])
+        self.refused("not a plain path", "", folder="..")
+
+    def test_the_source_chooses_neither_toolchain_nor_unlocked_dependencies(self):
+        other = '[toolchain]\nchannel = "1.80.0"\n'
+        built = self.build("rustc --version > out/plugin.wasm", **{"rust-toolchain.toml": other})
+        self.assertIn(build.TOOLCHAIN, built.decode())
+        newer = MANIFEST.replace(build.TOOLCHAIN, "1.94.0")
+        self.refused("builds with Rust", "", manifest__toml=newer)
+        self.refused("cargo ended", "", Cargo__lock=None)
+
+    def test_a_failed_command_is_no_module(self):
+        self.refused("sh ended with code 3", "touch out/plugin.wasm\nexit 3")
+
+    def test_only_https_and_full_commits(self):
+        for source in ("http://example.org/x", "/etc", "ext::sh -c id", "--upload-pack=id"):
+            with self.assertRaisesRegex(build.Refused, "https URL"):
+                build.build(source, "0" * 40)
+        with self.assertRaisesRegex(build.Refused, "40 hexadecimal"):
+            build.build("https://example.org/x", "main")
+
+
+if __name__ == "__main__":
+    unittest.main()
