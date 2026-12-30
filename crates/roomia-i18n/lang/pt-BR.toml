@@ -456,9 +456,6 @@
 "pull_threads.unknown_author" = "Autor desconhecido"
 
 # Project issues sub-tab
-"project_issues.could_not_run_gh" = "Não foi possível executar o gh: {error}"
-"project_issues.gh_not_installed" = "gh não está instalado ou não está no PATH. Instale a GitHub CLI para listar issues."
-"project_issues.gh_timeout" = "O GitHub não respondeu a tempo. Verifique a rede e clique em Atualizar."
 "project_issues.choice_all" = "todas"
 "project_issues.select_room" = "Selecione uma sala para ver suas issues."
 "project_issues.reading_room" = "Lendo a sala…"

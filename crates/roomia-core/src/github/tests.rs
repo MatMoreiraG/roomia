@@ -83,6 +83,47 @@ fn explicit_repo_and_literal_fields() -> Result<()> {
 }
 
 #[test]
+fn enterprise_host_and_resolved_ssh_alias() -> Result<()> {
+    let mut ghe = Github::new("acme.ghe.com/example/project")?;
+    ghe.execute = |cmd| {
+        assert_eq!(
+            args(&cmd),
+            [
+                "issue",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                "300",
+                "--json",
+                ISSUE_FIELDS,
+                "--repo",
+                "acme.ghe.com/example/project",
+            ]
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "GH_HOST" && value == Some("acme.ghe.com".as_ref()))
+        );
+        Ok(b"[]".to_vec())
+    };
+    assert_eq!(ghe.repository(), "acme.ghe.com/example/project");
+    assert!(ghe.list_issues(State::All)?.is_empty());
+
+    let github_target = Github::resolve_repository_with(Path::new("."), |cmd| {
+        assert_eq!(args(&cmd), ["repo", "view", "--json", "url"]);
+        Ok(br#"{"url":"https://github.com/example/project"}"#.to_vec())
+    })?;
+    assert_eq!(github_target, "example/project");
+
+    let ghe_target = Github::resolve_repository_with(Path::new("."), |_| {
+        Ok(br#"{"url":"https://acme.ghe.com/example/project"}"#.to_vec())
+    })?;
+    assert_eq!(ghe_target, "acme.ghe.com/example/project");
+    Ok(())
+}
+
+#[test]
 fn pull_checks_and_discussion() -> Result<()> {
     let github = fake(|cmd| {
         match args(&cmd)[..] {

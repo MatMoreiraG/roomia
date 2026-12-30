@@ -31,6 +31,12 @@ impl ProjectView {
                     let outcome = view.repo.apply_result(&request, result);
                     if outcome.changed() {
                         view.ci.sync(&view.repo, view.sub == ProjectSub::Ci, cx);
+                        let root = match &view.source {
+                            ProjectSource::Workspace(root) => Some(root.as_path()),
+                            _ => None,
+                        };
+                        view.issues
+                            .sync(root, &view.repo, view.sub == ProjectSub::Issues, cx);
                         cx.notify();
                     }
                     view.every
