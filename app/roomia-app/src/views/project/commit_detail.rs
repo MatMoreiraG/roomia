@@ -11,9 +11,9 @@ use std::{
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, ListHorizontalSizingBehavior, ParentElement,
-    ScrollHandle, SharedString, Styled, Task, UniformListScrollHandle, div, prelude::*, px,
-    uniform_list,
+    AnyElement, ClipboardItem, Context, Div, FontWeight, IntoElement, ListHorizontalSizingBehavior,
+    ParentElement, ScrollHandle, SharedString, Styled, Task, UniformListScrollHandle, div,
+    prelude::*, px, uniform_list,
 };
 use roomia_core::project_git::{self, CommitDetail, CommitFile, DiffText, FileStatus};
 
@@ -30,7 +30,7 @@ use crate::{
         project_file,
     },
     theme::{Color, Theme},
-    views::widgets::{button, hsla, no_ligatures},
+    views::widgets::{button, hsla, no_ligatures, tip},
 };
 
 /// Cap on rendered characters per diff line so minified files do not stall text shaping.
@@ -435,8 +435,8 @@ impl CommitDetailPane {
         let c = &theme.colors;
         let features = no_ligatures();
 
-        let top_bar = self.render_top_bar(theme, row, cx);
-        let summary = self.render_summary(theme, row);
+        let top_bar = self.render_top_bar(theme, code, row, cx);
+        let summary = self.render_summary(theme, code, row);
         let content = self.render_body(theme, code, state, cx);
 
         Some(
@@ -457,9 +457,18 @@ impl CommitDetailPane {
         )
     }
 
-    fn render_top_bar(&self, theme: &Theme, row: &CommitRow, cx: &mut Context<ProjectView>) -> Div {
+    fn render_top_bar(
+        &self,
+        theme: &Arc<Theme>,
+        code: &Code,
+        row: &CommitRow,
+        cx: &mut Context<ProjectView>,
+    ) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
+        let mut sha_font = code.font.clone();
+        sha_font.features = no_ligatures();
+        let full_sha = row.sha().to_owned();
         div()
             .flex_none()
             .h(px(s.bar_height))
@@ -479,9 +488,18 @@ impl CommitDetailPane {
                     .gap(px(s.pad_small))
                     .child(
                         div()
+                            .id("commit-detail-sha")
                             .flex_none()
+                            .font(sha_font.clone())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(c.text))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(hsla(c.accent)))
+                            .tooltip(tip(full_sha.clone().into(), theme.clone(), sha_font))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.focus(window, cx);
+                                cx.write_to_clipboard(ClipboardItem::new_string(full_sha.clone()));
+                            }))
                             .child(row.short_sha().to_owned()),
                     )
                     .when(row.is_merge(), |el| {
@@ -517,7 +535,7 @@ impl CommitDetailPane {
             )
     }
 
-    fn render_summary(&self, theme: &Theme, row: &CommitRow) -> Div {
+    fn render_summary(&self, theme: &Theme, code: &Code, row: &CommitRow) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
         let now = Utc::now().timestamp();
@@ -537,6 +555,9 @@ impl CommitDetailPane {
         }
         meta.push(age);
 
+        let mut mono_font = code.font.clone();
+        mono_font.features = no_ligatures();
+
         div()
             .flex_none()
             .px(px(s.pad))
@@ -553,6 +574,14 @@ impl CommitDetailPane {
                     .text_color(hsla(c.text))
                     .child(row.subject().to_owned()),
             )
+            .children(original_subject_line(row).map(|original| {
+                div()
+                    .w_full()
+                    .font(mono_font)
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(original.to_owned())
+            }))
             .child(
                 div()
                     .w_full()
@@ -1001,4 +1030,133 @@ fn format_diff_line(raw: &str) -> (String, usize) {
         cols += step;
     }
     (out, cols)
+}
+
+/// Secondary Git subject line shown under the commit title only when the title was resolved to a
+/// different recorded task title.
+fn original_subject_line(row: &CommitRow) -> Option<&str> {
+    row.has_resolved_subject().then(|| row.original_subject())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::project_commits::{CommitAttribution, PublishStatus};
+    use roomia_core::{
+        attribution::{FactsSource, JobFacts, JobMark, Origin},
+        project_git::CommitSummary,
+    };
+
+    fn make_row(subject: &str, origin: Origin, facts: Option<&JobFacts>) -> CommitRow {
+        CommitRow {
+            summary: CommitSummary {
+                sha: "1234567890abcdef1234567890abcdef12345678".into(),
+                parents: vec![],
+                author_name: "Roomia".into(),
+                author_email: "roomia@localhost".into(),
+                author_time: 1_000,
+                subject: subject.into(),
+                trailers: vec![],
+            },
+            attribution: CommitAttribution::from_job_facts(origin, facts),
+            publish: PublishStatus::Published,
+        }
+    }
+
+    #[test]
+    fn original_subject_line_only_appears_when_title_differs_from_git_subject() {
+        let verified = JobFacts {
+            id: "ab12c".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Record {
+                path: PathBuf::from("/room/jobs/ab12c.json"),
+            },
+            agent: Some("claude2".into()),
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            task: Some("Fix the parser.".into()),
+            status: Some("done".into()),
+            started: None,
+            finished: None,
+        };
+        let missing = JobFacts {
+            id: "xy98z".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Missing,
+            agent: None,
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            task: None,
+            status: None,
+            started: None,
+            finished: None,
+        };
+
+        let resolved = make_row(
+            "Merge roomia chair job ab12c",
+            Origin::Job {
+                id: "ab12c".into(),
+                mark: JobMark::MergeSubject,
+                merge: true,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&verified),
+        );
+        assert_eq!(resolved.subject(), "Fix the parser.");
+        assert_eq!(
+            original_subject_line(&resolved),
+            Some("Merge roomia chair job ab12c")
+        );
+
+        let genuine = make_row(
+            "Fix the lexer",
+            Origin::Job {
+                id: "ab12c".into(),
+                mark: JobMark::Trailer,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&verified),
+        );
+        assert_eq!(genuine.subject(), "Fix the lexer");
+        assert_eq!(original_subject_line(&genuine), None);
+
+        let unknown = make_row(
+            "Roomia chair job xy98z",
+            Origin::Job {
+                id: "xy98z".into(),
+                mark: JobMark::Subject,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&missing),
+        );
+        assert_eq!(unknown.subject(), "Roomia chair job xy98z");
+        assert_eq!(original_subject_line(&unknown), None);
+
+        let mismatched = make_row(
+            "Roomia chair job cd34e",
+            Origin::Job {
+                id: "ab12c".into(),
+                mark: JobMark::Trailer,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            Some(&verified),
+        );
+        assert_eq!(mismatched.subject(), "Roomia chair job cd34e");
+        assert_eq!(original_subject_line(&mismatched), None);
+    }
 }

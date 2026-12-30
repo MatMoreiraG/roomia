@@ -10,6 +10,8 @@ pub(super) struct CallContext<'a> {
     pub(super) policy: RoomPolicy,
     pub(super) roles: roles::Policy,
     pub(super) jobs: Jobs,
+    /// The session selected with the job ID before any approval wait.
+    pub(super) reply_session: Option<String>,
     /// The line of the task that asks to run tests, when the room's `[check]` is on.
     pub(super) test_request: Option<String>,
     pub(super) detached: bool,
@@ -51,6 +53,7 @@ impl<'a> CallContext<'a> {
             policy,
             roles,
             jobs,
+            reply_session: None,
             test_request,
             detached,
             strict,
@@ -62,7 +65,7 @@ impl<'a> CallContext<'a> {
 
 /// The agents to try, the primary first: the continued session's, the routed ones or the named one.
 pub(super) fn choose_agents(
-    cx: &CallContext,
+    cx: &mut CallContext,
     name: &str,
     options: &mut Options,
 ) -> Result<Vec<Instance>> {
@@ -89,6 +92,7 @@ pub(super) fn choose_agents(
             "{} belongs to a different account",
             job.label
         );
+        cx.reply_session = Some(job.session);
         *id = job.id;
         vec![instance]
     } else if auto {

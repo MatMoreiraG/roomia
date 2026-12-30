@@ -1,4 +1,4 @@
-use super::*;
+use super::{watch::LastCommit, *};
 use crate::{
     state::{icon_style, wiki_parts},
     views::widgets::{agent_icon, wrapped_tip},
@@ -135,7 +135,6 @@ impl ProjectView {
                             el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
                         })
                         .when_some(last, |el, last| {
-                            let who = last.agent.as_deref().unwrap_or(&last.author);
                             let mark = if let Some(agent) = &last.agent {
                                 let program = blame::program(agent);
                                 agent_icon(
@@ -187,13 +186,7 @@ impl ProjectView {
                                     .child(mark),
                             )
                             .tooltip(wrapped_tip(
-                                format!(
-                                    "{} · {} · {}",
-                                    last.subject,
-                                    who,
-                                    relative_age((now - last.time).num_seconds())
-                                )
-                                .into(),
+                                row_tooltip(last, now).into(),
                                 theme.clone(),
                                 self.code.font.clone(),
                                 s.project_list_width,
@@ -363,5 +356,77 @@ impl ProjectView {
                     })),
                 ),
         )
+    }
+}
+
+fn row_tooltip(last: &LastCommit, now: DateTime<Utc>) -> String {
+    let who = last
+        .agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(last.author.trim());
+    let age = relative_age((now - last.time).num_seconds());
+    let meta = if who.is_empty() {
+        age
+    } else {
+        format!("{who} · {age}")
+    };
+    if last.subject != last.original_subject {
+        format!("{}\n{}\n{meta}", last.subject, last.original_subject)
+    } else {
+        format!("{} · {meta}", last.subject)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_commit(
+        subject: &str,
+        original_subject: &str,
+        author: &str,
+        agent: Option<&str>,
+    ) -> LastCommit {
+        LastCommit {
+            subject: subject.to_owned(),
+            original_subject: original_subject.to_owned(),
+            author: author.to_owned(),
+            agent: agent.map(str::to_owned),
+            time: DateTime::from_timestamp(1_000, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn row_tooltip_includes_original_subject_only_when_resolved() {
+        let now = DateTime::from_timestamp(1_120, 0).unwrap();
+
+        let resolved = sample_commit(
+            "Fix the parser.",
+            "Roomia chair job ab12c",
+            "Roomia",
+            Some("claude2"),
+        );
+        assert_eq!(
+            row_tooltip(&resolved, now),
+            "Fix the parser.\nRoomia chair job ab12c\nclaude2 · 2 minutes ago"
+        );
+
+        let genuine = sample_commit("Fix the lexer", "Fix the lexer", "Owner", Some("claude2"));
+        assert_eq!(
+            row_tooltip(&genuine, now),
+            "Fix the lexer · claude2 · 2 minutes ago"
+        );
+
+        let unknown = sample_commit(
+            "Roomia chair job xy98z",
+            "Roomia chair job xy98z",
+            "Roomia",
+            None,
+        );
+        assert_eq!(
+            row_tooltip(&unknown, now),
+            "Roomia chair job xy98z · Roomia · 2 minutes ago"
+        );
     }
 }

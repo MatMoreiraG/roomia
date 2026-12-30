@@ -117,6 +117,22 @@ impl Meeting {
         })
     }
 
+    /// A guest may lower their own hand without a leader decision.
+    pub fn withdraw_hand(&mut self, id: &str, seat: u8, now: DateTime<Utc>) -> Result<u64> {
+        let kind = EventKind::Hand {
+            seat,
+            action: HandAction::Withdraw,
+            reason: String::new(),
+        };
+        self.record_once(id, kind, now, |meeting| {
+            ensure!(
+                meeting.hands().iter().any(|hand| hand.seat == seat),
+                "guest {seat} has no hand up"
+            );
+            Ok(())
+        })
+    }
+
     /// The leader answers several hands at once; nothing is recorded unless all are valid.
     /// Admit, defer and decline wait for the end of the guests' turns. A guest lowers their hand
     /// at any time, even an admitted one. Each event gets the ID `{id}#{seat}`, and a retry of
