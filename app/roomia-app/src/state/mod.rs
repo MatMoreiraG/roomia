@@ -52,6 +52,7 @@ pub mod line_input;
 pub mod login;
 pub mod map_level;
 pub mod meeting;
+pub mod meeting_catalog;
 pub mod memory;
 pub mod memory_index;
 #[cfg(test)]
@@ -72,6 +73,7 @@ pub mod project;
 pub mod project_commits;
 pub mod project_file;
 pub mod project_issues;
+pub mod project_remote;
 pub mod project_repo;
 pub mod project_tree;
 pub mod quota_refresh;
