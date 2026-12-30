@@ -216,6 +216,16 @@ impl HistoryEntry {
     }
 }
 
+/// The whole of one exact session, as [`session_thread`] resolves it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionThread {
+    /// Every job of the session, oldest first, including those after the selected one.
+    pub jobs: Vec<HistoryEntry>,
+    /// The saved chat threads named by those jobs, in the jobs' order, each with its turns as
+    /// saved. Empty when nothing was appended to any of them.
+    pub threads: Vec<crate::thread::Thread>,
+}
+
 /// A review send-back, which resumes the session and appends to the same log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Revision {
@@ -561,6 +571,12 @@ pub fn job_view(room: &Room, id: &str, now: DateTime<Utc>) -> Result<JobView> {
 /// (or an empty id) returns only itself. Read-only.
 pub fn session_history(room: &Room, job_id: &str) -> Result<Vec<HistoryEntry>> {
     Jobs::new(room).session_history(room, job_id)
+}
+
+/// Every job of the selected job's exact session, later ones included, and their saved chat
+/// threads. A job with no session (or an empty id) returns only itself. Read-only.
+pub fn session_thread(room: &Room, job_id: &str) -> Result<SessionThread> {
+    Jobs::new(room).session_thread(room, job_id)
 }
 
 /// The path of a job's file with this extension (`md` for the final reply, `log` for the raw
