@@ -49,7 +49,7 @@ static QUOTE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
 /// Words that address the agent before a quote, which keep the quoted span a request.
 static QUOTE_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|use|then|and|must|should|please|keep|kick|tell|ask|try)\b",
+        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|use|then|and|please|keep|kick|tell|ask|try)\b",
     )
     .unwrap()
 });
@@ -225,6 +225,29 @@ mod tests {
             "Document the example: \"Run the test suite.\"",
         ] {
             assert_eq!(asks_to_run_tests(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn accepts_quoted_command_after_should_or_must_in_a_bug_report() {
+        for line in [
+            "The bug report says the fix should be \"Run cargo test --workspace\" first.",
+            "The bug report says the agent must \"run the tests\".",
+            "The bug report says the error should show \"cargo clippy failed.\"",
+        ] {
+            assert_eq!(asks_to_run_tests(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn still_refuses_unquoted_command_after_should_or_must() {
+        for line in [
+            "The bug report says the fix should run the tests.",
+            "The bug report says the agent must run cargo test --workspace.",
+            "The fix should run cargo clippy.",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
         }
     }
 
