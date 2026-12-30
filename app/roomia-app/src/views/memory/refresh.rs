@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use roomia_core::{leader_input::State as LeaderInputState, vault::garden::GardenSelection};
 
-use super::*;
+use super::{
+    model_picker::{ModelOption, ModelPicker},
+    *,
+};
 use crate::state::{
     leader_chat::CHAT_PROGRAM,
     memory_read::{
@@ -331,7 +334,8 @@ impl RoomiaApp {
         card.into_any_element()
     }
 
-    /// The model row of a writer: the CLI's own default, then the models listed for `agent`.
+    /// The model selector of a writer: the CLI's own default, then the models listed for
+    /// `agent`, by provider. A saved model that is no longer listed shows as unavailable.
     pub(in crate::views) fn model_picks(
         &self,
         id: &'static str,
@@ -343,36 +347,47 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        let listed: HashSet<&str> = agent
+            .model
+            .iter()
+            .chain(&agent.models)
+            .map(String::as_str)
+            .collect();
+        let options = memory::model_choices(agent, current)
+            .into_iter()
+            .flatten()
+            .map(|model| ModelOption {
+                // Nothing listed means the catalog is unknown, not that the model is gone.
+                available: listed.is_empty() || listed.contains(model.as_str()),
+                id: model,
+            })
+            .collect();
+        let app = cx.entity();
         div()
+            .w_full()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .items_start()
             .gap(px(s.tiny))
             .child(
                 div()
+                    .flex_none()
+                    .h(px(s.button + s.small))
+                    .flex()
+                    .items_center()
                     .pr(px(s.tiny))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .child(words::model()),
             )
-            .children(
-                memory::model_choices(agent, current)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        let label = choice
-                            .clone()
-                            .unwrap_or_else(|| words::model_cli_default().to_owned());
-                        let picked = choice.as_deref() == current;
-                        button(
-                            &theme,
-                            ElementId::NamedInteger(id.into(), index as u64),
-                            label,
-                            picked,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| pick(this, choice.clone(), cx)))
-                    }),
-            )
+            .child(div().flex_1().min_w_0().child(ModelPicker::new(
+                id,
+                theme.clone(),
+                agent.agent.clone(),
+                options,
+                current,
+                words::model_cli_default(),
+                move |model, _, cx| app.update(cx, |this, cx| pick(this, model, cx)),
+            )))
     }
 
     fn pick_garden_agent(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
