@@ -23,6 +23,7 @@ mod lead;
 mod lesson_log;
 mod manual;
 mod mcp;
+mod meeting;
 mod menu;
 mod plan;
 mod plugin;
@@ -66,7 +67,13 @@ Start here:
 `roomia --help` lists every command.
 ";
 
-fn parse_cli() -> Cli {
+enum Parsed {
+    Cli(Box<Cli>),
+    /// `roomia meeting`, which is not in [`Action`] yet, with the `--room` option.
+    Meeting(meeting::Action, Option<PathBuf>),
+}
+
+fn parse_cli() -> Parsed {
     let args: Vec<_> = env::args_os().collect();
     if args.len() == 1 {
         eprint!("{START_HERE}");
@@ -83,7 +90,7 @@ fn parse_cli() -> Cli {
         }
     };
     // The local --room on limits set and clear selects override mode.
-    let mut parser = Cli::command();
+    let mut parser = Cli::command().subcommand(meeting::command());
     if first == Some("limits")
         && matches!(
             command.next().and_then(|arg| arg.to_str()),
@@ -93,12 +100,23 @@ fn parse_cli() -> Cli {
         parser = parser.mut_arg("room", |arg| arg.global(false));
     }
     let mut matches = parser.get_matches_from(args);
-    Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
+    if let Some((meeting::NAME, action)) = matches.subcommand() {
+        let action = meeting::Action::from_arg_matches(action).unwrap_or_else(|error| error.exit());
+        return Parsed::Meeting(action, matches.get_one("room").cloned());
+    }
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    Parsed::Cli(Box::new(cli))
 }
 
 fn main() -> Result<()> {
-    let cli = parse_cli();
+    let parsed = parse_cli();
     let cwd = env::current_dir()?;
+    let cli = match parsed {
+        Parsed::Cli(cli) => *cli,
+        Parsed::Meeting(action, room) => {
+            return meeting::run(action, &Room::locate(room.as_deref(), &cwd));
+        }
+    };
     let init = matches!(cli.command, Action::Init { .. });
     let job_room = matches!(
         cli.command,
