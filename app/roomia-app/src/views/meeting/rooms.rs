@@ -181,6 +181,11 @@ impl RoomiaApp {
             if let Some(tab) = this.meetings.tab_mut(&room_path)
                 && tab.select_slot(&slot_name)
             {
+                this.meetings.ensure_setup_ui(&room_path, cx);
+                this.sync_planning_leader(&room_path);
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                    ui.clear_transient();
+                }
                 cx.notify();
             }
         }))
@@ -195,10 +200,8 @@ impl RoomiaApp {
     ) -> AnyElement {
         match tab.active_view() {
             ActiveView::Overview => self.planning_overview(room, tab, cx),
-            ActiveView::Setup { slot, .. } => {
-                let heading = slot.to_owned();
-                let body = words::setup_placeholder(slot);
-                self.planning_detail_placeholder(room, heading, body)
+            ActiveView::Setup { slot, draft, .. } => {
+                self.planning_setup_view(room, slot, draft, cx)
             }
             ActiveView::Live { slot, meeting } => {
                 let heading = slot.unwrap_or_else(|| meeting_headline(meeting)).to_owned();
@@ -296,6 +299,11 @@ impl RoomiaApp {
                     if let Some(tab) = this.meetings.tab_mut(&room_path)
                         && tab.select_first_empty_slot().is_some()
                     {
+                        this.meetings.ensure_setup_ui(&room_path, cx);
+                        this.sync_planning_leader(&room_path);
+                        if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                            ui.clear_transient();
+                        }
                         cx.notify();
                     }
                 })),
@@ -675,13 +683,6 @@ mod words {
     }
     pub fn minutes() -> &'static str {
         t("meeting.minutes", "Minutes")
-    }
-    pub fn setup_placeholder(slot: &str) -> String {
-        t(
-            "meeting.setup_placeholder",
-            "Meeting setup for {slot} will appear here.",
-        )
-        .replace("{slot}", slot)
     }
     pub fn live_placeholder() -> &'static str {
         t(

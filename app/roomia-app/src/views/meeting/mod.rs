@@ -3,20 +3,27 @@
 //! [`crate::state::meeting::PlanningTab`].
 
 mod rooms;
+mod setup;
 
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use chrono::Utc;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
-use roomia_core::meeting::slots::Rooms;
+use roomia_core::meeting::{Seat, slots::Rooms};
 
-use super::{RoomiaApp, hsla, widgets::wrapped_tip};
-use crate::state::meeting::PlanningTab;
+use super::{Details, RoomiaApp, hsla, widgets::wrapped_tip};
+use crate::state::{
+    meeting::{PlanningTab, RefreshOutcome},
+    meeting_catalog::{self, ParticipantCatalog},
+    room::Leader,
+};
 
 /// Per-room Planning view state for the leader panes.
 #[derive(Default)]
@@ -25,8 +32,14 @@ pub(super) struct MeetingViews {
     open: HashSet<PathBuf>,
     /// Pure Planning tab state per workspace room.
     tabs: HashMap<PathBuf, PlanningTab>,
-    /// In-flight background [`Rooms::load`] tasks per workspace room.
+    /// Cached participant catalog per workspace room.
+    catalogs: HashMap<PathBuf, ParticipantCatalog>,
+    /// Transient UI state for the meeting setup form per workspace room.
+    setup: HashMap<PathBuf, setup::SetupUiState>,
+    /// In-flight background [`Rooms::load`] + catalog load tasks per workspace room.
     refresh_tasks: HashMap<PathBuf, Task<()>>,
+    /// In-flight background meeting start tasks per workspace room.
+    start_tasks: HashMap<PathBuf, Task<()>>,
 }
 
 impl MeetingViews {
@@ -40,10 +53,17 @@ impl MeetingViews {
         let tab = self.tabs.entry(room.to_owned()).or_default();
         tab.set_room(room.to_owned());
         tab.enter_tab();
+        if let Some(ui) = self.setup.get_mut(room) {
+            ui.clear_transient();
+        }
     }
 
     pub(super) fn leave(&mut self, room: &Path) -> bool {
         self.refresh_tasks.remove(room);
+        self.start_tasks.remove(room);
+        if let Some(ui) = self.setup.get_mut(room) {
+            ui.clear_transient();
+        }
         self.open.remove(room)
     }
 
@@ -53,6 +73,36 @@ impl MeetingViews {
 
     pub(super) fn tab_mut(&mut self, room: &Path) -> Option<&mut PlanningTab> {
         self.tabs.get_mut(room)
+    }
+
+    fn catalog(&self, room: &Path) -> Option<&ParticipantCatalog> {
+        self.catalogs.get(room)
+    }
+
+    fn set_catalog(&mut self, room: &Path, catalog: ParticipantCatalog) {
+        self.catalogs.insert(room.to_owned(), catalog);
+    }
+
+    fn setup_ui(&self, room: &Path) -> Option<&setup::SetupUiState> {
+        self.setup.get(room)
+    }
+
+    fn setup_ui_mut(&mut self, room: &Path) -> Option<&mut setup::SetupUiState> {
+        self.setup.get_mut(room)
+    }
+
+    fn ensure_setup_ui(
+        &mut self,
+        room: &Path,
+        cx: &mut Context<RoomiaApp>,
+    ) -> &mut setup::SetupUiState {
+        self.setup
+            .entry(room.to_owned())
+            .or_insert_with(|| setup::SetupUiState::new(cx.focus_handle()))
+    }
+
+    fn set_start_task(&mut self, room: &Path, task: Task<()>) {
+        self.start_tasks.insert(room.to_owned(), task);
     }
 }
 
@@ -114,6 +164,8 @@ impl RoomiaApp {
             self.meetings.leave(room);
         } else {
             self.meetings.enter(room);
+            self.meetings.ensure_setup_ui(room, cx);
+            self.sync_planning_leader(room);
             self.refresh_planning(room, cx);
         }
         if self.shell.selected() == Some(room) {
@@ -122,7 +174,31 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    pub(super) fn sync_planning_leader(&mut self, room: &Path) {
+        let leader = match self.pane_details(room) {
+            Some(Details::Ready(details)) => match &details.leader {
+                Leader::Configured { account, .. } => Some(Seat {
+                    account: account.clone(),
+                    model: None,
+                    effort: None,
+                }),
+                Leader::None | Leader::Problem(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(tab) = self.meetings.tab_mut(room) {
+            tab.set_default_leader(leader.clone());
+            if let Some(draft) = tab.selected_draft_mut()
+                && draft.leader.is_none()
+                && leader.is_some()
+            {
+                draft.leader = leader;
+            }
+        }
+    }
+
     fn refresh_planning(&mut self, room: &Path, cx: &mut Context<Self>) {
+        self.sync_planning_leader(room);
         let Some(token) = self
             .meetings
             .tab_mut(room)
@@ -132,14 +208,26 @@ impl RoomiaApp {
         };
         let room_path = room.to_owned();
         let load_path = room_path.clone();
+        let settings = Arc::clone(&self.settings);
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, catalog) = cx
                 .background_executor()
-                .spawn(async move { Rooms::load(&load_path).map_err(|error| format!("{error:#}")) })
+                .spawn(async move {
+                    let rooms = Rooms::load(&load_path).map_err(|error| format!("{error:#}"));
+                    let catalog = meeting_catalog::load(Some(&load_path), &settings, Utc::now());
+                    (rooms, catalog)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(tab) = this.meetings.tab_mut(&room_path) {
-                    tab.apply_refresh(token, result);
+                let outcome = this
+                    .meetings
+                    .tab_mut(&room_path)
+                    .map(|tab| tab.apply_refresh(token, result));
+                if let Some(outcome) = outcome
+                    && outcome != RefreshOutcome::Stale
+                {
+                    this.meetings.set_catalog(&room_path, catalog);
+                    this.sync_planning_leader(&room_path);
                     cx.notify();
                 }
             });
