@@ -4,17 +4,18 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px, relative,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
+    ParentElement, PathBuilder, PathStyle, SharedString, StatefulInteractiveElement, StrokeOptions,
+    Styled, canvas, div, point, prelude::FluentBuilder, px, relative,
 };
 use roomia_core::meeting::{Meeting, slots::Slot};
 
 use super::super::{
     RoomiaApp, hsla,
-    widgets::{Icon, button, icon, note},
+    widgets::{Icon, agent_icon, button, icon, note},
 };
 use crate::{
+    state::icon_style,
     state::meeting::{ActiveView, PlanningTab, Selection},
     theme::{Color, Theme},
 };
@@ -22,8 +23,6 @@ use crate::{
 const RAIL_WIDTH_FRACTION: f32 = 0.20;
 const RAIL_MIN_WIDTH: f32 = 124.0;
 const OVERVIEW_MAX_WIDTH: f32 = 800.0;
-const QUIET_ALPHA: f32 = 0.06;
-const WASH_ALPHA: f32 = 0.13;
 
 impl RoomiaApp {
     /// Renders the Planning room rail on the left and the active Planning page on the right.
@@ -55,7 +54,7 @@ impl RoomiaApp {
     fn planning_rail(&self, room: &Path, tab: &PlanningTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
+
         let overview_selected = matches!(tab.selection(), Selection::Overview);
         let room_path = room.to_owned();
 
@@ -64,17 +63,18 @@ impl RoomiaApp {
             SharedString::from(format!("planning-all-rooms-{}", room.display())),
             overview_selected,
         )
-        .py(px(s.pad_small))
+        .py(px(8.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(s.icon_gap))
+                .gap(px(9.))
+                .child(planning_icon(PlanningIcon::Grid, 15., c.muted))
                 .min_w_0()
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(s.text_label))
+                        .text_size(px(14.))
                         .text_color(hsla(if overview_selected { c.text } else { c.muted }))
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -102,10 +102,9 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(s.small))
-            .pt(px(s.pad_small))
-            .pr(px(s.pad_small))
-            .pb(px(s.pad_small))
+            .gap(px(6.))
+            .pt(px(11.))
+            .pr(px(10.))
             .border_r_1()
             .border_color(hsla(c.line))
             .overflow_y_scroll()
@@ -128,7 +127,7 @@ impl RoomiaApp {
     ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
+
         let is_current = matches!(tab.selection(), Selection::Slot(name) if name == &slot.name);
         let live = slot.active.as_ref();
         let subtitle: SharedString = match live {
@@ -136,8 +135,8 @@ impl RoomiaApp {
             None => words::empty().into(),
         };
         let indicator = match live {
-            Some(_) => status_dot(theme, live_dot_color(theme)).into_any_element(),
-            None => icon(Icon::Plus, s.icon_small, c.faint).into_any_element(),
+            Some(_) => status_dot(c.teal).into_any_element(),
+            None => icon(Icon::Plus, 16., c.faint).into_any_element(),
         };
         let room_path = room.to_owned();
         let slot_name = slot.name.clone();
@@ -147,20 +146,20 @@ impl RoomiaApp {
             SharedString::from(format!("planning-slot-{index}-{}", room.display())),
             is_current,
         )
-        .py(px(s.pad_small))
+        .py(px(11.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(s.icon_gap))
+                .gap(px(9.))
                 .min_w_0()
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(s.text_label))
+                        .text_size(px(14.))
                         .text_color(hsla(if is_current { c.text } else { c.muted }))
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -171,7 +170,8 @@ impl RoomiaApp {
         )
         .child(
             div()
-                .text_size(px(s.text_small))
+                .text_size(px(12.))
+                .line_height(px(12. * 1.42))
                 .text_color(hsla(c.faint))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -280,18 +280,18 @@ impl RoomiaApp {
         let overflow = tab.overflow();
         let live_count = live_slots.len() + overflow.len();
 
-        let mut in_progress = div().flex().flex_col().gap(px(s.small)).child(
+        let mut in_progress = div().flex().flex_col().child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(s.icon_gap))
-                .pt(px(s.pad))
-                .pb(px(s.tiny))
-                .child(status_dot(theme, live_dot_color(theme)))
+                .gap(px(9.))
+                .mt(px(26.))
+                .mb(px(10.))
+                .child(status_dot(c.teal))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(s.text))
+                        .text_size(px(14.))
                         .text_color(hsla(c.text))
                         .child(words::in_progress(live_count)),
                 ),
@@ -305,12 +305,12 @@ impl RoomiaApp {
                 let room_path = room.to_owned();
                 let target_slot = slot_name.to_owned();
                 in_progress = in_progress.child(
-                    meeting_row(
-                        theme,
+                    self.meeting_row(
+                        room,
                         SharedString::from(format!("planning-live-{index}-{}", room.display())),
                         meta,
                         meeting,
-                        words::open(),
+                        false,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
@@ -329,12 +329,12 @@ impl RoomiaApp {
                 let room_path = room.to_owned();
                 let meeting_id = meeting.id().to_owned();
                 in_progress = in_progress.child(
-                    meeting_row(
-                        theme,
+                    self.meeting_row(
+                        room,
                         SharedString::from(format!("planning-overflow-{index}-{}", room.display())),
                         meta,
                         meeting,
-                        words::open(),
+                        false,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
@@ -348,17 +348,18 @@ impl RoomiaApp {
         }
 
         let recent = tab.filtered_recent();
-        let mut recent_section = div().flex().flex_col().gap(px(s.small)).child(
+        let mut recent_section = div().flex().flex_col().child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(s.icon_gap))
-                .pt(px(s.pad))
-                .pb(px(s.tiny))
+                .gap(px(9.))
+                .mt(px(26.))
+                .mb(px(10.))
+                .child(planning_icon(PlanningIcon::Book, 15., c.text))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(s.text))
+                        .text_size(px(14.))
                         .text_color(hsla(c.text))
                         .child(words::recent_minutes()),
                 ),
@@ -375,12 +376,12 @@ impl RoomiaApp {
                 let room_path = room.to_owned();
                 let meeting_id = meeting.id().to_owned();
                 recent_section = recent_section.child(
-                    meeting_row(
-                        theme,
+                    self.meeting_row(
+                        room,
                         SharedString::from(format!("planning-recent-{index}-{}", room.display())),
                         meta,
                         meeting,
-                        words::minutes(),
+                        true,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
@@ -394,7 +395,9 @@ impl RoomiaApp {
         }
 
         let mut content = div()
-            .w_full()
+            .w(relative(0.96))
+            .px(px(6.))
+            .py(px(20.))
             .max_w(px(OVERVIEW_MAX_WIDTH))
             .mx_auto()
             .flex()
@@ -422,8 +425,6 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(s.pad))
-            .py(px(s.pad))
             .child(content)
             .into_any_element()
     }
@@ -435,115 +436,228 @@ fn rail_button_shell(
     current: bool,
 ) -> gpui::Stateful<Div> {
     let c = &theme.colors;
-    let s = &theme.sizes;
+
     div()
         .id(id)
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(s.tiny))
-        .px(px(s.pad_small))
-        .rounded(px(theme.radii.button))
+        .gap(px(3.))
+        .px(px(11.))
+        .rounded(px(6.48))
         .border_1()
         .cursor_pointer()
         .when(current, |el| {
-            el.border_color(hsla(c.accent_2))
-                .bg(hsla(c.accent_2.alpha(WASH_ALPHA)))
+            el.border_color(hsla(c.accent_2)).bg(hsla(c.wash))
         })
         .when(!current, |el| {
             el.border_color(hsla(c.accent_2.alpha(0.0)))
-                .bg(hsla(c.text.alpha(QUIET_ALPHA)))
+                .bg(hsla(c.quiet))
                 .hover(|style| style.bg(hsla(c.hover)))
         })
 }
 
-fn meeting_row(
-    theme: &Theme,
-    id: impl Into<gpui::ElementId>,
-    meta: String,
-    meeting: &Meeting,
-    action_label: &'static str,
-) -> gpui::Stateful<Div> {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    let headline = meeting_headline(meeting).to_owned();
-    let preview = meeting_preview(meeting);
+impl RoomiaApp {
+    fn meeting_row(
+        &self,
+        room: &Path,
+        id: impl Into<gpui::ElementId>,
+        meta: String,
+        meeting: &Meeting,
+        ended: bool,
+    ) -> gpui::Stateful<Div> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let catalog = self.meetings.catalog(room);
+        let seats = meeting
+            .leader()
+            .into_iter()
+            .chain(meeting.setup().guests.iter().map(|guest| &guest.runs_on));
+        let attendees = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .children(seats.map(|seat| {
+                let program = catalog
+                    .and_then(|catalog| catalog.find(&seat.account, seat.model.as_deref()))
+                    .map_or(seat.account.as_str(), |entry| entry.program.as_str());
+                agent_icon(
+                    icon_style::icon(theme, &seat.account, program),
+                    17.,
+                    theme.tint(program),
+                )
+            }))
+            .when(meeting.person_joined(), |row| {
+                row.child(icon(Icon::Person, 15., c.muted))
+            });
+        let headline = meeting_headline(meeting).to_owned();
+        let preview = meeting_preview(meeting);
 
-    let mut body = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(s.tiny))
-        .child(
-            div()
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.faint))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(meta),
-        )
-        .child(
-            div()
-                .text_size(px(s.text))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.text))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(headline),
-        );
+        let mut body = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(12. * 1.42))
+                    .text_color(hsla(c.muted))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(meta),
+            )
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(15. * 1.42))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(headline),
+            );
 
-    if let Some(preview) = preview {
-        body = body.child(
-            div()
-                .text_size(px(s.text_label))
-                .text_color(hsla(c.muted))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(preview),
-        );
+        if let Some(preview) = preview {
+            body = body.child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(13. * 1.42))
+                    .text_color(hsla(c.muted))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(preview),
+            );
+        }
+
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .p(px(16.))
+            .mb(px(7.))
+            .rounded(px(6.48))
+            .bg(hsla(c.quiet))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(9.))
+                    .rounded(px(9.))
+                    .bg(hsla(c.wash))
+                    .child(planning_icon(
+                        if ended {
+                            PlanningIcon::Book
+                        } else {
+                            PlanningIcon::Chat
+                        },
+                        19.,
+                        c.cyan,
+                    )),
+            )
+            .child(body)
+            .child(attendees)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .line_height(px(13. * 1.42))
+                    .text_color(hsla(c.blue))
+                    .child(if ended {
+                        words::minutes()
+                    } else {
+                        words::open()
+                    }),
+            )
+            .child(planning_icon(PlanningIcon::Right, 14., c.muted))
     }
-
-    div()
-        .id(id)
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(s.pad))
-        .p(px(s.pad))
-        .rounded(px(theme.radii.row))
-        .bg(hsla(c.text.alpha(QUIET_ALPHA)))
-        .cursor_pointer()
-        .hover(|style| style.bg(hsla(c.hover)))
-        .child(body)
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(s.text_label))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(hsla(c.accent_2))
-                .child(action_label),
-        )
 }
 
-fn live_dot_color(theme: &Theme) -> Color {
-    theme.colors.folder_color("commands")
-}
-
-fn status_dot(theme: &Theme, color: Color) -> Div {
-    let d = theme.sizes.status_dot;
+fn status_dot(color: Color) -> Div {
     div()
-        .size(px(d))
+        .size(px(6.))
         .rounded_full()
         .flex_none()
         .bg(hsla(color))
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(0.), hsla(color.alpha(theme.opacity.dot_glow)))
-                .blur_radius(px(d)),
-        ])
+}
+
+enum PlanningIcon {
+    Grid,
+    Book,
+    Chat,
+    Right,
+}
+
+fn planning_icon(kind: PlanningIcon, size: f32, color: Color) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = size / 24.;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            match kind {
+                PlanningIcon::Grid => {
+                    for (x, y) in [(4., 4.), (14., 4.), (4., 14.), (14., 14.)] {
+                        p.move_to(o(x, y));
+                        p.line_to(o(x + 6., y));
+                        p.line_to(o(x + 6., y + 6.));
+                        p.line_to(o(x, y + 6.));
+                        p.line_to(o(x, y));
+                    }
+                }
+                PlanningIcon::Right => {
+                    p.move_to(o(9., 6.));
+                    p.line_to(o(15., 12.));
+                    p.line_to(o(9., 18.));
+                }
+                PlanningIcon::Book => {
+                    p.move_to(o(12., 6.));
+                    p.curve_to(o(2., 5.), o(8., 3.));
+                    p.line_to(o(2., 19.));
+                    p.curve_to(o(12., 20.), o(8., 17.));
+                    p.curve_to(o(22., 19.), o(16., 17.));
+                    p.line_to(o(22., 5.));
+                    p.curve_to(o(12., 6.), o(16., 3.));
+                    p.line_to(o(12., 20.));
+                }
+                PlanningIcon::Chat => {
+                    p.move_to(o(6., 4.));
+                    p.line_to(o(18., 4.));
+                    p.curve_to(o(21., 7.), o(21., 4.));
+                    p.line_to(o(21., 16.));
+                    p.curve_to(o(18., 18.), o(21., 18.));
+                    p.line_to(o(9., 18.));
+                    p.line_to(o(4., 21.));
+                    p.line_to(o(4., 7.));
+                    p.curve_to(o(6., 4.), o(4., 4.));
+                    p.move_to(o(8., 9.));
+                    p.line_to(o(17., 9.));
+                    p.move_to(o(8., 13.));
+                    p.line_to(o(13., 13.));
+                }
+            }
+            if let Ok(path) = p.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
 
 fn meeting_headline(meeting: &Meeting) -> &str {
