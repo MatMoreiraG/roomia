@@ -1279,7 +1279,6 @@
 "memory.nothing_to_review" = "Nada para revisar"
 "memory.agent_no_quota" = "{agent} (sem cota)"
 "memory.agent_leader_suffix" = " (líder)"
-"memory.model_default" = "Padrão"
 "memory.review_estimate" = "Estimativa: {notes} notas em {calls} chamadas, {tokens} tokens"
 "memory.review_estimate_over_budget" = "Estimativa: {notes} notas em {calls} chamadas, {tokens} tokens, acima do orçamento de hoje"
 "memory.reviewer" = "Verificadas por:"
