@@ -3,6 +3,7 @@
 //! [`crate::state::meeting::PlanningTab`].
 
 mod instructions;
+mod proposal;
 mod rooms;
 mod setup;
 
@@ -41,6 +42,8 @@ pub(super) struct MeetingViews {
     refresh_tasks: HashMap<PathBuf, Task<()>>,
     /// In-flight background meeting start tasks per workspace room.
     start_tasks: HashMap<PathBuf, Task<()>>,
+    /// "Let leader choose" requests per workspace room and slot. They outlive the view.
+    proposals: HashMap<(PathBuf, String), proposal::Run>,
 }
 
 impl MeetingViews {
