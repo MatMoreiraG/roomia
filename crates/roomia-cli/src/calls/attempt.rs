@@ -104,6 +104,51 @@ impl Attempt {
         })
     }
 
+    /// Refuse a background reply to `job` unless this attempt can resume that job's recorded
+    /// session. Nobody waits for the reply, so a call that would start another session is
+    /// refused before the receipt. `fresh` accepts a new session only over `max_context`.
+    pub(super) fn check_reply(
+        &self,
+        room: &Room,
+        jobs: &Jobs,
+        job: &str,
+        fresh: bool,
+    ) -> Result<()> {
+        let adapter = self.agent.name();
+        let saved =
+            jobs.session_job_with_costs(job, Some(self.instance_name()), &room.cost_history()?)?;
+        let record = jobs.status(Some(&format!("id {}", saved.id)))?;
+        let recorded_role = record["role"].as_str();
+        let Err(refusal) =
+            self.config
+                .resume_eligibility(room, adapter, Some(&saved), recorded_role)?
+        else {
+            return Ok(());
+        };
+        let label = &saved.label;
+        if let Some(limit) = refusal.context_limit() {
+            ensure!(fresh, "{}", limit.refusal());
+            return Ok(());
+        }
+        let why = if refusal.session_gone() {
+            format!("{label} has no session")
+        } else if refusal.other_account() {
+            format!("{label} belongs to a different account")
+        } else if refusal.other_worker_login() {
+            format!("the session of {label} was saved under another login folder of its account")
+        } else if refusal.other_role() {
+            format!(
+                "{label} ran as {}, and this reply would run as {}, or that role cannot continue \
+                 a session; name the job's role, and for senior pass expected_shell or shell_free",
+                recorded_role.unwrap_or("an unrecorded role"),
+                self.config.role.as_deref().unwrap_or("the default role"),
+            )
+        } else {
+            format!("{adapter} cannot resume a headless session")
+        };
+        anyhow::bail!("{why}. No job was started; make a new call to start a new session.")
+    }
+
     pub(super) fn estimate_warning(&self, policy: &roles::Policy) -> Option<String> {
         let minutes = self.config.estimate?;
         // The role's wall time clamps the hard timeout (`Config::apply_role`); name it, so the
@@ -238,12 +283,16 @@ pub fn config(
         Some(true) => Mode::Background,
         Some(false) => Mode::Sync,
         // An MCP call returns once its job starts unless calls.mode or a routing mode was set;
-        // the plain CLI keeps the sync default.
-        None => mode.unwrap_or(if options.mcp {
-            Mode::Background
-        } else {
-            Mode::Sync
-        }),
+        // the plain CLI keeps the sync default. A reply to a job waits only when sync was asked
+        // for, so `auto` does not hold it.
+        None => match mode {
+            Some(Mode::Auto) if matches!(options.continuation, Some(Continue::Job(_))) => {
+                Mode::Background
+            }
+            Some(mode) => mode,
+            None if options.mcp => Mode::Background,
+            None => Mode::Sync,
+        },
     };
     (config, mode)
 }
@@ -554,6 +603,86 @@ reply_lines = 6
         fs::write(dir.path().join("room.toml"), "")?;
         fs::write(dir.path().join("routing.toml"), "[codex]\nmode = 'auto'\n")?;
         assert_eq!(mode_for(&mcp)?, Mode::Auto);
+        // `auto` does not hold a reply to a job; only an explicit sync does.
+        assert_eq!(mode_for(&continued)?, Mode::Background);
+        let foreground = Options {
+            background: Some(false),
+            ..continued
+        };
+        assert_eq!(mode_for(&foreground)?, Mode::Sync);
+        Ok(())
+    }
+
+    #[test]
+    fn a_background_reply_needs_the_exact_recorded_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
+        let room = Room::init(dir.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let role = Settings::load(room.path())?
+            .authorize_role(&roles::Policy::load(&room)?, "codex", "codex", None)?
+            .role
+            .name();
+        let config = |role: &str| Config {
+            role: Some(role.into()),
+            ..Config::default()
+        };
+        // The fake adapter answers at once and reports the session it ran in, if any.
+        let finished = |role: &str, session: Option<&str>| -> Result<String> {
+            let reply = jobs.run_sync_with(
+                "codex",
+                &config(role),
+                "First task",
+                |id| {
+                    Ok(json!({
+                        "id": id, "agent": "codex", "text": "Done", "session_id": session,
+                    }))
+                },
+                Value::clone,
+                Submission::default(),
+            )?;
+            Ok(reply["id"].as_str().context("job id")?.to_owned())
+        };
+        let attempt = |config| Attempt {
+            account_dir: None,
+            agent: Agent::Codex,
+            config,
+            limit_only: false,
+            model_warning: None,
+        };
+        let refusal = |attempt: &Attempt, job: &str| {
+            let error = attempt.check_reply(&room, &jobs, job, false).unwrap_err();
+            format!("{error:#}")
+        };
+        let job = finished(role, Some("session-1"))?;
+        let same = attempt(config(role));
+        same.check_reply(&room, &jobs, &job, false)?;
+
+        // A newer job with a session never stands in for one that kept none.
+        let silent = finished(role, None)?;
+        finished(role, Some("session-2"))?;
+        let text = refusal(&same, &silent);
+        assert!(text.contains("has no session"), "{text}");
+
+        let other = attempt(Config {
+            account: Some("codex2".into()),
+            ..config(role)
+        });
+        let text = refusal(&other, &job);
+        assert!(text.contains("belongs to a different account"), "{text}");
+
+        let mut worker = WorkerCall::default();
+        worker.login = Some(dir.path().join("other"));
+        let moved = attempt(Config {
+            worker: Some(worker),
+            ..config(role)
+        });
+        let text = refusal(&moved, &job);
+        assert!(text.contains("another login folder"), "{text}");
+
+        let changed = if role == "senior" { "junior" } else { "senior" };
+        let text = refusal(&same, &finished(changed, Some("session-3"))?);
+        assert!(text.contains(&format!("ran as {changed}")), "{text}");
         Ok(())
     }
 }

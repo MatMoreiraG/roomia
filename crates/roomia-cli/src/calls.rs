@@ -204,6 +204,15 @@ fn run_call(
     inherit_access(cx, options);
     inherit_model(cx, options);
     let planned = plan_attempts(cx, &agents, options, &budgets, quota_mode, &mut dry)?;
+    // A background reply gets its receipt before the agent runs, so the session it names must be
+    // one this attempt can resume. A caller that waits keeps the older checks.
+    if planned.background
+        && let Some(Continue::Job(id)) = &options.continuation
+        && let Some(attempt) = planned.attempts.first()
+        && let Err(error) = attempt.check_reply(room, &cx.jobs, id, options.fresh)
+    {
+        DryRun::refuse_or_fail(&mut dry, error)?;
+    }
     let (preflight, primary_worktree) = run_preflight(cx, &agents, &planned, options, &mut dry)?;
     let PlannedAttempts {
         attempts,
