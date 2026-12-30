@@ -383,9 +383,7 @@ pub fn gardeners(settings: &crate::route::Settings) -> Vec<String> {
         .agents()
         .filter(|agent| {
             settings.routes(agent).iter().any(|kind| kind == ROUTE_KIND)
-                && settings
-                    .ranking(agent)
-                    .is_some_and(|(_, enabled, _)| enabled)
+                && settings.ranking(agent).is_some_and(|(enabled, _)| enabled)
         })
         .map(str::to_owned)
         .collect()

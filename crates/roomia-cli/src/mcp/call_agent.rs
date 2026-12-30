@@ -294,7 +294,6 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             read_only,
             no_report: !report,
             packet: false,
-            tier: cx.tier()?,
             kind: cx.kind()?,
             timeout,
             background: connection.client_call_seconds.map(|_| true).or(background),

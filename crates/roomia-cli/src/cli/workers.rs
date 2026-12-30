@@ -50,7 +50,7 @@ pub(crate) fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Pat
             }
             let settings = Settings::load(room.path())?;
             let names = if agent == "auto" {
-                route_task(&room, prompt, None, None, &settings)?
+                route_task(&room, prompt, None, &settings)?
                     .ranked
                     .into_iter()
                     .map(|candidate| candidate.agent)

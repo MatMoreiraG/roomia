@@ -359,7 +359,7 @@ fn an_account_without_a_routing_table_shows_read_only_rows() -> anyhow::Result<(
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("routing.toml"), "[claude]\n")?;
     let page = read_routing_with(Some(dir.path()), None, &["claude2".to_owned()])?;
-    for (key, value) in [("adapter", "claude"), ("tiers", "heavy"), ("weight", "1")] {
+    for (key, value) in [("adapter", "claude"), ("weight", "1")] {
         let row = routing_row(&page, &format!("routing.claude2.{key}")).unwrap();
         assert_eq!(row.value, value);
     }

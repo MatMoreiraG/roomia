@@ -351,7 +351,6 @@ mod note_review_tests {
             agent: name.into(),
             models: vec!["opus".into(), "sonnet".into()],
             model: model.map(str::to_owned),
-            heavy: true,
             weight: 1,
             quota_left,
             leader: false,

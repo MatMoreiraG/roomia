@@ -1,5 +1,4 @@
 use clap::{Subcommand, ValueEnum};
-use roomia_core::route::Tier;
 
 use super::parse_agent_name;
 
@@ -56,9 +55,6 @@ pub(crate) enum PlanAction {
         /// Files or folders the tasks must not share.
         #[arg(required = true)]
         paths: Vec<String>,
-        /// Use the light, medium, or heavy routing tier for the tasks.
-        #[arg(long)]
-        tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
         #[arg(long)]
         kind: Option<String>,

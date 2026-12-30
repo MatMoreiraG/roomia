@@ -38,8 +38,7 @@ pub enum ModelState {
 }
 
 /// How capable a model is, from its family or tier name. Agy's Gemini 4 tiers map as Carbon =
-/// Opus-class, Neon = Sonnet-class, Hydrogen = Haiku-class. Not [`crate::route::Tier`], which is
-/// how hard a task is.
+/// Opus-class, Neon = Sonnet-class, Hydrogen = Haiku-class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelTier {
     Opus,

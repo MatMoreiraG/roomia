@@ -177,7 +177,7 @@ pub fn no_resolver_agent() -> &'static str {
 pub fn default_review_agent() -> &'static str {
     t(
         "settings_view.default_review_agent",
-        "Default: a light agent of another provider",
+        "Default: the highest-weight agent of another provider",
     )
 }
 pub fn default_review_model() -> &'static str {
