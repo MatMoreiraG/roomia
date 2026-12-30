@@ -418,6 +418,7 @@ pub struct RoomiaApp {
     open_error: Option<String>,
     /// Takes the keys while a dropdown is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
+    quota_detail: Option<quota::Detail>,
     quota_refresh: Refresh,
     quota_refresh_task: Option<Task<()>>,
     home: Option<PathBuf>,
@@ -690,6 +691,7 @@ impl RoomiaApp {
             merge_diffs: MergeDiffs::default(),
             open_error: None,
             menu_focus: cx.focus_handle(),
+            quota_detail: None,
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),

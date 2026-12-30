@@ -553,6 +553,8 @@ mod tests {
         let latest = Path::new("/c");
         let mut room = details("/a");
         let row = QuotaRow {
+            account_id: "codex".into(),
+            detail: None,
             account: "work".into(),
             program: "copilot".into(),
             status: room::QuotaStatus::Error("Quota cache unavailable".into()),
