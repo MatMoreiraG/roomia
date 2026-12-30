@@ -128,7 +128,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
                 let by = cx.settings.conversation_round_trips(&limited.agent);
                 cx.jobs.raise_conversation_limit(&selector, by)?;
             }
-            return roomia_core::adapter::conversation_turn(room, &selector, task);
+            return roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict);
         }
     }
     let mut started = false;

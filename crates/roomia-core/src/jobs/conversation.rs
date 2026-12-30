@@ -2,10 +2,14 @@ use super::*;
 use crate::thread::ThreadId;
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct ConversationPlan {
+pub(crate) struct ConversationPlan {
     pub thread: ThreadId,
     pub target_session: String,
     pub message: String,
+    /// The quota check the runner makes, as in the plan of a fresh call: strict also refuses a
+    /// window that reads 100%.
+    #[serde(default)]
+    strict: bool,
     state: TurnState,
 }
 
@@ -194,7 +198,12 @@ impl Jobs {
     }
 
     /// Called under the jobs lock. Publish the new round and its runner together.
-    pub(super) fn prepare_conversation_turn(&self, selector: &str, message: &str) -> Result<Job> {
+    pub(super) fn prepare_conversation_turn(
+        &self,
+        selector: &str,
+        message: &str,
+        strict: bool,
+    ) -> Result<Job> {
         let mut job = self.read_selected(selector)?;
         let conversation = match Self::check_conversation_turn(&job) {
             Ok(conversation) => conversation,
@@ -219,6 +228,7 @@ impl Jobs {
                 .clone()
                 .context("missing conversation session")?,
             message: message.into(),
+            strict,
             state: TurnState::Pending,
         };
         job.plan = Some(json!({"conversation_turn": plan}));
@@ -231,7 +241,7 @@ impl Jobs {
 
     /// Claim before contacting the provider. A crash after this write leaves delivery
     /// uncertain, so even a runner with the same identity must never replay the turn.
-    pub(super) fn claim_conversation_turn(&self, id: &str) -> Result<ConversationPlan> {
+    pub(crate) fn claim_conversation_turn(&self, id: &str) -> Result<ConversationPlan> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(
@@ -318,7 +328,7 @@ mod tests {
 
     fn save_turn(jobs: &Jobs, id: &str) -> Result<()> {
         let _lock = jobs.lock()?;
-        let mut job = jobs.prepare_conversation_turn(id, "follow up")?;
+        let mut job = jobs.prepare_conversation_turn(id, "follow up", true)?;
         job.pid = process::id();
         job.stamp_process();
         jobs.save(&job)
@@ -353,6 +363,146 @@ mod tests {
         jobs.finish(id, Ok(conversation_reply()))?;
         assert!(jobs.read(id)?.plan.is_none());
         assert!(jobs.claim_conversation_turn(id).is_err());
+        Ok(())
+    }
+
+    /// Runs the recorded turn as the runner does, with `check` for its policy and quota checks
+    /// and a fake adapter. Returns the job as saved and whether the adapter was called.
+    fn run_recorded_turn(
+        room: &Room,
+        id: &str,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<(Job, bool)> {
+        let jobs = Jobs::new(room);
+        // `submit_conversation_turn` opens the log before the runner starts; the runner only
+        // appends to it.
+        roomia_platform::fs::open_private_append(&jobs.path(id, "log")?, true)?;
+        let mut called = false;
+        jobs.run(id, |_, _| {
+            crate::adapter::run_conversation_turn_with(
+                room,
+                id,
+                |_, _, message| {
+                    assert_eq!(message, "follow up");
+                    check()
+                },
+                |_, config, message| {
+                    called = true;
+                    assert_eq!(message, "follow up");
+                    assert!(config.read_only);
+                    assert_eq!(config.sessions.continuation, Continue::Job(id.into()));
+                    crate::adapter::turn(Some("session-1"), Some("next reply"), Default::default())
+                },
+            )
+        })?;
+        Ok((jobs.read(id)?, called))
+    }
+
+    #[test]
+    fn the_runner_sends_a_recorded_turn_once_its_checks_pass() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let id = "cv0010";
+        conversation_job(&jobs, id)?;
+        jobs.hold_conversation(id, 3, ConversationOnLimit::Cancel)?;
+        save_turn(&jobs, id)?;
+
+        let (job, called) = run_recorded_turn(&room, id, || Ok(()))?;
+        assert!(called);
+        assert_eq!(job.status, Status::Done);
+        assert!(job.holds_conversation_chair());
+        assert_eq!(job.conversation.map(|c| c.round_trips), Some(2));
+        assert_eq!(fs::read_to_string(jobs.path(id, "md")?)?, "next reply");
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_turn_never_reaches_the_agent_and_is_recorded_on_the_job() -> Result<()> {
+        type Arrange = fn(&Room, &Jobs, &str) -> Result<()>;
+        type Check = fn() -> Result<()>;
+        let cases: [(&str, Arrange, Check, Status, &str); 4] = [
+            (
+                "cv0011",
+                |_, _, _| Ok(()),
+                || Err(crate::quota::LimitReached("claude: quota cap reached".into()).into()),
+                Status::LimitHit,
+                "claude: quota cap reached",
+            ),
+            (
+                // The file the task names is from the opening turn, not a late result.
+                "cv0012",
+                |room, jobs, id| {
+                    let mut job = jobs.read(id)?;
+                    job.task = "Review it and write to review.md".into();
+                    jobs.save(&job)?;
+                    Ok(fs::write(room.workspace().join("review.md"), "first turn")?)
+                },
+                || bail!("claude does not allow conversations"),
+                Status::Failed,
+                "claude does not allow conversations",
+            ),
+            (
+                "cv0013",
+                |_, jobs, id| {
+                    let mut job = jobs.read(id)?;
+                    job.session = Some("session-2".into());
+                    jobs.save(&job)
+                },
+                || panic!("checked a turn whose session changed"),
+                Status::Failed,
+                "conversation target changed",
+            ),
+            (
+                "cv0014",
+                |room, _, id| {
+                    room.log_cost(crate::room::CostEntry {
+                        time: Utc::now(),
+                        agent: "claude".into(),
+                        account: None,
+                        role: None,
+                        model: None,
+                        effort: None,
+                        note: None,
+                        input_tokens: 1,
+                        cached_tokens: 0,
+                        output_tokens: 1,
+                        seconds: 1.0,
+                        session: "session-1".into(),
+                        job: Some(id.into()),
+                        metrics: crate::adapter::CallMetrics {
+                            context_end: Some(500_000),
+                            ..Default::default()
+                        },
+                        session_totals: None,
+                    })
+                },
+                || panic!("checked a turn whose session is over max_context"),
+                Status::Failed,
+                "(500000 tokens) exceeds max_context (120000)",
+            ),
+        ];
+        for (id, arrange, check, status, expected) in cases {
+            let temp = tempfile::tempdir()?;
+            let room = Room::init(temp.path())?;
+            let jobs = Jobs::new(&room);
+            fs::create_dir_all(&jobs.0)?;
+            conversation_job(&jobs, id)?;
+            jobs.hold_conversation(id, 3, ConversationOnLimit::Cancel)?;
+            save_turn(&jobs, id)?;
+            arrange(&room, &jobs, id)?;
+
+            let (job, called) = run_recorded_turn(&room, id, check)?;
+            assert!(!called, "{id}");
+            assert_eq!(job.status, status, "{id}: {:?}", job.error);
+            let error = job.error.as_deref().unwrap_or_default();
+            assert!(error.contains("conversation turn refused"), "{id}: {error}");
+            assert!(error.contains(expected), "{id}: {error}");
+            assert!(job.plan.is_none(), "{id}");
+            assert!(job.conversation.is_none(), "{id}");
+            assert!(job.session.is_some(), "{id}");
+        }
         Ok(())
     }
 

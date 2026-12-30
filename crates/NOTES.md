@@ -979,8 +979,8 @@ intern is exempt; an unqualified fallback is left out). `--continue JOB` and `fr
 that job's declaration (as reads for a read-only call); `continue: true` does not. Plan dispatch
 declares the task's paths (edits, or reads for a read-only task), garden and review jobs read `.`,
 and backlog tasks take `edit:`, `move:` and `read:` headers (`backlog add --edit/--move/--read`;
-`add-doc` fills them). The merge queue's resolver, check fix rounds, review revisions and
-conversation follow-up turns reuse their job and are never checked.
+`add-doc` fills them). The merge queue's resolver, check fix rounds and review revisions reuse
+their job and are never checked; a conversation follow-up turn is checked with its job's own access.
 
 ## Goal plans
 
@@ -1602,14 +1602,21 @@ limit and `on_limit` from the agent's `conversation_round_trips`/`conversation_o
 settings; the agent needs `conversation = true`). A turn that ends any other way clears the
 conversation in `finish_run`. A follow-up is the same call with `continue` naming the job: it
 re-runs the agent on the same record with the job's session (`adapter::conversation_turn` →
-`Jobs::run_conversation_turn`, like `run_review_revision`), refuses a job holding no conversation,
+`Jobs::submit_conversation_turn`, which saves the turn as the job's plan; `roomia job-run` claims it
+once and runs it with `adapter::run_conversation_turn`), refuses a job holding no conversation,
 a write job or one at its limit, and increments `round_trips`. At the limit, `on_limit = "cancel"`
-refuses the turn and ends the conversation in `run_conversation_turn` (chair freed). `on_limit = "ask"`
+refuses the turn and ends the conversation in `prepare_conversation_turn` (chair freed). `on_limit = "ask"`
 files a `Kind::ConversationLimit` card (`calls/approvals.rs` `approve_conversation_limit`, through
 `approve_reasoned_card`) that needs `conversation_reason` (CLI `--conversation-reason`, MCP
 `conversation_reason`); approved, `Jobs::raise_conversation_limit` adds the agent's
 `conversation_round_trips` once and the turn runs. Denied or unanswered
 refuses it, unless a standing `approvals.accounts` policy decides; a refused turn leaves the conversation open at its limit.
+Before it sends anything, the runner checks the turn as a fresh call: the session
+(`resume_eligibility`, with the agent's `max_context`), then `calls/runner.rs`
+`check_conversation_turn` (`conversation = true`, model and effort blocks, `authorize_attempt`,
+`dispatch_quota`). A refusal there (`TurnRefused`) is recorded as the job's error: the job ends
+`limit_hit` for quota and `failed` otherwise, so the conversation ends too. Its session stays, and a
+plain `continue` can take it up.
 
 ### One door: `[calls] runner` (comms revamp C11)
 
