@@ -590,6 +590,30 @@ impl Jobs {
         self.start_with(room, agent, config, task, plan, Submission::default())
     }
 
+    pub(crate) fn submit_conversation_turn(
+        &self,
+        room: &Room,
+        selector: &str,
+        message: &str,
+    ) -> Result<String> {
+        let _lock = self.lock()?;
+        let mut job = self.prepare_conversation_turn(selector, message)?;
+        let runner = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
+            .context("cannot find an executable roomia job runner")?;
+        let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
+        let mut command = runner_command(&runner, room, &job.id, log)?;
+        let runner = SpawnedRunner(Some(
+            command
+                .spawn()
+                .context("could not start conversation runner")?,
+        ));
+        job.pid = runner.id();
+        job.stamp_process();
+        self.save(&job)?;
+        runner.release();
+        Ok(job.id)
+    }
+
     pub fn start_with(
         &self,
         room: &Room,
