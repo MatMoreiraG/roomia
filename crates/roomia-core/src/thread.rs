@@ -10,6 +10,7 @@
 
 mod cancel;
 mod queue;
+mod recovery;
 mod store;
 #[cfg(test)]
 mod tests;
