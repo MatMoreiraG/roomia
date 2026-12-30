@@ -1,25 +1,26 @@
 // OpenCode loads this first in the Windows sandbox (see `os::OPENCODE_PRELOAD` in roomwrap.rs). An
 // app container can't do three things OpenCode needs, and each one stops it. roomia writes a line
-// above this one: `const given = [...]`, the real paths the run was given.
+// above this one: `given`, the real paths the run was given, and `packages`, the real folder where
+// Windows makes one for each run, with its TEMP.
 const fs = require("fs");
 const path = require("path");
 const child = require("child_process");
 const { callbackify, promisify } = require("util");
 
-const denied = (error) => error.code === "EPERM" || error.code === "EACCES";
-
-// The folders above the given ones and above the run's own TEMP. The container can't look at them,
-// but they are there, and they are no links, since a real path goes through them. About any other
-// refused path nothing is known, so its error stays.
+// The folders above the given paths and TEMP. The container can't look at them, but they are there,
+// and they are no links, since a real path goes through them. Nothing is known about any other
+// refused path, so its error stays.
+const plain = (name) => path.resolve(String(name)).replace(/[A-Z]/g, (c) => c.toLowerCase());
 const above = new Set();
-for (let dir of [...given, process.env.TEMP].filter(Boolean)) {
-  while (dir !== (dir = path.dirname(dir))) above.add(dir.toLowerCase());
-}
-const refused = (error, name) =>
-  denied(error) && above.has(path.resolve(String(name)).toLowerCase());
+const temp = path.relative(packages, process.env.TEMP || packages);
+if (!/^(\.\.|[a-z]:)/i.test(temp)) given.push(path.join(packages, temp));
+for (let dir of given) while (dir !== (dir = path.dirname(dir))) above.add(plain(dir));
+const known = (error, name) =>
+  (error.code === "EPERM" || error.code === "EACCES") && above.has(plain(name));
 
 // 1. Windows looks up the drive letter for `realpath` in a service closed to the container. The
-// links are followed one by one here instead.
+// links are followed one by one here instead. It guards nothing, the sandbox does: a junction that
+// names its volume by ID looks like a folder here, as it does to `lstat`.
 const split = (full) => {
   const { root } = path.parse(full);
   return [root, full.slice(root.length).split(path.sep).filter(Boolean)];
@@ -32,7 +33,7 @@ function follow(name) {
     try {
       if (fs.lstatSync(next).isSymbolicLink()) target = path.resolve(done, fs.readlinkSync(next));
     } catch (error) {
-      if (!refused(error, next)) throw error;
+      if (!known(error, next)) throw error;
     }
     if (target === undefined) {
       done = next;
@@ -49,7 +50,7 @@ const realpath = (name, ...options) => {
   try {
     return realpathSync(name, ...options);
   } catch (error) {
-    if (!denied(error)) throw error;
+    if (error.code !== "EPERM" && error.code !== "EACCES") throw error;
     return follow(name);
   }
 };
@@ -63,30 +64,36 @@ fs.realpath = Object.assign(callbackify(fs.promises.realpath), {
 const { access } = fs.promises;
 fs.promises.access = (name, mode) =>
   access(name, mode).catch((error) => {
-    if (mode || !refused(error, name)) throw error;
+    if (mode || !known(error, name)) throw error;
   });
 fs.access = callbackify(fs.promises.access);
 
 // 3. OpenCode waits for `taskkill` to end its server, which fails here. This ends only the program
 // named, not what it started (`/T`): that ends with the sandbox.
-const { exec, execFile } = child;
-const end = (pid, args) => {
-  const done = args.at(-1);
-  let failed = null;
+function end(pid) {
   try {
     process.kill(Number(pid));
   } catch (error) {
-    failed = error;
+    return error;
   }
-  if (typeof done === "function") setImmediate(done, failed, "", "");
-};
-child.exec = (command, ...args) => {
-  const pid = /^taskkill \/pid (\d+) /i.exec(command)?.[1];
-  return pid ? end(pid, args) : exec(command, ...args);
-};
-child.execFile = (file, ...args) => {
-  const pid = file === "taskkill" && args[0]?.[0] === "/pid" && args[0][1];
-  return pid ? end(pid, args) : execFile(file, ...args);
-};
-child.exec[promisify.custom] = exec[promisify.custom];
-child.execFile[promisify.custom] = execFile[promisify.custom];
+  return null;
+}
+for (const [name, target] of [
+  ["exec", (command) => /^taskkill \/pid (\d+) /i.exec(command)?.[1]],
+  ["execFile", (file, args) => file === "taskkill" && args?.[0] === "/pid" && args[1]],
+]) {
+  const real = child[name];
+  child[name] = (...args) => {
+    const pid = target(...args);
+    if (!pid) return real(...args);
+    const [failed, done] = [end(pid), args.at(-1)];
+    if (typeof done === "function") setImmediate(done, failed, "", "");
+  };
+  child[name][promisify.custom] = async (...args) => {
+    const pid = target(...args);
+    if (!pid) return real[promisify.custom](...args);
+    const failed = end(pid);
+    if (failed) throw failed;
+    return { stdout: "", stderr: "" };
+  };
+}

@@ -763,9 +763,17 @@ pub(crate) fn sandbox_args(
             .filter(|pair| pair[0] == "--bind" || pair[0] == "--ro-bind")
             .map(|pair| pair[1].to_string_lossy())
             .collect();
-        let given = serde_json::to_string(&given)?;
+        let packages = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
+        let packages = Path::new(&packages).join("Packages");
+        // Without it Windows has made no run's folder there either.
+        let packages = canonical(&packages)?.unwrap_or(packages);
+        let head = format!(
+            "const given = {}, packages = {};\n",
+            serde_json::to_string(&given)?,
+            serde_json::to_string(&packages.to_string_lossy())?
+        );
         let path = fresh_dir(&state_folder("opencode-preload")?)?.join("preload.js");
-        fs::write(&path, format!("const given = {given};\n{preload}"))?;
+        fs::write(&path, head + preload)?;
         mounts.bind("--ro-bind", &path);
         mounts.env.push(("BUN_INSPECT_PRELOAD".into(), path.into()));
     }
@@ -1442,34 +1450,42 @@ mod roomwrap_tests {
             const assert = require("assert"), { promisify } = require("util");
             (async () => {
                 assert.throws(() => fs.statSync("C:\\Users"), { code: "EPERM" });
-                const real = process.argv[2];
-                for (const name of [real, path.join("link", "sub")]) {
-                    assert.equal(fs.realpathSync.native(name), real);
-                    assert.equal(await fs.promises.realpath(name), real);
-                    assert.equal(await promisify(fs.realpath)(name), real);
+                const target = process.argv[2];
+                for (const name of [target, path.join("link", "sub")]) {
+                    assert.equal(fs.realpathSync.native(name), target);
+                    assert.equal(await fs.promises.realpath(name), target);
+                    assert.equal(await promisify(fs.realpath)(name), target);
                 }
                 await assert.rejects(fs.promises.realpath("none"), { code: "ENOENT" });
                 await promisify(fs.access)("C:\\Users");
                 await assert.rejects(fs.promises.access("C:\\Users", fs.constants.R_OK));
                 await assert.rejects(fs.promises.access("none"), { code: "ENOENT" });
-                // Refused, so it is not known to be no link, or to be there.
-                for (const name of ["closed-link", "closed-link\\sub", "closed", "closed\\none"]) {
-                    assert.throws(() => fs.realpathSync.native(name), { code: "EPERM" }, name);
-                    assert.throws(() => fs.realpathSync(name), { code: "EPERM" }, name);
-                    await assert.rejects(fs.promises.realpath(name), { code: "EPERM" }, name);
-                    await assert.rejects(fs.promises.access(name), { code: "EPERM" }, name);
+                // Windows says what is at a refused name, or that nothing is. Where a link leads,
+                // and whether a file in a closed folder is there, it doesn't.
+                const real = [fs.realpathSync, fs.realpathSync.native, promisify(fs.realpath), fs.promises.realpath];
+                for (const name of ["closed-link", "closed-link\\sub", "closed\\there"]) {
+                    for (const f of real) await assert.rejects(async () => f(name), { code: "EPERM" }, name);
                 }
+                for (const f of real) await assert.rejects(async () => f("closed\\none"), { code: "ENOENT" });
+                await assert.rejects(fs.promises.access("closed\\there"), { code: "EPERM" });
+                await assert.rejects(fs.promises.access("closed\\none"), { code: "ENOENT" });
+                await assert.rejects(fs.promises.realpath("loop"), { code: "ELOOP" });
+                // With a private home, Windows names one there but doesn't make it.
+                fs.mkdirSync(process.env.TEMP, { recursive: true });
+                assert.equal(await fs.promises.realpath(process.env.TEMP), process.env.TEMP);
                 for (const stop of [
                     (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
                     (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
+                    (pid, done) => promisify(exec)(`taskkill /pid ${pid} /T /F`).then(() => done(null), done),
+                    (pid, done) => promisify(execFile)("taskkill", ["/pid", String(pid)]).then(() => done(null), done),
                 ]) {
                     const child = spawn("cmd.exe", ["/d", "/c", "for /l %i in (1,0,1) do @rem"], { stdio: "ignore" });
                     assert(child.pid);
                     const ended = new Promise((done) => child.once("exit", done));
                     await promisify(stop)(child.pid);
                     await ended;
+                    await assert.rejects(promisify(stop)(child.pid), { code: "ESRCH" });
                 }
-                assert(exec[promisify.custom] && execFile[promisify.custom]);
                 console.log("all good");
             })();
         "#;
@@ -1497,12 +1513,14 @@ mod roomwrap_tests {
         let routing = work.join("routing.toml");
         fs::write(&routing, "")?;
         fs::create_dir(work.join("closed"))?;
+        fs::write(work.join("closed/there"), "")?;
         // Only for its owner and administrators, not for the container.
         let closed = "/inheritance:r /grant:r *S-1-3-4:F *S-1-5-32-544:F";
         for script in [
             "mklink /j link real".to_owned(),
             "mklink /j closed-link real".to_owned(),
-            format!("icacls closed {closed}"),
+            "mklink /j loop loop".to_owned(),
+            format!("icacls closed /t {closed}"),
             format!("icacls closed-link /l {closed}"),
         ] {
             let done = Command::new("cmd.exe")
@@ -1511,43 +1529,45 @@ mod roomwrap_tests {
                 .output()?;
             assert!(done.status.success(), "{done:?}");
         }
-        let mounts = sandbox_args(
-            &work,
-            &work,
-            SandboxPolicy {
-                routing: &routing,
-                role: None,
-                hooks: None,
-                native: false,
-                keyring: false,
-                cli: Some("opencode"),
-            },
-            HomeMounts {
-                home: &home,
-                mode: SandboxHome::HideSecrets,
-                hide: &[],
-            },
-            &[],
-        )?;
-        let (_, preload) = mounts
-            .env
-            .iter()
-            .find(|(key, _)| key.as_os_str() == OsStr::new("BUN_INSPECT_PRELOAD"))
-            .context("no preload")?;
-        let mut cmd = Command::new(node);
-        let script = work.join("test.js");
-        fs::write(&script, SCRIPT)?;
-        // Without these flags, Node itself looks at `C:\\` before it loads a file.
-        cmd.args(["--preserve-symlinks", "--preserve-symlinks-main", "-r"]);
-        cmd.arg(preload)
-            .arg(script)
-            .arg(work.join("real").join("sub"));
-        let output = wrap(&roomwrap()?, &mounts, cmd).output()?;
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("all good"),
-            "{output:?}"
-        );
-        assert_eq!(rule_at(&mounts.args, Path::new(preload)), Some("ro"));
+        for mode in [SandboxHome::HideSecrets, SandboxHome::Private] {
+            let mounts = sandbox_args(
+                &work,
+                &work,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                    keyring: false,
+                    cli: Some("opencode"),
+                },
+                HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: &[],
+                },
+                &[],
+            )?;
+            let (_, preload) = mounts
+                .env
+                .iter()
+                .find(|(key, _)| key.as_os_str() == OsStr::new("BUN_INSPECT_PRELOAD"))
+                .context("no preload")?;
+            let mut cmd = Command::new(&node);
+            let script = work.join("test.js");
+            fs::write(&script, SCRIPT)?;
+            // Without these flags, Node itself looks at `C:\\` before it loads a file.
+            cmd.args(["--preserve-symlinks", "--preserve-symlinks-main", "-r"]);
+            cmd.arg(preload)
+                .arg(script)
+                .arg(work.join("real").join("sub"));
+            let output = wrap(&roomwrap()?, &mounts, cmd).output()?;
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("all good"),
+                "{output:?}"
+            );
+            assert_eq!(rule_at(&mounts.args, Path::new(preload)), Some("ro"));
+        }
         Ok(())
     }
 }

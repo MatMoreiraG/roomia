@@ -825,7 +825,8 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
         if inside {
             if let Some((status, answer)) = asked.line(&line) {
                 listening |= status != 0;
-                data = answer.as_deref().and_then(parse_api);
+                data = asked.answer(status, answer);
+                // 404 is a version without this API.
                 ensure!(
                     data.is_none() && status != 404,
                     "the server is no longer needed"
@@ -838,23 +839,18 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
             return Ok(());
         };
         listening = true;
-        let mut last = String::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            match wake_opencode::get(port, &password, "/api/model", left) {
-                Ok((200, answer)) if answer == last => {
-                    data = parse_api(&answer);
-                    if data.is_some() {
-                        break;
-                    }
-                }
-                Ok((200, answer)) => last = answer,
-                // A version without this API.
-                Ok((404, _)) => break,
-                _ => {}
+            let (status, answer) = match wake_opencode::get(port, &password, "/api/model", left) {
+                Ok((status, answer)) => (status, Some(answer)),
+                Err(_) => (0, None),
+            };
+            data = asked.answer(status, answer);
+            if data.is_some() || status == 404 {
+                break;
             }
             std::thread::sleep(ASK_PAUSE);
         }
@@ -867,44 +863,44 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
     }
 }
 
-/// Reads what [`ask_inside`] prints: each answer, then a line with its HTTP status and what `curl`
-/// exited with.
+/// The answers to one question asked again and again.
 #[derive(Default)]
 struct Asked {
-    /// The lines since the last status.
+    /// What [`ask_inside`] printed since the last status.
     lines: Vec<String>,
-    /// The last whole 200 answer, and when it came first.
+    /// The answer before, if it was a whole 200 one, and when it was first given.
     last: Option<(String, Instant)>,
 }
 
 impl Asked {
-    /// At a status line, the status (0 without an answer), and the answer if it is a whole 200 one
-    /// that says what the one before it said.
+    /// Reads a line [`ask_inside`] prints: an answer's, or the one after it, with the HTTP status
+    /// (0 without one) and what `curl` exited with. There, gives the status, and the answer if it
+    /// is whole.
     fn line(&mut self, line: &str) -> Option<(u16, Option<String>)> {
         let line = line.trim();
-        let status = line.split_once(' ').and_then(|(status, exit)| {
+        let end = line.split_once(' ').and_then(|(status, exit)| {
             Some((status.parse::<u16>().ok()?, exit.parse::<u16>().ok()?))
         });
-        let Some((status, exit)) = status else {
-            if !line.is_empty() {
-                self.lines.push(line.to_owned());
-            }
+        let Some((status, exit)) = end else {
+            self.lines.push(line.to_owned());
             return None;
         };
-        let answer = std::mem::take(&mut self.lines).join("\n");
-        if (status, exit) != (200, 0) {
-            self.last = None;
-            return Some((status, None));
-        }
-        match &self.last {
-            Some((last, since)) if *last == answer => {
-                Some((status, (since.elapsed() >= ASK_PAUSE).then_some(answer)))
-            }
-            _ => {
-                self.last = Some((answer, Instant::now()));
-                Some((status, None))
-            }
-        }
+        let answer = std::mem::take(&mut self.lines).concat();
+        Some((status, (exit == 0).then_some(answer)))
+    }
+
+    /// The models, when this answer and the one before it are both whole 200 ones and the same.
+    fn answer(&mut self, status: u16, answer: Option<String>) -> Option<ApiData> {
+        let answer = answer.filter(|_| status == 200);
+        let last = self.last.take();
+        let answer = answer?;
+        let since = match last {
+            Some((last, since)) if last == answer => since,
+            _ => Instant::now(),
+        };
+        let data = (since.elapsed() >= ASK_PAUSE).then(|| parse_api(&answer));
+        self.last = Some((answer, since));
+        data.flatten()
     }
 }
 
@@ -921,9 +917,6 @@ rate = "4/s"
 noproxy = "*"
 silent
 max-time = 10
-retry = 9
-retry-delay = 1
-retry-connrefused
 write-out = "\n%{{http_code}} %{{exitcode}}\n"
 "#
         ),
@@ -931,8 +924,10 @@ write-out = "\n%{{http_code}} %{{exitcode}}\n"
     fs::write(
         scratch.join("ask.cmd"),
         format!(
+            // `!` puts the line in as it is, whatever is in its paths, for the `cmd` that runs it.
             "@echo off\r\n\
-             start \"\" /b %ROOMIA_SERVER% >nul 2>&1\r\n\
+             setlocal EnableDelayedExpansion\r\n\
+             start \"\" /b cmd.exe /d /s /c \"!ROOMIA_SERVER!\" >nul 2>&1\r\n\
              curl.exe -q -K ask.conf -u opencode:%{}% 2>nul\r\n",
             wake_opencode::PASSWORD_ENV
         ),
@@ -2159,25 +2154,40 @@ custom/unknown
 
     #[test]
     fn only_two_whole_answers_in_a_row_count() {
-        let mut asked = Asked::default();
-        let mut ask = |body: &str, end: &str| {
-            for line in body.lines() {
-                assert_eq!(asked.line(line), None);
-            }
-            std::thread::sleep(ASK_PAUSE);
-            asked.line(end).unwrap()
-        };
-        assert_eq!(ask("", "000 7"), (0, None));
-        for end in ["401 0", "200 18", "500 0"] {
-            assert_eq!(ask("{}", end).1, None);
-            assert_eq!(ask("{}", end).1, None);
+        const LIST: &str =
+            r#"{"data":[{"providerID":"p","modelID":"m","cost":{"input":0,"output":0}}]}"#;
+        /// Whether each of `answers`, a body and the line after it, gives the models.
+        fn counts(answers: &[(&str, &str)]) -> Vec<bool> {
+            let mut asked = Asked::default();
+            let mut give = |(body, end): &(&str, &str)| {
+                for line in body.lines() {
+                    assert_eq!(asked.line(line), None);
+                }
+                std::thread::sleep(ASK_PAUSE);
+                let (status, answer) = asked.line(end).unwrap();
+                asked.answer(status, answer).is_some()
+            };
+            answers.iter().map(&mut give).collect()
         }
-        assert_eq!(ask("{}", "200 0"), (200, None));
-        // Something else in between, and an answer that changed.
-        assert_eq!(ask("{}", "401 0"), (401, None));
-        assert_eq!(ask("{}", "200 0"), (200, None));
-        assert_eq!(ask("{ }", "200 0"), (200, None));
-        assert_eq!(ask("{ }", "200 0"), (200, Some("{ }".to_owned())));
+        let ok = (LIST, "200 0");
+        assert_eq!(counts(&[ok, ok, ok]), [false, true, true]);
+        // Refused, failed, cut short, and no answer: never, and not one between two good ones.
+        std::thread::scope(|scope| {
+            for end in ["401 0", "404 0", "500 0", "200 18", "200 28", "000 7"] {
+                scope.spawn(move || {
+                    let bad = (LIST, end);
+                    assert_eq!(counts(&[bad, bad, bad]), [false; 3], "{end}");
+                    assert_eq!(counts(&[ok, bad, ok, ok]), [false, false, false, true]);
+                });
+            }
+        });
+        let empty = (r#"{"data":[]}"#, "200 0");
+        assert_eq!(counts(&[empty, empty, ok, ok]), [false, false, false, true]);
+        assert_eq!(counts(&[("", "200 0"), ("", "200 0")]), [false; 2]);
+        // The same answer again too soon says nothing about the plugins still loading.
+        let mut asked = Asked::default();
+        assert!(asked.answer(200, Some(LIST.into())).is_none());
+        assert!(asked.answer(200, Some(LIST.into())).is_none());
     }
 
     /// The server of [`the_list_is_read_inside_the_windows_sandbox`], also a planted program.
@@ -2234,7 +2244,7 @@ custom/unknown
             }
             let fixture = crate::canonical_tempdir()?;
             // A space, as in many user names.
-            let home = fixture.path().join("made up");
+            let home = fixture.path().join("made (up) & co");
             let bin = home.join("bin");
             fs::create_dir_all(&bin)?;
             fs::create_dir(home.join(".ssh"))?;
