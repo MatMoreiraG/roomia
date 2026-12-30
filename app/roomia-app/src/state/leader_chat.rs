@@ -2,20 +2,22 @@
 //! of the leader's own Claude Code transcript. Plain blocking code with no UI types.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use roomia_core::{
     chat::{
         ChatItem, ChatKind, ChatParseState,
-        transcript::{RecordClass, Unsupported, classify_line, read_transcript},
+        transcript::{
+            RecordClass, Speaker, Unsupported, classify_line, read_transcript_file, speaker,
+        },
     },
     settings::LeaderViewMode,
 };
 
-use roomia_platform::fs::open_nofollow;
+use roomia_platform::fs::{FileKey, handle_key, open_nofollow};
 
 use super::job_read::{ReadOutcome, merge_items, retain_items, trim_items};
 
@@ -67,12 +69,43 @@ pub struct TailRead {
     pub fallback: Option<Unsupported>,
 }
 
+/// The file and the bytes immediately preceding the next unread record. The key
+/// catches renames and the boundary catches truncation followed by regrowth.
+struct Cursor {
+    key: FileKey,
+    offset: u64,
+    boundary: Vec<u8>,
+}
+
+impl Cursor {
+    fn matches(&self, file: &mut File, len: u64) -> io::Result<bool> {
+        if len < self.offset || handle_key(file)? != self.key {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; self.boundary.len()];
+        file.seek(SeekFrom::Start(self.offset - bytes.len() as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes == self.boundary)
+    }
+
+    fn save(file: &mut File, offset: u64) -> io::Result<Self> {
+        let mut boundary = vec![0; offset.min(4096) as usize];
+        file.seek(SeekFrom::Start(offset - boundary.len() as u64))?;
+        file.read_exact(&mut boundary)?;
+        Ok(Self {
+            key: handle_key(file)?,
+            offset,
+            boundary,
+        })
+    }
+}
+
 /// Reader of one transcript file. It opens that file and nothing else.
 pub struct TranscriptTail {
     path: PathBuf,
-    offset: u64,
-    started: bool,
-    reset_pending: bool,
+    cursor: Option<Cursor>,
+    /// While a replacement is unfinished, keep its history limit separate from the old view.
+    reset_before: Option<u64>,
     parse: ChatParseState,
 }
 
@@ -80,9 +113,8 @@ impl TranscriptTail {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            offset: 0,
-            started: false,
-            reset_pending: false,
+            cursor: None,
+            reset_before: None,
             parse: ChatParseState::new(LEADER_JOB),
         }
     }
@@ -91,40 +123,60 @@ impl TranscriptTail {
     /// view's own are ([`retain_items`]). A file that is not there yet gives nothing.
     pub fn read(&mut self) -> TailRead {
         let mut read = TailRead::default();
-        let len = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata.len(),
+        let mut file = match open_nofollow(&self.path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
             // Claude Code creates the file with its first record.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.restart();
+                return read;
+            }
             Err(_) => {
                 read.fallback = Some(Unsupported::Unreadable);
                 return read;
             }
         };
         read.progress = Progress::Incomplete;
-        if self.started && len < self.offset {
-            self.started = false;
+        if self.read_file(&mut file, &mut read).is_err() {
+            read.fallback = Some(Unsupported::Unreadable);
+        }
+        read
+    }
+
+    fn restart(&mut self) {
+        if self.cursor.take().is_some() {
             self.parse = ChatParseState::new(LEADER_JOB);
-            self.reset_pending = true;
+            self.reset_before = Some(0);
         }
-        if !self.started {
-            match history_start(&self.path, len) {
-                Ok(Some(start)) => self.offset = start,
-                Ok(None) => return read,
-                Err(_) => {
-                    read.fallback = Some(Unsupported::Unreadable);
-                    return read;
-                }
-            }
-            self.started = true;
-            read.skipped = self.offset > 0;
-            read.before = self.offset;
+    }
+
+    fn read_file(&mut self, file: &mut File, read: &mut TailRead) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
         }
-        for _ in 0..READS_PER_CALL {
-            let Ok(chunk) = read_transcript(&self.path, &mut self.parse, self.offset) else {
-                read.fallback = Some(Unsupported::Unreadable);
-                break;
+        let len = meta.len();
+        if let Some(cursor) = &self.cursor
+            && !cursor.matches(file, len)?
+        {
+            self.restart();
+        }
+        let mut offset = if let Some(cursor) = &self.cursor {
+            cursor.offset
+        } else {
+            let Some(start) = history_start(file, len)? else {
+                read.fallback = Some(Unsupported::TooLarge);
+                return Ok(());
             };
-            self.offset = chunk.next_offset;
+            read.skipped = start > 0;
+            read.before = start;
+            start
+        };
+        for _ in 0..READS_PER_CALL {
+            let chunk = read_transcript_file(file, &mut self.parse, offset)?;
+            offset = chunk.next_offset;
             read.fallback = chunk.unsupported;
             let mut items = Vec::new();
             for item in chunk.items {
@@ -140,22 +192,51 @@ impl TranscriptTail {
                 break;
             }
         }
+        self.cursor = Some(Cursor::save(file, offset)?);
         // A rewrite may leave the file empty or mid-record for several polls. Replace the
         // visible history only when there is something to show in its place.
-        if self.reset_pending && !read.outcome.items.is_empty() {
-            read.outcome.reset = true;
-            self.reset_pending = false;
+        if let Some(before) = self.reset_before {
+            let before = before.max(read.before);
+            if read.outcome.items.is_empty() {
+                self.reset_before = Some(before);
+                read.before = 0;
+            } else {
+                read.outcome.reset = true;
+                self.reset_before = None;
+                read.before = before;
+            }
         }
-        if self.offset >= len && !self.reset_pending {
+        if offset >= len && self.reset_before.is_none() {
             read.progress = Progress::Complete;
         }
-        read
+        Ok(())
     }
 
     /// Replay one older window in file order with a private parser. The live offset and
     /// outstanding tool requests belong exclusively to the forward reader.
-    pub fn read_earlier(&self, before: u64) -> Result<Earlier, Unsupported> {
-        let (start, bytes) = earlier_window(&self.path, before)?;
+    /// A page requested against a replaced file expires. The next live read starts over.
+    pub fn read_earlier(&self, before: u64) -> Result<Option<Earlier>, Unsupported> {
+        let Some(cursor) = &self.cursor else {
+            return Ok(None);
+        };
+        let mut file = match open_nofollow(&self.path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Unsupported::Unreadable),
+        };
+        let meta = file.metadata().map_err(|_| Unsupported::Unreadable)?;
+        if !meta.is_file() {
+            return Err(Unsupported::Unreadable);
+        }
+        if self.reset_before.is_some()
+            || before > cursor.offset
+            || !cursor
+                .matches(&mut file, meta.len())
+                .map_err(|_| Unsupported::Unreadable)?
+        {
+            return Ok(None);
+        }
+        let (start, bytes) = earlier_window(file, before)?;
         let mut parse = ChatParseState::new(LEADER_JOB);
         let mut items = Vec::new();
         let mut offset = start;
@@ -185,10 +266,10 @@ impl TranscriptTail {
         if next >= before {
             return Err(Unsupported::TooLarge);
         }
-        Ok(Earlier {
+        Ok(Some(Earlier {
             items,
             before: next,
-        })
+        }))
     }
 }
 
@@ -199,13 +280,7 @@ pub struct Earlier {
 
 /// The cursor may be just inside an evicted record. Include that whole record, and
 /// skip a partial record at the other end. A long line can span multiple blocks.
-fn earlier_window(path: &Path, before: u64) -> Result<(u64, Vec<u8>), Unsupported> {
-    let mut file =
-        open_nofollow(path, OpenOptions::new().read(true)).map_err(|_| Unsupported::Unreadable)?;
-    let meta = file.metadata().map_err(|_| Unsupported::Unreadable)?;
-    if !meta.is_file() || before > meta.len() {
-        return Err(Unsupported::Unreadable);
-    }
+fn earlier_window(mut file: File, before: u64) -> Result<(u64, Vec<u8>), Unsupported> {
     let mut start = before.saturating_sub(INITIAL_BYTES);
     let mut bytes = Vec::new();
     loop {
@@ -245,18 +320,10 @@ fn earlier_window(path: &Path, before: u64) -> Result<(u64, Vec<u8>), Unsupporte
 
 /// Find a whole-record boundary, keeping the usual recent window and looking further back
 /// for the latest prompt and reply. Replay forwards so tool results see their requests.
-fn history_start(path: &Path, len: u64) -> io::Result<Option<u64>> {
+fn history_start(file: &mut File, len: u64) -> io::Result<Option<u64>> {
     if len <= INITIAL_BYTES {
         return Ok(Some(0));
     }
-    let mut file = open_nofollow(path, OpenOptions::new().read(true))?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-
     let base = len.saturating_sub(INITIAL_BYTES * READS_PER_CALL as u64);
     let mut bytes = vec![0; (len - base) as usize];
     let mut start = bytes.len();
@@ -264,7 +331,6 @@ fn history_start(path: &Path, len: u64) -> io::Result<Option<u64>> {
     let mut history = None;
     let mut prompt = false;
     let mut reply = false;
-    let mut probe = ChatParseState::new(LEADER_JOB);
     while start > 0 {
         let previous = start.saturating_sub(INITIAL_BYTES as usize);
         file.seek(SeekFrom::Start(base + previous as u64))?;
@@ -286,20 +352,13 @@ fn history_start(path: &Path, len: u64) -> io::Result<Option<u64>> {
             let Some(last) = end.replace(boundary) else {
                 continue;
             };
-            if let RecordClass::Shown(items) =
-                classify_line(&mut probe, &bytes[boundary..last], offset)
-            {
-                // Outside the usual window, extend only for a missing speaker. A log
-                // with just one speaker can still start near its end.
-                for item in items {
-                    match item.kind {
-                        ChatKind::LeaderMessage { .. } if !prompt => prompt = true,
-                        ChatKind::AgentMessage { .. } if !reply => reply = true,
-                        _ => continue,
-                    }
-                    history = Some(offset);
-                }
+            // Outside the usual window, extend only for a missing speaker.
+            match speaker(&bytes[boundary..last]) {
+                Some(Speaker::User) if !prompt => prompt = true,
+                Some(Speaker::Assistant) if !reply => reply = true,
+                _ => continue,
             }
+            history = Some(offset);
             if prompt && reply && offset <= len - INITIAL_BYTES {
                 break;
             }
@@ -345,7 +404,7 @@ fn clip(text: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, io::Write};
+    use std::{fs, io::Write};
 
     use tempfile::tempdir;
 
@@ -427,6 +486,87 @@ mod tests {
     }
 
     #[test]
+    fn replacement_of_equal_length_resets_the_reader_and_rejects_old_pages() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let previous = prompt(1, "old");
+        fs::write(&path, &previous).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        assert_eq!(texts(&tail.read()), ["old"]);
+
+        let other = dir.path().join("other.jsonl");
+        fs::write(&other, prompt(1, "new")).unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(tail.read_earlier(previous.len() as u64).unwrap().is_none());
+        let replaced = tail.read();
+        assert!(replaced.outcome.reset);
+        assert_eq!(texts(&replaced), ["new"]);
+        assert!(tail.read().outcome.items.is_empty());
+    }
+
+    #[test]
+    fn truncation_and_regrowth_between_polls_replays_from_a_whole_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, prompt(1, "old")).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        tail.read();
+        fs::write(&path, prompt(2, "replacement") + &prompt(3, "next")).unwrap();
+        let read = tail.read();
+        assert!(read.outcome.reset);
+        assert_eq!(texts(&read), ["replacement", "next"]);
+        assert_eq!(read.fallback, None);
+    }
+
+    #[test]
+    fn a_disappearing_file_discards_the_interrupted_record_and_open_commands() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let command = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"run","input":{"command":"ls"}}]}}"#;
+        fs::write(&path, format!("{command}\n{{\"type\":")).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        assert_eq!(tail.read().progress, Progress::Incomplete);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(tail.read().progress, Progress::Waiting);
+        let result =
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"run"}]}}"#;
+        fs::write(&path, format!("{result}\n{}", prompt(2, "new"))).unwrap();
+        let read = tail.read();
+        assert!(read.outcome.reset);
+        assert_eq!(read.outcome.items.len(), 1);
+        assert_eq!(texts(&read), ["new"]);
+    }
+
+    #[test]
+    fn a_partial_record_waits_but_a_damaged_completed_line_requires_the_terminal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, prompt(1, "first") + "{\"type\":").unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        let first = tail.read();
+        assert_eq!(texts(&first), ["first"]);
+        assert_eq!(first.progress, Progress::Incomplete);
+        assert_eq!(tail.read().fallback, None);
+        append(&path, &prompt(2, "next"));
+        assert_eq!(tail.read().fallback, Some(Unsupported::Malformed));
+    }
+
+    #[test]
+    fn an_unverifiable_new_reply_sets_the_terminal_reason() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, prompt(1, "question")).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        assert_eq!(tail.read().fallback, None);
+        append(
+            &path,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"    indented"}]}}"#,
+        );
+        append(&path, "\n");
+        assert_eq!(tail.read().fallback, Some(Unsupported::Mismatch));
+    }
+
+    #[test]
     fn pages_recover_evictions_even_within_the_initial_window() {
         use super::super::job_read::MAX_ITEMS;
 
@@ -442,7 +582,7 @@ mod tests {
         let mut items = latest.outcome.items;
         let mut before = latest.before;
         while before > 0 {
-            let page = tail.read_earlier(before).unwrap();
+            let page = tail.read_earlier(before).unwrap().unwrap();
             assert!(page.before < before);
             assert!(page.items.len() <= MAX_ITEMS);
             before = page.before;
@@ -474,7 +614,7 @@ mod tests {
         let mut tail = TranscriptTail::new(&path);
         let live = tail.read();
         assert!(live.skipped);
-        let page = tail.read_earlier(live.before).unwrap();
+        let page = tail.read_earlier(live.before).unwrap().unwrap();
         assert_eq!(page.before, 0);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].event_id.as_deref(), Some("u1"));
