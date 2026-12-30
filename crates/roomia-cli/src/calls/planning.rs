@@ -104,12 +104,14 @@ pub(super) fn plan_attempts(
         ref policy,
         ref jobs,
         auto,
-        tier,
+        level,
         ..
     } = *cx;
     // An explicit call is checked the same way from the CLI and from MCP.
     let checked = !auto;
-    let count = if options.mcp && tier == Tier::Light {
+    // A level 1 or 2 task may move to a second agent after any failure; a level 3 one only after a
+    // usage limit.
+    let count = if options.mcp && level != Level::Three {
         2
     } else {
         1
@@ -713,7 +715,7 @@ mod tests {
             detached: false,
             strict: false,
             auto: false,
-            tier: Tier::Light,
+            level: Level::Two,
         })
     }
     #[test]

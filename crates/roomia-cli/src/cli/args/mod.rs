@@ -2,10 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use roomia_core::{
-    call_policy::{Continue, parse_duration},
-    route::Tier,
-};
+use roomia_core::call_policy::{Continue, parse_duration};
 
 use crate::{cost, jobs_history, plugin, project_cmd, providers, sandbox_cmd, scores_cmd};
 
@@ -396,9 +393,6 @@ pub(crate) enum Action {
         /// Task text to route.
         #[arg(allow_hyphen_values = true)]
         task: String,
-        /// Require the light, medium, or heavy routing tier.
-        #[arg(long)]
-        tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
         #[arg(long)]
         kind: Option<String>,

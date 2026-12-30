@@ -17,7 +17,8 @@ use roomia_core::{
     quota::{Budgets, LimitReached, Quota},
     roles::{self, EditScope, Role},
     room::Room,
-    route::{ConversationOnLimit, Settings, Tier, infer_tier},
+    route::{ConversationOnLimit, Settings},
+    scores::Level,
     settings::{
         AboveDefault, AboveModes, ApprovalTimeout, Approvals, Settings as GeneralSettings,
         SettingsFile,
@@ -146,6 +147,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
         MenuStep::Start(kind, row) => (kind, row),
     };
     // The pick goes the normal way, as a call that names the row's agent, model and effort.
+    cx.level = kind.level;
     let auto = std::mem::replace(&mut cx.auto, false);
     options.model = Some(row.model.clone());
     options.effort.clone_from(&row.effort);

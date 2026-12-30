@@ -1646,7 +1646,7 @@
 "settings_view.default_app_leader" = "Padrão: {name} (Geral)"
 "settings_view.default_automatic_leader" = "Padrão: detecção automática"
 "settings_view.default_note_agent" = "Padrão: escolhido pelo roteamento"
-"settings_view.default_review_agent" = "Padrão: um agente leve de outro provedor"
+"settings_view.default_review_agent" = "Padrão: o agente de maior peso de outro provedor"
 "settings_view.default_review_model" = "Padrão: Haiku para o Claude; nos demais, o modelo do agente"
 "settings_view.default_value" = "Padrão: {value}"
 "settings_view.default_wiki_agent" = "Padrão: um agente barato disponível"

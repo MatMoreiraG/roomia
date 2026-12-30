@@ -12,7 +12,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
 4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A junior or senior call must also declare the files it may edit, move or only read (MCP `access`, CLI `--edit`, `--move`, `--read`), or it is refused before any spend; intern calls need none. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
-5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). The `light`, `medium`, and `heavy` routing tiers in `routing.toml` describe task difficulty. Roomia infers light or heavy from the task text. Use `--tier medium` to request medium explicitly. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
+5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). A call describes its task by `category` and `level`, which choose the rows of the model menu. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
 roomia drives each tool through its official CLI (`claude -p`, `codex exec`, `copilot -p`, `opencode run`, `agent -p`, `devin -p`) with your own login. It does not call model APIs and it does not read the CLIs' credential files.
@@ -304,7 +304,7 @@ room/
   costs.log       tokens and time per call
   sessions.json   one session id per agent
   room.toml       workspace, roles, protected paths, call and sandbox settings
-  routing.toml    tiers, weights and per-agent settings
+  routing.toml    weights and per-agent settings
 ```
 
 Workers don't listen in real time. Before a task they read the minutes and the board, do the work and leave the result in `deliverables/`. The leader reads it and moves on. The state lives in the room and not in the leader's head, so you can change leaders and the new one picks up from the files.
@@ -353,7 +353,7 @@ The leader and the user are not restricted. Everything below applies to agents r
 
 Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] senior` off, never on. You can still approve a single call above an agent's role. `roomia agents` and MCP `room_status` list what was ignored.
 
-Roles are separate from routing tiers:
+Roles are separate from routing:
 
 | Role | What it can do | Highest role by default for |
 | --- | --- | --- |

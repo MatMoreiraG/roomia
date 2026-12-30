@@ -482,7 +482,6 @@ pub struct Inputs<'a> {
     pub paths: &'a [String],
     pub workspace: &'a Path,
     pub max_tasks: usize,
-    pub tier: Option<String>,
     pub kind: Option<String>,
     /// Route ranking, best first; empty with `route_error` when routing failed.
     pub ranked: Vec<Ranked>,
@@ -538,8 +537,6 @@ pub struct Plan {
     pub id: String,
     pub created: DateTime<Utc>,
     pub goal: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -715,7 +712,6 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
         id: new_id(inputs.now),
         created: inputs.now,
         goal: goal.to_owned(),
-        tier: inputs.tier,
         kind: inputs.kind,
         warnings,
         tasks,
@@ -1142,7 +1138,6 @@ mod tests {
             paths,
             workspace,
             max_tasks: 4,
-            tier: None,
             kind: None,
             ranked,
             route_error: None,

@@ -453,7 +453,6 @@ pub(crate) fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
         PlanAction::Propose {
             goal,
             paths,
-            tier,
             kind,
             max_tasks,
         } => {
@@ -463,7 +462,6 @@ pub(crate) fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
                 plan::Request {
                     goal: &goal,
                     paths: &paths,
-                    tier,
                     kind,
                     max_tasks,
                     client: leader,

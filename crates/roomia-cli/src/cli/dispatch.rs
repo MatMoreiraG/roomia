@@ -499,10 +499,9 @@ pub(crate) fn run(
         } => println!("{}", calls::salvage(&Room::open(room_path)?, &id)?),
         Action::Route {
             task,
-            tier,
             kind,
             session_hours,
-        } => route_command(task, tier, kind, session_hours, room_path)?,
+        } => route_command(task, kind, session_hours, room_path)?,
         Action::Plan { action } => plan_command(action, room_path)?,
         Action::Vault { action } => vault_command(action, &cwd, room_path)?,
         Action::Note { action } => note_command(action, &cwd, room_path)?,

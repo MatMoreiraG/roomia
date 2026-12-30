@@ -1667,7 +1667,7 @@
 "settings_view.default_model" = "Usual model"
 "settings_view.default_model_help" = "The status line hides a job's model when it is this one."
 "settings_view.default_note_agent" = "Default: chosen by routing"
-"settings_view.default_review_agent" = "Default: a light agent of another provider"
+"settings_view.default_review_agent" = "Default: the highest-weight agent of another provider"
 "settings_view.default_review_model" = "Default: Haiku for Claude, else the agent's model"
 "settings_view.default_theme_label" = "Default (theme.toml)"
 "settings_view.default_value" = "Default: {value}"
