@@ -18,6 +18,8 @@ use roomia_core::meeting::{
     slots::{Rooms, Slot},
 };
 
+use super::line_input::LineInput;
+
 /// Maximum number of navigation entries kept in back/forward history.
 const MAX_HISTORY: usize = 32;
 
@@ -447,6 +449,71 @@ impl Operations {
     }
 }
 
+/// Why a meeting room could not be added or renamed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomNameError {
+    Empty,
+    Duplicate,
+    Occupied(String),
+    Missing(String),
+    /// The room list or a meeting record cannot be read, so occupancy is unknown.
+    Unreadable,
+    /// A meeting is being started or proposed for the room.
+    Busy,
+    /// Saving failed with this message.
+    Failed(String),
+}
+
+/// The meeting room name being typed in the rail.
+#[derive(Debug)]
+pub struct RoomEdit {
+    /// The room being renamed, or `None` when adding one.
+    pub target: Option<String>,
+    pub input: LineInput,
+    pub error: Option<RoomNameError>,
+    pub saving: bool,
+}
+
+/// The ordered room names after adding `name`, or renaming `target` to it. `None` when nothing
+/// changes.
+pub fn edited_room_names(
+    rooms: &Rooms,
+    target: Option<&str>,
+    name: &str,
+) -> Result<Option<Vec<String>>, RoomNameError> {
+    if !rooms.unreadable.is_empty() || rooms.slots.is_empty() {
+        return Err(RoomNameError::Unreadable);
+    }
+    let name = name.trim();
+    let mut names: Vec<String> = rooms.slots.iter().map(|slot| slot.name.clone()).collect();
+    let index = match target {
+        Some(target) => {
+            let Some(index) = names.iter().position(|other| other == target) else {
+                return Err(RoomNameError::Missing(target.to_owned()));
+            };
+            if rooms.slots[index].active.is_some() {
+                return Err(RoomNameError::Occupied(target.to_owned()));
+            }
+            Some(index)
+        }
+        None => None,
+    };
+    if name.is_empty() {
+        return Err(RoomNameError::Empty);
+    }
+    if target == Some(name) {
+        return Ok(None);
+    }
+    if names.iter().any(|other| other == name) {
+        return Err(RoomNameError::Duplicate);
+    }
+    match index {
+        Some(index) => names[index] = name.to_owned(),
+        None => names.push(name.to_owned()),
+    }
+    Ok(Some(names))
+}
+
 /// Pure state of the Planning tab for one workspace room.
 #[derive(Debug, Default)]
 pub struct PlanningTab {
@@ -464,6 +531,7 @@ pub struct PlanningTab {
     archive_section: ArchiveSection,
     back_stack: Vec<Selection>,
     forward_stack: Vec<Selection>,
+    room_edit: Option<RoomEdit>,
 }
 
 impl PlanningTab {
@@ -496,6 +564,7 @@ impl PlanningTab {
         self.archive_section = ArchiveSection::Minutes;
         self.back_stack.clear();
         self.forward_stack.clear();
+        self.room_edit = None;
         true
     }
 
@@ -621,6 +690,113 @@ impl PlanningTab {
                 .any(|meeting| !meeting.damage().is_empty())
     }
 
+    // ---- adding and renaming rooms ----
+
+    /// Whether the room list can be changed: it and every meeting record were read.
+    pub fn can_configure_rooms(&self) -> bool {
+        self.loaded && self.rooms.unreadable.is_empty() && !self.rooms.slots.is_empty()
+    }
+
+    pub fn room_edit(&self) -> Option<&RoomEdit> {
+        self.room_edit.as_ref()
+    }
+
+    /// Opens the name field to add a room (`None`) or rename an idle one.
+    pub fn begin_room_edit(&mut self, target: Option<&str>) -> bool {
+        let idle = target.is_none_or(|target| {
+            self.rooms
+                .slots
+                .iter()
+                .any(|slot| slot.name == target && slot.active.is_none())
+        });
+        if !idle
+            || !self.can_configure_rooms()
+            || self.room_edit.as_ref().is_some_and(|edit| edit.saving)
+        {
+            return false;
+        }
+        self.room_edit = Some(RoomEdit {
+            target: target.map(str::to_owned),
+            input: LineInput::new(target.unwrap_or_default()),
+            error: None,
+            saving: false,
+        });
+        true
+    }
+
+    /// The open name field, unless it is being saved.
+    pub fn room_edit_mut(&mut self) -> Option<&mut RoomEdit> {
+        self.room_edit.as_mut().filter(|edit| !edit.saving)
+    }
+
+    pub fn cancel_room_edit(&mut self) {
+        self.room_edit.take_if(|edit| !edit.saving);
+    }
+
+    /// Validates the typed name and returns what to save as `(target, name)`. An unchanged name
+    /// closes the field; an invalid one keeps it open with its error.
+    pub fn begin_room_save(&mut self) -> Option<(Option<String>, String)> {
+        let edit = self.room_edit.as_mut().filter(|edit| !edit.saving)?;
+        let name = edit.input.text().trim().to_owned();
+        match edited_room_names(&self.rooms, edit.target.as_deref(), &name) {
+            Ok(Some(_)) => {
+                edit.saving = true;
+                edit.error = None;
+                let target = edit.target.clone();
+                self.invalidate_refresh();
+                Some((target, name))
+            }
+            Ok(None) => {
+                self.room_edit = None;
+                None
+            }
+            Err(error) => {
+                edit.error = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Applies the saved room list, carrying a renamed room's draft and selection to its new
+    /// name. A failure keeps the field open with the typed name.
+    pub fn finish_room_save(&mut self, result: Result<Rooms, RoomNameError>) {
+        let Some(mut edit) = self.room_edit.take_if(|edit| edit.saving) else {
+            return;
+        };
+        match result {
+            Ok(rooms) => {
+                if let Some(old) = edit.target.as_deref() {
+                    self.move_room(old, edit.input.text().trim());
+                }
+                if let Some(token) = self.begin_refresh() {
+                    self.apply_refresh(token, Ok(rooms));
+                    self.ensure_selected_draft();
+                }
+            }
+            Err(error) => {
+                edit.saving = false;
+                edit.error = Some(error);
+                self.room_edit = Some(edit);
+            }
+        }
+    }
+
+    fn move_room(&mut self, old: &str, new: &str) {
+        if let Some(mut draft) = self.drafts.remove(old) {
+            draft.slot = new.to_owned();
+            self.drafts.insert(new.to_owned(), draft);
+        }
+        let history = self
+            .back_stack
+            .iter_mut()
+            .chain(self.forward_stack.iter_mut());
+        for selection in history.chain([&mut self.selection]) {
+            if matches!(selection, Selection::Slot(name) if name == old) {
+                *selection = Selection::Slot(new.to_owned());
+            }
+        }
+    }
+
     // ---- room and meeting selection ----
 
     pub fn selection(&self) -> &Selection {
@@ -632,6 +808,8 @@ impl PlanningTab {
         self.selection = Selection::Overview;
         self.back_stack.clear();
         self.forward_stack.clear();
+        // A save in flight still has to move the renamed room's draft.
+        self.room_edit.take_if(|edit| !edit.saving);
     }
 
     pub fn open_overview(&mut self) -> bool {
@@ -1530,5 +1708,121 @@ mod tests {
                 meeting,
             } if meeting.id() == m1.id()
         ));
+    }
+
+    fn planning_tab(room: &Path) -> PlanningTab {
+        let mut tab = PlanningTab::new();
+        tab.set_room(room.to_owned());
+        let token = tab.begin_refresh().unwrap();
+        tab.apply_refresh(token, Ok(Rooms::load(room).unwrap()));
+        tab
+    }
+
+    fn room_names(tab: &PlanningTab) -> Vec<&str> {
+        tab.slots().iter().map(|slot| slot.name.as_str()).collect()
+    }
+
+    fn type_name(tab: &mut PlanningTab, name: &str) {
+        tab.room_edit_mut().unwrap().input = LineInput::new(name);
+    }
+
+    #[test]
+    fn a_renamed_room_keeps_its_draft_and_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = planning_tab(dir.path());
+        assert!(tab.select_slot("Cedar"));
+        tab.selected_draft_mut().unwrap().set_topic("Keep me");
+
+        assert!(tab.begin_room_edit(Some("Cedar")));
+        type_name(&mut tab, "  Birch ");
+        let saved = tab.begin_room_save();
+        assert_eq!(saved, Some((Some("Cedar".into()), "Birch".into())));
+        assert!(tab.room_edit_mut().is_none());
+
+        let names = edited_room_names(tab.rooms(), Some("Cedar"), "Birch")
+            .unwrap()
+            .unwrap();
+        Rooms::configure(dir.path(), &names).unwrap();
+        tab.finish_room_save(Ok(Rooms::load(dir.path()).unwrap()));
+
+        assert!(tab.room_edit().is_none());
+        assert_eq!(tab.selection(), &Selection::Slot("Birch".into()));
+        let draft = tab.selected_draft().unwrap();
+        assert_eq!(
+            (draft.slot.as_str(), draft.topic.as_str()),
+            ("Birch", "Keep me")
+        );
+        assert!(tab.draft("Cedar").is_none());
+        let reopened = planning_tab(dir.path());
+        assert_eq!(
+            room_names(&reopened),
+            ["Atlas", "Birch", "Orbit", "Horizon"]
+        );
+    }
+
+    #[test]
+    fn an_added_room_is_last_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let tab = planning_tab(dir.path());
+        let names = edited_room_names(tab.rooms(), None, "Annex")
+            .unwrap()
+            .unwrap();
+        Rooms::configure(dir.path(), &names).unwrap();
+        let reopened = planning_tab(dir.path());
+        assert_eq!(
+            room_names(&reopened),
+            ["Atlas", "Cedar", "Orbit", "Horizon", "Annex"]
+        );
+    }
+
+    #[test]
+    fn invalid_names_and_failed_saves_keep_the_field_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = planning_tab(dir.path());
+        assert!(tab.begin_room_edit(None));
+        for (name, error) in [
+            ("  ", RoomNameError::Empty),
+            ("Atlas", RoomNameError::Duplicate),
+        ] {
+            type_name(&mut tab, name);
+            assert_eq!(tab.begin_room_save(), None);
+            assert_eq!(tab.room_edit().unwrap().error, Some(error));
+        }
+
+        type_name(&mut tab, "Annex");
+        assert!(tab.begin_room_save().is_some());
+        tab.enter_tab();
+        tab.finish_room_save(Err(RoomNameError::Failed("disk full".into())));
+        let edit = tab.room_edit().unwrap();
+        assert_eq!(edit.input.text(), "Annex");
+        assert!(!edit.saving);
+
+        assert!(tab.begin_room_edit(Some("Atlas")));
+        assert_eq!(tab.begin_room_save(), None);
+        assert!(tab.room_edit().is_none());
+    }
+
+    #[test]
+    fn occupied_and_unreadable_rooms_are_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = Meeting::create(dir.path(), "A", "Topic", Utc::now()).unwrap();
+        let mut rooms = Rooms {
+            slots: vec![Slot {
+                name: "Atlas".into(),
+                active: Some(meeting),
+            }],
+            ..Rooms::default()
+        };
+        assert_eq!(
+            edited_room_names(&rooms, Some("Atlas"), "Birch"),
+            Err(RoomNameError::Occupied("Atlas".into()))
+        );
+        assert!(edited_room_names(&rooms, None, "Birch").is_ok());
+
+        rooms.unreadable.push("damaged.json".into());
+        assert_eq!(
+            edited_room_names(&rooms, None, "Birch"),
+            Err(RoomNameError::Unreadable)
+        );
     }
 }

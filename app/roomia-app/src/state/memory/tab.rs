@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::line_input::LineInput;
 
 /// Per-person file in the roomia config folder remembering the chosen 3D graph shape.
 const GRAPH_SHAPE_FILE: &str = "graph-shape.toml";
@@ -105,6 +106,72 @@ pub struct Editor {
     pub is_new: bool,
 }
 
+/// Whether core takes a comment on the note at `path`: an agent or the leader wrote it, and it
+/// is in a folder comments may change (`Vault::change_note` refuses the rest).
+pub fn can_comment(path: &str, writer: Option<&str>) -> bool {
+    matches!(
+        path.split_once('/'),
+        Some(("knowledge" | "decisions" | "open", _))
+    ) && writer.is_some_and(|writer| writer != "roomia")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentStatus {
+    Editing,
+    Saving,
+    /// The text now in the note.
+    Saved(String),
+    /// Why it was not saved; the draft is kept.
+    Failed(String),
+}
+
+/// The comment being written on one note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteComment {
+    /// The note the draft belongs to, whichever note is selected by the time it is saved.
+    pub path: String,
+    pub input: LineInput,
+    pub status: CommentStatus,
+}
+
+impl NoteComment {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            input: LineInput::default(),
+            status: CommentStatus::Editing,
+        }
+    }
+
+    pub fn saving(&self) -> bool {
+        self.status == CommentStatus::Saving
+    }
+
+    /// The text to save, unless it is blank or a save is in flight.
+    pub fn submit(&mut self) -> Option<String> {
+        let text = self.input.text().trim().to_owned();
+        if self.saving() || text.is_empty() {
+            return None;
+        }
+        self.status = CommentStatus::Saving;
+        Some(text)
+    }
+
+    fn finish(&mut self, result: Result<(), String>) {
+        if !self.saving() {
+            return;
+        }
+        self.status = match result {
+            Ok(()) => {
+                let saved = self.input.text().trim().to_owned();
+                self.input = LineInput::default();
+                CommentStatus::Saved(saved)
+            }
+            Err(error) => CommentStatus::Failed(error),
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultResultKind {
     Rebuild,
@@ -144,6 +211,10 @@ pub struct MemoryTab {
     /// Finder box text, arrow row and recent notes. Not persisted.
     pub finder_query: String,
     pub finder_row: usize,
+    /// The Graph view's "Find a note": box text, arrow row and the notes it lists.
+    pub graph_find_query: String,
+    pub graph_find_row: usize,
+    pub graph_find_hits: Vec<Hit>,
     pub recents: Recents,
     pub view: MemoryView,
     /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
@@ -165,6 +236,8 @@ pub struct MemoryTab {
     graph_indices: Vec<usize>,
     pub editor: Option<Editor>,
     pub saving: bool,
+    /// The comment box of the note view. Not persisted.
+    pub comment: Option<NoteComment>,
     /// Vault folder for "Open folder as vault" help, after the Obsidian button found the vault
     /// unknown or its config unreadable. Not persisted.
     pub obsidian_help: Option<PathBuf>,
@@ -241,6 +314,9 @@ pub struct BodyRequest {
 /// Rows the Finder lists at most.
 pub const FINDER_ROWS: usize = 12;
 
+/// Rows the Graph view's "Find a note" lists at most.
+pub const GRAPH_FIND_ROWS: usize = 6;
+
 /// How often the full read that computes staleness runs while a room stays open. The refresh
 /// between two passes reads only the notes the stat walk or `git diff` names; a new note shows
 /// `Unknown` until the next pass. TODO(H13): no hardware knob sets this yet.
@@ -272,6 +348,9 @@ impl Default for MemoryTab {
             search: String::new(),
             finder_query: String::new(),
             finder_row: 0,
+            graph_find_query: String::new(),
+            graph_find_row: 0,
+            graph_find_hits: Vec::new(),
             recents: Recents::default(),
             view: MemoryView::Notes,
             show_logs: true,
@@ -286,6 +365,7 @@ impl Default for MemoryTab {
             graph_indices: Vec::new(),
             editor: None,
             saving: false,
+            comment: None,
             obsidian_help: None,
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
@@ -400,8 +480,10 @@ impl MemoryTab {
         self.about_focused = false;
         self.history.clear();
         self.graph_indices.clear();
+        self.set_graph_find_query(String::new());
         self.editor = None;
         self.saving = false;
+        self.comment = None;
         self.page_rebuild.clear();
         self.note_refresh.clear();
         self.note_review.clear();
@@ -880,6 +962,8 @@ impl MemoryTab {
         } else {
             self.recompute_visible_mask();
         }
+        // The listed notes came from the old snapshot.
+        self.graph_find_hits = self.graph_search();
         Some(Retired {
             _snapshot: old_snapshot,
             _graph: old_graph,
@@ -1027,6 +1111,48 @@ impl MemoryTab {
                 .cloned()
                 .collect()
         })
+    }
+
+    /// Sets the Graph view's box text and lists the notes that fit it, best first.
+    pub fn set_graph_find_query(&mut self, query: String) {
+        self.graph_find_query = query;
+        self.graph_find_row = 0;
+        self.graph_find_hits = self.graph_search();
+    }
+
+    /// The notes with a point in the graph that fit the box text; none while it is blank.
+    fn graph_search(&self) -> Vec<Hit> {
+        if self.graph_find_query.trim().is_empty() {
+            return Vec::new();
+        }
+        self.with_finder_candidates(|candidates| {
+            let points: Vec<Candidate> = (candidates.iter())
+                .filter(|note| self.graph.index_of(note.path).is_some())
+                .copied()
+                .collect();
+            finder::search(
+                &self.graph_find_query,
+                &points,
+                &self.recents,
+                GRAPH_FIND_ROWS,
+            )
+        })
+    }
+
+    /// Asks the graph to aim at the point of the note at `path`, revealing it if the filters
+    /// hide it. The view and the reader's selected note stay as they are. `false` when the
+    /// note has no point.
+    pub fn focus_graph_note(&mut self, path: &str) -> bool {
+        if self.graph.index_of(path).is_none() {
+            return false;
+        }
+        self.update_temp_revealed_for(path);
+        self.graph.focus_on_entry = Some(path.to_owned());
+        // Drops a click on another point that still waits for the double-click time.
+        self.graph.click += 1;
+        self.graph.hover = None;
+        self.graph.hover_region = None;
+        true
     }
 
     /// Builds the Finder's candidates from the notes and hands them to `f`.
@@ -1239,6 +1365,24 @@ impl MemoryTab {
         self.snapshot
             .as_deref()
             .is_some_and(|snapshot| matches!(snapshot, Ok(snapshot) if snapshot.obsidian_installed))
+    }
+
+    /// Opens the comment box on the note at `path`, keeping an unsaved draft for it. A save in
+    /// flight keeps the box it came from.
+    pub fn open_comment(&mut self, path: &str) {
+        let keep = self.comment.as_ref().is_some_and(|comment| {
+            comment.saving()
+                || (comment.path == path && !matches!(comment.status, CommentStatus::Saved(_)))
+        });
+        if !keep {
+            self.comment = Some(NoteComment::new(path));
+        }
+    }
+
+    pub fn finish_comment(&mut self, path: &str, result: Result<(), String>) {
+        if let Some(comment) = self.comment.as_mut().filter(|comment| comment.path == path) {
+            comment.finish(result);
+        }
     }
 
     pub fn begin_edit(&mut self, path: String, text: String, is_new: bool) {

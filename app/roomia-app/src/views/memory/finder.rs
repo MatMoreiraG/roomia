@@ -262,6 +262,166 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    /// The "Find a note" box of the graph's toolbar.
+    pub(in crate::views) fn graph_find_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let focused = self.memory_input == super::MemoryInput::GraphFinder;
+        let query = &self.memory.graph_find_query;
+        div()
+            .id("memory-graph-find")
+            .track_focus(&self.graph_find_focus)
+            .flex_none()
+            .w(px(220.))
+            .px(px(s.pad_small))
+            .h(px(s.button + s.small))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .border_1()
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .rounded(px(theme.radii.button))
+            .text_size(px(s.text_small))
+            .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
+            .child(if query.is_empty() {
+                words::find_note_placeholder().to_owned()
+            } else {
+                query.clone()
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.memory_input = super::MemoryInput::GraphFinder;
+                    this.memory_cursor = this.memory.graph_find_query.chars().count();
+                    this.graph_find_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.graph_find_key(event, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The notes listed over the graph while its box has text.
+    pub(in crate::views) fn graph_find_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.memory_input != super::MemoryInput::GraphFinder
+            || self.memory.graph_find_query.trim().is_empty()
+        {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let hits = &self.memory.graph_find_hits;
+        let row = self.memory.graph_find_row.min(hits.len().saturating_sub(1));
+        let list = div()
+            .absolute()
+            .top(px(s.pad_small))
+            .right(px(s.pad))
+            .w(px(300.))
+            .flex()
+            .flex_col()
+            .p(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.raised))
+            .text_size(px(s.text_small))
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .when(hits.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(s.pad_small))
+                        .text_color(hsla(c.faint))
+                        .child(words::no_note_matches()),
+                )
+            })
+            .children(hits.iter().enumerate().map(|(position, hit)| {
+                let path = hit.path.clone();
+                let selected = position == row;
+                div()
+                    .id(("memory-graph-find-hit", position))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .px(px(s.pad_small))
+                    .py(px(s.pad_small / 2.0))
+                    .rounded(px(theme.radii.row))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(hsla(c.hover)))
+                    .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(hsla(c.text))
+                            .child(hit.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(hsla(c.faint))
+                            .child(hit.path.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_graph_note(&path, cx);
+                    }))
+            }));
+        Some(list.into_any_element())
+    }
+
+    /// Aims the graph at the chosen note's point and leaves the box; the Graph view stays.
+    fn choose_graph_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.memory.focus_graph_note(path) {
+            self.memory.set_graph_find_query(String::new());
+            self.memory_input = super::MemoryInput::None;
+        }
+        cx.notify();
+    }
+
+    /// Keys in the graph's box, as in the Finder box.
+    fn graph_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.as_str() {
+            "up" | "down" => {
+                let len = self.memory.graph_find_hits.len();
+                let by = if keystroke.key == "up" { -1 } else { 1 };
+                self.memory.graph_find_row =
+                    crate::state::finder::step(self.memory.graph_find_row, by, len);
+            }
+            "enter" => {
+                let hits = &self.memory.graph_find_hits;
+                let row = self.memory.graph_find_row.min(hits.len().saturating_sub(1));
+                if let Some(path) = hits.get(row).map(|hit| hit.path.clone()) {
+                    self.choose_graph_note(&path, cx);
+                }
+                return;
+            }
+            "escape" => {
+                self.memory.set_graph_find_query(String::new());
+                self.memory_input = super::MemoryInput::None;
+            }
+            key => {
+                let typed = typed(
+                    keystroke.key_char.as_deref(),
+                    keystroke.modifiers.control,
+                    keystroke.modifiers.platform,
+                );
+                let mut chars: Vec<char> = self.memory.graph_find_query.chars().collect();
+                edit_chars(&mut chars, &mut self.memory_cursor, key, typed);
+                let query: String = chars.into_iter().collect();
+                if query != self.memory.graph_find_query {
+                    self.memory.set_graph_find_query(query);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn memory_search(&self, search: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;

@@ -118,7 +118,9 @@ impl RoomiaApp {
                 }
                 cx.notify();
             }
-            super::MemoryInput::Finder | super::MemoryInput::Title => {}
+            super::MemoryInput::Finder
+            | super::MemoryInput::GraphFinder
+            | super::MemoryInput::Title => {}
             super::MemoryInput::Editor => {
                 let Some(editor) = &mut self.memory.editor else {
                     return;
