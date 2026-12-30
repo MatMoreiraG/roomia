@@ -296,10 +296,14 @@ impl RenderOnce for Prose {
     }
 }
 
-fn avatar(ctx: &ChatCtx, author: ChatAuthor, size_px: f32) -> AnyElement {
-    let theme = ctx.theme;
+pub(in crate::views) fn avatar(
+    theme: &Theme,
+    author: ChatAuthor,
+    agent: Option<(&str, &str)>,
+    size_px: f32,
+    glyph: f32,
+) -> AnyElement {
     let c = &theme.colors;
-    let glyph = size_px * 0.6;
     let slot = div()
         .flex_none()
         .size(px(size_px))
@@ -307,14 +311,8 @@ fn avatar(ctx: &ChatCtx, author: ChatAuthor, size_px: f32) -> AnyElement {
         .items_center()
         .justify_center()
         .rounded_full();
-    // A job's agent and the leader transcript's replies come from a known program.
-    let program = match author {
-        ChatAuthor::Agent => true,
-        ChatAuthor::Leader => ctx.prompt_name.is_some(),
-        ChatAuthor::You | ChatAuthor::Roomia => false,
-    };
-    if program {
-        let drawn = icon_style::icon(theme, ctx.agent_name, ctx.agent_name);
+    if let Some((account, program)) = agent {
+        let drawn = icon_style::icon(theme, account, program);
         return slot
             .child(agent_icon(drawn, glyph, c.text))
             .into_any_element();
@@ -331,7 +329,7 @@ fn avatar(ctx: &ChatCtx, author: ChatAuthor, size_px: f32) -> AnyElement {
 }
 
 /// The avatar beside the sender line and, under it, `body`.
-fn message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> AnyElement {
+fn chat_message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -365,23 +363,45 @@ fn message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> Any
                     .child(SharedString::from(small.to_owned())),
             )
         });
+    let program = match author {
+        ChatAuthor::Agent => true,
+        ChatAuthor::Leader => ctx.prompt_name.is_some(),
+        ChatAuthor::You | ChatAuthor::Roomia => false,
+    };
+    let badge = avatar(
+        theme,
+        author,
+        program.then_some((ctx.agent_name, ctx.agent_name)),
+        size_px,
+        size_px * 0.6,
+    );
+    message_row(badge, sender, body, s.pad, s.tiny).into_any_element()
+}
+
+/// Shared avatar column and stacked sender and message, with gaps set by the surface.
+pub(in crate::views) fn message_row(
+    badge: impl IntoElement,
+    sender: impl IntoElement,
+    body: impl IntoElement,
+    column_gap: f32,
+    row_gap: f32,
+) -> gpui::Div {
     div()
         .w_full()
         .flex()
         .items_start()
-        .gap(px(s.pad))
-        .child(avatar(ctx, author, size_px))
+        .gap(px(column_gap))
+        .child(badge)
         .child(
             div()
                 .min_w_0()
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(s.tiny))
+                .gap(px(row_gap))
                 .child(sender)
                 .child(body),
         )
-        .into_any_element()
 }
 
 /// The tag under a message for a task or file it names.
@@ -473,7 +493,7 @@ fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str)
                     }),
                 ))
             });
-    message_row(ctx, author, body)
+    chat_message_row(ctx, author, body)
 }
 
 /// The sections added around a job's task, by name and author.
@@ -500,7 +520,7 @@ fn additions_row(ctx: &ChatCtx, parts: Option<&[PromptPartView]>) -> AnyElement 
         .text_size(px(s.text_small))
         .text_color(hsla(c.muted))
         .children(lines.into_iter().map(SharedString::from));
-    message_row(ctx, ChatAuthor::Roomia, body)
+    chat_message_row(ctx, ChatAuthor::Roomia, body)
 }
 
 /// A run of commands and file changes, folded.
