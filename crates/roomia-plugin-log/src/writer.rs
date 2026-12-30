@@ -93,6 +93,10 @@ pub struct Writer {
     last_seq: u64,
     last_hash: String,
     durable: Head,
+    /// Half a record may stand after `file_len`.
+    dirty: bool,
+    /// `ID.head` is older than `durable`.
+    head_due: bool,
     pending: Vec<Pending>,
     last_flush: Instant,
     opened_at: DateTime<Utc>,
@@ -125,8 +129,15 @@ impl Writer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(io_err(&current)(e)),
         };
-        let (lines, torn) = split_lines(&current_bytes);
-        let torn_bytes = torn.len() as u64;
+        let head = read_head(dir, id)?;
+        let head_seq = match &head {
+            HeadState::Present(h) => h.seq,
+            _ => 0,
+        };
+        let (mut lines, _) = split_lines(&current_bytes);
+        lines.truncate(kept_lines(&lines, head_seq));
+        let kept_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+        let torn_bytes = (current_bytes.len() - kept_bytes) as u64;
         let mut tail_line: Option<Vec<u8>> = lines.last().map(|l| l.to_vec());
         if tail_line.is_none() {
             for n in rotated.iter().rev() {
@@ -139,11 +150,6 @@ impl Writer {
             }
         }
 
-        let head = read_head(dir, id)?;
-        let head_seq = match &head {
-            HeadState::Present(h) => h.seq,
-            _ => 0,
-        };
         let tip = match tail_line {
             None => None,
             Some(line) => {
@@ -200,7 +206,7 @@ impl Writer {
 
         // The tail is consistent with the head: whatever is torn after it is crash residue.
         if torn_bytes > 0 {
-            cut(&current, current_bytes.len() as u64 - torn_bytes).map_err(io_err(&current))?;
+            cut(&current, kept_bytes as u64).map_err(io_err(&current))?;
         }
 
         let (last_seq, last_hash) = match &tip {
@@ -242,6 +248,8 @@ impl Writer {
                 seq: last_seq,
                 hash: last_hash,
             },
+            dirty: false,
+            head_due: false,
             pending: Vec::new(),
             last_flush: Instant::now(),
             opened_at: Utc::now(),
@@ -344,8 +352,13 @@ impl Writer {
 
     /// Writes every waiting record, rotating as needed, fsyncs, and replaces `ID.head`.
     pub fn flush(&mut self) -> Result<(), LogError> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && !self.head_due {
             return Ok(());
+        }
+        // The next record must not stand after half of one.
+        if self.dirty {
+            cut(&self.current, self.file_len).map_err(io_err(&self.current))?;
+            self.dirty = false;
         }
         let max = self.options.max_segment_bytes;
         while !self.pending.is_empty() {
@@ -362,8 +375,8 @@ impl Writer {
             if count > 0 {
                 let written = self.file.write_all(&chunk);
                 if let Err(error) = written.and_then(|()| self.file.sync_data()) {
-                    // The records still wait. The next flush must not write after half of one.
-                    let _ = cut(&self.current, self.file_len);
+                    // The records still wait.
+                    self.dirty = cut(&self.current, self.file_len).is_err();
                     return Err(io_err(&self.current)(error));
                 }
                 self.file_len += chunk.len() as u64;
@@ -373,12 +386,14 @@ impl Writer {
                     hash: last.hash.clone(),
                 };
                 self.pending.drain(..count);
+                self.head_due = true;
             }
             if !self.pending.is_empty() {
                 self.rotate()?;
             }
         }
         write_head(&self.dir, &self.plugin.id, &self.durable)?;
+        self.head_due = false;
         self.last_flush = Instant::now();
         Ok(())
     }
@@ -456,6 +471,41 @@ impl Writer {
     }
 }
 
+/// How many of the lines to keep. The head is written after the lines up to it are on the disk. The
+/// ones after it may not have been when the power went, so they end at the first bad one.
+fn kept_lines(lines: &[&[u8]], head_seq: u64) -> usize {
+    let record = |line: &[u8]| {
+        serde_json::from_slice::<Record>(line)
+            .ok()
+            .filter(|record| record.compute_hash().as_ref() == Some(&record.hash))
+    };
+    let after_head = |line: &&[u8]| record(line).is_none_or(|record| record.seq > head_seq);
+    let mut kept = lines.len()
+        - lines
+            .iter()
+            .rev()
+            .take_while(|line| after_head(line))
+            .count();
+    if head_seq == 0 {
+        kept = 0;
+    } else if kept == 0 {
+        // The head's own line is damaged or in the segment before. `open` checks that.
+        let first = lines.first().and_then(|line| record(line));
+        if first.is_none_or(|first| first.seq != head_seq + 1) {
+            return lines.len();
+        }
+    }
+    let mut last: Option<Record> = kept.checked_sub(1).and_then(|n| record(lines[n]));
+    while let Some(next) = lines.get(kept).and_then(|line| record(line)) {
+        if last.is_some_and(|last| next.seq != last.seq + 1 || next.prev != last.hash) {
+            break;
+        }
+        last = Some(next);
+        kept += 1;
+    }
+    kept
+}
+
 /// Shorten a file. Windows allows it only on a handle that was not opened to append.
 fn cut(path: &Path, len: u64) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
@@ -468,5 +518,130 @@ impl Drop for Writer {
         if !self.closed {
             let _ = self.finish();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Note, current_path, head_path, verify};
+
+    fn open(dir: &Path) -> Writer {
+        let plugin = Plugin {
+            id: "hello".into(),
+            version: "1.0.0".into(),
+            module: "0".repeat(64),
+        };
+        let options = Options {
+            flush_interval: Duration::MAX,
+            ..Options::default()
+        };
+        Writer::open(dir, plugin, Utc::now(), options).unwrap()
+    }
+
+    fn write(writer: &mut Writer, count: usize) {
+        for _ in 0..count {
+            writer
+                .append(Entry::new(Kind::Call, "timer.clear"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind_and_loses_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut writer = open(dir);
+        write(&mut writer, 2);
+        writer.flush().unwrap();
+        // This handle cannot write, and there is no file to clean up at that path.
+        let current = std::mem::replace(&mut writer.current, dir.join("missing"));
+        let file = std::mem::replace(&mut writer.file, File::open(&current).unwrap());
+        write(&mut writer, 2);
+        assert!(writer.flush().is_err());
+        // What a disk that ran full in the middle of a record leaves.
+        let mut half = open_append(&current).unwrap();
+        half.write_all(b"{\"seq\":3,").unwrap();
+        writer.file = file;
+        assert!(writer.flush().is_err(), "it wrote after half a record");
+        writer.current = current;
+        writer.close().unwrap();
+        let report = verify(dir, "hello").unwrap();
+        assert!(report.is_intact(), "{}", report.summary());
+        assert_eq!((report.records, report.notes.len()), (4, 0));
+    }
+
+    #[test]
+    fn a_head_that_was_not_written_is_written_by_the_next_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("log");
+        let mut writer = open(&dir);
+        write(&mut writer, 1);
+        let gone = tmp.path().join("gone");
+        fs::rename(&dir, &gone).unwrap();
+        assert!(writer.flush().is_err());
+        assert_eq!(writer.pending(), 0);
+        fs::rename(&gone, &dir).unwrap();
+        writer.close().unwrap();
+        assert_eq!(verify(&dir, "hello").unwrap().notes, []);
+    }
+
+    #[test]
+    fn records_that_a_power_cut_damaged_after_the_head_are_cut_off() {
+        for last_too in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let mut writer = open(dir);
+            write(&mut writer, 5);
+            writer.flush().unwrap();
+            let head = fs::read(head_path(dir, "hello")).unwrap();
+            write(&mut writer, 5);
+            drop(writer);
+            fs::write(head_path(dir, "hello"), head).unwrap();
+            let path = current_path(dir, "hello");
+            let mut bytes = fs::read(&path).unwrap();
+            let start = split_lines(&bytes).0[..7]
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>();
+            let end = if last_too {
+                bytes.len() - 1
+            } else {
+                start + 100
+            };
+            bytes[start + 10..end].fill(0);
+            fs::write(&path, bytes).unwrap();
+
+            let mut writer = open(dir);
+            let recovery = writer.recovery().unwrap();
+            assert_eq!((recovery.head_seq, recovery.last_seq), (5, 7));
+            write(&mut writer, 1);
+            writer.close().unwrap();
+            let report = verify(dir, "hello").unwrap();
+            assert!(report.is_intact(), "{}", report.summary());
+            assert_eq!(report.notes, [Note::UncleanExit { seq: 8 }]);
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_up_to_the_head_is_never_cut_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut writer = open(dir);
+        write(&mut writer, 5);
+        writer.close().unwrap();
+        let path = current_path(dir, "hello");
+        let mut bytes = fs::read(&path).unwrap();
+        let len = bytes.len();
+        bytes[len - 50..len - 1].fill(0);
+        fs::write(&path, &bytes).unwrap();
+        let plugin = Plugin {
+            id: "hello".into(),
+            version: "1.0.0".into(),
+            module: "0".repeat(64),
+        };
+        let opened = Writer::open(dir, plugin, Utc::now(), Options::default());
+        assert!(matches!(opened, Err(LogError::Broken { .. })));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
