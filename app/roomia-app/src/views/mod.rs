@@ -975,6 +975,9 @@ impl RoomiaApp {
                 // the reload a real change brings.
                 changed = change == DetailsChange::Changed;
                 repaint = change != DetailsChange::None;
+                if changed && app.shows_planning(&path) {
+                    app.sync_planning_leader(&path);
+                }
             }
             // A read started before exit or restart belongs to the previous pane.
             let mut wake_sync_pid = None;
