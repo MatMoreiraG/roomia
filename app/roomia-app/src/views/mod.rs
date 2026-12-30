@@ -386,6 +386,8 @@ pub struct RoomiaApp {
     memory_read: Option<Task<()>>,
     memory_search_focus: gpui::FocusHandle,
     memory_finder_focus: gpui::FocusHandle,
+    /// Takes the keys of the graph's "Find a note" box.
+    graph_find_focus: gpui::FocusHandle,
     /// Takes the keys of the sidebar's rooms filter.
     sidebar_filter_focus: gpui::FocusHandle,
     memory_editor_focus: gpui::FocusHandle,
@@ -481,6 +483,8 @@ enum MemoryInput {
     None,
     Search,
     Finder,
+    /// The graph's "Find a note" box.
+    GraphFinder,
     Editor,
     /// The one-line title field "New note" asks for first.
     Title,
@@ -665,6 +669,7 @@ impl RoomiaApp {
             memory_read: None,
             memory_search_focus: cx.focus_handle(),
             memory_finder_focus: cx.focus_handle(),
+            graph_find_focus: cx.focus_handle(),
             sidebar_filter_focus: cx.focus_handle(),
             memory_editor_focus: cx.focus_handle(),
             memory_editor_focus_pending: false,

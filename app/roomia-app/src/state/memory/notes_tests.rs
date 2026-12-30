@@ -188,3 +188,37 @@ fn identifies_unverified_and_proposed_badges() {
     assert!(!is_unverified(&user_note));
     assert!(!is_proposed(&user_note));
 }
+
+#[test]
+fn finding_a_note_in_the_graph_focuses_it_without_leaving_the_graph() {
+    let mut tab = MemoryTab::default();
+    let room = Path::new("/tmp/room");
+    tab.show_room(room);
+    let notes = vec![
+        note("knowledge/locking.md", "", ""),
+        note("knowledge/merge.md", "", ""),
+    ];
+    tab.set_snapshot(room, Ok(snapshot(notes)));
+    tab.settle_graph();
+    tab.set_view(MemoryView::Graph);
+
+    tab.set_graph_find_query("  ".into());
+    assert!(tab.graph_find_hits.is_empty());
+
+    tab.graph_find_row = 3;
+    tab.set_graph_find_query("locking".into());
+    assert_eq!(tab.graph_find_row, 0);
+    let paths: Vec<_> = tab.graph_find_hits.iter().map(|hit| &hit.path).collect();
+    assert_eq!(paths, ["knowledge/locking.md"]);
+
+    let selected = tab.selected_path().map(str::to_owned);
+    assert!(tab.focus_graph_note("knowledge/locking.md"));
+    assert_eq!(
+        tab.graph.focus_on_entry.as_deref(),
+        Some("knowledge/locking.md")
+    );
+    assert_eq!(tab.view, MemoryView::Graph);
+    assert_eq!(tab.selected_path(), selected.as_deref());
+
+    assert!(!tab.focus_graph_note("knowledge/gone.md"));
+}
