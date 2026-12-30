@@ -1472,7 +1472,7 @@ mod roomwrap_tests {
                 await assert.rejects(fs.promises.realpath("loop"), { code: "ELOOP" });
                 // With a private home, Windows names one there but doesn't make it.
                 fs.mkdirSync(process.env.TEMP, { recursive: true });
-                assert.equal(await fs.promises.realpath(process.env.TEMP), process.env.TEMP);
+                assert.equal(await fs.promises.realpath(process.env.TEMP), path.resolve(process.env.TEMP));
                 for (const stop of [
                     (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
                     (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
