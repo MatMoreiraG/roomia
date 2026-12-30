@@ -49,6 +49,7 @@ mod listing;
 mod pull_threads;
 mod pulls;
 mod remotes;
+mod revert;
 mod watch;
 use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
 pub(super) use claims::render_claims_panel;
@@ -306,6 +307,8 @@ impl ProjectView {
         }
         self.remotes
             .sync(root.map(|root| (root.to_owned(), self.room_dir(root))));
+        self.changes
+            .sync(root, shown && self.sub == ProjectSub::Changes, cx);
         self.issues
             .sync(root, shown && self.sub == ProjectSub::Issues, cx);
         self.ci
@@ -497,7 +500,11 @@ impl Render for ProjectView {
         let c = &theme.colors;
         let body = match self.sub {
             ProjectSub::Files => None,
-            ProjectSub::Changes => Some(self.changes.render(self).into_any_element()),
+            ProjectSub::Changes => Some(
+                self.changes
+                    .render(&theme, &self.source, cx)
+                    .into_any_element(),
+            ),
             ProjectSub::Issues => Some(
                 self.issues
                     .render(&theme, &self.source, cx)
