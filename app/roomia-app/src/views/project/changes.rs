@@ -8,9 +8,12 @@ use std::{
 };
 
 use gpui::Keystroke;
-use roomia_core::project_git::{self, FileStatus};
+use roomia_core::project_git::{self, DiffText, FileStatus};
 
-use super::*;
+use super::{
+    change_diff::{ChangeDiffPane, ChangeKey},
+    *,
+};
 use crate::{
     state::project_changes::{self as state, ChangeKind, ChangeListItem, ChangeRow, ChangeSection},
     theme::{Color, Theme},
@@ -87,7 +90,8 @@ mod labels {
     }
 }
 
-/// Controller of the Changes sub-tab: working-tree state, scroll handle, and off-thread read.
+/// Controller of the Changes sub-tab: working-tree state, scroll handle, off-thread read, and
+/// the selected change's diff pane.
 pub(super) struct ProjectChanges {
     root: Option<PathBuf>,
     shown: bool,
@@ -97,6 +101,8 @@ pub(super) struct ProjectChanges {
     scroll: UniformListScrollHandle,
     /// In-flight off-thread git read. Dropping the task cancels it.
     read_task: Option<Task<()>>,
+    /// The selected change's staged or working-copy diff pane.
+    diff: ChangeDiffPane,
 }
 
 impl Default for ProjectChanges {
@@ -109,6 +115,7 @@ impl Default for ProjectChanges {
             error: None,
             scroll: UniformListScrollHandle::new(),
             read_task: None,
+            diff: ChangeDiffPane::default(),
         }
     }
 }
@@ -124,6 +131,7 @@ impl ProjectChanges {
             self.items.clear();
             self.error = None;
             self.read_task = None;
+            self.diff.reset();
             self.scroll = UniformListScrollHandle::new();
         }
         let on_screen = shown && root.is_some();
@@ -131,6 +139,7 @@ impl ProjectChanges {
         self.shown = on_screen;
         if !on_screen {
             self.read_task = None;
+            self.diff.cancel_tasks();
         } else if opened {
             self.refresh(cx);
         }
@@ -161,6 +170,7 @@ impl ProjectChanges {
                         view.changes.error = None;
                         if view.changes.state.apply_refresh(generation, changes) {
                             view.changes.items = view.changes.state.list_items();
+                            view.changes.reload_selected_diff(cx);
                         }
                     }
                     Err(error) => {
@@ -174,12 +184,57 @@ impl ProjectChanges {
         cx.notify();
     }
 
+    fn reload_selected_diff(&mut self, cx: &mut Context<ProjectView>) {
+        let selected = self.state.selected().cloned();
+        self.diff
+            .load_selected(self.root.as_deref(), selected.as_ref(), cx);
+    }
+
+    pub(super) fn diff_loaded(
+        &mut self,
+        generation: u64,
+        key: &ChangeKey,
+        result: Result<DiffText, String>,
+    ) {
+        self.diff
+            .apply_loaded(generation, key, self.state.selected(), result);
+    }
+
+    pub(super) fn diff_rows(
+        &self,
+        theme: &Theme,
+        code: &Code,
+        range: Range<usize>,
+    ) -> Vec<AnyElement> {
+        self.diff
+            .diff_rows(theme, code, self.state.selected(), range)
+    }
+
+    fn select_row(&mut self, row_ix: usize, cx: &mut Context<ProjectView>) {
+        let before = self.state.selected().map(ChangeKey::from_row);
+        self.state.select(row_ix);
+        let after = self.state.selected().map(ChangeKey::from_row);
+        if before != after {
+            self.reload_selected_diff(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_selection(&mut self, cx: &mut Context<ProjectView>) {
+        if self.state.selected().is_some() {
+            self.state.clear_selection();
+            self.diff.reset();
+            cx.notify();
+        }
+    }
+
     /// Up/Down/Home/End/PageUp/PageDown move the highlight; Space toggles the highlighted row's
     /// checkbox; Escape clears the highlight.
     pub(super) fn key(&mut self, stroke: &Keystroke, cx: &mut Context<ProjectView>) -> bool {
         if stroke.modifiers.modified() {
             return false;
         }
+        let before = self.state.selected().map(ChangeKey::from_row);
         match stroke.key.as_str() {
             "up" => self.state.select_prev(),
             "down" => self.state.select_next(),
@@ -194,6 +249,10 @@ impl ProjectChanges {
             }
             "escape" => self.state.clear_selection(),
             _ => return false,
+        }
+        let after = self.state.selected().map(ChangeKey::from_row);
+        if before != after {
+            self.reload_selected_diff(cx);
         }
         self.reveal_selection();
         cx.notify();
@@ -218,6 +277,7 @@ impl ProjectChanges {
     pub(super) fn render(
         &self,
         theme: &Arc<Theme>,
+        code: &Code,
         source: &ProjectSource,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -271,13 +331,37 @@ impl ProjectChanges {
             div().into_any_element()
         };
 
-        pane.child(self.summary_bar(theme, cx))
+        let diff_pane = self.diff.render(theme, code, self.state.selected(), cx);
+        let list_pane = div()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .map(|el| {
+                if diff_pane.is_some() {
+                    el.flex_none()
+                        .w(relative(0.42))
+                        .min_w(px(s.project_list_width))
+                        .max_w(px(720.0))
+                } else {
+                    el.flex_1().min_w_0()
+                }
+            })
             .children(
                 self.error
                     .clone()
                     .map(|error| message(error.into()).text_color(hsla(c.warn))),
             )
-            .child(body)
+            .child(body);
+
+        pane.child(self.summary_bar(theme, cx)).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(list_pane)
+                .children(diff_pane),
+        )
     }
 
     fn summary_bar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
@@ -411,11 +495,7 @@ impl ProjectChanges {
     ) -> AnyElement {
         let s = &theme.sizes;
         let c = &theme.colors;
-        let (title, color) = match section {
-            ChangeSection::Staged => (labels::section_staged(), c.good),
-            ChangeSection::Unstaged => (labels::section_unstaged(), c.muted),
-            ChangeSection::Conflicted => (labels::section_conflicted(), c.bad),
-        };
+        let (title, color) = section_meta(section, theme);
         div()
             .id(("project-changes-section", item_ix))
             .w_full()
@@ -490,9 +570,8 @@ impl ProjectChanges {
                     .child(check_box(theme, Some(is_checked)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
-                        view.changes.state.select(row_ix);
                         view.changes.state.toggle_checked(row_ix);
-                        cx.notify();
+                        view.changes.select_row(row_ix, cx);
                         cx.stop_propagation();
                     })),
             )
@@ -529,14 +608,22 @@ impl ProjectChanges {
             })
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus(window, cx);
-                view.changes.state.select(row_ix);
-                cx.notify();
+                view.changes.select_row(row_ix, cx);
             }))
             .into_any_element()
     }
 }
 
-fn display_path(row: &ChangeRow) -> String {
+pub(super) fn section_meta(section: ChangeSection, theme: &Theme) -> (&'static str, Color) {
+    let c = &theme.colors;
+    match section {
+        ChangeSection::Staged => (labels::section_staged(), c.good),
+        ChangeSection::Unstaged => (labels::section_unstaged(), c.muted),
+        ChangeSection::Conflicted => (labels::section_conflicted(), c.bad),
+    }
+}
+
+pub(super) fn display_path(row: &ChangeRow) -> String {
     match &row.change.old_path {
         Some(old) => format!(
             "{} → {}",
@@ -547,7 +634,7 @@ fn display_path(row: &ChangeRow) -> String {
     }
 }
 
-fn status_badge(row: &ChangeRow, theme: &Theme) -> (&'static str, Color) {
+pub(super) fn status_badge(row: &ChangeRow, theme: &Theme) -> (&'static str, Color) {
     let c = &theme.colors;
     match row.kind {
         ChangeKind::Renamed(_) => (labels::badge_renamed(), c.accent_2),
