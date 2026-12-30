@@ -15,13 +15,13 @@ use gpui::{
     AnyElement, BoxShadow, ContentMask, Context, ElementId, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, ScrollEvent, StrokeOptions,
-    Styled, canvas, div, point, prelude::*, px, relative,
+    Styled, canvas, deferred, div, point, prelude::*, px, relative,
 };
 
 use super::{
     RoomiaApp, globe,
     graph_scene::{Frost, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
-    widgets::{button, hsla, note as note_message, tip},
+    widgets::{button, hsla, menu_surface, note as note_message, tip},
 };
 use crate::state::frame_stats::Drawn;
 use crate::state::graph_camera::{
@@ -32,6 +32,7 @@ use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
 use crate::state::graph_prepare::{CardLimits, ShapeSwitchJob};
 use crate::state::graph_shape::GraphShape;
+use crate::state::lands::{LEGEND_SLOTS, legend_split};
 use crate::state::map_level::{Level, MapLevel, MapNote, map_input};
 use crate::state::{
     graph_sim::Vec2,
@@ -70,6 +71,11 @@ mod words {
         .replace("{notes}", &notes.to_string())
         .replace("{links}", &links.to_string())
         .replace("{zoom}", &format!("{zoom:.0}"))
+    }
+    pub fn legend_more(groups: usize, notes: usize) -> String {
+        t("memory_graph.legend_more", "+{groups} more · {notes} notes")
+            .replace("{groups}", &groups.to_string())
+            .replace("{notes}", &notes.to_string())
     }
     pub fn status_hover(region: &str, notes: &dyn std::fmt::Display, status: &str) -> String {
         t(
@@ -160,6 +166,8 @@ pub(super) struct GraphNav {
     preview: Option<(String, Instant)>,
     pub(super) section: Option<usize>,
     agents: bool,
+    /// The legend's list of the other groups is open.
+    more_open: bool,
     pub(super) agent_colors: Option<Rc<Vec<Color>>>,
     colors_for: Option<(u64, std::sync::Weak<Theme>)>,
     pointer: Option<Vec2>,
@@ -792,18 +800,74 @@ impl RoomiaApp {
                 None => row.child(div().text_color(hsla(c.text)).child(name)),
             }
         });
-        let legend = div()
+        // The groups of the legend: the largest beside each other, the others behind one entry.
+        let groups: Vec<String> = folders
+            .into_iter()
+            .filter(|folder| !nav.agents && folder != "log")
+            .collect();
+        let counts: Vec<usize> = groups.iter().map(|folder| lands.count(folder)).collect();
+        let (listed, others) = legend_split(&counts, LEGEND_SLOTS);
+        // A folder past the last region shares one, which is where its entry leads.
+        let region_of = |folder: &str| {
+            graph_state.shape_buffer().and_then(|b| {
+                b.regions()
+                    .iter()
+                    .position(|r| r.members.iter().any(|m| m.folder_key == folder))
+            })
+        };
+        let land_entry = |folder: &str, cx: &mut Context<Self>| {
+            let hidden = filter.hides_land(folder);
+            let target = region_of(folder);
+            let active = target.is_some() && target == nav.section;
+            let color = land_colors.get(folder);
+            let color = if hidden { color.fade(0.25) } else { color };
+            let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
+            let name = folder.to_owned();
+            div()
+                .id(ElementId::Name(
+                    format!("memory-graph-folder-{folder}").into(),
+                ))
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.5))
+                .hover(|el| el.bg(hsla(c.hover)))
+                .cursor_pointer()
+                .text_color(hsla(text_color))
+                .when(hidden, |el| el.line_through())
+                .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                .child(div().size(px(6.)).rounded_full().bg(hsla(color)))
+                .child(lands.name(folder))
+                .child(
+                    div()
+                        .text_color(hsla(c.faint.fade(0.7)))
+                        .child(lands.count(folder).to_string()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.graph_scene.nav.more_open = false;
+                    if flat || hidden || target.is_none() {
+                        this.memory.toggle_graph_folder(&name);
+                    } else if active {
+                        this.graph_overview();
+                    } else {
+                        this.graph_scene.nav.section = target;
+                        this.graph_scene.nav.preview = None;
+                        this.graph_fit(None);
+                    }
+                    cx.notify();
+                }))
+        };
+        let legend_bar = div()
             .id("graph-legend")
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .overflow_x_scroll()
             .gap(px(4.))
-            .px(px(s.gap))
-            .py(px(9.))
-            .border_t_1()
-            .border_color(hsla(c.line))
-            .text_size(px(12.))
             .child(
                 div()
                     .id("graph-all")
@@ -837,7 +901,6 @@ impl RoomiaApp {
                         cx.notify();
                     })),
             )
-            .text_color(hsla(c.faint))
             .children(path)
             .when(nav.agents, |bar| {
                 bar.children(writers.iter().enumerate().map(|(i, writer)| {
@@ -868,54 +931,67 @@ impl RoomiaApp {
                         }))
                 }))
             })
-            .children(
-                folders
-                    .into_iter()
-                    .filter(|folder| !nav.agents && folder != "log")
-                    .map(|folder| {
-                        let hidden = filter.hides_land(&folder);
-                        let target = graph_state.shape_buffer().and_then(|b| {
-                            b.regions()
-                                .iter()
-                                .position(|r| r.folder_key.as_deref() == Some(&folder))
-                        });
-                        let active = target.is_some() && target == nav.section;
-                        let color = land_colors.get(&folder);
-                        let color = if hidden { color.fade(0.25) } else { color };
-                        let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
-                        let name = folder.clone();
-                        div()
-                            .id(ElementId::Name(
-                                format!("memory-graph-folder-{folder}").into(),
-                            ))
-                            .flex()
-                            .items_center()
-                            .flex_none()
-                            .gap(px(6.))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .rounded(px(6.5))
-                            .hover(|el| el.bg(hsla(c.hover)))
-                            .cursor_pointer()
-                            .text_color(hsla(text_color))
-                            .when(hidden, |el| el.line_through())
-                            .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                            .child(div().size(px(6.)).rounded_full().bg(hsla(color)))
-                            .child(lands.name(&folder))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if flat || hidden || target.is_none() {
-                                    this.memory.toggle_graph_folder(&name);
-                                } else if active {
-                                    this.graph_overview();
-                                } else {
-                                    this.graph_scene.nav.section = target;
-                                    this.graph_scene.nav.preview = None;
-                                    this.graph_fit(None);
-                                }
+            .children(listed.iter().map(|&i| land_entry(&groups[i], cx)));
+        let more = (!others.is_empty()).then(|| {
+            let open = nav.more_open;
+            let notes = others.iter().map(|&i| counts[i]).sum();
+            let active = nav.section.is_some()
+                && others.iter().any(|&i| region_of(&groups[i]) == nav.section);
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    div()
+                        .id("graph-legend-more")
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.5))
+                        .cursor_pointer()
+                        .hover(|el| el.bg(hsla(c.hover)))
+                        .when(open || active, |el| {
+                            el.bg(hsla(c.hover)).text_color(hsla(c.text))
+                        })
+                        .child(words::legend_more(others.len(), notes))
+                        // On the press, so it wins over the list closing on a press outside it.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.graph_scene.nav.more_open = !open;
                                 cx.notify();
-                            }))
-                    }),
-            );
+                            }),
+                        ),
+                )
+                .when(open, |el| {
+                    let list = menu_surface(&theme)
+                        .id("graph-legend-more-list")
+                        .absolute()
+                        .bottom(relative(1.))
+                        .right_0()
+                        .mb(px(s.tiny))
+                        .max_h(px(s.top_menu_max_height))
+                        .overflow_y_scroll()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.graph_scene.nav.more_open = false;
+                            cx.notify();
+                        }))
+                        .children(others.iter().map(|&i| land_entry(&groups[i], cx)));
+                    el.child(deferred(list).with_priority(1))
+                })
+        });
+        let legend = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(s.gap))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(12.))
+            .text_color(hsla(c.faint))
+            .child(legend_bar)
+            .children(more);
         div()
             .flex_1()
             .min_w_0()
