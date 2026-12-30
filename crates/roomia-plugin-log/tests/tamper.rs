@@ -6,8 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use roomia_plugin_log::{
     Anchors, Decision, Entry, Filter, Kind, Note, Options, Plugin, Reason, Status, Writer,
-    anchors_path, current_path, export, head_path, segments, show, verify, verify_all,
-    verify_export,
+    anchors_path, current_path, export, head_path, segments, show, untrusted_time, verify,
+    verify_all, verify_export,
 };
 
 const ID: &str = "hello";
@@ -672,4 +672,31 @@ fn a_writer_that_never_closed_is_reported_even_with_nothing_lost() {
     let writer = open(tmp.path(), Options::default());
     let recovery = writer.recovery().cloned().expect("unclean exit seen");
     assert_eq!((recovery.torn_bytes, recovery.last_seq), (0, 1));
+}
+
+#[test]
+fn a_clock_jump_is_logged_also_when_its_flag_cannot_be_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut writer = open(dir, Options::default());
+    let tomorrow = Utc::now() + Duration::days(1);
+    writer.append(entry(1).at(tomorrow)).unwrap();
+    writer.close().unwrap();
+    let flag = dir.join(format!("{ID}.clock"));
+    fs::create_dir(&flag).unwrap();
+    let mut writer = open(dir, Options::default());
+    let call = || Entry::new(Kind::Call, "net.fetch");
+    writer.append(call()).unwrap();
+    writer.flush().unwrap();
+    fs::remove_dir(&flag).unwrap();
+    assert!(!untrusted_time(dir, ID));
+    writer.append(call()).unwrap();
+    writer.close().unwrap();
+    assert!(untrusted_time(dir, ID));
+    let report = verify(dir, ID).unwrap();
+    assert!(report.is_intact());
+    assert!(matches!(
+        report.notes[..],
+        [Note::UntrustedTime { seq: 2, .. }]
+    ));
 }

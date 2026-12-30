@@ -15,6 +15,9 @@ const BACK: TimeDelta = TimeDelta::seconds(2);
 const DRIFT: TimeDelta = TimeDelta::seconds(60);
 const DRIFT_RATE: i32 = 2000;
 
+/// The time since the PC booted, sleep included, where the system has it.
+pub type Uptime = fn() -> Option<Duration>;
+
 /// The clock and the uptime at one moment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reading {
@@ -62,8 +65,7 @@ fn drifted(base: Reading, now: Reading) -> Option<DateTime<Utc>> {
 }
 
 #[cfg(not(test))]
-pub(crate) fn now() -> Reading {
-    let uptime = roomia_platform::crash::uptime;
+pub(crate) fn now(uptime: Uptime) -> Reading {
     loop {
         let (before, at, after) = (uptime(), Utc::now(), uptime());
         // The PC can sleep between the two.
@@ -83,13 +85,13 @@ pub(crate) mod simulated {
 
     use chrono::Utc;
 
-    use super::Reading;
+    use super::{Reading, Uptime};
 
     thread_local! {
         static NOW: Cell<Option<Reading>> = const { Cell::new(None) };
     }
 
-    pub fn now() -> Reading {
+    pub fn now(_: Uptime) -> Reading {
         NOW.get().unwrap_or_else(|| Reading {
             at: Utc::now(),
             uptime: None,

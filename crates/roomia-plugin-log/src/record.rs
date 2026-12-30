@@ -187,7 +187,7 @@ impl Entry {
         self
     }
 
-    /// A time that was read a moment ago. The writer does not compare it with the clock.
+    /// When it happened, if that is not the moment of the append.
     pub fn at(mut self, at: DateTime<Utc>) -> Self {
         self.at = Some(at);
         self

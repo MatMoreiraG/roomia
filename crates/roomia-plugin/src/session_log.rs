@@ -132,7 +132,15 @@ impl Merged {
 
 impl SessionLog {
     pub(crate) fn open(dir: &Path, plugin: Plugin) -> Result<Self> {
-        let writer = Writer::open(dir, plugin, Utc::now(), Options::default())?;
+        let writer = Writer::open(
+            dir,
+            plugin,
+            Utc::now(),
+            Options {
+                uptime: roomia_core::platform::os::crash::uptime,
+                ..Options::default()
+            },
+        )?;
         let mut log = Self {
             writer,
             dir: dir.to_owned(),

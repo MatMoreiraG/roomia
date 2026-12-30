@@ -127,7 +127,8 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
 pub fn warn_untrusted_time(log_dir: &Path, id: &str) -> bool {
     let untrusted = roomia_plugin_log::untrusted_time(log_dir, id);
     if untrusted {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "plugin {id}: the computer's clock jumped, so some times in its activity log may be \
              wrong. A corrected clock or a flat clock battery can cause this.\n  \
              See when: roomia plugin log show {id} --call log.clock\n  \

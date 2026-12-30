@@ -275,19 +275,28 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
     // The version and time of every job that was sent.
     let mut sent = Vec::new();
     let mut offset = TimeDelta::zero();
-    // The clock of the last job, and the jumps the log must show, by the time after each.
+    // The clock of the last job, how far it was off when the session or the last jump began, and
+    // the jumps the log must show.
     let mut last_clock = None;
+    let mut trusted = TimeDelta::zero();
     let mut jumps = Vec::new();
     // The last job comes again at the end, so that every crash has a session after it.
     let last = [(events.last().unwrap().0, Event::Job)];
     for (at, event) in events.iter().chain(&last) {
         let clock = *at + offset;
         let mut step = |crash| {
-            let set = run.last().is_some_and(|last: &Step| {
-                (last.clock - last.real - (clock - *at)).abs() > TimeDelta::minutes(1)
-            });
-            if set || last_clock.is_some_and(|last| last > clock) {
-                jumps.push(crate::format_time(clock));
+            if run.is_empty() {
+                trusted = offset;
+            }
+            let expected = if (offset - trusted).abs() > TimeDelta::minutes(1) {
+                Some(*at + trusted)
+            } else {
+                last_clock.filter(|last| *last - clock > TimeDelta::seconds(2))
+            };
+            if let Some(expected) = expected {
+                trusted = offset;
+                let [expected, found] = [expected, clock].map(crate::format_time);
+                jumps.push((format!("expected={expected} found={found}"), found));
             }
             last_clock = Some(clock);
             run.push(Step {
@@ -323,21 +332,25 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
         crashes
     );
     let records = show(dir, ID, &Filter::default()).unwrap().records;
-    let marks: Vec<_> = report
-        .notes
-        .iter()
-        .filter_map(|note| match note {
-            Note::UntrustedTime { seq, .. } => Some(records[*seq as usize - 1].at.clone()),
-            _ => None,
-        })
-        .collect();
+    let mut marks = Vec::new();
+    for note in &report.notes {
+        if let Note::UntrustedTime { seq, jump } = note {
+            // It stands between the last record before the jump and the first one after it.
+            let [before, mark, after] = [2, 1, 0].map(|n| &records[*seq as usize - n].at);
+            assert!(before != mark && mark == after, "a mark is not at its jump");
+            marks.push((jump.clone(), mark.clone()));
+        }
+    }
     assert!(
         marks == jumps,
-        "a clock jump is missing, or shows where there was none"
+        "a clock jump is missing, wrong, or shows where there was none"
     );
     assert_eq!(untrusted_time(dir, ID), !jumps.is_empty());
     assert!(report.anchors > 0);
-    assert!(report.segments.len() > 1, "the log never rotated");
+    assert!(
+        report.segments.len() > 1,
+        "the timeline is too short for the log to rotate"
+    );
     let jobs: Vec<_> = records
         .iter()
         .filter(|record| record.call == "room-status.jobs")

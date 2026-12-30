@@ -743,9 +743,9 @@ with result `untrusted-time`, the time it expected and the time it found, when
 - during a session, the clock and the time since the PC booted, sleep included, went apart by more
   than a minute plus 43 seconds a day (`clock.rs`).
 
-The limits leave room for a clock that is read to the second when the PC wakes, for one that runs a
-little fast, and for network time putting it right. One jump gives one record: the next check starts
-from the new time. The record is part of the chain, and logs without one verify as before.
+The limits leave room for a clock that is read to the second when the PC wakes and for one that runs
+at a slightly wrong speed. A larger correction by network time does leave a record, and harms nothing.
+One jump gives one record: the next check starts from the new time. The record is part of the chain, and logs without one verify as before.
 
 A plugin with a jump is flagged by the file `ID.clock`. `plugin list` and `plugin run` then warn that
 some times may be wrong and name harmless causes, such as a corrected clock or a flat clock battery.
@@ -754,12 +754,14 @@ leaves the records, which `verify` lists as a note. The app does not show the fl
 
 What the time check does not see:
 
-- a wrong clock that was wrong from the start and stays consistent, such as one set back before the
-  first record, or before the PC booted and still later than the last record;
-- a clock set ahead while the plugin does not run;
-- steps below the limits;
-- on WSL, a clock set ahead: its time since boot stops while Windows sleeps, so only the first check
-  runs there. A virtual machine that was paused can show a jump that nobody made.
+- a clock that was wrong before the first record and stays consistent;
+- a clock set while the plugin does not run, unless the next record is older than the last one;
+- a clock that was set and put back between two records;
+- steps below the limits, which can add up over many sessions;
+- on WSL, whatever only the time since boot would show: it stops there while Windows sleeps, so only
+  the first check runs. Another virtual machine that was paused can show a jump that nobody made.
+
+The file `ID.clock` is only a reminder: who deletes it silences the warning, not the records.
 
 Frames: step 2 renders up to 60 frames a second. One record per frame would be 216,000 records an
 hour. The plan is one `export` record per surface per second with the frame count and a SHA-256

@@ -8,7 +8,6 @@ publish = false
 description = "Tamper-evident activity log for roomia plugins"
 
 [dependencies]
-roomia-platform = { path = "../roomia-platform" }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -605,11 +605,12 @@ pub mod crash {
 
         #[test]
         fn the_uptime_runs_as_fast_as_time_does() {
-            // WSL has none.
-            let Some(before) = super::uptime() else {
-                return;
-            };
             let started = std::time::Instant::now();
+            let before = super::uptime();
+            if cfg!(target_os = "linux") && before.is_none() {
+                return; // WSL
+            }
+            let before = before.unwrap();
             std::thread::sleep(std::time::Duration::from_millis(200));
             let passed = super::uptime().unwrap() - before;
             assert!(passed.as_millis() >= 150, "{passed:?}");

@@ -17,6 +17,7 @@ mod week;
 mod writer;
 
 pub use anchors::{Anchor, Anchors, anchors_genesis};
+pub use clock::Uptime;
 pub use files::{
     ANCHORS_FILE, DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, accept_times, anchors_path,
     check_id, current_path, default_dir, head_path, read_head, segment_path, segments,
