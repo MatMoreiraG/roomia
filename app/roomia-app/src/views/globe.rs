@@ -1,8 +1,7 @@
-//! A stippled globe that turns with the Memory graph's lands painted on it: the dotted sea and
-//! continents of the World graph, one land per folder in its colour. No disk, grid or rim.
+//! Lightweight sidebar shape preview and the corner World globe.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,26 +14,20 @@ use gpui::{Bounds, Pixels, Styled, Window, canvas, fill, point, px, size};
 use super::{GLOBE_FRAME, widgets::hsla};
 use crate::{
     state::{
+        graph_camera::GraphCamera,
         graph_map::BiomeMap,
+        graph_prepare::ShapeBuffer,
         graph_shape::{GraphShape, ShapeCloud},
     },
-    theme::Color,
+    theme::{Color, Theme},
 };
 
 /// Size of the square the corner globe sits in, in pixels.
 pub(super) const GLOBE_SIZE: f32 = 104.0;
 /// Radians per second around the globe's own axis (about one turn in 3 minutes).
 const YAW_RATE: f32 = 0.035;
-/// Where the globe stands before it has turned.
-const REST_YAW: f32 = 0.0;
-const PITCH: f32 = -0.17;
-const LENS: f32 = 10.0;
-/// The projection scale as a share of the box's short side.
-const SCALE: f32 = 0.47;
 /// Every how many dots of the World cloud the small globe draws.
 const SPACING: usize = 5;
-/// Dots at this depth or behind are on the far side.
-const FRONT: f32 = 0.096;
 const STARS: u32 = 90;
 /// The pointer picks a land's dot closer than this.
 const HIT_RADIUS: f32 = 5.0;
@@ -85,7 +78,7 @@ pub(super) fn land_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 
 thread_local! {
     static CLOUD: RefCell<Option<(usize, Arc<ShapeCloud>)>> = const { RefCell::new(None) };
-    static TURN: Cell<(f32, Option<Instant>)> = const { Cell::new((REST_YAW, None)) };
+    static CORNER: RefCell<Preview> = RefCell::default();
 }
 
 fn cloud(regions: usize) -> Arc<ShapeCloud> {
@@ -102,32 +95,31 @@ fn cloud(regions: usize) -> Arc<ShapeCloud> {
     cloud
 }
 
-/// The turn so far, advanced by the time since the last paint unless `held`.
-fn turn(held: bool) -> f32 {
-    let now = Instant::now();
-    TURN.with(|cell| {
-        let (mut yaw, last) = cell.get();
-        if let Some(last) = last
-            && !held
-        {
-            // A long pause (the window was hidden) does not make the globe jump.
-            let elapsed = now.duration_since(last).min(GLOBE_FRAME * 3);
-            yaw += elapsed.as_secs_f32() * YAW_RATE;
-        }
-        cell.set((yaw, Some(now)));
-        yaw
-    })
+#[derive(Default)]
+pub(super) struct Preview {
+    turn: f32,
+    last: Option<Instant>,
+    pub hits: Vec<Hit>,
+    buffer: std::sync::Weak<ShapeBuffer>,
+    theme: std::sync::Weak<Theme>,
+    lands: Arc<Vec<Land>>,
 }
 
-/// A point of the sphere after turning `yaw` and tilting by [`PITCH`]: screen offsets in units
-/// of the scale, and its depth (positive faces the viewer).
-fn project([x, y, z]: [f32; 3], yaw: f32) -> [f32; 3] {
-    let (sin_y, cos_y) = yaw.sin_cos();
-    let (sin_p, cos_p) = PITCH.sin_cos();
-    let (x, z) = (x * cos_y + z * sin_y, z * cos_y - x * sin_y);
-    let (y, depth) = (y * cos_p - z * sin_p, y * sin_p + z * cos_p);
-    let k = LENS / (LENS - depth);
-    [x * k, y * k, depth]
+impl Preview {
+    pub fn lands(
+        &mut self,
+        buffer: &Arc<ShapeBuffer>,
+        theme: &Arc<Theme>,
+        build: impl FnOnce() -> Vec<Land>,
+    ) -> Arc<Vec<Land>> {
+        if self.buffer.as_ptr() != Arc::as_ptr(buffer) || self.theme.as_ptr() != Arc::as_ptr(theme)
+        {
+            self.buffer = Arc::downgrade(buffer);
+            self.theme = Arc::downgrade(theme);
+            self.lands = Arc::new(build());
+        }
+        self.lands.clone()
+    }
 }
 
 /// A value in 0..1 that depends only on `seed`, as the mockup scatters its stars.
@@ -150,71 +142,108 @@ pub(super) fn visible_this_frame() -> bool {
     PAINTED.swap(false, Ordering::Relaxed)
 }
 
-/// Paints the globe in `bounds`, the stars and sea in `muted`. A `hot` land is lit, the others
-/// dim and the globe holds still. Returns where the land dots went, for hit testing. The app's
-/// ticker repaints at 30 fps.
-pub(super) fn paint(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    muted: Color,
-    lands: &[Land],
-    hot: Option<usize>,
-) -> Vec<Hit> {
-    let moving = SPINNING.load(Ordering::Relaxed) && window.is_window_active();
-    if moving {
-        PAINTED.store(true, Ordering::Relaxed);
-    }
-    let yaw = turn(!moving || hot.is_some());
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let left = f32::from(bounds.origin.x);
-    let top = f32::from(bounds.origin.y);
-    let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
-        window.paint_quad(
-            fill(
-                Bounds {
-                    origin: point(px(x - radius), px(y - radius)),
-                    size: size(px(radius * 2.0), px(radius * 2.0)),
-                },
-                hsla(color),
-            )
-            .corner_radii(px(radius)),
-        );
-    };
-    for i in 0..STARS {
-        let side = if i % 7 == 0 { 1.6 } else { 1.0 };
-        let x = left + random(i + 30) * width;
-        let y = top + random(i + 600) * height;
-        dot(x, y, side / 2.0, muted.alpha(0.07 + 0.29 * random(1000 + i)));
-    }
-    let scale = width.min(height) * SCALE;
-    let diameter = (scale / 260.0).clamp(0.55, 1.9);
-    let cloud = cloud(lands.len().max(1));
-    let mut hits = Vec::new();
-    let mut stipple = |points: &[[f32; 3]], radius: f32, color: Color, land: Option<usize>| {
-        for &p in points.iter().step_by(SPACING) {
-            let [x, y, z] = project(p, yaw);
-            let x = left + width / 2.0 + x * scale;
-            let y = top + height / 2.0 + y * scale;
-            if z < FRONT || x < left || y < top || x > left + width || y > top + height {
-                continue;
+impl Preview {
+    /// Only the projection and hit positions change during rotation.
+    pub(super) fn paint(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+        muted: Color,
+        lands: &[Land],
+        hot: Option<usize>,
+        shape_cloud: Option<&ShapeCloud>,
+    ) {
+        let moving = hot.is_none() && SPINNING.load(Ordering::Relaxed) && window.is_window_active();
+        if moving {
+            PAINTED.store(true, Ordering::Relaxed);
+            let now = Instant::now();
+            if let Some(last) = self.last.replace(now) {
+                self.turn += now.duration_since(last).min(GLOBE_FRAME * 3).as_secs_f32() * YAW_RATE;
             }
-            if let Some(land) = land {
-                hits.push(Hit { x, y, land });
-            }
-            dot(x, y, radius * diameter * (0.64 + 0.36 * z), color);
+        } else {
+            self.last = None;
         }
-    };
-    stipple(&cloud.background, 1.03, muted.alpha(0.45), None);
-    for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
-        let (radius, alpha) = match hot {
-            Some(hot) if hot == i => (1.55, 1.0),
-            Some(_) => (1.13, 0.10),
-            None => (1.13, 0.88),
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let left = f32::from(bounds.origin.x);
+        let top = f32::from(bounds.origin.y);
+        let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
+            window.paint_quad(
+                fill(
+                    Bounds {
+                        origin: point(px(x - radius), px(y - radius)),
+                        size: size(px(radius * 2.0), px(radius * 2.0)),
+                    },
+                    hsla(color),
+                )
+                .corner_radii(px(radius)),
+            );
         };
-        stipple(points, radius, land.color.alpha(alpha), Some(i));
+        for i in 0..STARS {
+            let side = if i % 7 == 0 { 1.6 } else { 1.0 };
+            let x = left + random(i + 30) * width;
+            let y = top + random(i + 600) * height;
+            dot(
+                x,
+                y,
+                side / 2.0,
+                muted.alpha(0.07 + 0.29 * random(1000 + i)),
+            );
+        }
+        let world;
+        let cloud = match shape_cloud {
+            Some(cloud) => cloud,
+            None => {
+                world = cloud(lands.len().max(1));
+                &world
+            }
+        };
+        let viewport = [width, height];
+        let projection = GraphCamera::mini_preview(cloud.shape, self.turn)
+            .mini_projection(cloud.shape, viewport);
+        let diameter = (projection.scale / 260.0).clamp(0.55, 1.9);
+        let spacing = if cloud.shape == GraphShape::Galaxy {
+            1
+        } else {
+            SPACING
+        };
+        self.hits.clear();
+        let mut stipple = |points: &[[f32; 3]], radius: f32, color: Color, land: Option<usize>| {
+            for &p in points.iter().step_by(spacing) {
+                let q = projection.project(p);
+                if !projection.is_visible(q) {
+                    continue;
+                }
+                let (x, y) = (left + q.x, top + q.y);
+                if let Some(land) = land {
+                    self.hits.push(Hit { x, y, land });
+                }
+                match cloud.shape {
+                    GraphShape::World => {
+                        dot(x, y, radius * diameter * (0.64 + 0.36 * q.depth), color)
+                    }
+                    GraphShape::Brain => dot(
+                        x,
+                        y,
+                        radius * 0.65 * (0.68 + 0.61 * p[2].abs()),
+                        color.alpha(
+                            color.a * (0.27 + 0.2 * projection.hemisphere_facing(p[2].signum())),
+                        ),
+                    ),
+                    GraphShape::Galaxy => dot(x, y, radius * 0.62, color),
+                }
+            }
+        };
+        stipple(&cloud.background, 1.03, muted.alpha(0.45), None);
+        for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
+            let (radius, alpha) = match hot {
+                Some(hot) if hot == i => (1.55, 1.0),
+                Some(_) => (1.13, 0.10),
+                None => (1.13, 0.88),
+            };
+            stipple(points, radius, land.color.alpha(alpha), Some(i));
+        }
     }
-    hits
 }
 
 /// The globe as an element: a square canvas.
@@ -222,7 +251,9 @@ pub(super) fn globe(muted: Color, lands: Arc<Vec<Land>>) -> impl gpui::IntoEleme
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            paint(window, bounds, muted, &lands, None);
+            CORNER.with_borrow_mut(|preview| {
+                preview.paint(window, bounds, muted, &lands, None, None)
+            });
         },
     )
     .size(px(GLOBE_SIZE))
@@ -253,8 +284,14 @@ mod tests {
     #[test]
     fn turning_half_way_round_hides_the_front() {
         let front = [0.0, 0.0, 0.98];
-        assert!(project(front, 0.0)[2] > FRONT);
-        assert!(project(front, std::f32::consts::PI)[2] < FRONT);
+        let visible = |turn| {
+            GraphCamera::mini_preview(GraphShape::World, turn)
+                .mini_projection(GraphShape::World, [100., 100.])
+                .project(front)
+                .is_world_front()
+        };
+        assert!(visible(0.0));
+        assert!(!visible(std::f32::consts::PI));
     }
 }
 
