@@ -275,6 +275,14 @@ pub(super) struct ProjectIssues {
 }
 
 impl ProjectIssues {
+    #[cfg(feature = "snapshots")]
+    pub(super) fn set_offline_notice(&mut self, notice: &str) {
+        self.loading = None;
+        self.detail_task = None;
+        self.waiting_for_repo = false;
+        self.error = Some(notice.to_owned());
+    }
+
     pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self::empty(
             None,

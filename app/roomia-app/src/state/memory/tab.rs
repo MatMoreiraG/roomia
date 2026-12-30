@@ -744,6 +744,16 @@ impl MemoryTab {
         self.graph_shape
     }
 
+    /// Whether the memory snapshot and the 3D shape buffer for `shape` have finished loading.
+    #[cfg(feature = "snapshots")]
+    pub fn is_graph_ready(&self, shape: GraphShape) -> bool {
+        self.snapshot.is_some()
+            && self.pending.is_none()
+            && self.shape_switch_in_flight.is_none()
+            && !self.graph.positions_pending()
+            && (self.graph.is_empty() || self.graph.has_shape_buffer(shape))
+    }
+
     /// Selects a 3D memory graph shape, keeping per-shape camera state and saving the choice.
     /// Returns a background [`ShapeSwitchJob`] when the loaded shape buffer needs re-projection.
     pub fn set_graph_shape(&mut self, shape: GraphShape) -> Option<ShapeSwitchJob> {

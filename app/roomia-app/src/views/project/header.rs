@@ -27,10 +27,24 @@ impl ProjectView {
             _ => None,
         };
         self.changes.sync(root, sub == ProjectSub::Changes, cx);
-        self.issues
-            .sync(root, &self.repo, sub == ProjectSub::Issues, cx);
-        self.prs.sync(root, &self.repo, sub == ProjectSub::Prs, cx);
-        self.ci.sync(&self.repo, sub == ProjectSub::Ci, cx);
+        #[cfg(feature = "snapshots")]
+        let skip_remote = self.snapshot_offline;
+        #[cfg(not(feature = "snapshots"))]
+        let skip_remote = false;
+        if skip_remote {
+            #[cfg(feature = "snapshots")]
+            {
+                const OFFLINE: &str = "Offline snapshot: GitHub CLI not queried.";
+                self.issues.set_offline_notice(OFFLINE);
+                self.prs.set_offline_notice(OFFLINE);
+                self.ci.set_offline_notice(OFFLINE);
+            }
+        } else {
+            self.issues
+                .sync(root, &self.repo, sub == ProjectSub::Issues, cx);
+            self.prs.sync(root, &self.repo, sub == ProjectSub::Prs, cx);
+            self.ci.sync(&self.repo, sub == ProjectSub::Ci, cx);
+        }
         self.commits.sync(root, sub == ProjectSub::Commits, cx);
         match sub {
             ProjectSub::Files => self.start_watch(cx),

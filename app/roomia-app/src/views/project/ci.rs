@@ -142,6 +142,15 @@ pub(super) struct ProjectCi {
 }
 
 impl ProjectCi {
+    #[cfg(feature = "snapshots")]
+    pub(super) fn set_offline_notice(&mut self, notice: &str) {
+        self.remote_task = None;
+        self.runs_task = None;
+        self.jobs_task = None;
+        self.log_task = None;
+        self.remote_error = Some(notice.to_owned());
+    }
+
     pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self {
             binding: None,

@@ -204,6 +204,8 @@ pub(super) struct ProjectView {
     /// A link followed while its room was still loading: room, path and line.
     pending_at: Option<(PathBuf, String, u32)>,
     frames: Option<Rc<RefCell<FrameLog>>>,
+    #[cfg(feature = "snapshots")]
+    snapshot_offline: bool,
 }
 
 impl ProjectView {
@@ -254,6 +256,26 @@ impl ProjectView {
             frames: std::env::var_os("ROOMIA_FRAME_STATS")
                 .is_some()
                 .then(Default::default),
+            #[cfg(feature = "snapshots")]
+            snapshot_offline: false,
+        }
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(super) fn set_snapshot_offline(&mut self, offline: bool) {
+        self.snapshot_offline = offline;
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(super) fn snapshot_ready(&self, sub: ProjectSub) -> bool {
+        if self.repo.is_loading() {
+            return false;
+        }
+        match sub {
+            ProjectSub::Files => self.read.is_some() || !matches!(self.source, ProjectSource::Workspace(_)),
+            ProjectSub::Changes => self.changes.is_ready(),
+            ProjectSub::Commits => self.commits.is_ready(),
+            ProjectSub::Issues | ProjectSub::Prs | ProjectSub::Ci => true,
         }
     }
 
@@ -338,16 +360,30 @@ impl ProjectView {
             .sync(root.map(|root| (root.to_owned(), self.room_dir(root))));
         self.changes
             .sync(root, shown && self.sub == ProjectSub::Changes, cx);
-        self.issues.sync(
-            root,
-            &self.repo,
-            shown && self.sub == ProjectSub::Issues,
-            cx,
-        );
-        self.prs
-            .sync(root, &self.repo, shown && self.sub == ProjectSub::Prs, cx);
-        self.ci
-            .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
+        #[cfg(feature = "snapshots")]
+        let skip_remote = self.snapshot_offline;
+        #[cfg(not(feature = "snapshots"))]
+        let skip_remote = false;
+        if skip_remote {
+            #[cfg(feature = "snapshots")]
+            {
+                const OFFLINE: &str = "Offline snapshot: GitHub CLI not queried.";
+                self.issues.set_offline_notice(OFFLINE);
+                self.prs.set_offline_notice(OFFLINE);
+                self.ci.set_offline_notice(OFFLINE);
+            }
+        } else {
+            self.issues.sync(
+                root,
+                &self.repo,
+                shown && self.sub == ProjectSub::Issues,
+                cx,
+            );
+            self.prs
+                .sync(root, &self.repo, shown && self.sub == ProjectSub::Prs, cx);
+            self.ci
+                .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
+        }
         self.commits
             .sync(root, shown && self.sub == ProjectSub::Commits, cx);
         if !shown {
