@@ -1,7 +1,7 @@
 //! Flight arcs between linked notes on the World globe, and the small planes flying them.
 //!
-//! [`FlightRoutes`] picks the linked pairs, the most important first, when the graph or the filter
-//! changes; [`FlightRoutes::project`] turns them into screen geometry for one frame. An arc follows
+//! [`FlightLinks`] orders the linked pairs, the most important first, when the graph or the filter
+//! changes; [`FlightRoutes::project`] turns their routes into screen geometry for one frame. An arc follows
 //! the great circle between its two notes and rises above the globe, more the farther apart they
 //! are. Whatever is on the far side of the globe is left out. Only the World shape has flights.
 
@@ -167,30 +167,16 @@ pub(super) struct Flights {
     pub(super) planes: Vec<Plane>,
 }
 
-/// The routes of one graph under one filter.
+/// The linked pairs that may fly, most important first. Sorting them looks at every link but at
+/// no position, so one sort serves every frame of a morph.
 #[derive(Debug, Default)]
-pub(super) struct FlightRoutes {
-    /// Most important first.
-    routes: Vec<Route>,
-}
+pub(super) struct FlightLinks(Vec<(usize, usize)>);
 
-#[derive(Clone, Debug)]
-pub(super) struct PlaneLayer {
-    pub routes: Rc<FlightRoutes>,
-    pub camera: CameraProjection,
-    pub resting: Vec<Plane>,
-    pub color: crate::theme::Color,
-}
-
-impl FlightRoutes {
-    pub(super) fn limit(&mut self, limit: usize) {
-        self.routes.truncate(limit);
-    }
-
-    /// The routes for the links in `edges` (node index pairs) whose two notes are visible under
-    /// `visible_mask` (empty shows every note). Two notes linked both ways share one route. The
-    /// choice does not depend on the camera, so turning the globe never swaps arcs.
-    pub(super) fn select(
+impl FlightLinks {
+    /// The links in `edges` (node index pairs) whose two notes are visible under `visible_mask`
+    /// (empty shows every note). Two notes linked both ways count once. The choice does not
+    /// depend on the camera, so turning the globe never swaps arcs.
+    pub(super) fn sort(
         buffer: &ShapeBuffer,
         edges: &[(usize, usize)],
         visible_mask: &[bool],
@@ -213,17 +199,50 @@ impl FlightRoutes {
                 let (a, b) = (shown(from)?, shown(to)?);
                 let (x, y) = (a.importance_rank, b.importance_rank);
                 let key = (x.min(y), x.max(y), from.min(to), from.max(to));
-                Some((key, a, b))
+                Some((key, a.node, b.node))
             })
             .collect();
-        links.sort_unstable_by_key(|&(key, a, _)| (key, a.node));
+        links.sort_unstable_by_key(|&(key, from, _)| (key, from));
         links.dedup_by_key(|link| link.0);
+        Self(links.into_iter().map(|(_, from, to)| (from, to)).collect())
+    }
+}
+
+/// The routes of one graph under one filter.
+#[derive(Debug, Default)]
+pub(super) struct FlightRoutes {
+    /// Most important first.
+    routes: Vec<Route>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PlaneLayer {
+    pub routes: Rc<FlightRoutes>,
+    pub camera: CameraProjection,
+    pub resting: Vec<Plane>,
+    pub color: crate::theme::Color,
+}
+
+impl FlightRoutes {
+    pub(super) fn limit(&mut self, limit: usize) {
+        self.routes.truncate(limit);
+    }
+
+    /// The routes of the first [`MAX_ARCS`] of `links`, between where `buffer` has the notes.
+    pub(super) fn between(buffer: &ShapeBuffer, links: &FlightLinks) -> Self {
         let routes = links
-            .into_iter()
-            .filter_map(|(_, from, to)| Route::between(from, to))
+            .0
+            .iter()
+            .filter_map(|&(from, to)| Route::between(buffer.note(from)?, buffer.note(to)?))
             .take(MAX_ARCS)
             .collect();
         Self { routes }
+    }
+
+    /// [`FlightLinks::sort`] and [`FlightRoutes::between`] in one.
+    #[cfg(test)]
+    fn select(buffer: &ShapeBuffer, edges: &[(usize, usize)], visible_mask: &[bool]) -> Self {
+        Self::between(buffer, &FlightLinks::sort(buffer, edges, visible_mask))
     }
 
     /// The flights seen through `camera` at `time_ms`. Pass `None` when motion is off (reduced

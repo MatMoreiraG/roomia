@@ -57,6 +57,7 @@ pub(super) struct ShapeKept {
     pub(super) scene: Rc<Scene>,
     points: ShapePoints,
     projected_notes: usize,
+    links: Rc<flight::FlightLinks>,
     routes: Rc<flight::FlightRoutes>,
     projection: CameraProjection,
     callouts: Rc<Callouts>,
@@ -133,18 +134,30 @@ impl SceneCache {
             return Some(kept.scene.clone());
         }
         let projection = key.camera.projection(buffer.shape, key.viewport);
-        let prior = self.shape.take().filter(|old| {
-            Arc::ptr_eq(&old.buffer, buffer)
-                && old.key.build == key.build
-                && old.key.filter_rev == key.filter_rev
-        });
+        let last = self
+            .shape
+            .take()
+            .filter(|old| old.key.build == key.build && old.key.filter_rev == key.filter_rev);
+        // The frames of a morph are new buffers sharing their target's placement: the notes
+        // move, the order of the links does not.
+        let links = last
+            .as_ref()
+            .filter(|old| Arc::ptr_eq(&old.buffer.placement, &buffer.placement))
+            .map(|old| old.links.clone())
+            .unwrap_or_else(|| {
+                Rc::new(flight::FlightLinks::sort(
+                    buffer,
+                    &graph.edges,
+                    &graph.visible_mask,
+                ))
+            });
+        let prior = last.filter(|old| Arc::ptr_eq(&old.buffer, buffer));
         let routes = prior
             .as_ref()
             .filter(|old| old.key.budget.edge_limit == budget.edge_limit)
             .map(|old| old.routes.clone())
             .unwrap_or_else(|| {
-                let mut routes =
-                    flight::FlightRoutes::select(buffer, &graph.edges, &graph.visible_mask);
+                let mut routes = flight::FlightRoutes::between(buffer, &links);
                 routes.limit(budget.edge_limit);
                 Rc::new(routes)
             });
@@ -187,6 +200,7 @@ impl SceneCache {
             scene: scene.clone(),
             points,
             projected_notes,
+            links,
             routes,
             projection,
             callouts,
@@ -618,6 +632,89 @@ fn build_shape_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{
+        graph_density::{Density, budget},
+        memory::{ShapeEffects, ShapeStyle},
+    };
+    use roomia_core::vault::{note::Note, stale::Staleness};
+
+    const DENSE: usize = 6_000;
+
+    /// A dense vault in the entry morph of `shape`, its frame budgeted for `density`.
+    fn morphing(shape: GraphShape, density: Density) -> (GraphState, GraphCamera) {
+        let folders = ["modules", "decisions", "problems", "files"];
+        let notes: Vec<MemoryNote> = (0..DENSE)
+            .map(|i| MemoryNote {
+                path: format!("{}/n{i}.md", folders[i % folders.len()]),
+                note: Note::parse("---\n---\n"),
+                state: Staleness::Fresh,
+            })
+            .collect();
+        let mut graph = GraphState::default();
+        graph.camera.viewport = [1200.0, 800.0];
+        graph.set_density(density);
+        graph.set_notes(&notes, &[]);
+        if let Some(job) = graph.shape_switch_job(shape) {
+            graph.apply_shape_switch(job.run());
+        }
+        (graph, GraphCamera::overview(shape))
+    }
+
+    /// Draws one morph frame: the buffer drawn and the notes a Light budget puts on screen.
+    fn frame(
+        graph: &mut GraphState,
+        pose: &mut GraphCamera,
+        at: Instant,
+    ) -> (Arc<ShapeBuffer>, CameraProjection, ShapePoints) {
+        graph.begin_shape_frame(pose, Some(ShapeStyle::Kinetic), at);
+        let buffer = graph.shape_buffer().expect("a buffer").clone();
+        let projection = shape_camera(graph, *pose).projection(buffer.shape, graph.camera.viewport);
+        let points = project_shape_points(
+            &buffer,
+            &projection,
+            &graph.visible_mask,
+            PointBudget::from_budget(&budget(Density::Light)).fitted(&projection),
+        );
+        let effects: Option<ShapeEffects> = graph.end_shape_frame(*pose);
+        assert!(effects.is_some(), "still morphing");
+        (buffer, projection, points)
+    }
+
+    #[test]
+    fn a_dense_morph_over_its_frame_budget_picks_the_same_notes() {
+        for (shape, times) in [
+            // The Brain shares its budget by what is on screen: compared once all of it is.
+            (GraphShape::Brain, &[1_400][..]),
+            (GraphShape::World, &[600, 1_400][..]),
+            (GraphShape::Galaxy, &[600, 1_400][..]),
+        ] {
+            let (mut budgeted, mut pose) = morphing(shape, Density::Light);
+            // A budget with room for every note: the frame as if there were none.
+            let (mut whole, mut whole_pose) = morphing(shape, Density::Max);
+            let start = Instant::now();
+            frame(&mut budgeted, &mut pose, start);
+            frame(&mut whole, &mut whole_pose, start);
+            for &ms in times {
+                let at = start + Duration::from_millis(ms);
+                let (buffer, projection, points) = frame(&mut budgeted, &mut pose, at);
+                let (full, full_projection, expected) = frame(&mut whole, &mut whole_pose, at);
+                assert_eq!(projection, full_projection);
+                assert_eq!(points.notes, expected.notes, "{shape:?} at {ms} ms");
+                for note in &expected.notes {
+                    let pick = |points: &ShapePoints, buffer: &ShapeBuffer| {
+                        pick_note(points, note.point.screen(), |node| {
+                            note_radius(buffer, node, &projection, pose.zoom)
+                        })
+                    };
+                    assert_eq!(pick(&points, &buffer), pick(&expected, &full));
+                }
+                // The budget did leave notes on the short path.
+                if ms == 1_400 {
+                    assert_ne!(buffer.notes, full.notes, "{shape:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_arm_glows_from_the_core_out_and_a_hovered_one_glows_alone() {
