@@ -44,14 +44,13 @@ fn open(path: &Path) -> Result<Room, String> {
 /// included) with its prompt provenance, every saved durable thread named by those jobs,
 /// and explicit partial-read errors. Missing rooms, missing or unreadable selected jobs,
 /// and corrupt thread files fail explicitly.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn session_thread(path: &Path, job_id: &str) -> Result<ChatSession, String> {
     let room = open(path)?;
     session_thread_in(&room, job_id)
 }
 
-/// [`session_thread`] for an already opened [`Room`].
-#[allow(dead_code)]
+/// Like `session_thread`, for an already opened [`Room`].
 pub fn session_thread_in(room: &Room, job_id: &str) -> Result<ChatSession, String> {
     read_session_thread(room, job_id, |entry| entry.prompt_provenance(room))
 }
