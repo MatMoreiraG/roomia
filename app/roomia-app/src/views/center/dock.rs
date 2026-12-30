@@ -637,9 +637,14 @@ impl RoomiaApp {
             // The mockup's `.raised button.current`: a wash behind the chair and ink for its name.
             .bg(hsla(if current { c.wash } else { c.raised }))
             .cursor_pointer()
-            .hover(|style| style.border_color(hsla(c.accent_2)))
-            .when(!current, |el| {
-                el.hover(|style| style.bg(hsla(c.quiet)))
+            // One call: GPUI refuses a second hover style on the same element.
+            .hover(|style| {
+                let style = style.border_color(hsla(c.accent_2));
+                if current {
+                    style
+                } else {
+                    style.bg(hsla(c.quiet))
+                }
             })
             .child(
                 div()
