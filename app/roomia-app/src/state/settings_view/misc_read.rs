@@ -444,6 +444,12 @@ pub(super) fn read_routing_with(
         .transpose()?
         .map(Box::new);
 
+    // Build a map from registered account name to adapter (service)
+    let registered_adapters: BTreeMap<String, String> = accounts::all()
+        .into_iter()
+        .map(|account| (account.name, account.service))
+        .collect();
+
     let (seen, table, routing_settings, markers, mut accounts) = if let Some(room) = room {
         let seen = Seen::read(room)?;
         let mut document: toml_edit::DocumentMut = seen
@@ -527,12 +533,17 @@ pub(super) fn read_routing_with(
 
             if let Some(settings) = &routing_settings {
                 let adapter = settings.adapter(&name);
+                // For extra accounts not in routing.toml, use the registered account's adapter
+                let effective_adapter = adapter
+                    .map(str::to_owned)
+                    .or_else(|| registered_adapters.get(&name).cloned());
                 let fields = table
                     .as_ref()
                     .and_then(|table| table.get(&name))
                     .and_then(toml::Value::as_table);
+                let adapter_for_fields = effective_adapter.as_deref().unwrap_or(&name);
                 rows.extend(
-                    routing_fields(adapter.unwrap_or(&name))
+                    routing_fields(adapter_for_fields)
                         .map(|field| {
                             let key = format!("routing.{name}.{}", field.key);
                             let marker = markers.get(&key).copied();
@@ -541,37 +552,47 @@ pub(super) fn read_routing_with(
                                 None => fields.get(field.key),
                             });
                             let value = match (field.key, raw) {
-                                ("adapter", _) => adapter.unwrap_or_default().to_owned(),
+                                ("adapter", _) => effective_adapter.unwrap_or_default(),
                                 ("config_dir", _) => settings
                                     .config_dir(&name)
                                     .map_or_else(String::new, |dir| dir.display().to_string()),
                                 ("models" | "args", Some(raw)) if raw.is_array() => raw.to_string(),
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
-                                ("tiers", None) => settings.ranking(&name).map_or_else(
-                                    String::new,
-                                    |(tiers, _, _)| {
+                                ("tiers", None) => effective_adapter
+                                    .as_deref()
+                                    .and_then(route::Settings::default_tiers)
+                                    .map_or_else(String::new, |tiers| {
                                         tiers
                                             .iter()
                                             .map(|tier| tier.name())
                                             .collect::<Vec<_>>()
                                             .join(", ")
-                                    },
-                                ),
-                                ("enabled", None) => settings
-                                    .ranking(&name)
-                                    .is_some_and(|(_, enabled, _)| enabled)
+                                    }),
+                                ("enabled", None) => effective_adapter
+                                    .as_deref()
+                                    .and_then(route::Settings::default_enabled)
+                                    .unwrap_or(true)
                                     .to_string(),
-                                ("weight", None) => settings
-                                    .ranking(&name)
-                                    .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
+                                ("weight", None) => effective_adapter
+                                    .as_deref()
+                                    .and_then(route::Settings::default_weight)
+                                    .map_or_else(String::new, |w| w.to_string()),
+                                ("role", None) => effective_adapter
+                                    .as_deref()
+                                    .and_then(route::Settings::default_role_name)
+                                    .unwrap_or_default(),
+                                ("sandbox", None) => effective_adapter
+                                    .as_deref()
+                                    .and_then(route::Settings::default_sandbox_str)
+                                    .unwrap_or_default(),
                                 _ => String::new(),
                             };
                             let (field, role_menu) = if field.key == "role" {
                                 let menu = RoleMenu::new(
                                     &AgentRoleInput {
                                         agent: &name,
-                                        adapter: adapter.unwrap_or(&name),
+                                        adapter: adapter_for_fields,
                                         setting: agent_role_setting(fields),
                                     },
                                     roles_policy,
@@ -596,12 +617,12 @@ pub(super) fn read_routing_with(
                                     field,
                                     key,
                                     value,
-                                    adapter.is_some()
+                                    effective_adapter.is_some()
                                         && !matches!(field.key, "adapter" | "config_dir"),
                                 )
                             }
                         })
-                        .filter(|row| adapter.is_some() || row.marker.is_some()),
+                        .filter(|row| effective_adapter.is_some() || row.marker.is_some()),
                 );
             }
             rows.extend(agent_rows(&name, settings_file.as_deref()));
