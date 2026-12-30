@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::project_file::CopyError;
 
 impl ProjectView {
     /// The file view's scroll position and page, taken from the list before a key moves the cursor.
@@ -133,6 +134,11 @@ impl ProjectView {
         }
         let mods = stroke.modifiers;
         if stroke.key == "escape" && !mods.modified() {
+            if self.listing.clear_selection() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.listing.file().is_some() && self.claims.is_open() {
                 self.clear_claims(cx);
                 cx.stop_propagation();
@@ -151,6 +157,36 @@ impl ProjectView {
             };
         let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
         let in_file = self.listing.keys_in_file();
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && stroke.key == "c"
+            && self.listing.selection().is_some()
+        {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let shift_only = mods
+            == gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+        if in_file && shift_only && matches!(stroke.key.as_str(), "up" | "down") {
+            self.remember_file_scroll();
+            let cursor = self.listing.cursor();
+            let line = if stroke.key == "up" {
+                cursor.saturating_sub(1)
+            } else {
+                cursor + 1
+            };
+            self.listing.extend_selection(line);
+            self.file_scroll
+                .scroll_to_item(self.listing.cursor() as usize - 1, ScrollStrategy::Nearest);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if in_file && !mods.modified() {
             let step = match stroke.key.as_str() {
                 "left" => Some(-4.),
@@ -229,11 +265,13 @@ impl ProjectView {
                     .and_then(|data| data.line(line as usize - 1))
                     .map(str::to_owned);
                 if let Some(text) = text {
+                    self.copying = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.notice = Some(words::copied_line(line));
                 }
             }
             Action::CopyPathLine { path, line } => {
+                self.copying = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
                 self.notice = Some(words::copied_path_line(&path, line));
             }
@@ -242,6 +280,66 @@ impl ProjectView {
         }
         cx.notify();
         cx.stop_propagation();
+    }
+
+    /// Copies the selected lines, whole even where the view cuts a long one.
+    pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((first, last)) = self.listing.selection() else {
+            return;
+        };
+        let Some(data) = &self.data else { return };
+        let Some(text) = data.lines_text(first as usize - 1, last as usize - 1) else {
+            return;
+        };
+        self.copying = None;
+        // A decoding replacement is not what the file holds.
+        self.notice = Some(if data.lossy && text.contains('\u{fffd}') {
+            words::copy_not_utf8().to_owned()
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            if first == last {
+                words::copied_line(first)
+            } else {
+                words::copied_lines(first, last)
+            }
+        });
+        cx.notify();
+    }
+
+    /// Copies the complete file, read again off the UI thread: the views hold only a part of a
+    /// large one. A newer copy drops this one.
+    pub(super) fn copy_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let root = root.clone();
+        let limit = self.limits.max_bytes;
+        self.notice = None;
+        self.copying = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { project_file::read_for_copy(&root, &path, limit) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.copying = None;
+                view.notice = Some(match result {
+                    Ok(text) => {
+                        let size = project_file::human_bytes(text.len() as u64);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        words::copied_file(&size)
+                    }
+                    Err(CopyError::Read(error)) => error,
+                    Err(CopyError::Binary) => words::copy_binary().to_owned(),
+                    Err(CopyError::NotUtf8) => words::copy_not_utf8().to_owned(),
+                    Err(CopyError::TooLarge { bytes, limit }) => words::copy_too_large(
+                        &project_file::human_bytes(bytes),
+                        &project_file::human_bytes(limit),
+                    ),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// `project_editor`, else `editor.command`, else a found GUI editor, at `line`. Started without

@@ -321,6 +321,7 @@ impl ProjectView {
             .path
             .clone();
         let editor_path = path.clone();
+        let copy_path = path.clone();
         let theme = &self.theme;
         Some(
             div()
@@ -331,6 +332,11 @@ impl ProjectView {
                 .child(
                     button(theme, "project-preview-open", words::open_file(), false).on_click(
                         cx.listener(move |view, _, _, cx| view.open_file(path.clone(), cx)),
+                    ),
+                )
+                .child(
+                    button(theme, "project-preview-copy", words::copy_file(), false).on_click(
+                        cx.listener(move |view, _, _, cx| view.copy_file(copy_path.clone(), cx)),
                     ),
                 )
                 .child(
