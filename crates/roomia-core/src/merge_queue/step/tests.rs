@@ -204,7 +204,7 @@ fn a_final_failure_skips_later_commands_in_summary_and_log_and_never_lands() -> 
     let fx = Fixture::new()?;
     let runs = fx.dir.join("runs");
     fs::create_dir(fx.project.join("app"))?;
-    commit(&fx.project, "app/lib.rs", "pub fn a() {}\n")?;
+    let before = commit(&fx.project, "app/lib.rs", "pub fn a() {}\n")?;
     fx.config(&format!(
         r#"
 [merge]
@@ -228,7 +228,7 @@ RUNS = {}
 
     assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
     assert!(!outcome.state.landed());
-    assert_eq!(fx.head()?, fx.base);
+    assert_eq!(fx.head()?, before);
     assert_eq!(
         fs::read_to_string(&runs)?.lines().collect::<Vec<_>>(),
         ["app", "app"]
