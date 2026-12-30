@@ -149,6 +149,7 @@
 "changes.commit_preparing" = "Preparing commit preview…"
 "changes.diff_binary" = "Binary file — diff not shown."
 "changes.diff_close" = "Close"
+"changes.diff_conflict" = "Resolve the conflict before viewing a staged or working-copy diff."
 "changes.diff_empty" = "No text diff to display."
 "changes.diff_loading" = "Loading diff…"
 "changes.diff_truncated" = "Diff truncated at {limit}."
