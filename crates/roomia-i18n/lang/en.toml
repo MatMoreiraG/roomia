@@ -507,6 +507,7 @@
 "jobs_state.verdict_approved" = "approved"
 "jobs_state.verdict_rejected" = "rejected"
 "jobs_state.verdict_sent_back" = "sent back"
+"leader_chat.allow_resend" = "Allow sending again"
 "leader_chat.claude_only" = "The chat view works only with Claude Code in this version"
 "leader_chat.empty" = "No messages yet"
 "leader_chat.fallback" = "Showing the terminal. {reason}."

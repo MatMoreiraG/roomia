@@ -1575,6 +1575,7 @@
 "plugin_log.missing_log_dir" = "Não foi possível localizar o log do plugin"
 
 # Chat view of the leader pane
+"leader_chat.allow_resend" = "Permitir enviar de novo"
 "leader_chat.claude_only" = "A visão em chat funciona apenas com o Claude Code nesta versão"
 "leader_chat.empty" = "Ainda não há mensagens"
 "leader_chat.fallback" = "Mostrando o terminal. {reason}."
