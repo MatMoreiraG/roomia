@@ -2,6 +2,7 @@
 //! Chat/Terminal toggle. Entering always starts at the room list (`Selection::Overview`) held by
 //! [`crate::state::meeting::PlanningTab`].
 
+mod instructions;
 mod rooms;
 mod setup;
 
