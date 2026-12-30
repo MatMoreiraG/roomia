@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -384,6 +384,67 @@ pub enum ActiveView<'a> {
         meeting: &'a Meeting,
         section: ArchiveSection,
     },
+}
+
+/// A Start or Resume, named by what it acts on, never by the view that asked for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Operation {
+    /// Starting a meeting; one at a time per workspace room.
+    Start(PathBuf),
+    /// Resuming one concluded meeting.
+    Resume(PathBuf, String),
+}
+
+impl Operation {
+    fn room(&self) -> &Path {
+        match self {
+            Self::Start(room) | Self::Resume(room, _) => room,
+        }
+    }
+}
+
+/// The Starts and Resumes in flight and the failures of the finished ones. Leaving Planning
+/// keeps what is in flight.
+#[derive(Debug, Default)]
+pub struct Operations {
+    pending: HashSet<Operation>,
+    errors: HashMap<Operation, String>,
+}
+
+impl Operations {
+    /// Marks `operation` as in flight and drops its last failure. Returns `false` when it
+    /// already is, so the caller must not run it twice.
+    pub fn begin(&mut self, operation: &Operation) -> bool {
+        if !self.pending.insert(operation.clone()) {
+            return false;
+        }
+        self.errors.remove(operation);
+        true
+    }
+
+    pub fn finish(&mut self, operation: &Operation, result: Result<(), String>) {
+        self.pending.remove(operation);
+        if let Err(error) = result {
+            self.errors.insert(operation.clone(), error);
+        }
+    }
+
+    pub fn is_pending(&self, operation: &Operation) -> bool {
+        self.pending.contains(operation)
+    }
+
+    pub fn error(&self, operation: &Operation) -> Option<&str> {
+        self.errors.get(operation).map(String::as_str)
+    }
+
+    pub fn dismiss_error(&mut self, operation: &Operation) {
+        self.errors.remove(operation);
+    }
+
+    /// Drops the failures of `room`, leaving what is in flight.
+    pub fn dismiss_errors(&mut self, room: &Path) {
+        self.errors.retain(|operation, _| operation.room() != room);
+    }
 }
 
 /// Pure state of the Planning tab for one workspace room.
@@ -1142,6 +1203,39 @@ mod tests {
     use roomia_core::{adapter::Effort, meeting::Actor};
 
     use super::*;
+
+    #[test]
+    fn an_operation_in_flight_cannot_begin_twice() {
+        let mut operations = Operations::default();
+        let start = Operation::Start("/room".into());
+
+        assert!(operations.begin(&start));
+        operations.dismiss_errors(Path::new("/room"));
+        assert!(operations.is_pending(&start));
+        assert!(!operations.begin(&start));
+        assert!(operations.begin(&Operation::Resume("/room".into(), "m1".into())));
+
+        operations.finish(&start, Ok(()));
+        assert!(!operations.is_pending(&start));
+        assert!(operations.begin(&start));
+    }
+
+    #[test]
+    fn a_failure_stays_until_dismissed_or_retried() {
+        let mut operations = Operations::default();
+        let resume = Operation::Resume("/room".into(), "m1".into());
+
+        operations.begin(&resume);
+        operations.finish(&resume, Err("busy".into()));
+        operations.dismiss_errors(Path::new("/other"));
+        assert_eq!(operations.error(&resume), Some("busy"));
+
+        assert!(operations.begin(&resume));
+        assert_eq!(operations.error(&resume), None);
+        operations.finish(&resume, Err("busy".into()));
+        operations.dismiss_errors(Path::new("/room"));
+        assert_eq!(operations.error(&resume), None);
+    }
 
     fn ts(offset_secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + offset_secs, 0).expect("valid timestamp")
