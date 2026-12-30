@@ -216,6 +216,14 @@ fn entry_row(
         .when(stands_out, |el| {
             el.bg(hsla(c.raised)).border_1().border_color(hsla(tone))
         })
+        .when(open && !stands_out, |el| {
+            el.rounded_none()
+                .px(px(4.))
+                .py(px(6.))
+                .bg(hsla(c.quiet))
+                .border_l_2()
+                .border_color(hsla(c.accent_2))
+        })
         .child(head)
         .when(open, |el| {
             el.child(

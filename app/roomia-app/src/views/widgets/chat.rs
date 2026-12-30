@@ -1,5 +1,5 @@
 //! Drawing of the chair chat: message rows, activity folds, command and file rows, thinking
-//! dots, scroll container and header. Stateless over `ChatState` and theme, except for the text
+//! particles, scroll container and header. Stateless over `ChatState` and theme, except for the text
 //! selection of each message; clicks emit [`ChatEvent`]s via [`ChatCtx`].
 
 use std::{
@@ -89,8 +89,10 @@ mod words {
 
 /// Below this usable width messages take the full width and carry a smaller avatar.
 pub const COMPACT_BELOW: f32 = 480.0;
-/// Number of typing dots.
+/// Number of thinking particles.
 pub const DOTS: usize = 3;
+/// Time between repaints while the particles move.
+const PARTICLE_FRAME: Duration = Duration::from_millis(33);
 /// Pixels from the end within which the view counts as at the bottom.
 pub const BOTTOM_SLACK: f32 = 2.0;
 
@@ -197,17 +199,17 @@ pub fn diff_stat(additions: Option<u64>, deletions: Option<u64>) -> String {
     parts.join(" ")
 }
 
-/// Index of the lit dot after `elapsed`.
-pub fn dot_index(elapsed: Duration, dot_ms: u64) -> usize {
-    let step = dot_ms.max(1) as u128;
-    ((elapsed.as_millis() / step) % DOTS as u128) as usize
-}
-
-/// Time until the lit dot moves on.
-pub fn until_next_dot(elapsed: Duration, dot_ms: u64) -> Duration {
-    let step = dot_ms.max(1) as u128;
-    let left = step - elapsed.as_millis() % step;
-    Duration::from_millis(left as u64)
+/// The lift and scale of a particle at `phase` (0 to 1) of its bounce: the mockup's `beats`
+/// keyframes, eased between each pair.
+pub fn beat(phase: f32) -> (f32, f32) {
+    let (from, to, start, end) = match phase {
+        p if p < 0.3 => (0.0, 0.3, 0.0, 1.0),
+        p if p < 0.65 => (0.3, 0.65, 1.0, 0.0),
+        _ => return (0.0, 1.0),
+    };
+    let eased = motion::bezier(motion::EASE_IN_OUT, (phase - from) / (to - from));
+    let amount = start + (end - start) * eased;
+    (-4.0 * amount, 1.0 + 0.35 * amount)
 }
 
 /// Whether the view shows the end of the content: `offset_y` is the scroll offset (zero or
@@ -468,24 +470,29 @@ fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str)
         theme: rich.theme.clone(),
         fonts: ctx.fonts.clone(),
     };
+    let own = author == ChatAuthor::You;
+    // The person's bubble fits its text; other prose keeps the theme's width.
+    let bubble = div()
+        .when(!own, |el| el.w_full())
+        .when(own, |el| {
+            el.self_start()
+                .max_w_full()
+                .px(px(15.))
+                .py(px(10.))
+                .rounded(px(theme.radii.card))
+                .rounded_tl(px(3.))
+                .bg(hsla(theme.colors.wash))
+        })
+        .child(prose);
     let body =
         div()
-            .w(px(bubble_width(theme, ctx.usable_width)))
+            .when(own, |el| el.w_full())
+            .when(!own, |el| el.w(px(bubble_width(theme, ctx.usable_width))))
             .max_w_full()
             .flex()
             .flex_col()
             .gap(px(s.tiny))
-            .child(
-                div()
-                    .w_full()
-                    .when(author == ChatAuthor::You, |el| {
-                        el.px(px(s.pad))
-                            .py(px(s.pad_small))
-                            .rounded(px(theme.radii.button))
-                            .bg(hsla(theme.leader_bubble()))
-                    })
-                    .child(prose),
-            )
+            .child(bubble)
             .when(!targets.is_empty(), |el| {
                 el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
                     targets.into_iter().enumerate().map(|(n, target)| {
@@ -496,30 +503,68 @@ fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str)
     chat_message_row(ctx, author, body)
 }
 
-/// The sections added around a job's task, by name and author.
-fn additions_row(ctx: &ChatCtx, parts: Option<&[PromptPartView]>) -> AnyElement {
+/// The sections added around a job's task, by name and author. It starts open; its summary line
+/// folds it, kept as `key` among the state's toggled rows.
+fn additions_row(
+    ctx: &ChatCtx,
+    key: String,
+    folded: bool,
+    parts: Option<&[PromptPartView]>,
+) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
     let s = &theme.sizes;
-    let lines: Vec<String> = match parts {
-        Some(parts) => parts
-            .iter()
-            .map(|part| format!("{} · {}", part.name, part.author))
-            .collect(),
-        None => vec![MASK.to_owned()],
-    };
     let body = div()
         .w(px(bubble_width(theme, ctx.usable_width)))
         .max_w_full()
         .flex()
         .flex_col()
-        .px(px(s.pad))
-        .py(px(s.pad_small))
-        .rounded(px(theme.radii.button))
-        .bg(hsla(theme.agent_bubble()))
-        .text_size(px(s.text_small))
-        .text_color(hsla(c.muted))
-        .children(lines.into_iter().map(SharedString::from));
+        .px(px(14.))
+        .py(px(9.))
+        .rounded(px(theme.radii.card))
+        .bg(hsla(c.quiet))
+        .text_size(px(s.text * 0.95))
+        .text_color(hsla(c.muted));
+    let body = match parts {
+        None => body.child(MASK),
+        Some(parts) => {
+            let names = parts
+                .iter()
+                .map(|part| part.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let summary = div()
+                .id(SharedString::from(format!("chat-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(s.icon_gap))
+                .cursor_pointer()
+                .text_size(px(s.text_label))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(c.text))
+                .on_click(ctx.click(ChatEvent::ToggleRow(key)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(names)),
+                )
+                .child(div().flex_none().child(if folded { "▸" } else { "▾" }));
+            body.child(summary).when(!folded, |el| {
+                el.child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .children(parts.iter().map(|part| {
+                            SharedString::from(format!("{} · {}", part.name, part.author))
+                        })),
+                )
+            })
+        }
+    };
     chat_message_row(ctx, ChatAuthor::Roomia, body)
 }
 
@@ -687,6 +732,14 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .when(stand_out, |el| {
             el.bg(hsla(c.raised)).border_1().border_color(hsla(tone))
         })
+        .when(expanded && !stand_out, |el| {
+            el.rounded_none()
+                .px(px(12.))
+                .py(px(6.))
+                .bg(hsla(c.quiet))
+                .border_l_2()
+                .border_color(hsla(c.accent_2))
+        })
         .when(line_toggles(item), |el| {
             el.cursor_pointer()
                 .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
@@ -704,16 +757,16 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .into_any_element()
 }
 
-/// `thinking` and three dots. The lit dot moves every `dot_ms`; the next repaint is only
-/// requested while the dots are on screen and motion is on.
+/// Three bouncing particles and `thinking`. One bounce takes `DOTS * dot_ms`, each particle a
+/// third ahead of the one before; repaints are only requested while they are on screen and
+/// motion is on.
 pub fn thinking(ctx: &ChatCtx) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let dot_ms = theme.chat.dot_ms;
+    let period = Duration::from_millis(theme.chat.dot_ms.max(1) * DOTS as u64);
     let frame = ctx.frame.clone();
-    let diameter = theme.sizes.text_small * 0.5;
-    let (lit, dim) = (c.muted, c.faint);
-    let dots = canvas(
+    let colors = [c.accent_2, c.cyan, c.purple];
+    let particles = canvas(
         move |bounds, window, cx| {
             let visible = !bounds.is_empty()
                 && window.is_visible()
@@ -725,27 +778,22 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
             let start = window.use_keyed_state("thinking-start", cx, |_, _| Instant::now());
             let now = Instant::now();
             let elapsed = now.duration_since(*start.read(cx));
-            (
-                Some((
-                    dot_index(elapsed, dot_ms),
-                    now + until_next_dot(elapsed, dot_ms),
-                )),
-                visible,
-            )
+            let phase = (elapsed.as_secs_f32() / period.as_secs_f32()).fract();
+            (Some((phase, now + PARTICLE_FRAME)), visible)
         },
         move |bounds, (state, visible), window, _| {
             if !visible {
                 return;
             }
-            let gap = diameter;
-            let y = bounds.origin.y + (bounds.size.height - px(diameter)) * 0.5;
-            for i in 0..DOTS {
-                let color = match state {
-                    Some((index, _)) if index == i => lit,
-                    None if i == DOTS - 1 => lit,
-                    _ => dim,
-                };
-                let x = bounds.origin.x + px(i as f32 * (diameter + gap));
+            let middle = bounds.origin.y + bounds.size.height * 0.5;
+            for (i, color) in colors.into_iter().enumerate() {
+                let (lift, scale) = state.map_or((0.0, 1.0), |(phase, _)| {
+                    beat((phase + i as f32 / DOTS as f32).fract())
+                });
+                let diameter = 4.0 * scale;
+                // Spread like CSS `space-between`, each growing about its own centre.
+                let x = bounds.origin.x + px(2.0 + i as f32 * 8.5 - diameter * 0.5);
+                let y = middle + px(lift - diameter * 0.5);
                 let dot = Bounds::new(point(x, y), size(px(diameter), px(diameter)));
                 window.paint_quad(fill(dot, hsla(color)).corner_radii(px(diameter * 0.5)));
             }
@@ -754,17 +802,18 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
             }
         },
     )
-    .w(px(DOTS as f32 * diameter * 2.0))
-    .h(px(theme.sizes.text_small));
+    .flex_none()
+    .w(px(21.))
+    .h(px(18.));
     div()
         .flex()
         .items_center()
-        .gap(px(theme.sizes.icon_gap))
+        .gap(px(7.))
         .px(px(theme.sizes.pad_small))
         .text_size(px(theme.sizes.text_small))
-        .text_color(hsla(c.muted))
+        .text_color(hsla(c.highlight))
+        .child(particles)
         .child(words::thinking())
-        .child(dots)
         .into_any_element()
 }
 
@@ -794,7 +843,11 @@ fn chat_row(ctx: &ChatCtx, rich: &Rich, state: &ChatState, row: &ChatRow) -> Any
                         .flex_col()
                         .gap(px(ctx.theme.sizes.pad_small))
                         .child(drawn)
-                        .child(additions_row(ctx, parts.as_deref()))
+                        .child({
+                            let key = format!("context:{}", item.job_id);
+                            let folded = state.is_expanded(&key);
+                            additions_row(ctx, key, folded, parts.as_deref())
+                        })
                         .into_any_element(),
                     None => drawn,
                 }
@@ -806,6 +859,18 @@ fn chat_row(ctx: &ChatCtx, rich: &Rich, state: &ChatState, row: &ChatRow) -> Any
             }
             ChatKind::Usage { .. } => div().into_any_element(),
         },
+    }
+}
+
+/// The centred reading column of the mockup: 62% of the window kept between 660 and 960 px,
+/// never more than 96% of its pane.
+#[derive(IntoElement)]
+struct ReadingColumn(gpui::Div);
+
+impl RenderOnce for ReadingColumn {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
+        self.0.w(gpui::relative(0.96)).max_w(px(width)).mx_auto()
     }
 }
 
@@ -835,13 +900,13 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
         .overflow_y_scroll()
         .track_scroll(scroll)
         .on_scroll(move |_, window, cx| emit(ChatEvent::Scrolled, window, cx))
-        .child(
+        .child(ReadingColumn(
             div()
-                .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(theme.sizes.pad_small))
-                .p(px(theme.sizes.pad))
+                .py(px(theme.sizes.pad))
+                .px(px(3.))
                 .when(state.earlier_history, |el| {
                     el.child(
                         div().w_full().flex().justify_center().child(
@@ -870,7 +935,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
                         chat_row(ctx, &rich, state, row)
                     }
                 })),
-        );
+        ));
     div()
         .relative()
         .flex_1()
@@ -1026,15 +1091,11 @@ mod tests {
     }
 
     #[test]
-    fn dot_index_advances_and_wraps() {
-        let ms = Duration::from_millis;
-        assert_eq!(dot_index(ms(0), 350), 0);
-        assert_eq!(dot_index(ms(349), 350), 0);
-        assert_eq!(dot_index(ms(350), 350), 1);
-        assert_eq!(dot_index(ms(1050), 350), 0);
-        assert_eq!(dot_index(ms(5), 0), 2);
-        assert_eq!(until_next_dot(ms(100), 350), ms(250));
-        assert_eq!(until_next_dot(ms(350), 350), ms(350));
+    fn beat_rises_then_rests() {
+        assert_eq!(beat(0.0), (0.0, 1.0));
+        assert_eq!(beat(0.3), (-4.0, 1.35));
+        assert_eq!(beat(0.65), (0.0, 1.0));
+        assert_eq!(beat(0.9), (0.0, 1.0));
     }
 
     #[test]
