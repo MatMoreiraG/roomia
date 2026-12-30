@@ -55,7 +55,7 @@ impl RoomiaApp {
         let mut actions = div().flex().flex_wrap().gap(px(s.small)).when(!page, |el| {
             el.child(self.mark_wrong_button(&theme))
                 .child(self.mark_outdated_button(&theme))
-                .child(self.comment_button(&theme))
+                .child(self.comment_button(selected, &theme, cx))
                 .child(self.copy_to_user_button(&theme))
         });
         if selected.path.starts_with("user/") {
@@ -188,6 +188,10 @@ impl RoomiaApp {
                         })),
                     ),
             )
+            .when_some(
+                self.memory_comment_view(&selected.path, cx),
+                |el, comment| el.child(comment),
+            )
             .when(
                 status.is_some() || mark.is_some() || show_unverified,
                 |el| {
@@ -310,13 +314,199 @@ impl RoomiaApp {
         )
     }
 
-    fn comment_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
-        disabled_action(
-            theme,
-            "memory-comment",
-            words::comment(),
-            self.fonts.ui.clone(),
+    fn comment_button(
+        &self,
+        note: &MemoryNote,
+        theme: &crate::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if !can_comment(&note.path, note.note.writer()) {
+            return button(theme, "memory-comment", words::comment(), false)
+                .text_color(hsla(theme.colors.faint))
+                .tooltip(tip(
+                    words::comment_unavailable().into(),
+                    std::sync::Arc::new(theme.clone()),
+                    self.fonts.ui.clone(),
+                ));
+        }
+        let path = note.path.clone();
+        button(theme, "memory-comment", words::comment(), false).on_click(cx.listener(
+            move |this, _, window, cx| {
+                this.memory.open_comment(&path);
+                this.memory_input = super::MemoryInput::None;
+                this.memory_editor_focus.focus(window, cx);
+                cx.notify();
+            },
+        ))
+    }
+
+    /// The comment box of the note at `path`, or what became of its comment.
+    fn memory_comment_view(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let comment = self
+            .memory
+            .comment
+            .as_ref()
+            .filter(|comment| comment.path == path)?;
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let close = button(&theme, "memory-comment-close", words::close(), false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.memory.comment = None;
+                cx.notify();
+            }),
+        );
+        let column = div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .mt(px(s.pad_small))
+            .text_size(px(s.text_small));
+        if let CommentStatus::Saved(text) = &comment.status {
+            return Some(
+                column
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_color(hsla(c.good))
+                            .child(words::comment_saved(text)),
+                    )
+                    .child(div().flex().child(close))
+                    .into_any_element(),
+            );
+        }
+        let saving = comment.saving();
+        let (before, after) = comment.input.split();
+        let empty = before.is_empty() && after.is_empty();
+        let input = div()
+            .id("memory-comment-input")
+            .track_focus(&self.memory_editor_focus)
+            .w_full()
+            .min_h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.accent))
+            .cursor_text()
+            .text_size(px(s.text))
+            .text_color(hsla(c.text))
+            .child(before)
+            .child(div().w(px(1.)).h(px(s.text)).bg(hsla(c.accent_2)))
+            .child(after)
+            .when(empty, |el| {
+                el.child(
+                    div()
+                        .text_color(hsla(c.faint))
+                        .child(words::comment_placeholder()),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.memory_input = super::MemoryInput::None;
+                    this.memory_editor_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.memory_comment_key(event, cx);
+            }));
+        let save_label = if saving {
+            words::saving()
+        } else {
+            words::save()
+        };
+        let save = button(&theme, "memory-comment-save", save_label, true)
+            .on_click(cx.listener(|this, _, _, cx| this.save_memory_comment(cx)));
+        Some(
+            column
+                .child(input)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(s.small))
+                        .child(save)
+                        .when(!saving, |el| el.child(close)),
+                )
+                .when_some(
+                    match &comment.status {
+                        CommentStatus::Failed(error) => Some(words::comment_failed(error)),
+                        _ => None,
+                    },
+                    |el, error| {
+                        el.child(
+                            div()
+                                .whitespace_normal()
+                                .text_color(hsla(c.bad))
+                                .child(error),
+                        )
+                    },
+                )
+                .into_any_element(),
         )
+    }
+
+    fn memory_comment_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        // Shortcuts pass through to the app.
+        if keystroke.modifiers.control || keystroke.modifiers.platform {
+            return;
+        }
+        let Some(comment) = &mut self.memory.comment else {
+            return;
+        };
+        // The text being saved stays as it was sent.
+        if !comment.saving() {
+            let typed = typed(keystroke.key_char.as_deref(), false, false);
+            match comment.input.key(&keystroke.key, typed) {
+                Outcome::Edited => {}
+                Outcome::Submit => self.save_memory_comment(cx),
+                Outcome::Cancel => {
+                    self.memory.comment = None;
+                    self.focus_pending = true;
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn save_memory_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(ToOwned::to_owned) else {
+            return;
+        };
+        let Some(comment) = &mut self.memory.comment else {
+            return;
+        };
+        let Some(text) = comment.submit() else {
+            return;
+        };
+        let path = comment.path.clone();
+        cx.spawn(async move |this, cx| {
+            let (save_room, save_path) = (room.clone(), path.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { memory_read::comment_note(&save_room, &save_path, &text) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() != Some(room.as_path()) {
+                    return;
+                }
+                let saved = result.is_ok();
+                app.memory.finish_comment(&path, result);
+                if saved {
+                    app.read_memory(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn copy_to_user_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
