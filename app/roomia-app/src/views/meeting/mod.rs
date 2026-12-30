@@ -2,6 +2,7 @@
 //! Chat/Terminal toggle. Entering always starts at the room list (`Selection::Overview`) held by
 //! [`crate::state::meeting::PlanningTab`].
 
+mod conductor;
 mod conversation;
 mod instructions;
 mod proposal;
@@ -19,7 +20,7 @@ use std::{
 use chrono::Utc;
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Task, Window,
+    Styled, Task, Window, div,
 };
 use roomia_core::meeting::{Seat, slots::Rooms};
 
@@ -51,6 +52,8 @@ pub(super) struct MeetingViews {
     operations: Operations,
     /// The task of each operation in `operations`. It outlives the view.
     operation_tasks: HashMap<Operation, Task<()>>,
+    /// The conductors of the running meetings. They outlive the view.
+    conductors: conductor::Conductors,
     /// "Let leader choose" requests per workspace room and slot. They outlive the view.
     proposals: HashMap<(PathBuf, String), proposal::Run>,
     /// Keyboard focus of the room name field in the rail.
@@ -274,6 +277,7 @@ impl RoomiaApp {
                 {
                     this.meetings.set_catalog(&room_path, catalog);
                     this.sync_planning_leader(&room_path);
+                    this.sync_conductors(&room_path, cx);
                     cx.notify();
                 }
             });
@@ -342,6 +346,7 @@ impl RoomiaApp {
                     this.sync_planning_leader(&room_path);
                     cx.notify();
                 }
+                this.sync_conductors(&room_path, cx);
             });
         });
         self.meetings.refresh_tasks.insert(room.to_owned(), task);
@@ -349,7 +354,15 @@ impl RoomiaApp {
 
     /// The Planning view body for `room`.
     pub(super) fn planning_view(&self, room: &Path, cx: &mut Context<Self>) -> AnyElement {
-        self.planning_rooms_view(room, cx)
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(self.conductor_notices(room, cx))
+            .child(self.planning_rooms_view(room, cx))
+            .into_any_element()
     }
 }
 
