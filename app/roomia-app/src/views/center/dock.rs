@@ -456,6 +456,10 @@ impl RoomiaApp {
             self.chat_key(event, cx);
             return true;
         }
+        // Letters and arrows typed in the reply composer are its own.
+        if self.chair_composer_focused(window, cx) {
+            return false;
+        }
         let action = chair_dock::dock_key(key, raised.is_some())
             .filter(|_| plain && !self.chat_modal_open());
         let Some(action) = action else {

@@ -835,6 +835,17 @@ impl ChatState {
         self.rebuild_timeline();
     }
 
+    /// Takes a newer read of one saved thread of the session. Returns whether it changed.
+    pub fn set_thread(&mut self, thread: Thread) -> bool {
+        match self.threads.iter_mut().find(|old| old.id == thread.id) {
+            Some(old) if *old == thread => return false,
+            Some(old) => *old = thread,
+            None => self.threads.push(thread),
+        }
+        self.rebuild_timeline();
+        true
+    }
+
     /// Every job of the exact session, oldest first, including later jobs and provenance.
     #[allow(dead_code)]
     pub fn session_turns(&self) -> &[ChatTurn] {
