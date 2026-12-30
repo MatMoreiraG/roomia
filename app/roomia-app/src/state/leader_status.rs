@@ -272,6 +272,8 @@ impl TranscriptWatch {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeaderStatus {
+    /// A session change can arrive before Claude reports its transcript path.
+    reported_session: Option<String>,
     /// The conversation file of the reporting session (see [`session_transcript`]).
     pub transcript: Option<PathBuf>,
     pub model: Option<String>,
@@ -284,13 +286,14 @@ impl LeaderStatus {
     pub fn parse(json: &[u8]) -> Option<Self> {
         let input: Value = serde_json::from_slice(json).ok()?;
         let status = Self {
+            reported_session: text(&input["session_id"]),
             transcript: session_transcript(&input),
             model: text(&input["model"]["display_name"]),
             effort: text(&input["effort"]["level"]),
             context: ContextReading::parse(&input["context_window"]),
             five_hour: Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
         };
-        (status.transcript.is_some()
+        (status.reported_session.is_some()
             || status.model.is_some()
             || status.effort.is_some()
             || status.context != ContextReading::default()
@@ -298,9 +301,22 @@ impl LeaderStatus {
         .then_some(status)
     }
 
-    /// The provider session id of the reporting session: its transcript's name.
+    /// Only a session with a verified path can receive a message.
     pub fn session_id(&self) -> Option<&str> {
-        self.transcript.as_ref()?.file_stem()?.to_str()
+        self.transcript.as_ref()?;
+        self.reported_session.as_deref()
+    }
+
+    /// A status update may omit the path. Keep it only for the same session.
+    pub fn follow_path<'a>(&'a self, previous: Option<&'a Path>) -> Option<&'a Path> {
+        if self.transcript.is_some() {
+            return self.transcript.as_deref();
+        }
+        let path = previous?;
+        self.reported_session
+            .as_deref()
+            .is_none_or(|id| path.file_stem().and_then(|stem| stem.to_str()) == Some(id))
+            .then_some(path)
     }
 
     /// The meter's figure: the share of the model's context window in use.
@@ -339,7 +355,9 @@ impl ContextReading {
 /// absolute `SESSION.jsonl` named after the report's own `session_id`. Any other path, such as
 /// another file of the CLI's account folder, is refused.
 fn session_transcript(input: &Value) -> Option<PathBuf> {
-    let session = input["session_id"].as_str().filter(|id| !id.is_empty())?;
+    let session = input["session_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
     let path = Path::new(input["transcript_path"].as_str()?);
     let named = path.file_name()?.to_str()?.strip_suffix(".jsonl")? == session;
     (path.is_absolute() && named).then(|| path.to_owned())
@@ -492,6 +510,25 @@ mod tests {
         let input = serde_json::json!({"session_id": "a", "transcript_path": followed});
         let status = LeaderStatus::parse(input.to_string().as_bytes()).unwrap();
         assert_eq!(status.transcript, Some(PathBuf::from(&followed)));
+    }
+
+    #[test]
+    fn a_new_session_drops_the_previous_path_before_its_own_arrives() {
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let old = PathBuf::from(format!("{root}/t/old.jsonl"));
+        let same = LeaderStatus::parse(br#"{"session_id":"old"}"#).unwrap();
+        assert_eq!(same.follow_path(Some(&old)), Some(old.as_path()));
+        let switched = LeaderStatus::parse(br#"{"session_id":"new"}"#).unwrap();
+        assert_eq!(switched.follow_path(Some(&old)), None);
+        assert_eq!(switched.session_id(), None);
+        let wrong = serde_json::json!({"session_id": "new", "transcript_path": old});
+        let wrong = LeaderStatus::parse(wrong.to_string().as_bytes()).unwrap();
+        assert_eq!(wrong.follow_path(Some(&old)), None);
+        let new = PathBuf::from(format!("{root}/t/new.jsonl"));
+        let report = serde_json::json!({"session_id": "new", "transcript_path": new});
+        let ready = LeaderStatus::parse(report.to_string().as_bytes()).unwrap();
+        assert_eq!(ready.follow_path(None), Some(new.as_path()));
+        assert_eq!(ready.session_id(), Some("new"));
     }
 
     #[test]
