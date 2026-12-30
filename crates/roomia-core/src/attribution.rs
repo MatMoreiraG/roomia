@@ -786,11 +786,79 @@ fn record_facts(room: &Path, id: &str, path: &Path) -> Option<JobFacts> {
     })
 }
 
+/// The job id carried by a queue-generated commit subject (`Roomia chair job <id>`,
+/// `Roomia chair job <id> (staged changes)`, or `Merge roomia chair job <id>`).
+/// Returns `None` for genuine Git subjects (including batch merges and reverts).
+pub fn queue_subject_job_id(subject: &str) -> Option<&str> {
+    match workspace::parse_job_subject(subject)? {
+        JobSubject::Chair { id, .. } | JobSubject::Merge { id } => Some(id),
+    }
+}
+
+/// The job id when `subject` is a queue-generated chair-job subject and `origin` directly
+/// attributes the commit to that same job (trailer or subject mark). Returns `None` for
+/// genuine Git subjects, unmarked or non-job origins, ancestry-only matches, or mismatched
+/// job ids.
+pub fn verified_subject_job_id<'a>(subject: &'a str, origin: &Origin) -> Option<&'a str> {
+    let subject_id = queue_subject_job_id(subject)?;
+    match origin {
+        Origin::Job {
+            id,
+            mark:
+                JobMark::Trailer | JobMark::Subject | JobMark::StagedSubject | JobMark::MergeSubject,
+            ..
+        } if id == subject_id => Some(subject_id),
+        _ => None,
+    }
+}
+
+/// The recorded task title to present in place of a queue-generated commit subject.
+///
+/// Returns `Some(title)` only when `subject` is a queue-generated chair-job subject verified
+/// by `origin` and `facts` is a non-missing record or session note for that same job with a
+/// non-empty task line. Genuine Git subjects and missing or mismatched attribution return
+/// `None`.
+pub fn resolved_task_title(
+    subject: &str,
+    origin: &Origin,
+    facts: Option<&JobFacts>,
+) -> Option<String> {
+    let job_id = verified_subject_job_id(subject, origin)?;
+    let facts = facts?;
+    if facts.source == FactsSource::Missing || facts.id != job_id {
+        return None;
+    }
+    facts.task.as_deref().and_then(first_line)
+}
+
+/// The commit subject to present: the first non-empty line of `task` when `subject` is a
+/// queue-generated chair-job subject verified by `origin`, otherwise `subject` unchanged.
+pub fn display_subject<'a>(subject: &'a str, origin: &Origin, task: Option<&'a str>) -> &'a str {
+    if verified_subject_job_id(subject, origin).is_some()
+        && let Some(title) = task.and_then(first_line_str)
+    {
+        return title;
+    }
+    subject
+}
+
+/// Resolves the commit subject to present using `jobs` when `subject` is a queue-generated
+/// chair-job subject verified by `origin`. Genuine Git subjects never query `jobs` and are
+/// returned unchanged; missing records or empty task lines fall back to `subject`.
+pub fn resolve_display_subject(subject: &str, origin: &Origin, jobs: &mut JobFactsCache) -> String {
+    let Some(id) = verified_subject_job_id(subject, origin) else {
+        return subject.to_owned();
+    };
+    let facts = jobs.get(id);
+    resolved_task_title(subject, origin, Some(&facts)).unwrap_or_else(|| subject.to_owned())
+}
+
+fn first_line_str(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
 fn first_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
+    first_line_str(text).map(str::to_owned)
 }
 
 /// The session note `vault/sessions/<month>/Job <id> (<date>).md` whose `job` is `id`; the
@@ -1585,6 +1653,180 @@ mod tests {
             .status()?;
         let ancestry = Ancestry::build(dir.path())?;
         assert_eq!(ancestry.head(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_subjects_resolve_to_recorded_task_titles_when_verified() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.write_record(
+            "ab12c",
+            serde_json::json!({
+                "agent": "claude2",
+                "task": "  Fix the parser.\nMore details on line two.",
+            }),
+        )?;
+        fx.write_note(
+            "cd34e",
+            "2026-12-10",
+            "summary: \"Asked: Add retry backoff.\"\nagent: codex1\n",
+        )?;
+        fx.write_record(
+            "ef56g",
+            serde_json::json!({"agent": "claude2", "task": " \n\t "}),
+        )?;
+
+        let mut cache = JobFactsCache::new(&fx.room);
+
+        // Chair, staged-chair, merge, and matching-trailer subjects resolve to the task title.
+        let cases = [
+            (
+                chair_subject("ab12c", false),
+                job_origin("ab12c", JobMark::Subject),
+                "Fix the parser.",
+            ),
+            (
+                chair_subject("ab12c", true),
+                job_origin("ab12c", JobMark::StagedSubject),
+                "Fix the parser.",
+            ),
+            (
+                merge_subject("ab12c"),
+                job("ab12c", JobMark::MergeSubject, true, None),
+                "Fix the parser.",
+            ),
+            (
+                chair_subject("ab12c", false),
+                job_origin("ab12c", JobMark::Trailer),
+                "Fix the parser.",
+            ),
+            (
+                merge_subject("cd34e"),
+                job("cd34e", JobMark::MergeSubject, true, None),
+                "Add retry backoff.",
+            ),
+        ];
+        for (subject, origin, want) in cases {
+            assert_eq!(resolve_display_subject(&subject, &origin, &mut cache), want);
+        }
+
+        // Genuine Git subjects stay unchanged even when attributed to a verified job.
+        for origin in [
+            job_origin("ab12c", JobMark::Trailer),
+            job("ab12c", JobMark::Ancestry, false, Some("deadbeef")),
+            Origin::Leader {
+                account: "claude".into(),
+            },
+            Origin::Unmarked {
+                author: PERSON.into(),
+            },
+        ] {
+            assert_eq!(
+                resolve_display_subject("Fix the lexer", &origin, &mut cache),
+                "Fix the lexer"
+            );
+            assert_eq!(
+                display_subject("Fix the lexer", &origin, Some("Fix the parser.")),
+                "Fix the lexer"
+            );
+        }
+
+        // Reverts and batch merges are preserved as genuine Git subjects.
+        let revert = format!("Revert \"{}\"", chair_subject("ab12c", false));
+        assert_eq!(queue_subject_job_id(&revert), None);
+        assert_eq!(
+            resolve_display_subject(
+                &revert,
+                &Origin::Unmarked {
+                    author: PERSON.into()
+                },
+                &mut cache,
+            ),
+            revert
+        );
+        let batch = "Merge roomia chair jobs ab12c and cd34e";
+        assert_eq!(queue_subject_job_id(batch), None);
+        assert_eq!(
+            resolve_display_subject(
+                batch,
+                &Origin::Unmarked {
+                    author: ROOMIA.into()
+                },
+                &mut cache,
+            ),
+            batch
+        );
+
+        // Missing record, blank task, non-job origin, ancestry-only mark, or mismatched job id
+        // fall back safely to the original subject.
+        let missing_subject = chair_subject("xy98z", false);
+        assert_eq!(
+            resolve_display_subject(
+                &missing_subject,
+                &job_origin("xy98z", JobMark::Subject),
+                &mut cache,
+            ),
+            missing_subject
+        );
+        let blank_subject = chair_subject("ef56g", false);
+        assert_eq!(
+            resolve_display_subject(
+                &blank_subject,
+                &job_origin("ef56g", JobMark::Subject),
+                &mut cache,
+            ),
+            blank_subject
+        );
+        let chair_ab = chair_subject("ab12c", false);
+        for unverified in [
+            job_origin("cd34e", JobMark::Trailer),
+            job("ab12c", JobMark::Ancestry, false, Some("deadbeef")),
+            Origin::Leader {
+                account: "claude".into(),
+            },
+            Origin::OutsideAi {
+                tool: "Claude".into(),
+            },
+            Origin::Unmarked {
+                author: PERSON.into(),
+            },
+            Origin::NotCommitted,
+        ] {
+            assert_eq!(
+                verified_subject_job_id(&chair_ab, &unverified),
+                None,
+                "{unverified:?}"
+            );
+            assert_eq!(
+                resolve_display_subject(&chair_ab, &unverified, &mut cache),
+                chair_ab
+            );
+            assert_eq!(
+                display_subject(&chair_ab, &unverified, Some("Fix the parser.")),
+                chair_ab
+            );
+        }
+
+        // Mismatched JobFacts id is rejected even when the origin matches the subject.
+        let other_facts = job_facts(&fx.room, "cd34e");
+        assert_eq!(
+            resolved_task_title(
+                &chair_ab,
+                &job_origin("ab12c", JobMark::Subject),
+                Some(&other_facts),
+            ),
+            None
+        );
+
+        // Blank task strings never replace the generated subject.
+        assert_eq!(
+            display_subject(
+                &chair_ab,
+                &job_origin("ab12c", JobMark::Subject),
+                Some("   \n")
+            ),
+            chair_ab
+        );
         Ok(())
     }
 }
