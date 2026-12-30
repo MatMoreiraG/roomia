@@ -13,7 +13,10 @@ use roomia_core::{
     view::{HistoryEntry, PromptPartView},
 };
 
-use super::job_read::{ReadOutcome, retain_items};
+use super::{
+    job_read::{MAX_ITEMS, MAX_TEXT_BYTES, ReadOutcome, merge_items, retain_items, text_bytes},
+    leader_chat::{Earlier, LEADER_JOB, Progress},
+};
 
 mod words {
     use roomia_i18n::t;
@@ -211,11 +214,24 @@ pub struct ChatState {
     pub hide_content: bool,
     /// Log content before the first item was skipped.
     pub earlier_history: bool,
+    /// For a leader transcript, the upper bound of the next backward read.
+    pub before: u64,
+    /// Finished thinking markers can disappear from the rows.
+    had_activity: bool,
     /// Items read from the log, capped by `retain_items`.
     items: Vec<ChatItem>,
     /// Jobs of the session: tasks and revisions.
     history: Vec<ChatTurn>,
     expanded: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptStatus {
+    Waiting,
+    Empty,
+    Activity,
+    Incomplete,
+    Messages,
 }
 
 impl ChatState {
@@ -229,6 +245,8 @@ impl ChatState {
             new_messages: false,
             hide_content: false,
             earlier_history: false,
+            before: 0,
+            had_activity: false,
             items: Vec::new(),
             history: Vec::new(),
             expanded: HashSet::new(),
@@ -246,13 +264,18 @@ impl ChatState {
             changed = !self.items.is_empty() || self.earlier_history;
             self.items.clear();
             self.earlier_history = false;
+            self.before = 0;
+            self.had_activity = false;
         }
         if outcome.gap_before && !self.earlier_history {
             self.earlier_history = true;
             changed = true;
         }
         if !outcome.items.is_empty() {
-            retain_items(&mut self.items, outcome.items);
+            let dropped = retain_items(&mut self.items, outcome.items);
+            if self.job_id == LEADER_JOB {
+                self.before = self.before.max(dropped.unwrap_or_default());
+            }
             changed = true;
             if !self.follow_tail {
                 self.new_messages = true;
@@ -260,6 +283,50 @@ impl ChatState {
             self.carry_expanded();
         }
         changed
+    }
+
+    /// Build a reading window from a page and the preceding view. The later copy of
+    /// a command wins, including results that arrived after the page was written.
+    pub fn prepend(&self, page: Earlier) -> Self {
+        let mut state = Self::new(&self.room, &self.job_id, &self.origin_tab);
+        state.hide_content = self.hide_content;
+        state.follow_tail = false;
+        state.before = page.before;
+        state.items = page.items;
+        state.had_activity = self.had_activity;
+        merge_items(&mut state.items, self.items.clone());
+        // Keep the new page and up to one page of overlap for the scroll anchor.
+        let mut total = 0;
+        state.items.truncate(2 * MAX_ITEMS);
+        state.items.retain(|item| {
+            total += text_bytes(item);
+            total <= 2 * MAX_TEXT_BYTES
+        });
+        state.expanded = self.expanded.clone();
+        state.carry_expanded();
+        state
+    }
+
+    pub fn transcript_status(&self, progress: Progress) -> TranscriptStatus {
+        match progress {
+            Progress::Waiting => TranscriptStatus::Waiting,
+            Progress::Incomplete => TranscriptStatus::Incomplete,
+            Progress::Complete
+                if self.items.iter().any(|item| {
+                    matches!(
+                        item.kind,
+                        ChatKind::LeaderMessage { .. } | ChatKind::AgentMessage { .. }
+                    )
+                }) =>
+            {
+                TranscriptStatus::Messages
+            }
+            Progress::Complete if !self.items.is_empty() || self.had_activity => {
+                TranscriptStatus::Activity
+            }
+            Progress::Complete if self.before > 0 => TranscriptStatus::Incomplete,
+            Progress::Complete => TranscriptStatus::Empty,
+        }
     }
 
     /// A row opened on its own stays open once a later command or file folds it into a block.
@@ -315,7 +382,9 @@ impl ChatState {
             index += 1;
             keep
         });
-        before != self.items.len()
+        let dropped = before != self.items.len();
+        self.had_activity |= dropped;
+        dropped
     }
 
     /// Sets the jobs and revisions of the session.
@@ -917,6 +986,63 @@ mod tests {
         let mut s = state();
         s.apply(read(vec![item]));
         s.activity_line(width)
+    }
+
+    #[test]
+    fn transcript_status_distinguishes_waiting_empty_activity_and_incomplete() {
+        use TranscriptStatus::*;
+        let mut state = ChatState::new("/room", LEADER_JOB, "");
+        assert_eq!(state.transcript_status(Progress::Waiting), Waiting);
+        assert_eq!(state.transcript_status(Progress::Complete), Empty);
+        state.before = 10;
+        assert_eq!(state.transcript_status(Progress::Complete), Incomplete);
+        state.apply(read(vec![plain(ChatKind::Thinking)]));
+        state.drop_thinking(false);
+        assert_eq!(state.transcript_status(Progress::Complete), Activity);
+        state.apply(read(vec![agent("a", "answer")]));
+        assert_eq!(state.transcript_status(Progress::Incomplete), Incomplete);
+        assert_eq!(state.transcript_status(Progress::Complete), Messages);
+        state.apply(ReadOutcome {
+            reset: true,
+            ..Default::default()
+        });
+        assert_eq!(state.transcript_status(Progress::Complete), Empty);
+    }
+
+    #[test]
+    fn earlier_pages_keep_the_latest_copy_and_bound_the_reading_window() {
+        let mut live = ChatState::new("/room", LEADER_JOB, "");
+        live.apply(read(vec![agent("same", "latest"), agent("last", "end")]));
+        live.hide_content = true;
+        let mut history = live.prepend(Earlier {
+            items: vec![agent("first", "old"), agent("same", "stale")],
+            before: 7,
+        });
+        assert!(history.hide_content && !history.follow_tail && !history.new_messages);
+        assert_eq!(history.items.len(), 3);
+        assert_eq!(history.items[1], live.items[0]);
+        assert_eq!(history.before, 7);
+        for page in 0..4 {
+            history = history.prepend(Earlier {
+                items: (0..MAX_ITEMS)
+                    .map(|n| agent(&format!("{page}-{n}"), "text"))
+                    .collect(),
+                before: 0,
+            });
+            assert!(history.items.len() <= 2 * MAX_ITEMS);
+            assert_eq!(row_id(&history.items[0]), format!("{page}-0"));
+        }
+        let text = "x".repeat(32 * 1024);
+        for page in 0..4 {
+            history = history.prepend(Earlier {
+                items: (0..64)
+                    .map(|n| agent(&format!("long-{page}-{n}"), &text))
+                    .collect(),
+                before: 0,
+            });
+            assert!(history.items.iter().map(text_bytes).sum::<usize>() <= 2 * MAX_TEXT_BYTES);
+        }
+        assert_eq!(live.items.len(), 2);
     }
 
     #[test]

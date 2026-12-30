@@ -136,7 +136,10 @@ impl ChatCtx<'_> {
         is_compact(self.usable_width)
     }
 
-    fn click(&self, event: ChatEvent) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    pub(in crate::views) fn click(
+        &self,
+        event: ChatEvent,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let emit = self.emit.clone();
         move |_, window, cx| emit(event.clone(), window, cx)
     }
@@ -865,13 +868,23 @@ fn chat_row(ctx: &ChatCtx, rich: &Rich, state: &ChatState, row: &ChatRow) -> Any
 /// The centred reading column of the mockup: 62% of the window kept between 660 and 960 px,
 /// never more than 96% of its pane.
 #[derive(IntoElement)]
-struct ReadingColumn(gpui::Div);
+struct ReadingColumn(gpui::Stateful<gpui::Div>);
 
 impl RenderOnce for ReadingColumn {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
         self.0.w(gpui::relative(0.96)).max_w(px(width)).mx_auto()
     }
+}
+
+pub fn load_earlier(ctx: &ChatCtx) -> impl IntoElement {
+    super::button(
+        ctx.theme,
+        "leader-load-earlier",
+        words::load_earlier(),
+        false,
+    )
+    .on_click(ctx.click(ChatEvent::LoadEarlier))
 }
 
 /// The scrolling list of rows. It stays pinned to the end while `follow_tail`, and shows
@@ -893,15 +906,28 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
         scroll.scroll_to_bottom();
     }
     let emit = ctx.emit.clone();
+    // Track the rows directly for leader history so a prepend can anchor a specific
+    // row after layout, even when messages wrap or activity folds change height.
+    let leader = state.job_id == LEADER_JOB;
     let list = div()
         .id("chat-scroll")
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .on_scroll(move |_, window, cx| emit(ChatEvent::Scrolled, window, cx))
+        .when(!leader, |el| el.overflow_y_scroll())
+        .when(!leader, |el| el.track_scroll(scroll))
+        .when(!leader, |el| el.on_scroll(move |_, window, cx| emit(ChatEvent::Scrolled, window, cx)))
         .child(ReadingColumn(
             div()
+                .id("chat-column")
+                .when(leader, |el| {
+                    let emit = ctx.emit.clone();
+                    el
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .on_scroll(move |_, window, cx| emit(ChatEvent::Scrolled, window, cx))
+                })
                 .flex()
                 .flex_col()
                 .gap(px(theme.sizes.pad_small))

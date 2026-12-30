@@ -203,7 +203,7 @@ impl ChatTail {
     }
 }
 
-fn text_bytes(item: &ChatItem) -> usize {
+pub(in crate::state) fn text_bytes(item: &ChatItem) -> usize {
     match &item.kind {
         ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => text.len(),
         ChatKind::Command { command, .. } => command.len(),
@@ -216,7 +216,13 @@ fn text_bytes(item: &ChatItem) -> usize {
 /// oldest items until at most [`MAX_ITEMS`] items and [`MAX_TEXT_BYTES`] bytes of text remain.
 /// The newest item is always kept. For a leader transcript, also keep the latest prompt and
 /// reply so a long run of activity cannot evict the conversation.
-pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
+/// Returns the exclusive byte limit for recovering evicted records.
+pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) -> Option<u64> {
+    merge_items(items, new);
+    trim_items(items, true)
+}
+
+pub(in crate::state) fn merge_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
     for item in new {
         let slot = item.event_id.as_ref().and_then(|id| {
             items
@@ -228,15 +234,19 @@ pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
             None => items.push(item),
         }
     }
+}
+
+pub(in crate::state) fn trim_items(items: &mut Vec<ChatItem>, keep_speakers: bool) -> Option<u64> {
     let mut total: usize = items.iter().map(text_bytes).sum();
     if items.len() <= MAX_ITEMS && total <= MAX_TEXT_BYTES {
-        return;
+        return None;
     }
     let mut prompt = None;
     let mut reply = None;
-    if items
-        .last()
-        .is_some_and(|item| item.job_id == super::super::leader_chat::LEADER_JOB)
+    if keep_speakers
+        && items
+            .last()
+            .is_some_and(|item| item.job_id == super::super::leader_chat::LEADER_JOB)
     {
         prompt = items
             .iter()
@@ -245,6 +255,7 @@ pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
             .iter()
             .rposition(|item| matches!(item.kind, ChatKind::AgentMessage { .. }));
     }
+    let mut before = None;
     let mut remaining = items.len();
     let mut index = 0;
     items.retain(|item| {
@@ -256,9 +267,11 @@ pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
         if !keep {
             remaining -= 1;
             total -= text_bytes(item);
+            before = before.max(Some(item.offset.saturating_add(1)));
         }
         keep
     });
+    before
 }
 
 #[cfg(test)]

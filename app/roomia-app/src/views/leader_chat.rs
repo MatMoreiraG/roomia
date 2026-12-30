@@ -4,6 +4,7 @@
 //! chat view is on screen.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -12,8 +13,9 @@ use std::{
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement,
-    StrokeOptions, Styled, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
+    LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, ScrollHandle,
+    StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div, point,
+    prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::transcript::Unsupported,
@@ -27,16 +29,20 @@ use super::{
     terminal::words as terminal_words,
     widgets::{
         button,
-        chat::{ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, report_scroll},
+        chat::{
+            ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, load_earlier, report_scroll,
+        },
         composer::{Composer, ComposerEvent},
         wrapped_tip,
     },
 };
 use crate::state::{
     Details,
-    chat::ChatState,
+    chat::{ChatRow, ChatState, TranscriptStatus, row_id},
     chat_drafts::{ChatDrafts, DraftKey, SendId},
-    leader_chat::{CHAT_PROGRAM, LEADER_JOB, TailRead, TranscriptTail, view_mode},
+    leader_chat::{
+        CHAT_PROGRAM, Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, view_mode,
+    },
     leader_status::MessageStage,
 };
 use crate::theme::Color;
@@ -54,8 +60,62 @@ struct Follow {
     tail: Option<Arc<Mutex<TranscriptTail>>>,
     /// Tells this reader apart from an earlier one of the same room.
     generation: u64,
-    /// The start of a long transcript was not read.
-    truncated: bool,
+    progress: Progress,
+    /// The live tail keeps advancing while the reader browses a bounded older window.
+    history: Option<ChatState>,
+    loading: bool,
+    anchor: Cell<Option<(usize, Pixels)>>,
+}
+
+impl Follow {
+    fn visible(&self) -> &ChatState {
+        self.history.as_ref().unwrap_or(&self.state)
+    }
+
+    fn visible_mut(&mut self) -> &mut ChatState {
+        self.history.as_mut().unwrap_or(&mut self.state)
+    }
+
+    fn prepend(&mut self, page: Earlier) {
+        self.loading = false;
+        if page.items.is_empty() {
+            self.visible_mut().before = page.before;
+            return;
+        }
+        let old = self.visible();
+        let (top, offset) = self.scroll.logical_scroll_top();
+        let mut history = old.prepend(page);
+        history.drop_thinking(false);
+        if let Some(index) = anchor_index(&old.rows(), top, &history.rows()) {
+            self.scroll.scroll_to_top_of_item(index);
+            self.anchor.set(Some((index, offset)));
+        }
+        self.history = Some(history);
+    }
+}
+
+/// The first visible item can move into an activity fold when a page joins two runs.
+fn anchor_index(old: &[ChatRow], top: usize, new: &[ChatRow]) -> Option<usize> {
+    let id = match old.get(top)? {
+        ChatRow::Item { id, .. } => id.clone(),
+        ChatRow::Summary { items, .. } => row_id(&items[0]),
+    };
+    new.iter().position(|row| match row {
+        ChatRow::Item { id: current, .. } => *current == id,
+        ChatRow::Summary { items, .. } => items.iter().any(|item| row_id(item) == id),
+    })
+}
+
+struct ReadJob {
+    room: PathBuf,
+    generation: u64,
+    tail: Arc<Mutex<TranscriptTail>>,
+    before: Option<u64>,
+}
+
+enum Read {
+    Live(TailRead),
+    Earlier(Result<Earlier, Unsupported>),
 }
 
 /// Why the last message of a pane was not confirmed.
@@ -105,16 +165,25 @@ impl LeaderChats {
     pub(super) fn set_hide_content(&mut self, hide: bool) {
         for follow in self.panes.values_mut() {
             follow.state.hide_content = hide;
+            if let Some(history) = &mut follow.history {
+                history.hide_content = hide;
+            }
         }
     }
 
     /// The readers to run in one beat.
-    fn jobs(&self) -> Vec<(PathBuf, u64, Arc<Mutex<TranscriptTail>>)> {
+    fn jobs(&self) -> Vec<ReadJob> {
         self.panes
             .iter()
             .filter_map(|(room, follow)| {
                 let tail = follow.tail.clone()?;
-                Some((room.clone(), follow.generation, tail))
+                let before = follow.loading.then(|| follow.visible().before);
+                Some(ReadJob {
+                    room: room.clone(),
+                    generation: follow.generation,
+                    tail,
+                    before,
+                })
             })
             .collect()
     }
@@ -215,7 +284,10 @@ impl RoomiaApp {
                 path: path.cloned(),
                 tail: path.map(|path| Arc::new(Mutex::new(TranscriptTail::new(path)))),
                 generation: self.leader_chats.next_generation,
-                truncated: false,
+                progress: Progress::Waiting,
+                history: None,
+                loading: false,
+                anchor: Cell::default(),
             };
             let selected = self.shell.selected() == Some(room.as_path());
             if self.leader_chats.panes.insert(room, follow).is_none() && selected {
@@ -254,13 +326,21 @@ impl RoomiaApp {
                 let Ok(Some(jobs)) = jobs else {
                     return;
                 };
-                for (room, generation, tail) in jobs {
+                for ReadJob {
+                    room,
+                    generation,
+                    tail,
+                    before,
+                } in jobs
+                {
                     let read = cx
                         .background_executor()
                         .spawn(async move {
-                            tail.lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
-                                .read()
+                            let mut tail = tail.lock().unwrap_or_else(|poison| poison.into_inner());
+                            match before {
+                                Some(before) => Read::Earlier(tail.read_earlier(before)),
+                                None => Read::Live(tail.read()),
+                            }
                         })
                         .await;
                     let applied = this.update(cx, |app, cx| {
@@ -509,7 +589,7 @@ impl RoomiaApp {
     }
 
     /// Applies one read, unless its reader is gone. Returns whether the view changed.
-    fn apply_leader_read(&mut self, room: &Path, generation: u64, read: TailRead) -> bool {
+    fn apply_leader_read(&mut self, room: &Path, generation: u64, read: Read) -> bool {
         let live = self.leader_state(room) == Some(true);
         let Some(follow) = self
             .leader_chats
@@ -519,25 +599,45 @@ impl RoomiaApp {
         else {
             return false;
         };
-        if let Some(reason) = read.fallback {
-            // A reader without a path never runs.
-            let Some(path) = follow.path.clone() else {
-                return false;
-            };
-            self.leader_chats
-                .fallbacks
-                .insert(room.to_owned(), (path, reason));
-            return true;
-        }
-        let before = follow.truncated;
-        if read.outcome.reset {
-            follow.truncated = false;
-        }
-        follow.truncated |= read.skipped;
-        let mut changed = follow.state.apply(read.outcome);
-        // An ended leader thinks no more.
-        changed |= follow.state.drop_thinking(live);
-        changed || before != follow.truncated
+        let fallback = match read {
+            Read::Earlier(Ok(page)) => {
+                if !follow.loading {
+                    return false;
+                }
+                follow.prepend(page);
+                return true;
+            }
+            Read::Earlier(Err(_)) if !follow.loading => return false,
+            Read::Earlier(Err(reason)) => reason,
+            Read::Live(read) => {
+                if let Some(reason) = read.fallback {
+                    reason
+                } else {
+                    if read.outcome.reset {
+                        follow.history = None;
+                        follow.anchor.set(None);
+                        follow.loading = false;
+                    }
+                    let mut changed = follow.progress != read.progress;
+                    follow.progress = read.progress;
+                    changed |= follow.state.apply(read.outcome);
+                    if read.before > follow.state.before {
+                        follow.state.before = read.before;
+                        changed = true;
+                    }
+                    changed |= follow.state.drop_thinking(live);
+                    return changed;
+                }
+            }
+        };
+        // A reader without a path never runs.
+        let Some(path) = follow.path.clone() else {
+            return false;
+        };
+        self.leader_chats
+            .fallbacks
+            .insert(room.to_owned(), (path, fallback));
+        true
     }
 
     /// The chat view of the pane of `room`, `None` while it shows the terminal.
@@ -587,6 +687,7 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
         };
+        let state = follow.visible();
         let bar = div()
             .flex_none()
             .flex()
@@ -596,14 +697,25 @@ impl RoomiaApp {
             .py(px(s.tiny))
             .border_b_1()
             .border_color(hsla(c.line))
+            .when(follow.loading, |el| el.child(note(words::loading())))
+            .when(!follow.loading && state.before > 0, |el| {
+                el.child(load_earlier(&ctx))
+            })
+            .when(follow.history.is_some(), |el| {
+                el.child(
+                    button(theme, "leader-latest", words::latest(), false)
+                        .on_click(ctx.click(ChatEvent::ScrollToBottom)),
+                )
+            })
             .child(div().flex_1())
-            .child(hide_content_toggle(&ctx, follow.state.hide_content));
-        let body = if follow.path.is_none() {
-            note(words::waiting()).into_any_element()
-        } else if !follow.state.is_empty() {
-            chat_body(&ctx, &follow.state, &follow.scroll)
-        } else {
-            note(words::empty()).into_any_element()
+            .child(hide_content_toggle(&ctx, state.hide_content));
+        let status = match state.transcript_status(follow.progress) {
+            TranscriptStatus::Waiting if follow.path.is_none() => Some(words::waiting()),
+            TranscriptStatus::Waiting => Some(words::waiting_file()),
+            TranscriptStatus::Incomplete => Some(words::incomplete()),
+            TranscriptStatus::Activity => Some(words::activity()),
+            TranscriptStatus::Empty => Some(words::empty()),
+            TranscriptStatus::Messages => None,
         };
         Some(
             div()
@@ -614,7 +726,7 @@ impl RoomiaApp {
                 .flex_col()
                 .overflow_hidden()
                 .child(bar)
-                .when(follow.truncated, |el| el.child(note(words::older_hidden())))
+                .when_some(status, |el, text| el.child(note(text)))
                 .child(
                     div()
                         .flex_1()
@@ -622,7 +734,26 @@ impl RoomiaApp {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .child(body),
+                        .when(!state.is_empty(), |el| {
+                            el.child(chat_body(&ctx, state, &follow.scroll))
+                        })
+                        .when_some(follow.anchor.take(), |el, (index, offset)| {
+                            let scroll = follow.scroll.clone();
+                            el.on_children_prepainted(move |_, window, _| {
+                                // GPUI has aligned the row. Restore the pixels already
+                                // scrolled inside it once the new row heights are known.
+                                let Some(bounds) = scroll.bounds_for_item(index) else {
+                                    return;
+                                };
+                                let mut position = scroll.offset();
+                                let y = scroll.bounds().top() - bounds.top() + offset;
+                                position.y = y.clamp(-scroll.max_offset().y, px(0.));
+                                if position != scroll.offset() {
+                                    scroll.set_offset(position);
+                                    window.refresh();
+                                }
+                            })
+                        }),
                 )
                 .child(
                     div()
@@ -680,15 +811,27 @@ impl RoomiaApp {
         };
         match event {
             ChatEvent::ToggleRow(id) => {
-                follow.state.toggle(&id);
+                follow.visible_mut().toggle(&id);
                 cx.notify();
             }
+            ChatEvent::LoadEarlier => {
+                if !follow.loading && follow.visible().before > 0 {
+                    follow.loading = true;
+                    cx.notify();
+                }
+            }
             ChatEvent::ScrollToBottom => {
+                follow.loading = false;
+                follow.history = None;
+                follow.anchor.set(None);
                 follow.state.follow();
                 follow.scroll.scroll_to_bottom();
                 cx.notify();
             }
             ChatEvent::Scrolled => {
+                if follow.history.is_some() {
+                    return;
+                }
                 let before = (follow.state.follow_tail, follow.state.new_messages);
                 report_scroll(&mut follow.state, &follow.scroll);
                 if before != (follow.state.follow_tail, follow.state.new_messages) {
@@ -1003,8 +1146,26 @@ mod words {
     pub fn empty() -> &'static str {
         t("leader_chat.empty", "No messages yet")
     }
-    pub fn older_hidden() -> &'static str {
-        t("leader_chat.older_hidden", "Older messages are not shown")
+    pub fn activity() -> &'static str {
+        t(
+            "leader_chat.activity",
+            "Only activity in this part of the conversation",
+        )
+    }
+    pub fn incomplete() -> &'static str {
+        t("leader_chat.incomplete", "Transcript read incomplete")
+    }
+    pub fn latest() -> &'static str {
+        t("leader_chat.latest", "Jump to latest")
+    }
+    pub fn loading() -> &'static str {
+        t("leader_chat.loading", "Loading earlier messages…")
+    }
+    pub fn waiting_file() -> &'static str {
+        t(
+            "leader_chat.waiting_file",
+            "Waiting for the conversation transcript",
+        )
     }
     pub fn you() -> &'static str {
         t("leader_chat.you", "You")
@@ -1020,5 +1181,45 @@ mod words {
             "leader_chat.claude_only",
             "The chat view works only with Claude Code in this version",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::job_read::ReadOutcome;
+    use roomia_core::chat::{ChatItem, ChatKind, CommandStatus};
+
+    #[test]
+    fn the_scroll_anchor_survives_a_new_activity_fold() {
+        let command = |id: &str| ChatItem {
+            job_id: LEADER_JOB.into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::Command {
+                command: "ls".into(),
+                status: CommandStatus::Completed,
+                exit_code: Some(0),
+                deviation: false,
+            },
+        };
+        let mut state = ChatState::new("/room", LEADER_JOB, "");
+        state.apply(ReadOutcome {
+            items: vec![command("current")],
+            ..Default::default()
+        });
+        let earlier = state.prepend(Earlier {
+            items: vec![
+                ChatItem {
+                    kind: ChatKind::LeaderMessage {
+                        text: "question".into(),
+                    },
+                    ..command("question")
+                },
+                command("previous"),
+            ],
+            before: 0,
+        });
+        assert_eq!(anchor_index(&state.rows(), 0, &earlier.rows()), Some(1));
     }
 }

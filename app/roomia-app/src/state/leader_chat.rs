@@ -17,7 +17,7 @@ use roomia_core::{
 
 use roomia_platform::fs::open_nofollow;
 
-use super::job_read::{ReadOutcome, retain_items};
+use super::job_read::{ReadOutcome, merge_items, retain_items, trim_items};
 
 /// The only program whose transcript the chat view reads.
 pub const CHAT_PROGRAM: &str = "claude";
@@ -46,12 +46,23 @@ pub fn view_mode(
         .unwrap_or_else(|| general.parse().unwrap_or_default())
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    #[default]
+    Waiting,
+    Complete,
+    Incomplete,
+}
+
 /// What one [`TranscriptTail::read`] found.
 #[derive(Debug, Default)]
 pub struct TailRead {
     pub outcome: ReadOutcome,
     /// The first read started past the beginning of the file.
     pub skipped: bool,
+    /// Exclusive byte limit for a backwards read, including any records evicted in this beat.
+    pub before: u64,
+    pub progress: Progress,
     /// Why the chat cannot stand in for the terminal, when what was read says so.
     pub fallback: Option<Unsupported>,
 }
@@ -89,6 +100,7 @@ impl TranscriptTail {
                 return read;
             }
         };
+        read.progress = Progress::Incomplete;
         if self.started && len < self.offset {
             self.started = false;
             self.parse = ChatParseState::new(LEADER_JOB);
@@ -105,6 +117,7 @@ impl TranscriptTail {
             }
             self.started = true;
             read.skipped = self.offset > 0;
+            read.before = self.offset;
         }
         for _ in 0..READS_PER_CALL {
             let Ok(chunk) = read_transcript(&self.path, &mut self.parse, self.offset) else {
@@ -120,7 +133,9 @@ impl TranscriptTail {
                     Err(reason) => read.fallback = read.fallback.or(Some(reason)),
                 }
             }
-            retain_items(&mut read.outcome.items, items);
+            if let Some(before) = retain_items(&mut read.outcome.items, items) {
+                read.before = read.before.max(before);
+            }
             if !chunk.more || read.fallback.is_some() {
                 break;
             }
@@ -131,8 +146,101 @@ impl TranscriptTail {
             read.outcome.reset = true;
             self.reset_pending = false;
         }
+        if self.offset >= len && !self.reset_pending {
+            read.progress = Progress::Complete;
+        }
         read
     }
+
+    /// Replay one older window in file order with a private parser. The live offset and
+    /// outstanding tool requests belong exclusively to the forward reader.
+    pub fn read_earlier(&self, before: u64) -> Result<Earlier, Unsupported> {
+        let (start, bytes) = earlier_window(&self.path, before)?;
+        let mut parse = ChatParseState::new(LEADER_JOB);
+        let mut items = Vec::new();
+        let mut offset = start;
+        let mut next = start;
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            match classify_line(&mut parse, line, offset) {
+                RecordClass::Shown(record) => {
+                    let mut visible = Vec::new();
+                    for item in record {
+                        visible.extend(shown(item)?);
+                    }
+                    if !visible.is_empty() {
+                        merge_items(&mut items, visible);
+                        if let Some(dropped) = trim_items(&mut items, false) {
+                            next = next.max(dropped);
+                        }
+                    }
+                }
+                RecordClass::LeftOut => {}
+                RecordClass::Unsupported(reason) => return Err(reason),
+                RecordClass::Incomplete => return Err(Unsupported::Unreadable),
+            }
+            offset += line.len() as u64;
+        }
+        // A single record that exceeds the entire retention budget cannot be paged
+        // by record boundaries. Avoid an endlessly repeating page.
+        if next >= before {
+            return Err(Unsupported::TooLarge);
+        }
+        Ok(Earlier {
+            items,
+            before: next,
+        })
+    }
+}
+
+pub struct Earlier {
+    pub items: Vec<ChatItem>,
+    pub before: u64,
+}
+
+/// The cursor may be just inside an evicted record. Include that whole record, and
+/// skip a partial record at the other end. A long line can span multiple blocks.
+fn earlier_window(path: &Path, before: u64) -> Result<(u64, Vec<u8>), Unsupported> {
+    let mut file =
+        open_nofollow(path, OpenOptions::new().read(true)).map_err(|_| Unsupported::Unreadable)?;
+    let meta = file.metadata().map_err(|_| Unsupported::Unreadable)?;
+    if !meta.is_file() || before > meta.len() {
+        return Err(Unsupported::Unreadable);
+    }
+    let mut start = before.saturating_sub(INITIAL_BYTES);
+    let mut bytes = Vec::new();
+    loop {
+        let from = start.saturating_sub(1);
+        file.seek(SeekFrom::Start(from))
+            .map_err(|_| Unsupported::Unreadable)?;
+        bytes.resize((before - from) as usize, 0);
+        file.read_exact(&mut bytes)
+            .map_err(|_| Unsupported::Unreadable)?;
+        if from == 0 {
+            start = 0;
+            break;
+        }
+        if let Some(index) = bytes.iter().position(|&byte| byte == b'\n')
+            && index + 1 < bytes.len()
+        {
+            start = from + index as u64 + 1;
+            bytes.drain(..=index);
+            break;
+        }
+        if before - start >= INITIAL_BYTES * READS_PER_CALL as u64 {
+            return Err(Unsupported::TooLarge);
+        }
+        start = start.saturating_sub(INITIAL_BYTES);
+    }
+    if bytes.last().is_some_and(|&byte| byte != b'\n') {
+        let limit = INITIAL_BYTES * READS_PER_CALL as u64;
+        let mut rest = std::io::BufReader::new(file.take(limit - bytes.len() as u64));
+        std::io::BufRead::read_until(&mut rest, b'\n', &mut bytes)
+            .map_err(|_| Unsupported::Unreadable)?;
+        if bytes.last() != Some(&b'\n') || bytes.len() as u64 > limit {
+            return Err(Unsupported::TooLarge);
+        }
+    }
+    Ok((start, bytes))
 }
 
 /// Find a whole-record boundary, keeping the usual recent window and looking further back
@@ -301,6 +409,87 @@ mod tests {
         let again = tail.read();
         assert!(again.outcome.reset);
         assert_eq!(texts(&again), ["four"]);
+    }
+
+    #[test]
+    fn progress_tracks_missing_empty_and_unfinished_transcripts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut tail = TranscriptTail::new(&path);
+        assert_eq!(tail.read().progress, Progress::Waiting);
+        fs::write(&path, "").unwrap();
+        assert_eq!(tail.read().progress, Progress::Complete);
+        let line = prompt(1, "one");
+        append(&path, &line[..10]);
+        assert_eq!(tail.read().progress, Progress::Incomplete);
+        append(&path, &line[10..]);
+        assert_eq!(tail.read().progress, Progress::Complete);
+    }
+
+    #[test]
+    fn pages_recover_evictions_even_within_the_initial_window() {
+        use super::super::job_read::MAX_ITEMS;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let count = 2 * MAX_ITEMS + 1;
+        let log: String = (0..count).map(|i| prompt(i, "same text")).collect();
+        fs::write(&path, &log).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        let latest = tail.read();
+        assert!(!latest.skipped);
+        assert_eq!(latest.outcome.items.len(), MAX_ITEMS);
+        let mut items = latest.outcome.items;
+        let mut before = latest.before;
+        while before > 0 {
+            let page = tail.read_earlier(before).unwrap();
+            assert!(page.before < before);
+            assert!(page.items.len() <= MAX_ITEMS);
+            before = page.before;
+            items.splice(..0, page.items);
+        }
+        assert_eq!(items.len(), count);
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item.event_id.as_deref(), Some(format!("u{index}").as_str()));
+        }
+        append(&path, &prompt(count, "new"));
+        assert_eq!(texts(&tail.read()), ["new"]);
+    }
+
+    #[test]
+    fn backward_read_aligns_whole_records_and_leaves_live_commands_open() {
+        use roomia_core::chat::CommandStatus;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut log = prompt(1, "old");
+        log.push_str(&format!(
+            "{{\"type\":\"progress\",\"data\":\"{}\"}}\n",
+            "x".repeat(INITIAL_BYTES as usize)
+        ));
+        log.push_str(&prompt(2, "recent"));
+        log.push_str(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"run","input":{"command":"ls"}}]}}"#);
+        log.push('\n');
+        fs::write(&path, log).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        let live = tail.read();
+        assert!(live.skipped);
+        let page = tail.read_earlier(live.before).unwrap();
+        assert_eq!(page.before, 0);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].event_id.as_deref(), Some("u1"));
+        append(
+            &path,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"run"}]}}"#,
+        );
+        append(&path, "\n");
+        assert!(matches!(
+            tail.read().outcome.items[0].kind,
+            ChatKind::Command {
+                status: CommandStatus::Completed,
+                ..
+            }
+        ));
     }
 
     #[test]
