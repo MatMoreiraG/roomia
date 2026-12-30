@@ -51,6 +51,7 @@ fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
             first_failure: None,
             excerpt: String::new(),
             counts: None,
+            skip_reason: None,
         }],
         covered: Vec::new(),
     }

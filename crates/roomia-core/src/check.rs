@@ -210,14 +210,17 @@ pub fn run_in(
 
 /// Turns a test runner outcome into a check run: passed, skipped with the runner's reason,
 /// failed with a digest of the failures, or timed out with a digest that names the limit.
+/// A run that skipped any planned command can never count as passed or skipped-unverified.
 pub fn from_outcome(outcome: &TestOutcome, error_lines: usize, timeout: Duration) -> CheckRun {
     match outcome.state {
-        TestState::Passed | TestState::PassedOnRetry => CheckRun::Passed {
-            on_retry: outcome.state == TestState::PassedOnRetry,
-            commands: outcome.commands.len(),
-            skipped: skip_notes(outcome),
-        },
-        TestState::Unverified => CheckRun::Skipped(
+        TestState::Passed | TestState::PassedOnRetry if !outcome.has_skipped() => {
+            CheckRun::Passed {
+                on_retry: outcome.state == TestState::PassedOnRetry,
+                commands: outcome.commands.len(),
+                skipped: skip_notes(outcome),
+            }
+        }
+        TestState::Unverified if !outcome.has_skipped() => CheckRun::Skipped(
             outcome
                 .reason
                 .clone()
@@ -229,29 +232,30 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize, timeout: Duration
              check again once memory is free"
                 .into(),
         ),
-        TestState::Failed => CheckRun::Failed {
-            digest: digest(outcome, error_lines),
-        },
         TestState::TimedOut => CheckRun::TimedOut {
             digest: timeout_digest(outcome, timeout),
+        },
+        TestState::Failed
+        | TestState::Skipped
+        | TestState::Passed
+        | TestState::PassedOnRetry
+        | TestState::Unverified => CheckRun::Failed {
+            digest: digest(outcome, error_lines),
         },
     }
 }
 
 /// The digest of a timed-out check: one line per command that hit its limit, saying it is
-/// not a code failure. A timeout has no failing test to list, so no failure lines follow.
+/// not a code failure, followed by any commands skipped after it. A timeout has no failing test
+/// to list, so no failure lines follow.
 fn timeout_digest(outcome: &TestOutcome, timeout: Duration) -> String {
     let secs = timeout.as_secs();
-    let lines: Vec<String> = outcome
+    let mut lines: Vec<String> = outcome
         .commands
         .iter()
         .filter(|command| command.timed_out || command.state == TestState::TimedOut)
         .map(|command| {
-            let place = if command.folder.as_os_str().is_empty() {
-                String::new()
-            } else {
-                format!(" in {}", command.folder.display())
-            };
+            let place = command_place(&command.folder);
             format!(
                 "the check command `{}`{place} hit its time limit of {secs} s; this is not a \
                  code failure unless the code made it slow; run it again, and only change code \
@@ -261,14 +265,44 @@ fn timeout_digest(outcome: &TestOutcome, timeout: Duration) -> String {
         })
         .collect();
     if lines.is_empty() {
-        format!(
+        lines.push(format!(
             "the check command hit its time limit of {secs} s; this is not a code failure \
              unless the code made it slow; run it again, and only change code if it times out \
              again alone"
-        )
-    } else {
-        lines.join("\n")
+        ));
     }
+    lines.extend(skipped_digest_lines(outcome));
+    lines.join("\n")
+}
+
+fn command_place(folder: &Path) -> String {
+    if folder.as_os_str().is_empty() || folder == Path::new(".") {
+        String::new()
+    } else {
+        format!(" in {}", folder.display().to_string().replace('\\', "/"))
+    }
+}
+
+/// One digest line per planned command that did not run because an earlier command failed.
+fn skipped_digest_lines(outcome: &TestOutcome) -> Vec<String> {
+    outcome
+        .commands
+        .iter()
+        .filter(|command| command.state == TestState::Skipped)
+        .map(|command| {
+            let place = command_place(&command.folder);
+            match command.skip_reason.as_deref() {
+                Some(reason) => cut(&format!(
+                    "`{}`{place} was not run ({reason})",
+                    command.command
+                )),
+                None => cut(&format!(
+                    "`{}`{place} was not run (skipped)",
+                    command.command
+                )),
+            }
+        })
+        .collect()
 }
 
 /// At most this many commands are named in [`GateOutcome::skipped`].
@@ -304,11 +338,7 @@ pub fn digest(outcome: &TestOutcome, error_lines: usize) -> String {
         .iter()
         .filter(|command| matches!(command.state, TestState::Failed | TestState::TimedOut))
     {
-        let place = if command.folder.as_os_str().is_empty() {
-            String::new()
-        } else {
-            format!(" in {}", command.folder.display())
-        };
+        let place = command_place(&command.folder);
         let how = match (command.timed_out, command.status) {
             (true, _) => "timed out".to_owned(),
             (false, Some(code)) => format!("failed twice (exit {code})"),
@@ -334,11 +364,36 @@ pub fn digest(outcome: &TestOutcome, error_lines: usize) -> String {
     if more > 0 {
         lines.push(format!("and {more} more failures"));
     }
+    let skipped = skipped_digest_lines(outcome);
+    let skipped_chars = if skipped.is_empty() {
+        0
+    } else {
+        skipped
+            .iter()
+            .map(|line| line.chars().count())
+            .sum::<usize>()
+            + skipped.len()
+    };
+    let body_budget = DIGEST_CHARS.saturating_sub(skipped_chars);
     let mut out = String::new();
     for line in lines {
         let extra = line.chars().count() + usize::from(!out.is_empty());
-        if out.chars().count() + extra > DIGEST_CHARS {
-            out.push_str("\n(digest cut)");
+        if out.chars().count() + extra > body_budget {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("(digest cut)");
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    let max_total = DIGEST_CHARS + "\n(digest cut)".len();
+    for line in skipped {
+        let extra = line.chars().count() + usize::from(!out.is_empty());
+        if out.chars().count() + extra > max_total {
             break;
         }
         if !out.is_empty() {
@@ -1299,6 +1354,7 @@ mod tests {
                 first_failure: None,
                 excerpt: excerpt.into(),
                 counts: None,
+                skip_reason: None,
             }],
             covered: Vec::new(),
         }
@@ -1688,6 +1744,7 @@ mod tests {
             first_failure: None,
             excerpt: excerpt.into(),
             counts: None,
+            skip_reason: None,
         };
         let run = TestOutcome {
             state: TestState::Passed,
@@ -2069,5 +2126,107 @@ Diff in /work/src/main.rs:12:
         assert!(prompts[0].contains("failed twice"), "{}", prompts[0]);
         assert!(!gate.timed_out);
         Ok(())
+    }
+
+    #[test]
+    fn the_digest_names_commands_skipped_after_a_failure_and_never_passes() {
+        let mut failed = outcome(
+            TestState::Failed,
+            "cargo test",
+            "---- a::breaks stdout ----\nboom\n",
+        );
+        failed.commands[0].folder = PathBuf::from("app");
+        failed.commands.push(TestCommandOutcome::skipped(
+            &TestCmd {
+                folder: PathBuf::new(),
+                command: "cargo test --workspace".into(),
+            },
+            "earlier command `cargo test` in app failed",
+        ));
+        let CheckRun::Failed { digest: text } = from_outcome(&failed, 3, Duration::from_secs(60))
+        else {
+            panic!("expected Failed");
+        };
+        assert!(
+            text.contains("`cargo test` in app failed twice (exit 101)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "`cargo test --workspace` was not run (earlier command `cargo test` in app failed)"
+            ),
+            "{text}"
+        );
+
+        // Even with a huge failing output, the skipped command line stays in the digest.
+        let mut huge = String::from("failures:\n\n");
+        for test in 0..20 {
+            huge.push_str(&format!("---- tests::case_{test} stdout ----\n"));
+            for line in 0..5 {
+                huge.push_str(&format!("detail {test}-{line} {}\n", "x".repeat(60)));
+            }
+            huge.push('\n');
+        }
+        failed.commands[0].excerpt = huge;
+        let cut_text = digest(&failed, 3);
+        assert!(cut_text.chars().count() <= DIGEST_CHARS + "\n(digest cut)".len());
+        assert!(
+            cut_text.contains("`cargo test --workspace` was not run"),
+            "{cut_text}"
+        );
+
+        // Timeouts also name skipped commands.
+        let mut timed_out = outcome(TestState::TimedOut, "cargo test", "");
+        timed_out.commands[0].folder = PathBuf::from("app");
+        timed_out.commands[0].timed_out = true;
+        timed_out.commands[0].status = None;
+        timed_out.commands.push(TestCommandOutcome::skipped(
+            &TestCmd {
+                folder: PathBuf::new(),
+                command: "cargo test --workspace".into(),
+            },
+            "earlier command `cargo test` in app timed out",
+        ));
+        let CheckRun::TimedOut { digest: text } =
+            from_outcome(&timed_out, 3, Duration::from_secs(60))
+        else {
+            panic!("expected TimedOut");
+        };
+        assert!(
+            text.contains(
+                "`cargo test --workspace` was not run (earlier command `cargo test` in app timed out)"
+            ),
+            "{text}"
+        );
+
+        // Defense in depth: a run with a skipped command never maps to Passed or Skipped.
+        for state in [
+            TestState::Passed,
+            TestState::PassedOnRetry,
+            TestState::Unverified,
+            TestState::Skipped,
+        ] {
+            let run = TestOutcome {
+                state,
+                counts: None,
+                excerpt: String::new(),
+                reason: Some("unverified".into()),
+                commands: vec![TestCommandOutcome::skipped(
+                    &TestCmd {
+                        folder: PathBuf::new(),
+                        command: "cargo test --workspace".into(),
+                    },
+                    "earlier command failed",
+                )],
+                covered: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    from_outcome(&run, 3, Duration::from_secs(60)),
+                    CheckRun::Failed { .. }
+                ),
+                "state {state:?} with a skipped command must fail"
+            );
+        }
     }
 }

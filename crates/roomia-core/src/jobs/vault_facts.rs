@@ -129,7 +129,7 @@ impl Jobs {
                     .tests
                     .iter()
                     .all(|test| matches!(test.state.as_str(), "passed" | "passed_on_retry"));
-            if outcome.passed_on_retry || (job.merge_retried && passed) {
+            if passed && (outcome.passed_on_retry || job.merge_retried) {
                 facts.push("Merge queue tests passed on retry.");
             }
             if outcome.state == MergeState::Conflict || !outcome.conflicts.is_empty() {

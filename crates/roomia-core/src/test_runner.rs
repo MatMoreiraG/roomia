@@ -87,13 +87,14 @@ impl Default for RunOpts {
     }
 }
 
-/// The overall result of a test run.
+/// The overall result of a test run, or of one command in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestState {
     Passed,
     PassedOnRetry,
     Failed,
     TimedOut,
+    Skipped,
     Unverified,
 }
 
@@ -122,7 +123,7 @@ pub struct TestCommandOutcome {
     pub folder: PathBuf,
     pub command: String,
     pub state: TestState,
-    /// Exit code, or `None` on a timeout or a spawn failure.
+    /// Exit code, or `None` on a timeout, a spawn failure, or a skipped command.
     pub status: Option<i32>,
     pub timed_out: bool,
     /// The command was killed by SIGKILL (comms C12): on a busy machine that is almost always
@@ -136,6 +137,27 @@ pub struct TestCommandOutcome {
     pub first_failure: Option<String>,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
+    /// Why this command was not run ([`TestState::Skipped`]).
+    pub skip_reason: Option<String>,
+}
+
+impl TestCommandOutcome {
+    pub(crate) fn skipped(cmd: &TestCmd, reason: impl Into<String>) -> Self {
+        Self {
+            folder: cmd.folder.clone(),
+            command: cmd.command.clone(),
+            state: TestState::Skipped,
+            status: None,
+            timed_out: false,
+            killed: false,
+            low_memory: false,
+            retried: false,
+            first_failure: None,
+            excerpt: String::new(),
+            counts: None,
+            skip_reason: Some(reason.into()),
+        }
+    }
 }
 
 /// The combined result for every command in a [`plan`].
@@ -185,8 +207,17 @@ impl TestOutcome {
         }
     }
 
+    /// At least one planned command was skipped without running.
+    pub fn has_skipped(&self) -> bool {
+        self.state == TestState::Skipped
+            || self
+                .commands
+                .iter()
+                .any(|command| command.state == TestState::Skipped)
+    }
+
     pub fn is_passed(&self) -> bool {
-        matches!(self.state, TestState::Passed | TestState::PassedOnRetry)
+        matches!(self.state, TestState::Passed | TestState::PassedOnRetry) && !self.has_skipped()
     }
 
     /// A failed run whose failing commands were all killed by SIGKILL: most likely out of
