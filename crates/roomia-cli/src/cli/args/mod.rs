@@ -7,7 +7,7 @@ use roomia_core::{
     route::Tier,
 };
 
-use crate::{cost, jobs_history, plugin, providers, sandbox_cmd, scores_cmd};
+use crate::{cost, jobs_history, plugin, project_cmd, providers, sandbox_cmd, scores_cmd};
 
 mod accounts;
 mod jobs;
@@ -539,6 +539,11 @@ pub(crate) enum Action {
     Plugin {
         #[command(subcommand)]
         action: plugin::Action,
+    },
+    /// Guarded local Git commands (commit, fetch, push) with JSON output.
+    Project {
+        #[command(subcommand)]
+        action: project_cmd::Action,
     },
     /// Run the room's check ([tests] commands for the changed paths) and print a short digest
     /// of the failures. Exits 1 when it fails and 2 when it could not run.

@@ -29,6 +29,7 @@ mod plan;
 mod plugin;
 mod preflight;
 mod profiles;
+mod project_cmd;
 mod prompt_check;
 mod providers;
 mod sandbox_cmd;
@@ -151,6 +152,7 @@ fn main() -> Result<()> {
             | Action::Rooms { .. }
             | Action::Statusline { .. }
             | Action::Plugin { .. }
+            | Action::Project { .. }
     );
     let result = run(cli.command, cwd, room_path, explicit_room);
     if notify {
