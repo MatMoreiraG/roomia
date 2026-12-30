@@ -182,7 +182,7 @@ pub(super) struct SidebarState {
     /// The land of the vault globe under the pointer.
     globe_hot: Option<usize>,
     /// Where the vault globe's land dots were last painted.
-    globe_hits: Rc<RefCell<Vec<globe::Hit>>>,
+    globe_preview: Rc<RefCell<globe::Preview>>,
     /// The room menu (right click on a room) while it is open.
     pub(super) room_menu: Option<super::room_menu::RoomMenu>,
     /// The room menu's Rename dialog while it is open.
@@ -745,6 +745,8 @@ impl RoomiaApp {
             // The arrow switches the mode; it must not also open the Memory tab.
             .on_click(cx.listener(|this, _, _, cx| {
                 this.memory.cycle_preview();
+                this.sidebar_state.globe_hot = None;
+                this.sidebar_state.globe_preview.borrow_mut().hits.clear();
                 cx.stop_propagation();
                 cx.notify();
             }));
@@ -761,7 +763,7 @@ impl RoomiaApp {
                 .into_any_element(),
             VaultPreview::Graph => self.vault_preview_graph(
                 self.sidebar_state.globe_hot,
-                self.sidebar_state.globe_hits.clone(),
+                self.sidebar_state.globe_preview.clone(),
             ),
             VaultPreview::LastNote => div()
                 .size_full()
@@ -828,7 +830,7 @@ impl RoomiaApp {
                     .child(preview)
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         let hot = globe::land_at(
-                            &this.sidebar_state.globe_hits.borrow(),
+                            &this.sidebar_state.globe_preview.borrow().hits,
                             f32::from(event.position.x),
                             f32::from(event.position.y),
                         );
@@ -839,8 +841,14 @@ impl RoomiaApp {
                             this.hover_globe(None, cx);
                         }
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_vault(this.sidebar_state.globe_hot, cx)
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        let position = event.position();
+                        let land = globe::land_at(
+                            &this.sidebar_state.globe_preview.borrow().hits,
+                            f32::from(position.x),
+                            f32::from(position.y),
+                        );
+                        this.open_vault(land, cx)
                     })),
             );
 
@@ -963,8 +971,8 @@ impl RoomiaApp {
     fn open_vault(&mut self, land: Option<usize>, cx: &mut Context<Self>) {
         self.tab = super::Tab::Memory;
         self.read_memory(cx);
-        if let Some(id) = land.and_then(|land| u8::try_from(land).ok()) {
-            self.memory.graph.open_region(id);
+        if self.memory.preview == VaultPreview::Graph {
+            self.open_preview_graph(land);
         }
         cx.notify();
     }
