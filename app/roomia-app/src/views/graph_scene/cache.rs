@@ -50,6 +50,13 @@ impl BaseKey {
 }
 
 impl SceneCache {
+    /// A shape's paths depend only on the edges and window origin. Label and
+    /// region hover changes can share them outright, including their tessellation.
+    pub(super) fn reuse_shape_edges(scene: &mut Scene, prior: &Scene) {
+        scene.edges.clone_from(&prior.edges);
+        scene.paths.clone_from(&prior.paths);
+    }
+
     /// What the kept scene holds, for the memory log. Paths are what the GPU is handed.
     pub(in crate::views) fn sizes(&self) -> Vec<(&'static str, u64)> {
         let flat = self.kept.as_ref().map(|(_, _, scene)| scene);
@@ -70,7 +77,7 @@ impl SceneCache {
         });
         let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
         [
-            ("scene_nodes", scene.nodes.len()),
+            ("scene_nodes", scene.nodes.len() + scene.decorative.len()),
             (
                 "scene_labels",
                 scene.labels.len() + scene.region_labels.len(),

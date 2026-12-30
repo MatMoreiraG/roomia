@@ -6,6 +6,7 @@
 //! are. Whatever is on the far side of the globe is left out. Only the World shape has flights.
 
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::rc::Rc;
 
 use crate::state::{
     graph_camera::{CameraProjection, ProjectedPoint, WORLD_FRONT_LINE_DEPTH},
@@ -173,7 +174,19 @@ pub(super) struct FlightRoutes {
     routes: Vec<Route>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PlaneLayer {
+    pub routes: Rc<FlightRoutes>,
+    pub camera: CameraProjection,
+    pub resting: Vec<Plane>,
+    pub color: crate::theme::Color,
+}
+
 impl FlightRoutes {
+    pub(super) fn limit(&mut self, limit: usize) {
+        self.routes.truncate(limit);
+    }
+
     /// The routes for the links in `edges` (node index pairs) whose two notes are visible under
     /// `visible_mask` (empty shows every note). Two notes linked both ways share one route. The
     /// choice does not depend on the camera, so turning the globe never swaps arcs.
@@ -231,13 +244,18 @@ impl FlightRoutes {
                 })
             })
             .collect();
-        let planes = self
-            .routes
+        Flights {
+            arcs,
+            planes: self.planes(camera, time_ms),
+        }
+    }
+
+    pub(super) fn planes(&self, camera: &CameraProjection, time_ms: Option<f64>) -> Vec<Plane> {
+        self.routes
             .iter()
             .take(MAX_PLANES)
             .filter_map(|route| route.plane(camera, time_ms))
-            .collect();
-        Flights { arcs, planes }
+            .collect()
     }
 }
 
