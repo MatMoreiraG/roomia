@@ -72,12 +72,6 @@ pub fn sub_ci() -> &'static str {
 pub fn sub_commits() -> &'static str {
     t("project.sub_commits", "Commits")
 }
-pub fn changes_empty() -> &'static str {
-    t(
-        "project.changes_empty",
-        "The list of changes is not shown here yet.",
-    )
-}
 pub fn prs_empty() -> &'static str {
     t("project.prs_empty", "Pull requests are not shown here yet.")
 }
