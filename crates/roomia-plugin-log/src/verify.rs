@@ -334,10 +334,22 @@ fn check(
     let mut torn_tail = 0u64;
     for (i, (seg, bytes)) in segs.iter().enumerate() {
         let (lines, torn) = split_lines(bytes);
+        let mut good = 0;
         for line in lines {
             if let Err((seq, reason)) = walker.line(line) {
+                // The head is written last, so a power cut can damage what comes after it. The
+                // writer takes it for that too.
+                let after_head = matches!(&head, HeadState::Present(head) if head.seq < seq);
+                if after_head && i + 1 == segs.len() {
+                    torn_tail = (bytes.len() - good) as u64;
+                    break;
+                }
                 return report(id, paths(), &walker, Status::Broken { seq, reason });
             }
+            good += line.len() + 1;
+        }
+        if torn_tail > 0 {
+            break;
         }
         if !torn.is_empty() {
             if i + 1 == segs.len() {
