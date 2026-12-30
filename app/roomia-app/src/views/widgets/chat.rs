@@ -28,10 +28,7 @@ use super::{
 };
 use crate::{
     state::{
-        chat::{
-            AuthoredItem, ChatAuthor, ChatRow, ChatState, ChatTimeline, MASK, RowEntry, entry_key,
-            row_id,
-        },
+        chat::{ChatAuthor, ChatRow, ChatState, ChatTimeline, MASK, RowEntry, entry_key, row_id},
         chat_activity::{FoldedRow, fold_items},
         icon_style,
     },
@@ -48,6 +45,9 @@ mod words {
 
     pub fn leader() -> &'static str {
         t("widget_chat.leader", "Leader")
+    }
+    pub fn you() -> &'static str {
+        t("widget_chat.you", "You")
     }
     pub fn added_context() -> &'static str {
         t("widget_chat.added_context", "Added context")
@@ -664,20 +664,25 @@ pub(in crate::views) fn avatar(
     .into_any_element()
 }
 
-/// The avatar beside the sender line and, under it, `body`.
-fn chat_message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> AnyElement {
+/// The avatar beside the sender line and, under it, `body`. `note` follows the name.
+fn chat_message_row(
+    ctx: &ChatCtx,
+    author: ChatAuthor,
+    note: Option<&str>,
+    body: impl IntoElement,
+) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
     let s = &theme.sizes;
     let size_px = s.text_label * if ctx.compact() { 1.7 } else { 2.1 };
     let (name, small) = match author {
-        ChatAuthor::You => (ctx.prompt_name.unwrap_or(words::leader()), None),
+        ChatAuthor::You => (ctx.prompt_name.unwrap_or(words::you()), note),
         ChatAuthor::Leader => (
             words::leader(),
-            ctx.prompt_name.is_some().then_some(ctx.agent_name),
+            note.or(ctx.prompt_name.is_some().then_some(ctx.agent_name)),
         ),
-        ChatAuthor::Roomia => ("roomia", Some(words::added_context())),
-        ChatAuthor::Agent => (ctx.agent_name, None),
+        ChatAuthor::Roomia => ("roomia", note),
+        ChatAuthor::Agent => (ctx.agent_name, note),
     };
     let sender = div()
         .h(px(size_px))
@@ -785,10 +790,16 @@ fn link_tag(ctx: &ChatCtx, id: String, target: LinkTarget) -> AnyElement {
 }
 
 /// A prompt or reply: the person's own on a tinted bubble, the others as plain prose.
-fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str) -> AnyElement {
+fn message(
+    ctx: &ChatCtx,
+    rich: &Rich,
+    key: String,
+    author: ChatAuthor,
+    item: &ChatItem,
+    text: &str,
+) -> AnyElement {
     let theme = ctx.theme;
     let s = &theme.sizes;
-    let author = AuthoredItem::Item(item.clone()).author();
     let mut targets = Vec::new();
     for span in resolve_message(text, &rich.links) {
         for (_, target) in span.links() {
@@ -834,7 +845,7 @@ fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str)
                     }),
                 ))
             });
-    chat_message_row(ctx, author, body)
+    chat_message_row(ctx, author, None, body)
 }
 
 /// The sections added around a job's task, by name and author. It starts open; its summary line
@@ -899,7 +910,7 @@ fn additions_row(
             })
         }
     };
-    chat_message_row(ctx, ChatAuthor::Roomia, body)
+    chat_message_row(ctx, ChatAuthor::Roomia, Some(words::added_context()), body)
 }
 
 /// A run of commands and file changes, folded.
@@ -1167,7 +1178,8 @@ fn chat_row(
             ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
                 // The theme is part of the key: a new one draws the text anew.
                 let key = prose_key(room, job_id, id, ctx.theme);
-                let drawn = message(ctx, rich, key, item, text);
+                let author = timeline.author_of(item);
+                let drawn = message(ctx, rich, key, author, item, text);
                 let added = (*id == format!("task-{}", item.job_id))
                     .then(|| timeline.additions_for(&item.job_id, hide_content))
                     .flatten();

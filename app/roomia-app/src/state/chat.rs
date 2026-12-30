@@ -17,7 +17,7 @@ use std::{
 
 use roomia_core::{
     chat::{ChatItem, ChatKind, CommandStatus, FileOp, PromptProvenance},
-    thread::{Thread, Turn},
+    thread::{Author, Thread, Turn},
     view::{HistoryEntry, PromptPartView},
 };
 
@@ -126,7 +126,6 @@ pub struct ChatTurn {
 
 /// A partial failure while reading one exact session: readable jobs, turns and provenance
 /// stay available, and each incomplete part is reported explicitly instead of dropped.
-#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReadError {
     /// One or more saved turns in a durable thread file could not be parsed.
@@ -157,7 +156,6 @@ impl std::error::Error for SessionReadError {}
 /// Everything read for one exact session: every job (oldest first, including later jobs)
 /// with its prompt provenance, every saved durable thread named by those jobs, and any
 /// explicit partial-read errors.
-#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChatSession {
     pub turns: Vec<ChatTurn>,
@@ -300,6 +298,8 @@ pub struct ChatTimeline {
     link_files: HashSet<String>,
     /// Non-empty prompt additions per job id.
     additions: HashMap<String, Vec<PromptPartView>>,
+    /// Authors the item kind cannot say, by row id: the saved turns of durable threads.
+    authors: HashMap<String, ChatAuthor>,
 }
 
 impl ChatTimeline {
@@ -314,16 +314,18 @@ impl ChatTimeline {
             link_tasks: HashSet::new(),
             link_files: HashSet::new(),
             additions: HashMap::new(),
+            authors: HashMap::new(),
         }
     }
 
     fn build(
         items: &[ChatItem],
         history: &[ChatTurn],
+        threads: &[Thread],
         expanded: &mut HashSet<String>,
         is_thinking: bool,
     ) -> Self {
-        let authored = collect_authored_unmasked(items, history);
+        let (authored, authors) = collect_authored_unmasked(items, history, threads);
         let mut rows = Vec::new();
         let mut run: Vec<ChatItem> = Vec::new();
         let mut link_tasks = HashSet::new();
@@ -429,7 +431,16 @@ impl ChatTimeline {
             link_tasks,
             link_files,
             additions,
+            authors,
         }
+    }
+
+    /// Who wrote a message row.
+    pub fn author_of(&self, item: &ChatItem) -> ChatAuthor {
+        self.authors
+            .get(&row_id(item))
+            .copied()
+            .unwrap_or_else(|| AuthoredItem::Item(item.clone()).author())
     }
 
     pub fn revision(&self) -> u64 {
@@ -644,6 +655,7 @@ impl ChatState {
         self.timeline = Arc::new(ChatTimeline::build(
             &self.items,
             &self.history,
+            &self.threads,
             &mut self.expanded,
             thinking,
         ));
@@ -675,6 +687,8 @@ impl ChatState {
             }
             if self.job_id == LEADER_JOB {
                 self.before = self.before.max(dropped.unwrap_or_default());
+            } else if dropped.is_some() {
+                self.earlier_history = true;
             }
             changed = true;
             items_changed = true;
@@ -686,6 +700,16 @@ impl ChatState {
             self.rebuild_timeline();
         }
         changed
+    }
+
+    /// Drops what was read from one job's log, when that file was replaced.
+    pub fn forget_job(&mut self, job_id: &str) {
+        let before = self.items.len();
+        self.items.retain(|item| item.job_id != job_id);
+        if before != self.items.len() {
+            rebuild_event_index(&self.items, &mut self.event_index);
+            self.rebuild_timeline();
+        }
     }
 
     /// Build a reading window from a page and the preceding view. The later copy of
@@ -782,6 +806,7 @@ impl ChatState {
     }
 
     /// Sets the jobs and revisions of the session.
+    #[cfg(test)]
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
         self.set_turns(
             entries
@@ -794,6 +819,7 @@ impl ChatState {
         );
     }
 
+    #[cfg(test)]
     pub fn set_turns(&mut self, turns: Vec<ChatTurn>) {
         self.history = turns;
         self.threads.clear();
@@ -802,7 +828,6 @@ impl ChatState {
     }
 
     /// Replaces the session's job history, durable threads and partial-read errors together.
-    #[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
     pub fn set_session(&mut self, session: ChatSession) {
         self.history = session.turns;
         self.threads = session.threads;
@@ -823,7 +848,6 @@ impl ChatState {
     }
 
     /// Explicit partial-read errors from the last exact-session read.
-    #[allow(dead_code)]
     pub fn session_errors(&self) -> &[SessionReadError] {
         &self.session_errors
     }
@@ -904,7 +928,7 @@ impl ChatState {
 
     /// The full timeline, including separate Roomia additions for each recorded turn.
     pub fn authored_items(&self) -> Vec<AuthoredItem> {
-        let raw = collect_authored_unmasked(&self.items, &self.history);
+        let (raw, _) = collect_authored_unmasked(&self.items, &self.history, &self.threads);
         if !self.hide_content {
             return raw;
         }
@@ -1046,11 +1070,19 @@ fn merge_indexed(
 }
 
 /// Builds the full unmasked timeline in O(|history| + |items|) by grouping log items by `job_id`
-/// once instead of scanning `items` for every turn in `history`.
-fn collect_authored_unmasked(items: &[ChatItem], history: &[ChatTurn]) -> Vec<AuthoredItem> {
+/// once instead of scanning `items` for every turn in `history`. The saved turns of `threads`
+/// follow the log of the job that carries them; their authors are returned by row id.
+fn collect_authored_unmasked(
+    items: &[ChatItem],
+    history: &[ChatTurn],
+    threads: &[Thread],
+) -> (Vec<AuthoredItem>, HashMap<String, ChatAuthor>) {
+    let mut authors = HashMap::new();
     if history.is_empty() {
-        return items.iter().cloned().map(AuthoredItem::Item).collect();
+        let items = items.iter().cloned().map(AuthoredItem::Item).collect();
+        return (items, authors);
     }
+    let mut saved = saved_turns(history, threads);
     let mut by_job: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         by_job.entry(item.job_id.as_str()).or_default().push(i);
@@ -1104,13 +1136,98 @@ fn collect_authored_unmasked(items: &[ChatItem], history: &[ChatTurn]) -> Vec<Au
                 rev.at_offset,
             )));
         }
+
+        // A turn that only repeats the task or a reply of the log is not drawn twice.
+        let mut task_open = true;
+        let mut replies: Vec<&str> = mine
+            .iter()
+            .filter_map(|&i| match &items[i].kind {
+                ChatKind::AgentMessage { text, .. } => Some(text.trim()),
+                _ => None,
+            })
+            .collect();
+        for (thread_id, turn) in saved.remove(entry.job_id.as_str()).unwrap_or_default() {
+            let author = turn_author(&turn.author);
+            let text = turn.text.trim();
+            if task_open
+                && matches!(author, ChatAuthor::You | ChatAuthor::Leader)
+                && text == entry.task.trim()
+            {
+                task_open = false;
+                authors.insert(format!("task-{}", entry.job_id), author);
+                continue;
+            }
+            if author == ChatAuthor::Agent
+                && let Some(at) = replies.iter().position(|reply| *reply == text)
+            {
+                replies.swap_remove(at);
+                continue;
+            }
+            let id = format!("turn-{thread_id}-{}", turn.id.0);
+            let text = turn.text.clone();
+            let kind = if author == ChatAuthor::Agent {
+                // Not `final_`: the job's reply file is still shown when its log has none.
+                ChatKind::AgentMessage {
+                    text,
+                    final_: false,
+                }
+            } else {
+                ChatKind::LeaderMessage { text }
+            };
+            authors.insert(id.clone(), author);
+            out.push(AuthoredItem::Item(ChatItem {
+                job_id: entry.job_id.clone(),
+                offset: u64::MAX,
+                event_id: Some(id),
+                kind,
+            }));
+        }
     }
     for (i, item) in items.iter().enumerate() {
         if !used[i] {
             out.push(AuthoredItem::Item(item.clone()));
         }
     }
+    (out, authors)
+}
+
+/// The saved turns under the job of the session that carries each one, else under the job
+/// that names the thread, oldest first.
+fn saved_turns<'a>(
+    history: &[ChatTurn],
+    threads: &'a [Thread],
+) -> HashMap<String, Vec<(&'a str, &'a Turn)>> {
+    let jobs: HashSet<&str> = history
+        .iter()
+        .map(|turn| turn.entry.job_id.as_str())
+        .collect();
+    let mut out: HashMap<String, Vec<(&str, &Turn)>> = HashMap::new();
+    for thread in threads {
+        for turn in &thread.turns {
+            let job = turn
+                .job
+                .as_deref()
+                .filter(|job| jobs.contains(job))
+                .unwrap_or(thread.id.as_str());
+            out.entry(job.to_owned())
+                .or_default()
+                .push((thread.id.as_str(), turn));
+        }
+    }
+    for turns in out.values_mut() {
+        turns.sort_by_key(|(_, turn)| (turn.created, turn.id));
+    }
     out
+}
+
+/// A word a later version wrote is shown as Roomia's rather than as a person's or agent's.
+fn turn_author(author: &Author) -> ChatAuthor {
+    match author {
+        Author::Person => ChatAuthor::You,
+        Author::Leader => ChatAuthor::Leader,
+        Author::Agent => ChatAuthor::Agent,
+        Author::Roomia | Author::Other(_) => ChatAuthor::Roomia,
+    }
 }
 
 fn unique_item_id(item: &ChatItem, seen: &mut HashMap<String, usize>) -> String {
@@ -2418,5 +2535,68 @@ mod tests {
         assert_eq!(entries[1].row_id, "j1:42#1");
         assert_eq!(s.row_index_for_id("j1:42"), Some(0));
         assert_eq!(s.row_index_for_id("j1:42#1"), Some(1));
+    }
+
+    #[test]
+    fn durable_turns_keep_their_authors_and_do_not_repeat_the_log() {
+        let turn = |id: u64, author: &str, text: &str| {
+            format!(
+                r#"{{"id":{id},"operation":"op-{id}","author":"{author}","text":"{text}","state":"completed"}}"#
+            )
+        };
+        let turns = [
+            turn(1, "person", "do it"),
+            turn(2, "agent", "done"),
+            turn(3, "person", "more"),
+            turn(4, "leader", "from the leader"),
+            turn(5, "roomia", "note"),
+            turn(6, "agent", "saved answer"),
+        ]
+        .join(",");
+        let thread: Thread =
+            serde_json::from_str(&format!(r#"{{"id":"j1","turns":[{turns}]}}"#)).unwrap();
+        let mut state = ChatState::new("/room", "j1", "chairs");
+        state.set_session(ChatSession {
+            turns: vec![ChatTurn {
+                entry: HistoryEntry {
+                    job_id: "j1".into(),
+                    task: "do it".into(),
+                    log_path: "/room/j1.log".into(),
+                    started: Default::default(),
+                    finished: None,
+                    usage: Default::default(),
+                    revisions: Vec::new(),
+                },
+                provenance: None,
+            }],
+            threads: vec![thread],
+            errors: Vec::new(),
+        });
+        state.apply(ReadOutcome {
+            items: vec![ChatItem {
+                job_id: "j1".into(),
+                offset: 0,
+                event_id: Some("a".into()),
+                kind: ChatKind::AgentMessage {
+                    text: "done".into(),
+                    final_: true,
+                },
+            }],
+            ..ReadOutcome::default()
+        });
+        let timeline = state.timeline();
+        let authors: Vec<ChatAuthor> = timeline
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                ChatRow::Item { item, .. } => Some(timeline.author_of(item)),
+                ChatRow::Summary { .. } => None,
+            })
+            .collect();
+        use ChatAuthor::{Agent, Leader, Roomia, You};
+        assert_eq!(authors, [You, Agent, You, Leader, Roomia, Agent]);
+
+        state.forget_job("j1");
+        assert!(state.is_empty());
     }
 }

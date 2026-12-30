@@ -1,5 +1,5 @@
-//! The chair chat controller: opens the chat of one job over the center area, reads its log live,
-//! and closes it again. The chat replaces the tab content only while it is open; the leader
+//! The chair chat controller: opens the chat of one job over the center area, reads the logs of
+//! its exact session live, and closes it again. The chat replaces the tab content only while it is open; the leader
 //! terminals and `center.layout` are not touched. Every read runs on the background executor, and
 //! its result is dropped unless the chat it was started for is still the open one.
 
@@ -15,14 +15,16 @@ use std::{
 use chrono::{DateTime, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString, Styled, Task, Window,
-    div, ease_in_out, point, prelude::FluentBuilder, px,
+    IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Task, Window, div, ease_in_out, point,
+    prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
     jobs::Status,
     registry::RoomPaths,
-    view::{self, HistoryEntry},
+    room::Room,
+    view,
 };
 
 use super::{
@@ -36,8 +38,8 @@ use super::{
 use crate::state::{
     Details,
     chair_dock::KeptView,
-    chat::{ChatState, Who},
-    job_read::{ChatTail, ReadOutcome},
+    chat::{ChatSession, ChatState, MASK, SessionReadError, Who},
+    job_read::{ChatTail, ReadOutcome, session_thread_in},
 };
 
 /// Base beat of the live read, before the hardware throttling of `poll_every`.
@@ -76,18 +78,39 @@ struct Meta {
 
 /// Everything read when the chat opens.
 struct Loaded {
-    history: Vec<HistoryEntry>,
+    session: ChatSession,
+    /// Why the session could not be read at all.
+    error: Option<String>,
     meta: Result<Meta, String>,
     reply: Option<String>,
-    log: Option<PathBuf>,
+    /// The logs to read, the session's oldest job first.
+    logs: Vec<Log>,
+}
+
+/// One log of the session.
+struct Log {
+    job_id: String,
+    path: PathBuf,
+    finished: bool,
+}
+
+/// A log that still has to be read.
+struct Follow {
+    log: Log,
+    tail: ChatTail,
 }
 
 /// What one beat of the live read found.
+#[derive(Default)]
 struct Beat {
     outcome: ReadOutcome,
-    drained: Vec<ChatItem>,
+    /// Jobs whose log was replaced: what was read from them before is dropped.
+    reset: Vec<String>,
+    /// The record of the chat's own job.
     meta: Option<Meta>,
-    /// The job was finished and the log has been read to its end.
+    /// The chat's own job was finished and its log has been read to its end.
+    own_done: bool,
+    /// Every log of the session has been read to its end.
     done: bool,
 }
 
@@ -104,6 +127,8 @@ pub(super) struct ChatController {
     status: Option<Status>,
     /// The final reply (`.md`), shown when the log has none.
     reply: Option<String>,
+    /// Why the session could not be read; partial failures are kept in the state.
+    error: Option<String>,
     scroll: ScrollHandle,
     /// The view this conversation was left with, until the log is read and it can be scrolled.
     restore: Option<KeptView>,
@@ -199,6 +224,37 @@ fn merge(into: &mut ReadOutcome, next: ReadOutcome) {
     into.items.extend(next.items);
 }
 
+/// Whether the log of `job_id` gave a closing answer; other jobs of the session do not count.
+fn has_final(state: &ChatState, job_id: &str) -> bool {
+    state.display_items().iter().any(|item| {
+        item.job_id == job_id && matches!(item.kind, ChatKind::AgentMessage { final_: true, .. })
+    })
+}
+
+/// One line for each part of the session that could not be read. Error details can quote a
+/// record, so they are masked with the rest of the content.
+fn read_notices(error: Option<&str>, partial: &[SessionReadError], hide: bool) -> Vec<String> {
+    let shown = |detail: &str| {
+        if hide {
+            MASK.to_owned()
+        } else {
+            detail.to_owned()
+        }
+    };
+    error
+        .map(|error| text::could_not_read_session(&shown(error)))
+        .into_iter()
+        .chain(partial.iter().map(|error| match error {
+            SessionReadError::UnreadableTurns { thread_id, count } => {
+                text::unreadable_turns(thread_id, *count)
+            }
+            SessionReadError::Provenance { job_id, error } => {
+                text::could_not_read_provenance(job_id, &shown(error))
+            }
+        }))
+        .collect()
+}
+
 fn finished_status(status: Status) -> bool {
     !status.pending()
 }
@@ -212,7 +268,7 @@ fn read_reply(path: &Path, limit: u64) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn read_meta(room: &roomia_core::room::Room, job_id: &str) -> Result<Meta, String> {
+fn read_meta(room: &Room, job_id: &str) -> Result<Meta, String> {
     let job = view::job_view(room, job_id, Utc::now()).map_err(|error| format!("{error:#}"))?;
     Ok(Meta {
         info: Info {
@@ -226,63 +282,125 @@ fn read_meta(room: &roomia_core::room::Room, job_id: &str) -> Result<Meta, Strin
     })
 }
 
-/// Blocking: the session history, the job record and the reply of one job.
+/// Blocking: the whole session of one job, its record, its reply and the logs to read. When the
+/// session cannot be read, the job's own log is still read and the failure is returned.
 fn load(room_path: &Path, job_id: &str, reply_bytes: u64) -> Loaded {
     let room = match crate::state::read::open_room(room_path, &RoomPaths::read()) {
         Ok(room) => room,
         Err(error) => {
             return Loaded {
-                history: Vec::new(),
+                session: ChatSession::default(),
+                error: None,
                 meta: Err(error),
                 reply: None,
-                log: None,
+                logs: Vec::new(),
             };
         }
     };
-    let history = view::session_history(&room, job_id).unwrap_or_default();
+    let meta = read_meta(&room, job_id);
+    let own_finished = meta.as_ref().is_ok_and(|meta| finished_status(meta.status));
+    let (session, error) = match session_thread_in(&room, job_id) {
+        Ok(session) => (session, None),
+        Err(error) => (ChatSession::default(), Some(error)),
+    };
+    let mut logs: Vec<Log> = session
+        .turns
+        .iter()
+        .map(|turn| {
+            let own = turn.entry.job_id == job_id;
+            Log {
+                job_id: turn.entry.job_id.clone(),
+                path: turn.entry.log_path.clone(),
+                finished: if own {
+                    own_finished
+                } else {
+                    turn.entry.finished.is_some()
+                },
+            }
+        })
+        .collect();
+    if !logs.iter().any(|log| log.job_id == job_id)
+        && let Ok(path) = view::job_file(&room, job_id, "log")
+    {
+        logs.push(Log {
+            job_id: job_id.to_owned(),
+            path,
+            finished: own_finished,
+        });
+    }
     let reply = view::job_file(&room, job_id, "md")
         .ok()
         .and_then(|path| read_reply(&path, reply_bytes));
-    let log = view::job_file(&room, job_id, "log").ok();
     Loaded {
-        history,
-        meta: read_meta(&room, job_id),
+        session,
+        error,
+        meta,
         reply,
-        log,
+        logs,
     }
 }
 
-/// Blocking: one beat. Reads what was appended; with `check` also reads the job record, and
-/// once the job is finished reads the log to its end and drains the last line.
-fn beat(tail: &Mutex<ChatTail>, log: &Path, room_path: &Path, job_id: &str, check: bool) -> Beat {
-    let meta = check
-        .then(|| {
-            let room = crate::state::read::open_room(room_path, &RoomPaths::read()).ok()?;
-            read_meta(&room, job_id).ok()
-        })
-        .flatten();
-    let done = meta
-        .as_ref()
-        .is_some_and(|meta| finished_status(meta.status));
-    let mut tail = tail.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut outcome = ReadOutcome::default();
-    // A finished job is read to the end; a running one gets a bounded number of reads.
-    let reads = if done { usize::MAX } else { READS_PER_BEAT };
-    for _ in 0..reads {
-        let next = tail.read_new(log);
-        let more = !next.items.is_empty();
-        merge(&mut outcome, next);
-        if !more {
-            break;
+/// Event ids repeat between logs (Codex numbers its items from zero in each call), so those of
+/// the session's other jobs carry the job id.
+fn scope_events(items: &mut [ChatItem], job_id: &str) {
+    for item in items {
+        if let Some(id) = &mut item.event_id {
+            *id = format!("{job_id}/{id}");
         }
     }
-    let drained = if done { tail.drain() } else { Vec::new() };
-    Beat {
-        outcome,
-        drained,
-        meta,
-        done,
+}
+
+/// Blocking: one beat. Reads what was appended to each log still followed; with `check` also
+/// reads the job records. A finished job's log is read to its end, drained and let go.
+fn beat(follows: &Mutex<Vec<Follow>>, room_path: &Path, job_id: &str, check: bool) -> Beat {
+    let mut follows = follows.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut out = Beat::default();
+    if check && let Ok(room) = crate::state::read::open_room(room_path, &RoomPaths::read()) {
+        out.meta = read_meta(&room, job_id).ok();
+        for follow in follows.iter_mut().filter(|follow| !follow.log.finished) {
+            let status = if follow.log.job_id == job_id {
+                out.meta.as_ref().map(|meta| meta.status)
+            } else {
+                read_meta(&room, &follow.log.job_id)
+                    .ok()
+                    .map(|meta| meta.status)
+            };
+            follow.log.finished = status.is_some_and(finished_status);
+        }
     }
+    follows.retain_mut(|follow| {
+        let Follow { log, tail } = follow;
+        let mut read = ReadOutcome::default();
+        // A finished job is read to the end; a running one gets a bounded number of reads.
+        let reads = if log.finished {
+            usize::MAX
+        } else {
+            READS_PER_BEAT
+        };
+        for _ in 0..reads {
+            let next = tail.read_new(&log.path);
+            let more = !next.items.is_empty();
+            merge(&mut read, next);
+            if !more {
+                break;
+            }
+        }
+        if log.finished {
+            read.items.extend(tail.drain());
+        }
+        if log.job_id != job_id {
+            scope_events(&mut read.items, &log.job_id);
+        }
+        if read.reset {
+            out.reset.push(log.job_id.clone());
+        }
+        out.outcome.gap_before |= read.gap_before;
+        out.outcome.items.append(&mut read.items);
+        !log.finished
+    });
+    out.own_done = !follows.iter().any(|follow| follow.log.job_id == job_id);
+    out.done = follows.is_empty();
+    out
 }
 
 /// What a chair tile shows of a preview: the activity line and the last messages.
@@ -637,6 +755,7 @@ impl RoomiaApp {
             elapsed_secs: 0,
             status: None,
             reply: None,
+            error: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             focus_pending: true,
@@ -715,7 +834,7 @@ impl RoomiaApp {
             let started = this.update(cx, |app, cx| {
                 app.chat_loaded(generation, &room, &job_id, loaded, cx)
             });
-            let Ok(Some((tail, log))) = started else {
+            let Ok(Some(follows)) = started else {
                 return;
             };
             let mut beats = 0u32;
@@ -734,10 +853,10 @@ impl RoomiaApp {
                 let check = beats.is_multiple_of(STATUS_EVERY);
                 beats += 1;
                 let result = {
-                    let (tail, log) = (tail.clone(), log.clone());
+                    let follows = follows.clone();
                     let (room, job_id) = (room.clone(), job_id.clone());
                     cx.background_executor()
-                        .spawn(async move { beat(&tail, &log, &room, &job_id, check) })
+                        .spawn(async move { beat(&follows, &room, &job_id, check) })
                         .await
                 };
                 match this.update(cx, |app, cx| {
@@ -750,7 +869,7 @@ impl RoomiaApp {
         })
     }
 
-    /// The load finished: shows what it read and returns the reader to start the live read with,
+    /// The load finished: shows what it read and returns the logs to start the live read with,
     /// or `None` when the result is stale or there is no log to read.
     fn chat_loaded(
         &mut self,
@@ -759,31 +878,34 @@ impl RoomiaApp {
         job_id: &str,
         loaded: Loaded,
         cx: &mut Context<Self>,
-    ) -> Option<(Arc<Mutex<ChatTail>>, PathBuf)> {
+    ) -> Option<Arc<Mutex<Vec<Follow>>>> {
         if !self.chat_accepts(room, job_id, generation) {
             return None;
         }
         let chat = self.chat.as_mut()?;
-        chat.state.set_history(loaded.history);
+        chat.state.set_session(loaded.session);
+        chat.error = loaded.error;
         chat.reply = loaded.reply;
         let result = match loaded.meta {
             Ok(meta) => {
                 let status = chat.set_meta(&meta);
                 chat.tick_elapsed(Utc::now());
-                let tail = match loaded.log {
-                    Some(log) => Some((
-                        Arc::new(Mutex::new(ChatTail::new(&meta.info.agent, job_id))),
+                // Every job of an exact session ran on the same agent.
+                let follows: Vec<Follow> = loaded
+                    .logs
+                    .into_iter()
+                    .map(|log| Follow {
+                        tail: ChatTail::new(&meta.info.agent, &log.job_id),
                         log,
-                    )),
-                    None => {
-                        chat.restore_scroll();
-                        None
-                    }
-                };
+                    })
+                    .collect();
+                if follows.is_empty() {
+                    chat.restore_scroll();
+                }
                 if let Some(status) = status {
                     self.catch_up_room(room, job_id, status, cx);
                 }
-                tail
+                (!follows.is_empty()).then(|| Arc::new(Mutex::new(follows)))
             }
             Err(error) => {
                 self.chat_toast(text::could_not_read_job(job_id, &error), cx);
@@ -809,34 +931,28 @@ impl RoomiaApp {
         let Some(chat) = self.chat.as_mut() else {
             return true;
         };
-        let mut changed = chat.state.apply(beat.outcome);
-        if !beat.drained.is_empty() {
-            changed |= chat.state.apply(ReadOutcome {
-                items: beat.drained,
-                ..ReadOutcome::default()
-            });
+        let mut changed = !beat.reset.is_empty();
+        for job in &beat.reset {
+            chat.state.forget_job(job);
         }
+        changed |= chat.state.apply(beat.outcome);
         let status = beat.meta.as_ref().and_then(|meta| chat.set_meta(meta));
         changed |= chat.tick_elapsed(Utc::now());
-        if beat.done {
-            // The reply file says what the log may not: show it unless the log has a final one.
-            let has_final = chat
-                .state
-                .display_items()
-                .iter()
-                .any(|item| matches!(item.kind, ChatKind::AgentMessage { final_: true, .. }));
-            if !has_final && let Some(text) = chat.reply.take() {
-                chat.state.apply(ReadOutcome {
-                    items: vec![ChatItem {
-                        job_id: job_id.to_owned(),
-                        offset: u64::MAX,
-                        event_id: Some(format!("reply-{job_id}")),
-                        kind: ChatKind::AgentMessage { text, final_: true },
-                    }],
-                    ..ReadOutcome::default()
-                });
-                changed = true;
-            }
+        // The reply file says what the log may not: show it unless the log has a final one.
+        if beat.own_done
+            && let Some(text) = chat.reply.take()
+            && !has_final(&chat.state, job_id)
+        {
+            chat.state.apply(ReadOutcome {
+                items: vec![ChatItem {
+                    job_id: job_id.to_owned(),
+                    offset: u64::MAX,
+                    event_id: Some(format!("reply-{job_id}")),
+                    kind: ChatKind::AgentMessage { text, final_: true },
+                }],
+                ..ReadOutcome::default()
+            });
+            changed = true;
         }
         if chat.restore.is_some() {
             chat.restore_scroll();
@@ -1049,6 +1165,28 @@ impl RoomiaApp {
                 )
             })
             .child(chat_header(&ctx, &chat.state, &header))
+            .children(
+                Some(read_notices(
+                    chat.error.as_deref(),
+                    chat.state.session_errors(),
+                    chat.state.hide_content,
+                ))
+                .filter(|notices| !notices.is_empty())
+                .map(|notices| {
+                    div()
+                        .id("chat-read-errors")
+                        .flex_none()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .px(px(theme.sizes.pad))
+                        .py(px(theme.sizes.pad_small))
+                        .border_b_1()
+                        .border_color(hsla(c.line_soft))
+                        .text_size(px(theme.sizes.text_small))
+                        .text_color(hsla(c.text))
+                        .children(notices.into_iter().map(SharedString::from))
+                }),
+            )
             .child(chat_body(&ctx, &chat.state, &chat.scroll))
             .children(chat.toast.as_ref().map(|(_, text)| {
                 div()
@@ -1102,6 +1240,39 @@ mod text {
         )
         .replace("{job_id}", job_id)
         .replace("{error}", error)
+    }
+
+    pub fn could_not_read_session(error: &str) -> String {
+        t(
+            "chat.could_not_read_session",
+            "Could not read the session history: {error}",
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn could_not_read_provenance(job_id: &str, error: &str) -> String {
+        t(
+            "chat.could_not_read_provenance",
+            "Could not read the added context of job {job_id}: {error}",
+        )
+        .replace("{job_id}", job_id)
+        .replace("{error}", error)
+    }
+
+    pub fn unreadable_turns(thread_id: &str, count: usize) -> String {
+        let text = if count == 1 {
+            t(
+                "chat.unreadable_turns_one",
+                "Could not read {count} saved message of thread {thread_id}",
+            )
+        } else {
+            t(
+                "chat.unreadable_turns_many",
+                "Could not read {count} saved messages of thread {thread_id}",
+            )
+        };
+        text.replace("{count}", &count.to_string())
+            .replace("{thread_id}", thread_id)
     }
 
     pub fn log_truncated() -> &'static str {
@@ -1284,16 +1455,13 @@ mod tests {
         chat.hide_content = store.toggle_hide_content();
         assert!(store.hide_content);
         assert!(chat.hide_content);
-        assert_eq!(chat.activity_line(40), crate::state::chat::MASK);
-        assert_eq!(
-            chat.recent_messages(3),
-            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
-        );
+        assert_eq!(chat.activity_line(40), MASK);
+        assert_eq!(chat.recent_messages(3), vec![(Who::Agent, MASK.to_owned())]);
         let preview = store.get(room, "j1").unwrap();
-        assert_eq!(preview.activity_line(40), crate::state::chat::MASK);
+        assert_eq!(preview.activity_line(40), MASK);
         assert_eq!(
             preview.recent_messages(3),
-            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+            vec![(Who::Agent, MASK.to_owned())]
         );
 
         // A newly synced preview and a newly opened chat (after Back) inherit the flag.
@@ -1301,17 +1469,17 @@ mod tests {
         let gen2 = generation_of(&store, "j2");
         store.apply(room, "j2", gen2, None, item("j2", "other"));
         let preview2 = store.get(room, "j2").unwrap();
-        assert_eq!(preview2.activity_line(40), crate::state::chat::MASK);
+        assert_eq!(preview2.activity_line(40), MASK);
         assert_eq!(
             preview2.recent_messages(3),
-            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+            vec![(Who::Agent, MASK.to_owned())]
         );
         let mut reopened = store.new_state(room, "j2", Tab::Leader.name());
         reopened.apply(item("j2", "other"));
         assert!(reopened.hide_content);
         assert_eq!(
             reopened.recent_messages(3),
-            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+            vec![(Who::Agent, MASK.to_owned())]
         );
 
         // Toggling off unmasks existing previews and future chats.
@@ -1324,5 +1492,112 @@ mod tests {
             vec![(Who::Agent, "other".to_owned())]
         );
         assert!(!store.new_state(room, "j1", Tab::Leader.name()).hide_content);
+    }
+
+    /// A room with two jobs of one session, each with a log whose event id is `item_0`.
+    fn session_room(root: &Path) -> PathBuf {
+        let project = roomia_platform::fs::canonicalize(root)
+            .unwrap()
+            .join("project");
+        let room = project.join(".roomia");
+        let jobs = room.join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(room.join("sessions.json"), "{}").unwrap();
+        std::fs::write(
+            room.join("room.toml"),
+            format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
+        )
+        .unwrap();
+        for (id, minute) in [("j0001", 1), ("j0002", 2)] {
+            std::fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"work",
+                       "task":"Task {id}","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":"s1"}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                jobs.join(format!("{id}.log")),
+                format!(
+                    r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"answer {id}"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        room
+    }
+
+    #[test]
+    fn the_chat_reads_every_log_of_the_session_without_merging_repeated_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = session_room(dir.path());
+        let loaded = load(&room, "j0001", 1024);
+        assert_eq!(loaded.error, None);
+        assert_eq!(loaded.session.turns.len(), 2);
+        let follows = loaded
+            .logs
+            .into_iter()
+            .map(|log| Follow {
+                tail: ChatTail::new("codex", &log.job_id),
+                log,
+            })
+            .collect();
+        let read = beat(&Mutex::new(follows), &room, "j0001", true);
+        assert!(read.done && read.own_done);
+        let mut state = ChatState::new(&room, "j0001", "chairs");
+        state.set_session(loaded.session);
+        state.apply(read.outcome);
+        let texts: Vec<String> = state
+            .display_items()
+            .into_iter()
+            .filter_map(|item| match item.kind {
+                ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["Task j0001", "answer j0001", "Task j0002", "answer j0002"]
+        );
+        // Both job ids stay resolvable, so a mention of an earlier job opens it.
+        assert!(state.timeline().link_tasks().contains("j0001"));
+        assert!(state.timeline().link_tasks().contains("j0002"));
+    }
+
+    #[test]
+    fn an_unreadable_session_is_reported_and_the_own_log_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = session_room(dir.path());
+        std::fs::create_dir_all(room.join("threads/j0001")).unwrap();
+        std::fs::write(room.join("threads/j0001/thread.json"), "not json").unwrap();
+        let loaded = load(&room, "j0001", 1024);
+        assert!(loaded.error.is_some());
+        assert_eq!(loaded.logs.len(), 1);
+        assert_eq!(loaded.logs[0].job_id, "j0001");
+    }
+
+    #[test]
+    fn partial_reads_are_listed_and_their_details_masked() {
+        let errors = [
+            SessionReadError::UnreadableTurns {
+                thread_id: "j1".into(),
+                count: 2,
+            },
+            SessionReadError::Provenance {
+                job_id: "j2".into(),
+                error: "secret".into(),
+            },
+        ];
+        assert!(read_notices(None, &[], false).is_empty());
+        let shown = read_notices(Some("boom"), &errors, false);
+        assert_eq!(shown.len(), 3);
+        assert!(shown[0].contains("boom") && shown[2].contains("secret"));
+        let hidden = read_notices(Some("boom"), &errors, true).join("\n");
+        assert!(!hidden.contains("boom") && !hidden.contains("secret"));
+        assert!(hidden.contains("j1") && hidden.contains("j2"));
     }
 }
