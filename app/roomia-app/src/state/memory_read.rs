@@ -1684,7 +1684,8 @@ impl LeaderReplyWatch {
         }
     }
 
-    pub fn poll(&mut self, agents: &[ReviewAgent]) -> Option<Result<LeaderSuggestion, String>> {
+    /// Reads any new assistant message texts appended since the last poll (newest first).
+    pub fn poll_texts(&mut self) -> Vec<String> {
         match self {
             Self::Claude {
                 path,
@@ -1696,21 +1697,22 @@ impl LeaderReplyWatch {
                     Some(pos) => pos,
                     None => match line_start(path, *from) {
                         Ok(Some(pos)) => pos,
-                        _ => return None,
+                        _ => return Vec::new(),
                     },
                 };
                 let Ok(chunk) = read_transcript(path, parse, start) else {
-                    return None;
+                    return Vec::new();
                 };
                 *offset = Some(chunk.next_offset);
-                for item in chunk.items.iter().rev() {
-                    if let ChatKind::AgentMessage { text, .. } = &item.kind
-                        && let Some(parsed) = parse_worker_pick_reply(text, agents)
-                    {
-                        return Some(parsed);
-                    }
-                }
-                None
+                chunk
+                    .items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| match &item.kind {
+                        ChatKind::AgentMessage { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
             }
             Self::Codex {
                 codex_home,
@@ -1721,17 +1723,27 @@ impl LeaderReplyWatch {
                 if path.is_none() {
                     *path = find_codex_rollout(codex_home.as_deref(), session_id);
                 }
-                let rollout = path.as_ref()?;
-                let (texts, next_offset) = read_codex_assistant_texts(rollout, *offset)?;
+                let Some(rollout) = path.as_ref() else {
+                    return Vec::new();
+                };
+                let Some((mut texts, next_offset)) = read_codex_assistant_texts(rollout, *offset)
+                else {
+                    return Vec::new();
+                };
                 *offset = next_offset;
-                for text in texts.iter().rev() {
-                    if let Some(parsed) = parse_worker_pick_reply(text, agents) {
-                        return Some(parsed);
-                    }
-                }
-                None
+                texts.reverse();
+                texts
             }
         }
+    }
+
+    pub fn poll(&mut self, agents: &[ReviewAgent]) -> Option<Result<LeaderSuggestion, String>> {
+        for text in self.poll_texts() {
+            if let Some(parsed) = parse_worker_pick_reply(&text, agents) {
+                return Some(parsed);
+            }
+        }
+        None
     }
 }
 
