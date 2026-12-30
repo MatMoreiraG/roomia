@@ -50,6 +50,7 @@ mod header;
 pub(super) mod issue_form;
 mod keys;
 mod listing;
+mod pull_actions;
 mod pull_threads;
 mod pulls;
 mod remotes;
@@ -243,7 +244,7 @@ impl ProjectView {
             preview: ProjectPreview::default(),
             sub: ProjectSub::default(),
             changes: changes::ProjectChanges::new(cx),
-            prs: Default::default(),
+            prs: pulls::ProjectPrs::new(cx),
             ci: ci::ProjectCi::new(cx),
             commits: Default::default(),
             issues: ProjectIssues::new(cx),
