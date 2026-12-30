@@ -17,13 +17,16 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Jobs, NextStep, ReviewState, Reviewer, Status},
+    jobs::{self, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
     registry::RoomPaths,
     room::Room,
+    thread::{DeliveryState, Thread, ThreadId, TurnId},
     view,
 };
+use serde::{Deserialize, de::IgnoredAny};
 
 use super::{
+    chair_reply,
     chat::{ChatSession, ChatTurn, SessionReadError},
     jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
     merge::Diff,
@@ -89,6 +92,105 @@ fn read_session_thread(
         turns,
         threads: session.threads,
         errors,
+    })
+}
+
+/// What a job's record says about replying to it, beyond what `view::job_view` shows.
+#[derive(Deserialize)]
+struct ReplyRecord {
+    chair: Option<usize>,
+    session: Option<String>,
+    conversation: Option<Conversation>,
+    #[serde(default)]
+    stopping: bool,
+    dismissed: Option<IgnoredAny>,
+    chair_freed: Option<IgnoredAny>,
+    merge: Option<IgnoredAny>,
+    changes: Option<IgnoredAny>,
+    work: Option<IgnoredAny>,
+    #[serde(default)]
+    reviews: Vec<IgnoredAny>,
+    plan: Option<serde_json::Value>,
+}
+
+/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
+/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
+/// thread that cannot be read in full is an error, never an empty queue.
+#[allow(dead_code)] // Consumed when the chat view wires the chair composer.
+pub fn reply_target(path: &Path, job_id: &str) -> Result<chair_reply::Target, String> {
+    reply_target_in(&open(path)?, job_id)
+}
+
+/// [`reply_target`] for an already opened [`Room`].
+#[allow(dead_code)]
+pub fn reply_target_in(room: &Room, job_id: &str) -> Result<chair_reply::Target, String> {
+    let error = |error: anyhow::Error| format!("{error:#}");
+    // The view projects the status: a job whose process is gone is no longer running.
+    let job = view::job_view(room, job_id, Utc::now()).map_err(error)?;
+    let file = view::job_file(room, &job.id, "json").map_err(error)?;
+    let record: ReplyRecord = fs::read(&file)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .map_err(|cause| error(cause.context(format!("reading {}", file.display()))))?;
+    let session_root = view::session_history(room, &job.id)
+        .map_err(error)?
+        .into_iter()
+        .next()
+        .map_or_else(|| job.id.clone(), |entry| entry.job_id);
+    let thread = ThreadId::new(job.id.as_str())
+        .and_then(|id| Thread::load(room.path(), &id))
+        .map_err(error)?;
+    if let Some(thread) = &thread
+        && thread.unreadable() > 0
+    {
+        return Err(format!(
+            "thread {} has unreadable turns: {}",
+            thread.id,
+            thread.unreadable()
+        ));
+    }
+    let turns = thread.as_ref().map_or(&[][..], |thread| &thread.turns);
+    let running = record
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["conversation_turn"]["turn"].as_u64())
+        .map(TurnId);
+    let read_only = record.merge.is_none()
+        && record.changes.is_none()
+        && record.work.is_none()
+        && record.reviews.is_empty()
+        && job.access.as_ref().is_none_or(|access| {
+            access.edit.is_empty() && access.moved.is_empty() && access.shared.is_empty()
+        });
+    let facts = chair_reply::Facts {
+        status: job.status,
+        session: record
+            .session
+            .is_some_and(|session| !session.trim().is_empty()),
+        conversation: record.conversation,
+        chair: record.chair.is_some(),
+        stopping: record.stopping,
+        dismissed: record.dismissed.is_some(),
+        chair_freed: record.chair_freed.is_some(),
+        read_only,
+        // A finished record still names the turn it ran last.
+        turn_running: job.status.pending() && running.is_some(),
+        queued_turns: turns
+            .iter()
+            .filter(|turn| turn.state == DeliveryState::Queued && Some(turn.id) != running)
+            .count(),
+        last_unfinished: turns
+            .iter()
+            .rev()
+            .map(|turn| &turn.state)
+            .find(|state| !matches!(state, DeliveryState::Completed | DeliveryState::Cancelled))
+            .cloned(),
+        resume_check: None,
+    };
+    Ok(chair_reply::Target {
+        job_id: job.id,
+        session_root,
+        facts,
     })
 }
 
@@ -1033,6 +1135,82 @@ mod tests {
         // Missing job and missing room fail explicitly.
         assert!(session_thread(&room, "missing").is_err());
         assert!(session_thread(&dir.path().join("gone"), "j0001").is_err());
+    }
+
+    #[test]
+    fn reply_targets_share_a_draft_only_within_the_exact_session() {
+        use super::super::{chair_reply::reply, chat_drafts::ChatDrafts};
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        let write = |id: &str, minute: u8, account: &str, extra: &str| {
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"{account}",
+                       "task":"Task","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":"s1"{extra}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("j0001", 1, "work", "");
+        write("j0002", 2, "other", "");
+        write(
+            "j0003",
+            3,
+            "work",
+            r#","chair":1,"conversation":{"round_trips":2,"limit":4,"on_limit":"cancel"},
+               "plan":{"conversation_turn":{"turn":1}}"#,
+        );
+        for (op, state) in [
+            ("op-1", DeliveryState::Failed),
+            ("op-2", DeliveryState::Queued),
+        ] {
+            Thread::append(
+                &room,
+                &ThreadId::new("j0003").unwrap(),
+                NewTurn {
+                    operation: OperationId::new(op).unwrap(),
+                    author: Author::Person,
+                    text: op.into(),
+                    state,
+                    strict: false,
+                    job: Some("j0003".into()),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        }
+
+        let first = reply_target(&room, "j0001").unwrap();
+        let other = reply_target(&room, "j0002").unwrap();
+        let later = reply_target(&room, "j0003").unwrap();
+        assert_eq!(later.job_id, "j0003");
+        assert_eq!(later.session_root, "j0001");
+        assert_eq!(other.session_root, "j0002");
+        let mut drafts = ChatDrafts::new();
+        let key = first.draft_key(&mut drafts, &room);
+        assert_eq!(later.draft_key(&mut drafts, &room), key);
+        assert_ne!(other.draft_key(&mut drafts, &room), key);
+
+        assert!(later.facts.chair && later.facts.read_only && later.facts.session);
+        assert!(!later.facts.turn_running);
+        assert_eq!(later.facts.queued_turns, 1);
+        assert_eq!(later.facts.last_unfinished, Some(DeliveryState::Queued));
+        let shown = reply(&later.facts);
+        assert!(shown.composer);
+        assert!(shown.queued_label.is_some());
+        // A job without a conversation needs the preflight before it offers a reply.
+        assert!(!reply(&first.facts).composer);
+
+        write("j0001", 1, "work", r#","access":{"edit":["a"]}"#);
+        assert!(!reply_target(&room, "j0001").unwrap().facts.read_only);
+        assert!(reply_target(&room, "missing").is_err());
+        fs::write(room.join("threads/j0003/thread.json"), "{not json").unwrap();
+        assert!(reply_target(&room, "j0003").is_err());
     }
 
     #[test]

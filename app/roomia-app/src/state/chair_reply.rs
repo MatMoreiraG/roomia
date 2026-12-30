@@ -7,11 +7,15 @@
 
 #![allow(dead_code)]
 
+use std::path::Path;
+
 use roomia_core::{
     jobs::{Conversation, Status},
     route::ConversationOnLimit,
     thread::DeliveryState,
 };
+
+use super::chat_drafts::{ChatDrafts, DraftKey};
 
 mod words {
     use roomia_i18n::t;
@@ -55,6 +59,30 @@ pub struct Facts {
     /// resumes, `Err` carries why not; `None` when not checked. Only the continue-call path
     /// requires it — a conversation turn is rechecked when its runner claims it.
     pub resume_check: Option<Result<(), ResumeBlock>>,
+}
+
+/// Where the chair chat of one job keeps its draft and sends its reply, with the facts of that
+/// job. `job_read::reply_target` reads it from the job's record.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// The job a reply is delivered to: a conversation turn or a `continue` call names it.
+    pub job_id: String,
+    /// The oldest job of the exact session of [`Self::job_id`] (same agent, account,
+    /// configuration directory and session id), which names that session; the job itself
+    /// while it records no session.
+    pub session_root: String,
+    pub facts: Facts,
+}
+
+impl Target {
+    /// The draft slot of this job's exact session in `room`: every job of the session shares
+    /// it and no other session does. What was typed or sent before the job recorded its
+    /// session moves to it.
+    pub fn draft_key(&self, drafts: &mut ChatDrafts, room: &Path) -> DraftKey {
+        let key = DraftKey::new(room, &self.session_root);
+        drafts.adopt(&DraftKey::new(room, &self.job_id), &key);
+        key
+    }
 }
 
 /// Why core's session preflight (`Config::resume_eligibility`) refuses the recorded session.
