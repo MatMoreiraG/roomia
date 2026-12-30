@@ -126,6 +126,7 @@ fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn only_a_corrupt_or_abandoned_unreadable_entry_is_removed() -> Result<()> {
     let fx = Fixture::new()?;
