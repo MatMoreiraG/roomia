@@ -17,7 +17,11 @@ use gpui::{
 };
 use roomia_core::{
     adapter::Effort,
-    meeting::{Actor, Guest, MAX_GUESTS, Meeting, Status, slots::Rooms},
+    instances::Agent,
+    meeting::{Actor, Guest, MAX_GUESTS, Meeting, Status, slots::Rooms, validate::Participant},
+    roles,
+    room::Room,
+    route,
     settings::ModelPermission,
 };
 
@@ -1332,6 +1336,7 @@ impl RoomiaApp {
         let room_path = room.to_owned();
         let load_path = room_path.clone();
         let slot_name = slot.to_owned();
+        let slot_for_ui = slot_name.clone();
         let title = if draft.title.trim().is_empty() {
             slot_name.clone()
         } else {
@@ -1344,30 +1349,62 @@ impl RoomiaApp {
         let settings = Arc::clone(&self.settings);
 
         let task = cx.spawn(async move |this, cx| {
-            let result: Result<(Rooms, ParticipantCatalog), String> = cx
+            type StartErr = (String, Option<String>, Option<ParticipantCatalog>);
+            let result: Result<(Rooms, ParticipantCatalog), StartErr> = cx
                 .background_executor()
                 .spawn(async move {
                     let now = Utc::now();
-                    let id = match meeting_id {
-                        Some(id) => id,
-                        None => Meeting::create(&load_path, &title, &topic, now)
-                            .map_err(|error| format!("{error:#}"))?
-                            .id()
-                            .to_owned(),
+                    let room_handle =
+                        Room::open(&load_path).map_err(|e| (format!("{e:#}"), None, None))?;
+                    let route_settings = route::Settings::load(&load_path)
+                        .map_err(|e| (format!("{e:#}"), None, None))?;
+                    let policy = roles::Policy::load(&room_handle)
+                        .map_err(|e| (format!("{e:#}"), None, None))?;
+                    let catalog = meeting_catalog::load(Some(&load_path), &settings, now);
+                    let participants = catalog_to_participants(&catalog);
+
+                    let (id, created_new) = match meeting_id {
+                        Some(id) => (id, false),
+                        None => (
+                            Meeting::create(&load_path, &title, &topic, now)
+                                .map_err(|e| (format!("{e:#}"), None, Some(catalog.clone())))?
+                                .id()
+                                .to_owned(),
+                            true,
+                        ),
                     };
-                    Meeting::update(&load_path, &id, now, |meeting| {
+
+                    let update_result = Meeting::update(&load_path, &id, now, |meeting| {
                         meeting.set_subject(&title, &topic)?;
                         meeting.select_slot(&slot_name)?;
                         if let Some(leader) = leader {
                             meeting.set_leader(leader)?;
                         }
                         meeting.set_setup(setup)?;
-                        meeting.start(Actor::Person, now)?;
+                        meeting.start_checked(
+                            Actor::Person,
+                            &participants,
+                            &route_settings,
+                            &policy,
+                            now,
+                        )?;
                         Ok(())
-                    })
-                    .map_err(|error| format!("{error:#}"))?;
-                    let rooms = Rooms::load(&load_path).map_err(|error| format!("{error:#}"))?;
-                    let catalog = meeting_catalog::load(Some(&load_path), &settings, now);
+                    });
+                    if let Err(error) = update_result {
+                        let mut kept_id = None;
+                        if created_new {
+                            let removed = Meeting::path(&load_path, &id)
+                                .ok()
+                                .is_some_and(|path| std::fs::remove_file(path).is_ok());
+                            if !removed {
+                                kept_id = Some(id);
+                            }
+                        }
+                        return Err((format!("{error:#}"), kept_id, Some(catalog)));
+                    }
+
+                    let rooms = Rooms::load(&load_path)
+                        .map_err(|e| (format!("{e:#}"), None, Some(catalog.clone())))?;
                     Ok((rooms, catalog))
                 })
                 .await;
@@ -1386,7 +1423,19 @@ impl RoomiaApp {
                         }
                         this.sync_planning_leader(&room_path);
                     }
-                    Err(error) => {
+                    Err((error, kept_id, catalog)) => {
+                        if let Some(catalog) = catalog {
+                            this.meetings.set_catalog(&room_path, catalog);
+                        }
+                        if let Some(id) = kept_id
+                            && let Some(draft) = this
+                                .meetings
+                                .tab_mut(&room_path)
+                                .and_then(|tab| tab.draft_mut(&slot_for_ui))
+                            && draft.meeting_id.is_none()
+                        {
+                            draft.meeting_id = Some(id);
+                        }
                         if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
                             ui.start_error = Some(error);
                         }
@@ -1519,6 +1568,31 @@ fn disabled_menu_row(
 // ---------------------------------------------------------------------------------------------
 // Pure validation & reason helpers.
 // ---------------------------------------------------------------------------------------------
+
+/// Converts a [`ParticipantCatalog`] into the core [`Participant`] list expected by
+/// [`Meeting::start_checked`].
+fn catalog_to_participants(catalog: &ParticipantCatalog) -> Vec<Participant> {
+    catalog
+        .all()
+        .iter()
+        .filter_map(|entry| {
+            let adapter = Agent::parse(&entry.program).ok()?;
+            let unavailable =
+                (!entry.is_selectable()).then(|| participant_unavailability_reason(entry));
+            let efforts = entry
+                .selectable_efforts()
+                .filter_map(|option| option.effort)
+                .collect();
+            Some(Participant {
+                account: entry.account.clone(),
+                model: entry.model.clone(),
+                adapter,
+                unavailable,
+                efforts,
+            })
+        })
+        .collect()
+}
 
 /// Picks the first selectable participant, preferring an account not already seated.
 fn pick_default_participant<'a>(
