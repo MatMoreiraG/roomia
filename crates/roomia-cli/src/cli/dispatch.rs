@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     account, app_parity, blame_cmd, calls, desktop, jobs_history, manual, menu, plugin, preflight,
-    sandbox_cmd, scores_cmd,
+    project_cmd, sandbox_cmd, scores_cmd,
 };
 
 pub(crate) fn run(
@@ -311,6 +311,7 @@ pub(crate) fn run(
         ),
         Action::Languages { action } => languages_command(action, room_path)?,
         Action::Plugin { action } => plugin::run(action, room_path),
+        Action::Project { action } => project_cmd::run(action, room_path)?,
         Action::Check { dir, base } => check_command(dir, base, room_path)?,
         Action::Inbox { clear } => inbox_command(clear, room_path)?,
         Action::Worktrees {
