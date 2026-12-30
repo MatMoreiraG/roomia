@@ -43,7 +43,7 @@ use crate::state::{
     leader_chat::{
         CHAT_PROGRAM, Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, view_mode,
     },
-    leader_status::MessageStage,
+    leader_status::{LeaderStatus, MessageStage},
 };
 use crate::theme::Color;
 
@@ -115,7 +115,7 @@ struct ReadJob {
 
 enum Read {
     Live(TailRead),
-    Earlier(Result<Earlier, Unsupported>),
+    Earlier(Result<Option<Earlier>, Unsupported>),
 }
 
 /// Why the last message of a pane was not confirmed.
@@ -160,6 +160,21 @@ impl LeaderChats {
         self.panes.remove(room);
         self.transcripts.remove(room);
         self.fallbacks.remove(room);
+    }
+
+    fn sync_transcript(&mut self, room: &Path, status: &LeaderStatus) {
+        let previous = self.transcripts.get(room).map(PathBuf::as_path);
+        let path = status.follow_path(previous);
+        if path == previous {
+            return;
+        }
+        let path = path.map(Path::to_owned);
+        self.fallbacks.remove(room);
+        if let Some(path) = path {
+            self.transcripts.insert(room.to_owned(), path);
+        } else {
+            self.transcripts.remove(room);
+        }
     }
 
     pub(super) fn set_hide_content(&mut self, hide: bool) {
@@ -241,16 +256,15 @@ impl RoomiaApp {
     /// Matches the readers to the chat views on screen. Returns whether any remains.
     fn sync_leader_chats(&mut self) -> bool {
         for (room, pane) in &self.leaders {
-            if let Some(path) = pane.status.as_ref().and_then(|s| s.transcript.as_ref())
-                && self.leader_chats.transcripts.get(room) != Some(path)
-            {
-                self.leader_chats
-                    .transcripts
-                    .insert(room.clone(), path.clone());
+            if let Some(status) = &pane.status {
+                self.leader_chats.sync_transcript(room, status);
             }
         }
         self.leader_chats
             .transcripts
+            .retain(|room, _| self.leaders.contains_key(room));
+        self.leader_chats
+            .fallbacks
             .retain(|room, _| self.leaders.contains_key(room));
         // The chair chat covers the panes.
         let wanted: Vec<PathBuf> = if self.shown_tab() == Tab::Leader && self.chat.is_none() {
@@ -586,23 +600,29 @@ impl RoomiaApp {
     /// Applies one read, unless its reader is gone. Returns whether the view changed.
     fn apply_leader_read(&mut self, room: &Path, generation: u64, read: Read) -> bool {
         let live = self.leader_state(room) == Some(true);
+        let status = self.leaders.get(room).and_then(|pane| pane.status.as_ref());
         let Some(follow) = self
             .leader_chats
             .panes
             .get_mut(room)
             .filter(|follow| follow.generation == generation)
+            .filter(|follow| {
+                let path = follow.path.as_deref();
+                status.is_none_or(|status| status.follow_path(path) == path)
+            })
         else {
             return false;
         };
         let fallback = match read {
-            Read::Earlier(Ok(page)) => {
-                if !follow.loading {
-                    return false;
-                }
+            Read::Earlier(_) if !follow.loading => return false,
+            Read::Earlier(Ok(Some(page))) => {
                 follow.prepend(page);
                 return true;
             }
-            Read::Earlier(Err(_)) if !follow.loading => return false,
+            Read::Earlier(Ok(None)) => {
+                follow.loading = false;
+                return true;
+            }
             Read::Earlier(Err(reason)) => reason,
             Read::Live(read) => {
                 if let Some(reason) = read.fallback {
@@ -1184,6 +1204,23 @@ mod tests {
     use super::*;
     use crate::state::job_read::ReadOutcome;
     use roomia_core::chat::{ChatItem, ChatKind, CommandStatus};
+
+    #[test]
+    fn a_session_switch_expires_the_old_terminal_fallback_while_waiting_for_a_path() {
+        let mut chats = LeaderChats::default();
+        let room = Path::new("room");
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let path = PathBuf::from(format!("{root}/t/old.jsonl"));
+        chats.transcripts.insert(room.to_owned(), path.clone());
+        chats
+            .fallbacks
+            .insert(room.to_owned(), (path, Unsupported::Mismatch));
+
+        let pending = LeaderStatus::parse(br#"{"session_id":"new"}"#).unwrap();
+        chats.sync_transcript(room, &pending);
+        assert!(!chats.transcripts.contains_key(room));
+        assert!(!chats.fallbacks.contains_key(room));
+    }
 
     #[test]
     fn the_scroll_anchor_survives_a_new_activity_fold() {

@@ -8,7 +8,7 @@
 //! [`ChatKind::AgentMessage`].
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -141,6 +141,16 @@ pub fn read_transcript(
     read_limited(path, state, offset, CHUNK_BYTES, LINE_BYTES)
 }
 
+/// Read from the same open file used to locate the history window. A rename between
+/// chunks must never combine two transcripts in one parser.
+pub fn read_transcript_file(
+    file: &mut File,
+    state: &mut ChatParseState,
+    offset: u64,
+) -> io::Result<TranscriptChunk> {
+    read_from(file, state, offset, CHUNK_BYTES, LINE_BYTES)
+}
+
 /// Where the first whole line at or after byte `from` starts, for a reader that begins in
 /// the middle of a transcript. `None` while the line cut by `from` is still being written.
 pub fn line_start(path: &Path, from: u64) -> io::Result<Option<u64>> {
@@ -180,6 +190,16 @@ fn read_limited(
     line_bytes: u64,
 ) -> io::Result<TranscriptChunk> {
     let mut file = open_nofollow(path, OpenOptions::new().read(true))?;
+    read_from(&mut file, state, offset, chunk_bytes, line_bytes)
+}
+
+fn read_from(
+    file: &mut File,
+    state: &mut ChatParseState,
+    offset: u64,
+    chunk_bytes: u64,
+    line_bytes: u64,
+) -> io::Result<TranscriptChunk> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() < offset {
         return Err(io::Error::new(
@@ -244,15 +264,53 @@ pub fn classify_line(state: &mut ChatParseState, line: &[u8], offset: u64) -> Re
     }
 }
 
+/// The speakers the initial history search looks for.
+pub enum Speaker {
+    User,
+    Assistant,
+}
+
+/// Locate conversation without advancing the parser or checking display text. Only
+/// the forward replay classifies the selected records and validates their items.
+pub fn speaker(line: &[u8]) -> Option<Speaker> {
+    let record: Value = serde_json::from_slice(line).ok()?;
+    if ignored(&record) {
+        return None;
+    }
+    let content = &record["message"]["content"];
+    let blocks = content.as_array().into_iter().flatten();
+    let mut texts = blocks
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str());
+    match record["type"].as_str()? {
+        "assistant" if texts.any(|text| !text.trim().is_empty()) => Some(Speaker::Assistant),
+        "user" if content.as_str().into_iter().chain(texts).any(is_prompt) => Some(Speaker::User),
+        "attachment" => {
+            let queued = &record["attachment"];
+            (queued["type"] == "queued_command"
+                && queued["isMeta"] != true
+                && queued["commandMode"] == "prompt"
+                && queued["prompt"].as_str().is_some_and(is_prompt))
+            .then_some(Speaker::User)
+        }
+        _ => None,
+    }
+}
+
+fn ignored(record: &Value) -> bool {
+    ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"]
+        .iter()
+        .any(|name| record[*name] == true)
+}
+
 /// The items of one transcript record, none when it is left out.
 fn parse_record(
     state: &mut ChatParseState,
     record: &Value,
     offset: u64,
 ) -> Result<Vec<ChatItem>, Unsupported> {
-    let flag = |name: &str| record[name].as_bool() == Some(true);
     // Subagent traffic and text the CLI wrote itself are not the conversation.
-    if flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") || flag("isSynthetic") {
+    if ignored(record) {
         return Ok(Vec::new());
     }
     let uuid = record["uuid"].as_str();
@@ -497,6 +555,11 @@ fn typed(text: &str) -> Result<Option<String>, Unsupported> {
     if text.starts_with("<system-reminder>") && !text.ends_with("</system-reminder>") {
         return Err(Unsupported::Mismatch);
     }
+    Ok(is_prompt(text).then_some(whole))
+}
+
+fn is_prompt(text: &str) -> bool {
+    let text = text.trim();
     let generated = [
         "<local-command-",
         "<task-notification>",
@@ -504,8 +567,7 @@ fn typed(text: &str) -> Result<Option<String>, Unsupported> {
         "<bash-",
         "[Request interrupted",
     ];
-    let shown = !text.is_empty() && !generated.iter().any(|start| text.starts_with(start));
-    Ok(shown.then_some(whole))
+    !text.is_empty() && !generated.iter().any(|start| text.starts_with(start))
 }
 
 #[cfg(test)]
