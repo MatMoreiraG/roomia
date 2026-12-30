@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 pub use roomia_plugin_host::frames;
-use roomia_plugin_log::{Decision, Entry, Kind, Options, Plugin, Writer, sha256_hex};
+use roomia_plugin_log::{Decision, Entry, Kind, Plugin, sha256_hex};
 
 use crate::{
     approval::{Approvals, Approver, Decision as ApprovalDecision},
@@ -27,6 +27,7 @@ use crate::{
     net,
     revocation::Revocations,
     room_status,
+    session_log::{SessionLog, one_line},
     settings::{self, Settings},
     storage::{self, Storage},
 };
@@ -47,16 +48,12 @@ const LATEST_SEEN_FILE: &str = "latest-seen";
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TIMERS: usize = 8;
-/// Refusal records kept per session before further ones are dropped.
-const MAX_REFUSALS: usize = 256;
 /// `result` of the record written before a `net.fetch` starts.
 const NET_STARTED: &str = "started";
 const MAX_RUNTIME_STDERR_BYTES: usize = 4096;
 /// Restarts of a crashing runtime within `RESTART_WINDOW` before the plugin is quarantined.
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Characters of a crash reason kept for the activity log and the user.
-const MAX_REASON_CHARS: usize = 300;
 
 pub fn default_log_dir() -> Option<PathBuf> {
     roomia_plugin_log::default_dir()
@@ -161,6 +158,8 @@ struct Crash {
     reason: String,
     /// The process went away without an answer. Only then does its exit status say why.
     died: bool,
+    /// The plugin used up its fuel, time, memory or stack.
+    limit: bool,
 }
 
 impl Crash {
@@ -168,6 +167,7 @@ impl Crash {
         Self {
             reason: reason.to_string(),
             died: true,
+            limit: false,
         }
     }
 
@@ -175,6 +175,7 @@ impl Crash {
         Self {
             reason: reason.to_string(),
             died: false,
+            limit: false,
         }
     }
 }
@@ -201,7 +202,12 @@ fn receive(input: &mut impl Read) -> Result<Response> {
 /// The plugin cannot go on after a trap or a limit. Any other error is an answer.
 fn host_failure(error: HostError) -> anyhow::Error {
     match error {
-        HostError::Trap(_) | HostError::Limit(_) => Crash::answered(error).into(),
+        HostError::Trap(_) => Crash::answered(error).into(),
+        HostError::Limit(_) => Crash {
+            limit: true,
+            ..Crash::answered(error)
+        }
+        .into(),
         _ => error.into(),
     }
 }
@@ -542,6 +548,68 @@ impl CommonCapabilities {
     }
 }
 
+/// The record of one call that is not `net.fetch`. A storage key can hold what the user would not
+/// want in a log, so only its size and the digest of the arguments are kept.
+fn call_entry(call: &Import) -> Entry {
+    let entry = Entry::new(Kind::Call, call.name()).decision(Decision::Allowed);
+    match call {
+        Import::SettingsGet(key) => entry.args(one_line(format!("key={key}")), key.as_bytes()),
+        Import::StorageGet(key) | Import::StorageDelete(key) | Import::StorageList(key) => {
+            entry.args("", key.as_bytes()).bytes(key.len() as u64, 0)
+        }
+        Import::StorageSet(key, value) => {
+            let arguments = [key.as_bytes(), b"\0", value].concat();
+            entry
+                .args("", &arguments)
+                .bytes((key.len() + value.len()) as u64, 0)
+        }
+        Import::TimerSet { id, ms } => {
+            let summary = format!("id={id} ms={ms}");
+            entry.args(summary.as_str(), summary.as_bytes())
+        }
+        Import::TimerClear(id) => {
+            let summary = format!("id={id}");
+            entry.args(summary.as_str(), summary.as_bytes())
+        }
+        Import::Jobs(limit) => {
+            let summary = format!("limit={limit}");
+            entry.args(summary.as_str(), summary.as_bytes())
+        }
+        Import::SettingsKeys
+        | Import::Room
+        | Import::Quotas
+        | Import::NetFetch(_)
+        | Import::NetFetchOversized { .. } => entry,
+    }
+}
+
+/// Bytes of stored data and keys in a reply.
+fn value_bytes(value: &ImportValue) -> u64 {
+    match value {
+        ImportValue::Bytes(Some(bytes)) => bytes.len() as u64,
+        ImportValue::Keys(keys) => keys.iter().map(|key| key.len() as u64).sum(),
+        _ => 0,
+    }
+}
+
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// `error`, which stays the one to report, with what went wrong while recording it.
+fn with_log_result(error: anyhow::Error, logged: Result<()>) -> anyhow::Error {
+    match logged {
+        Ok(()) => error,
+        Err(log) => error.context(format!("the activity log could not be written: {log:#}")),
+    }
+}
+
+fn refused_load(error: &anyhow::Error) -> Entry {
+    Entry::new(Kind::Refuse, "runtime.load")
+        .decision(Decision::Denied)
+        .result(one_line(format!("{error:#}")))
+}
+
 /// A timer the runtime asked for. The broker sends its events.
 struct Timer {
     interval: Duration,
@@ -552,15 +620,15 @@ struct Broker {
     common: CommonCapabilities,
     approvals: Approvals,
     settings_error: Option<String>,
-    log: Writer,
+    log: SessionLog,
     net: net::Client,
     timers: BTreeMap<u32, Timer>,
-    /// Refusal records written this session, for the per-session cap.
-    refusals: usize,
+    /// The grants the log says are in effect.
+    logged_grants: BTreeSet<Capability>,
     /// The grants the running process knows of. One missing from disk was revoked since.
     consents: BTreeSet<Capability>,
-    /// Whether the running process answered the load. Before that, bwrap itself may have failed.
-    loaded: bool,
+    /// Whether the running process answered at all. Before that, bwrap itself may have failed.
+    answered: bool,
 }
 
 impl Broker {
@@ -581,9 +649,7 @@ impl Broker {
             Entry::new(Kind::Quarantine, "runtime.crash")
                 .decision(Decision::Denied)
                 .result(reason),
-        )?;
-        self.log.flush()?;
-        Ok(())
+        )
     }
 
     fn effective(&mut self) -> Result<BTreeSet<Capability>> {
@@ -595,18 +661,46 @@ impl Broker {
         if !effective.is_empty() && self.common.origin_replaced() {
             effective.clear();
         }
+        for capability in CAPABILITIES {
+            self.log_grant(capability, effective.contains(&capability))?;
+        }
         Ok(effective)
     }
 
+    /// Record a grant that took effect or ended since the last look. The app and the CLI change
+    /// grants, also while no broker runs, but only the broker writes the log.
+    fn log_grant(&mut self, capability: Capability, granted: bool) -> Result<()> {
+        if granted == self.logged_grants.contains(&capability) {
+            return Ok(());
+        }
+        let permission = capability.permission();
+        let (kind, args) = if granted {
+            self.logged_grants.insert(capability);
+            let scope = grants::requested_scope(&self.common.manifest, permission);
+            let scope = (!scope.is_empty()).then(|| scope.to_string());
+            (Kind::Grant, scope)
+        } else {
+            self.logged_grants.remove(&capability);
+            let block = self.common.block(permission);
+            (Kind::Revoke, block.map(|block| block.message().into()))
+        };
+        let args = args.unwrap_or_default();
+        self.log
+            .append(Entry::new(kind, permission).args(args.as_str(), args.as_bytes()))
+    }
+
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
+        let started = Instant::now();
         let capability = call.capability();
         let name = call.name();
         let grants = self.common.refresh_grants(capability.permission());
         let granted = grants.is_ok() && self.common.may_call(capability.permission());
+        self.log_grant(capability, granted)?;
         if capability == Capability::Net {
             self.net_import(call, granted, output)?;
             return grants.map(drop);
         }
+        let entry = call_entry(&call);
         let result = if !granted {
             Err(self.common.denial(capability))
         } else if capability == Capability::Timer {
@@ -623,14 +717,26 @@ impl Broker {
         };
         // Release the grants before the reply: the runtime may be slow to read it.
         let grants = grants.map(drop);
-        match result {
+        match &result {
             Err(HostError::Denied(_) | HostError::DeniedWithReason(_)) => {
                 self.refuse(name, Decision::Denied, "denied")?
             }
             Err(HostError::Unavailable(_)) => {
                 self.refuse(name, Decision::Unavailable, "unavailable")?
             }
-            _ => {}
+            result => {
+                let mut entry = entry.micros(micros(started));
+                match result {
+                    Ok(value) => entry.bytes_out = value_bytes(value),
+                    Err(error) => {
+                        if matches!(error, HostError::CapabilityLimit(_)) {
+                            entry.kind = Kind::Limit;
+                        }
+                        entry.result = one_line(error);
+                    }
+                }
+                self.log.call(entry)?;
+            }
         }
         send(output, &Request::ImportResult(result))?;
         grants
@@ -665,6 +771,7 @@ impl Broker {
     }
 
     fn net_import(&mut self, call: Import, granted: bool, output: &mut impl Write) -> Result<()> {
+        let started = Instant::now();
         let (mut audit, request) = match call {
             Import::NetFetch(request) => (
                 net::Audit::new(&request.method, &request.url, request.body.len() as u64),
@@ -716,25 +823,12 @@ impl Broker {
             };
             (decision, summary.clone())
         });
+        let mut sent = false;
         let result = if !allowed {
             Err(self.common.denial(Capability::Net))
         } else {
             if approval == Some(ApprovalDecision::AllowForSession) {
                 self.approvals.allow_for_session(plugin_id, permission);
-            }
-            if request.is_ok() {
-                // Written and flushed before the fetch, so a crash or kill during the
-                // fetch still leaves a record of the attempt.
-                let (started_decision, started_args) = decision
-                    .clone()
-                    .unwrap_or_else(|| (Decision::Allowed, summary.clone()));
-                self.log.append(
-                    Entry::new(Kind::Call, "net.fetch")
-                        .decision(started_decision)
-                        .args(started_args.as_str(), started_args.as_bytes())
-                        .result(NET_STARTED),
-                )?;
-                self.log.flush()?;
             }
             request.and_then(|request: NetRequest| {
                 let manifest = &self.common.manifest;
@@ -750,9 +844,29 @@ impl Broker {
                         .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
                         && !self.common.origin_replaced()
                 };
-                let result =
-                    self.net
-                        .fetch(scope, &manifest.id, config, request, &mut audit, &live);
+                // Written and flushed before the request leaves, so a crash or kill during it
+                // still leaves a record.
+                let log = &mut self.log;
+                let mut start = || {
+                    let entry = Entry::new(Kind::Call, "net.fetch")
+                        .decision(decision.as_ref().map_or(Decision::Allowed, |(d, _)| *d))
+                        .args(summary.as_str(), summary.as_bytes())
+                        .result(NET_STARTED);
+                    log.append(entry).map_err(|_| {
+                        HostError::Failed("could not write the activity log".into())
+                    })?;
+                    sent = true;
+                    Ok(())
+                };
+                let result = self.net.fetch(
+                    scope,
+                    &manifest.id,
+                    config,
+                    request,
+                    &mut audit,
+                    &live,
+                    &mut start,
+                );
                 // A response that came in as the grant went away is not delivered either.
                 if live() {
                     result
@@ -762,12 +876,13 @@ impl Broker {
             })
         };
         let entry = audit.entry(&result, decision);
-        if entry.kind == Kind::Refuse {
-            // A refused fetch counts against the same per-session cap as `refuse`.
-            self.append_refusal(entry)?;
-        } else {
+        let entry = entry.micros(micros(started));
+        if sent {
             self.log.append(entry)?;
-            self.log.flush()?;
+        } else if entry.kind == Kind::Refuse {
+            self.log.refuse(entry)?;
+        } else {
+            self.log.call(entry)?;
         }
         send(
             output,
@@ -794,29 +909,58 @@ impl Broker {
     }
 
     fn refuse(&mut self, call: &str, decision: Decision, result: &str) -> Result<()> {
-        self.append_refusal(
+        self.log.refuse(
             Entry::new(Kind::Refuse, call)
                 .decision(decision)
                 .result(result),
         )
     }
 
-    /// Log a refusal under the per-session cap that both refusal paths share. Once the cap
-    /// is reached, one final record replaces it and every later refusal is dropped.
-    fn append_refusal(&mut self, entry: Entry) -> Result<()> {
-        if self.refusals > MAX_REFUSALS {
-            return Ok(());
-        }
-        let entry = if self.refusals == MAX_REFUSALS {
-            // One final record for the session, then stop appending refusals.
-            entry.result("further refusals dropped")
-        } else {
-            entry
+    /// Call the guest and record how it went.
+    fn call_guest(
+        &mut self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        call: Call,
+    ) -> Result<()> {
+        let (name, event) = match &call {
+            Call::Init => ("guest.init", String::new()),
+            Call::Shutdown => ("guest.shutdown", String::new()),
+            Call::OnEvent(event) => (
+                "guest.on-event",
+                match event {
+                    Event::Timer(id) => format!("timer id={id}"),
+                    Event::RoomChanged => "room-changed".into(),
+                    Event::SettingsChanged => "settings-changed".into(),
+                    Event::Granted(permission) => format!("granted {permission}"),
+                    Event::Revoked(permission) => format!("revoked {permission}"),
+                },
+            ),
         };
-        self.refusals += 1;
-        self.log.append(entry)?;
-        self.log.flush()?;
-        Ok(())
+        let mut entry = Entry::new(Kind::Export, name).args(event.as_str(), event.as_bytes());
+        let started = Instant::now();
+        let result = self.exchange(input, output, Request::Call(call));
+        entry.micros = micros(started);
+        match result {
+            Ok(activity) => {
+                for log in &activity.logs {
+                    eprintln!("[{}] {:?}", self.common.manifest.id, log.message);
+                }
+                entry.fuel = activity.fuel;
+                self.log.call(entry)
+            }
+            Err(error) => {
+                if error
+                    .downcast_ref()
+                    .is_some_and(|crash: &Crash| crash.limit)
+                {
+                    entry.kind = Kind::Limit;
+                }
+                // A plugin words its own error, and must not word it as a success.
+                let entry = entry.result(one_line(format!("error: {error:#}")));
+                Err(with_log_result(error, self.log.append(entry)))
+            }
+        }
     }
 
     fn exchange(
@@ -828,10 +972,18 @@ impl Broker {
         let loading = matches!(request, Request::BrokeredLoad(_));
         send(output, &request)?;
         loop {
-            match receive(input)? {
+            let response = receive(input).map_err(|error| match error.downcast_ref::<Crash>() {
+                // The first answer ever, so no plugin code had a part in it.
+                Some(crash) if loading && !self.answered && !crash.died => anyhow::anyhow!(
+                    "roomia-plugin-host answered in a way this Roomia does not know. Install both \
+                     from the same version ({error:#})"
+                ),
+                _ => error,
+            })?;
+            self.answered = true;
+            match response {
                 Response::Import(call) => self.import(call, output)?,
                 Response::Loaded(reply) if loading => {
-                    self.loaded = true;
                     return reply.map_err(|failure| host_failure(failure.error));
                 }
                 Response::Called(reply) if !loading => {
@@ -851,7 +1003,7 @@ impl Broker {
     ) -> Result<()> {
         // A restarted runtime starts with no timers and has not answered yet.
         self.timers.clear();
-        self.loaded = false;
+        self.answered = false;
         let mut effective = self.effective()?;
         self.consents = self.common.consents();
         let declared = CAPABILITIES
@@ -871,31 +1023,26 @@ impl Broker {
             granted: BTreeSet::new(),
             settings: BTreeMap::new(),
         };
-        self.exchange(input, output, Request::BrokeredLoad(load))?;
-        let mut activity = self.exchange(input, output, Request::Call(Call::Init))?;
+        if let Err(error) = self.exchange(input, output, Request::BrokeredLoad(load)) {
+            let logged = self.log.append(refused_load(&error));
+            return Err(with_log_result(error, logged));
+        }
+        self.log.append(Entry::new(Kind::Load, "runtime.load"))?;
+        self.call_guest(input, output, Call::Init)?;
         loop {
-            for log in activity.logs.drain(..) {
-                eprintln!("[{}] {:?}", self.common.manifest.id, log.message);
-            }
+            self.log.tick()?;
             let current = self.effective()?;
             if let Some(revoked) = effective.difference(&current).next().copied() {
                 effective.remove(&revoked);
-                activity = self.exchange(
-                    input,
-                    output,
-                    Request::Call(Call::OnEvent(Event::Revoked(revoked.permission().into()))),
-                )?;
+                let event = Event::Revoked(revoked.permission().into());
+                self.call_guest(input, output, Call::OnEvent(event))?;
                 continue;
             }
             effective = current;
             // The plugin has handled every revocation so far, so a later crash is its own.
             self.consents = self.common.consents();
             if effective.contains(&Capability::Settings) && self.refresh_settings() {
-                activity = self.exchange(
-                    input,
-                    output,
-                    Request::Call(Call::OnEvent(Event::SettingsChanged)),
-                )?;
+                self.call_guest(input, output, Call::OnEvent(Event::SettingsChanged))?;
                 continue;
             }
             if !effective.contains(&Capability::Timer) {
@@ -918,14 +1065,10 @@ impl Broker {
             if let Some(timer) = self.timers.get_mut(&id) {
                 timer.due = Instant::now() + timer.interval;
             }
-            activity = self.exchange(
-                input,
-                output,
-                Request::Call(Call::OnEvent(Event::Timer(id))),
-            )?;
+            self.call_guest(input, output, Call::OnEvent(Event::Timer(id)))?;
         }
         // The broker is stopping the plugin, so dying now is an error but not a `Crash`.
-        self.exchange(input, output, Request::Call(Call::Shutdown))
+        self.call_guest(input, output, Call::Shutdown)
             .map_err(|error| anyhow::anyhow!("{error:#}"))?;
         Ok(())
     }
@@ -1073,15 +1216,6 @@ fn is_crash(error: &anyhow::Error, program: &OsStr, status: &ExitStatus) -> bool
         .is_some_and(|crash| !(crash.died && told_to_stop(program, status)))
 }
 
-/// An error as one bounded line without control characters. The runtime chose part of it.
-fn crash_reason(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-        .chars()
-        .take(MAX_REASON_CHARS)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
 /// Run the plugin until it ends. A crash is answered with a restart, at most `MAX_RESTARTS`
 /// times within `RESTART_WINDOW`, and then with quarantine. `relaunch` repeats the launch checks
 /// before each restart, and its error ends the run. A normal end, a stop from outside and a crash
@@ -1105,7 +1239,7 @@ fn supervise(
                 "plugin {id} stopped after a permission was revoked and was not restarted"
             )));
         }
-        let reason = crash_reason(&error);
+        let reason = one_line(format!("{error:#}"));
         if !restarts.allow(Instant::now()) {
             let crashes = MAX_RESTARTS + 1;
             broker.quarantine(&reason).with_context(|| {
@@ -1123,7 +1257,6 @@ fn supervise(
         broker
             .log
             .append(Entry::new(Kind::Load, "runtime.restart").result(reason))?;
-        broker.log.flush()?;
     }
 }
 
@@ -1158,7 +1291,11 @@ fn run_process(
         &mut broker.common,
         &mut launch.command,
         crate::market::client::revocations_for,
-    )?;
+    )
+    .map_err(|error| {
+        let logged = broker.log.append(refused_load(&error));
+        with_log_result(error, logged)
+    })?;
     let mut output = child.stdin.take().expect("child stdin is piped");
     let mut input = child.stdout.take().expect("child stdout is piped");
     let stderr = child.stderr.take().expect("child stderr is piped");
@@ -1184,7 +1321,7 @@ fn run_process(
     let mut sandbox_failed = false;
     if let Some(stderr) = stderr {
         // Not the plugin's fault: bwrap could not set the sandbox up, and will not next time.
-        sandbox_failed = !broker.loaded && stderr.starts_with("bwrap:");
+        sandbox_failed = !broker.answered && stderr.starts_with("bwrap:");
         if !status.success() {
             let message = format!("plugin sandbox or host failed: {stderr}");
             session = match session {
@@ -1247,20 +1384,18 @@ fn check_launch(
 fn run_session(
     host: &Path,
     dir: &Path,
-    mut common: CommonCapabilities,
+    common: CommonCapabilities,
     log_dir: &Path,
     mut report: impl FnMut(RuntimeNotice),
     approver: Option<Arc<dyn Approver>>,
 ) -> Result<()> {
-    let load = crate::market::client::revocations_for;
-    let checked = check_launch(&mut common, dir, load)?;
-    let launch = runtime_launch(host, &checked.dir, checked.component)?;
     let manifest = &common.manifest;
+    roomia_plugin_log::check_id(&manifest.id)?;
     fs::create_dir_all(log_dir)?;
     let lock = crate::open_lock_file(log_dir.join(format!("{}.lock", manifest.id)))?;
     lock.try_lock_file()
         .with_context(|| format!("locking the activity log for {}", manifest.id))?;
-    let log = Writer::open(
+    let log = SessionLog::open(
         log_dir,
         Plugin {
             id: manifest.id.clone(),
@@ -1270,31 +1405,42 @@ fn run_session(
                 .clone()
                 .context("plugin has no module SHA-256")?,
         },
-        Utc::now(),
-        Options::default(),
     )?;
     let mut broker = Broker {
         common,
-        approvals: Approvals::new(checked.verified, approver),
+        approvals: Approvals::new(false, approver),
         settings_error: None,
         log,
         net: net::Client::default(),
         timers: BTreeMap::new(),
-        refusals: 0,
+        logged_grants: BTreeSet::new(),
         consents: BTreeSet::new(),
-        loaded: false,
+        answered: false,
     };
-    broker.refresh_settings();
-    let relaunch = |broker: &mut Broker| {
-        let checked = check_launch(&mut broker.common, dir, load)?;
-        broker.approvals.set_verified(checked.verified);
-        runtime_launch(host, &checked.dir, checked.component)
+    let launch = |broker: &mut Broker| {
+        let load = crate::market::client::revocations_for;
+        let launch = check_launch(&mut broker.common, dir, load).and_then(|checked| {
+            broker.approvals.set_verified(checked.verified);
+            runtime_launch(host, &checked.dir, checked.component)
+        });
+        launch.map_err(|error| {
+            let logged = broker.log.append(refused_load(&error));
+            with_log_result(error, logged)
+        })
     };
-    let result = supervise(&mut broker, launch, relaunch, &mut report);
-    let closed = broker.log.close();
+    let result = launch(&mut broker).and_then(|first| {
+        broker.refresh_settings();
+        supervise(&mut broker, first, launch, &mut report)
+    });
+    // A grant taken away during the last call is recorded too.
+    let looked = if broker.logged_grants.is_empty() {
+        Ok(())
+    } else {
+        broker.effective().map(drop)
+    };
+    let closed = looked.and(broker.log.close());
     result?;
-    closed?;
-    Ok(())
+    closed
 }
 
 #[cfg(test)]
@@ -1305,8 +1451,9 @@ mod tests {
         By,
         tests::{MANIFEST, manifest},
     };
+    use crate::session_log::MAX_REFUSALS;
     use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
-    use roomia_plugin_log::{Filter, show, verify};
+    use roomia_plugin_log::{Filter, Record, show, verify};
     use std::{cell::RefCell, io::Cursor, sync::Mutex};
 
     #[cfg(target_os = "linux")]
@@ -1355,6 +1502,20 @@ mod tests {
         assert_eq!(read_runtime_stderr(b"".as_slice()), None);
     }
 
+    /// What the log holds, without the anchors.
+    fn all_records(dir: &Path) -> Vec<Record> {
+        let mut records = show(dir, "hello", &Filter::default()).unwrap().records;
+        records.retain(|record| record.kind != Kind::Anchor);
+        records
+    }
+
+    /// What the plugin did or tried, without the grants.
+    fn records(dir: &Path) -> Vec<Record> {
+        let mut records = all_records(dir);
+        records.retain(|record| !matches!(record.kind, Kind::Grant | Kind::Revoke));
+        records
+    }
+
     fn broker(dir: &Path) -> Broker {
         let manifest = manifest();
         let path = dir.join(grants::FILE_NAME);
@@ -1363,15 +1524,13 @@ mod tests {
             grants.grant(&manifest, "net", By::Terminal, Utc::now())
         })
         .unwrap();
-        let log = Writer::open(
+        let log = SessionLog::open(
             dir,
             Plugin {
                 id: manifest.id.clone(),
                 version: manifest.version.clone(),
                 module: manifest.module_sha256.clone().unwrap(),
             },
-            Utc::now(),
-            Options::default(),
         )
         .unwrap();
         Broker {
@@ -1394,9 +1553,9 @@ mod tests {
             log,
             net: net::Client::default(),
             timers: BTreeMap::new(),
-            refusals: 0,
+            logged_grants: BTreeSet::new(),
             consents: BTreeSet::new(),
-            loaded: false,
+            answered: false,
         }
     }
 
@@ -1470,9 +1629,9 @@ mod tests {
         assert!(error.contains("broken"), "{error}");
         assert_eq!(grant_count(dir.path()), 0);
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let mut records = records(dir.path());
+        // Each start failed to load.
+        records.retain(|record| record.kind != Kind::Refuse);
         assert_eq!(
             records.iter().map(|record| record.kind).collect::<Vec<_>>(),
             [Kind::Load, Kind::Load, Kind::Load, Kind::Quarantine]
@@ -1482,7 +1641,9 @@ mod tests {
                 .iter()
                 .all(|record| record.result.contains("broken"))
         );
-        assert!(verify(dir.path(), "hello").unwrap().is_intact());
+        let report = verify(dir.path(), "hello").unwrap();
+        assert!(report.is_intact());
+        assert_eq!(report.anchors, 1);
     }
 
     #[cfg(unix)]
@@ -1776,8 +1937,60 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(error.contains("does not load: withdrawn"), "{error}");
-            assert!(!log_dir.exists());
+            let records = records(&log_dir);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].kind, Kind::Refuse);
+            assert_eq!(records[0].call, "runtime.load");
+            assert!(records[0].result.ends_with("does not load: withdrawn"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_recorded_from_the_grants_to_the_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let used = |fuel| CallReply {
+            result: Ok(()),
+            activity: Activity {
+                fuel,
+                ..Activity::default()
+            },
+        };
+        let mut frames = Vec::new();
+        write_frame(&mut frames, &Response::Loaded(Ok(Activity::default()))).unwrap();
+        for call in [Import::TimerSet { id: 1, ms: 1000 }, Import::TimerClear(1)] {
+            write_frame(&mut frames, &Response::Import(call)).unwrap();
+        }
+        write_frame(&mut frames, &Response::Called(used(7))).unwrap();
+        write_frame(&mut frames, &Response::Called(used(8))).unwrap();
+        fs::write(dir.path().join("replies"), frames).unwrap();
+        let (result, _) = supervised(&mut broker, dir.path(), "cat replies\ncat > /dev/null");
+        result.unwrap();
+        Grants::update(&dir.path().join(grants::FILE_NAME), |grants| {
+            Ok(grants.revoke(&manifest(), Some("net")))
+        })
+        .unwrap();
+        broker.effective().unwrap();
+        broker.log.close().unwrap();
+        let scope =
+            "{ hosts = [\"example.test\"], megabytes_per_day = 2, requests_per_minute = 10 }";
+        assert_eq!(
+            all_records(dir.path())
+                .iter()
+                .map(|r| (r.kind, r.call.as_str(), r.args.as_str(), r.fuel))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::Grant, "timer", "", 0),
+                (Kind::Grant, "net", scope, 0),
+                (Kind::Load, "runtime.load", "", 0),
+                (Kind::Call, "timer.set-interval", "id=1 ms=1000", 0),
+                (Kind::Call, "timer.clear", "id=1", 0),
+                (Kind::Export, "guest.init", "", 7),
+                (Kind::Export, "guest.shutdown", "", 8),
+                (Kind::Revoke, "net", "", 0),
+            ]
+        );
     }
 
     fn call(broker: &mut Broker, call: Import) -> Request {
@@ -1923,9 +2136,7 @@ mod tests {
         assert_eq!(approver.requests.lock().unwrap().len(), 4);
         assert_eq!(fs::read(grants_path).unwrap(), grants_before);
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let records = records(dir.path());
         assert_eq!(records[0].decision, Some(Decision::AskedSession));
         assert_eq!(records[0].args, POST_SUMMARY);
     }
@@ -1934,24 +2145,99 @@ mod tests {
     fn net_fetch_logs_started_before_the_final_record_and_refusals_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
-        // Allowed by the grant: the fetch runs (and fails off-list), so two records.
+        broker.net = net::Client::with_resolver(|_, _| Vec::new());
+        let get = NetRequest {
+            method: "GET".into(),
+            url: "https://example.test/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        // This one reaches the network, where the host has no address.
+        call(&mut broker, Import::NetFetch(get));
+        // These are refused before it, as off the list and as revoked.
         post(&mut broker);
-        // Refused before the fetch: one record, as before.
         broker.common.set_revocations(revoked_index(dir.path()));
         assert!(denial_text(post(&mut broker)).contains("revoked"));
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].kind, Kind::Call);
-        assert_eq!(records[0].call, "net.fetch");
-        assert_eq!(records[0].result, NET_STARTED);
-        assert_eq!(records[0].decision, Some(Decision::Allowed));
-        assert_ne!(records[1].result, NET_STARTED);
-        assert_eq!(records[1].call, "net.fetch");
-        assert_ne!(records[2].result, NET_STARTED);
-        assert_eq!(records[2].decision, Some(Decision::Denied));
+        let records = records(dir.path());
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.kind, record.decision, record.result.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::Call, Some(Decision::Allowed), NET_STARTED),
+                (
+                    Kind::Refuse,
+                    Some(Decision::Denied),
+                    "host has no addresses"
+                ),
+                (
+                    Kind::Refuse,
+                    Some(Decision::Denied),
+                    "host is not listed in the manifest"
+                ),
+                (
+                    Kind::Refuse,
+                    Some(Decision::Denied),
+                    Block::Revoked.message()
+                ),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_export_never_reads_as_a_success() {
+        for (error, kind, result) in [
+            (HostError::Guest("ok".into()), Kind::Export, "error: ok"),
+            (
+                HostError::Limit(frames::Limit::Fuel),
+                Kind::Limit,
+                "error: Fuel limit exceeded",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut broker = broker(dir.path());
+            answered(&mut broker, dir.path(), vec![Err(error)])
+                .0
+                .unwrap_err();
+            broker.log.close().unwrap();
+            let records = records(dir.path());
+            assert_eq!(records[1].call, "guest.init");
+            assert_eq!(
+                (records[1].kind, records[1].result.as_str()),
+                (kind, result)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_of_another_version_is_named_and_costs_the_plugin_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        // An activity without the last field that this version reads.
+        fs::write(dir.path().join("replies"), [4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let (result, starts) = supervised(&mut broker, dir.path(), "cat replies\ncat > /dev/null");
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("from the same version"), "{error}");
+        assert_eq!(starts, 1);
+        assert_eq!(grant_count(dir.path()), 2);
+        broker.log.close().unwrap();
+        assert_eq!(records(dir.path())[0].kind, Kind::Refuse);
+
+        // Once it answered in a way this version knows, a broken frame is a crash.
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = self::broker(dir.path());
+        let mut frames = Vec::new();
+        write_frame(&mut frames, &Response::Import(Import::TimerClear(1))).unwrap();
+        frames.extend([1, 0, 0, 0, 0xff]);
+        fs::write(dir.path().join("replies"), frames).unwrap();
+        let (_, starts) = supervised(&mut broker, dir.path(), "cat replies\ncat > /dev/null");
+        assert_eq!(starts, 1 + MAX_RESTARTS);
+        assert_eq!(grant_count(dir.path()), 0);
+        broker.log.close().unwrap();
     }
 
     fn revoked_index(dir: &Path) -> Revocations {
@@ -2021,9 +2307,7 @@ mod tests {
         .unwrap();
         assert!(denial_text(call(&mut broker, Import::TimerClear(1))).contains("revoked"));
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let records = records(dir.path());
         assert_eq!(records[0].decision, Some(Decision::Denied));
     }
 
@@ -2077,9 +2361,7 @@ mod tests {
         );
 
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let records = records(dir.path());
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].kind, Kind::Refuse);
         assert_eq!(records[0].call, "net.fetch");
@@ -2155,9 +2437,7 @@ mod tests {
             Request::ImportResult(Err(HostError::Denied(Capability::Net)))
         );
         broker.log.close().unwrap();
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let records = records(dir.path());
         assert_eq!(records[0].result, NET_STARTED);
         assert_eq!(records[1].decision, Some(Decision::Denied));
     }
@@ -2322,26 +2602,21 @@ mod tests {
             ),
             Request::ImportResult(Err(HostError::Denied(Capability::Net)))
         );
-        let records = show(dir.path(), "hello", &Filter::default())
-            .unwrap()
-            .records;
+        let records = records(dir.path());
         assert_eq!(
             records
                 .iter()
                 .map(|record| (record.kind, record.call.as_str(), record.decision))
                 .collect::<Vec<_>>(),
             [
+                (Kind::Call, "timer.clear", Some(Decision::Allowed)),
                 (Kind::Refuse, "timer.clear", Some(Decision::Denied)),
                 (Kind::Refuse, "settings.get", Some(Decision::Denied)),
-                // The granted fetch is attempted: a started record, then the refusal.
-                (Kind::Call, "net.fetch", Some(Decision::Allowed)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
             ]
         );
-        assert!(records[..2].iter().all(|record| record.args.is_empty()));
-        assert_eq!(records[2].result, NET_STARTED);
-        assert!(!records[2].args.contains("sensitive"));
+        assert!(records[1..3].iter().all(|record| record.args.is_empty()));
         assert_eq!(records[3].args, "method=GET host=off-list.example");
         assert_eq!(records[3].bytes_in, 14);
         assert_eq!(records[3].bytes_out, 0);
@@ -2418,20 +2693,35 @@ mod tests {
             call(&mut broker, Import::StorageGet("key".into())),
             Request::ImportResult(Err(HostError::Denied(Capability::Storage)))
         );
-        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        broker.log.close()?;
+        let mut records = records(dir.path());
+        let refused: Vec<_> = records
+            .extract_if(.., |record| record.kind == Kind::Refuse)
+            .map(|record| (record.call, record.args))
+            .collect();
+        assert_eq!(
+            refused,
+            ["storage.set", "room-status.room", "storage.get"]
+                .map(|call| (call.to_string(), String::new()))
+        );
+        // The key and the value stay out of the log. Their sizes are in it.
         assert_eq!(
             records
                 .iter()
-                .map(|record| (record.kind, record.call.as_str(), record.decision))
+                .map(|r| (r.call.as_str(), r.args.as_str(), r.bytes_in, r.bytes_out))
                 .collect::<Vec<_>>(),
             [
-                (Kind::Refuse, "storage.set", Some(Decision::Denied)),
-                (Kind::Refuse, "room-status.room", Some(Decision::Denied)),
-                (Kind::Refuse, "storage.get", Some(Decision::Denied)),
+                ("storage.set", "", 8, 0),
+                ("storage.get", "", 3, 5),
+                ("storage.list", "", 1, 3),
+                ("storage.delete", "", 3, 0),
+                ("storage.get", "", 3, 0),
+                ("room-status.jobs", "limit=5", 0, 0),
+                ("room-status.room", "", 0, 0),
+                ("room-status.quotas", "", 0, 0),
             ]
         );
-        assert!(records.iter().all(|record| record.args.is_empty()));
-        broker.log.close()?;
+        assert_eq!(records[0].args_sha256, sha256_hex(b"key\0value"));
         Ok(())
     }
 
@@ -2594,7 +2884,7 @@ mod tests {
             broker.refuse("net.fetch", Decision::Denied, "denied")?;
         }
         broker.log.close()?;
-        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        let records = records(dir.path());
         assert_eq!(records.len(), MAX_REFUSALS + 1);
         assert!(
             records[..MAX_REFUSALS]
@@ -2617,7 +2907,7 @@ mod tests {
             assert!(denial_text(post(&mut broker)).contains("revoked"));
         }
         broker.log.close()?;
-        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        let records = records(dir.path());
         assert_eq!(records.len(), MAX_REFUSALS + 1);
         assert_eq!(records[0].result, "denied");
         assert!(

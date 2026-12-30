@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use crate::anchors::{AnchorFile, check_anchor_chain, read_anchor_file};
 use crate::files::{
-    Head, HeadState, LogError, check_id, io_err, plugin_ids, read_head, segments, split_lines,
+    Head, HeadState, LogError, Segment, check_id, io_err, plugin_ids, read_head, read_segments,
+    split_lines,
 };
-use crate::record::{Kind, Record, genesis, hex_decode32};
-use crate::writer::UNCLEAN_EXIT;
+use crate::record::{Record, genesis, hex_decode32};
+use crate::writer::{RECOVER_CALL, UNCLEAN_EXIT};
 
 /// Why a seq (or an anchor) is bad.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +261,7 @@ impl<'a> Walker<'a> {
             Some(bytes) if hash == record.hash => self.hashes.push(bytes),
             _ => return Err((seq, Reason::HashMismatch)),
         }
-        if record.kind == Kind::Load && record.result == UNCLEAN_EXIT {
+        if record.call == RECOVER_CALL && record.result == UNCLEAN_EXIT {
             self.notes.push(Note::UncleanExit { seq });
         }
         self.prev = record.hash;
@@ -284,8 +285,16 @@ fn report(id: &str, segments: Vec<PathBuf>, walker: &Walker, status: Status) -> 
 /// Verifies the log of plugin `id` in `dir`. `Err` only when a file cannot be read or no log
 /// exists (exit 2); a broken chain is an `Ok` report with [`Status::Broken`] (exit 1).
 pub fn verify(dir: &Path, id: &str) -> Result<VerifyReport, LogError> {
+    Ok(verify_segments(dir, id)?.0)
+}
+
+/// [`verify`], with the bytes it checked.
+pub(crate) fn verify_segments(
+    dir: &Path,
+    id: &str,
+) -> Result<(VerifyReport, Vec<Segment>), LogError> {
     check_id(id)?;
-    let segs = segments(dir, id)?;
+    // Before the segments: a running plugin writes those first, so they are never behind.
     let head = read_head(dir, id)?;
     let anchor_file = read_anchor_file(dir)?;
     let anchored = anchor_file.as_ref().is_some_and(|file| {
@@ -293,18 +302,28 @@ pub fn verify(dir: &Path, id: &str) -> Result<VerifyReport, LogError> {
             .iter()
             .any(|a| a.as_ref().is_ok_and(|a| a.plugin == id))
     });
+    let segs = read_segments(dir, id)?;
     if segs.is_empty() && head == HeadState::Missing && !anchored {
         return Err(LogError::NotFound(id.to_string()));
     }
+    let report = check(id, &segs, head, anchor_file);
+    Ok((report, segs))
+}
 
+fn check(
+    id: &str,
+    segs: &[Segment],
+    head: HeadState,
+    anchor_file: Option<AnchorFile>,
+) -> VerifyReport {
+    let paths = || segs.iter().map(|(path, _)| path.clone()).collect();
     let mut walker = Walker::new(id);
     let mut torn_tail = 0u64;
-    for (i, seg) in segs.iter().enumerate() {
-        let bytes = fs::read(seg).map_err(io_err(seg))?;
-        let (lines, torn) = split_lines(&bytes);
+    for (i, (seg, bytes)) in segs.iter().enumerate() {
+        let (lines, torn) = split_lines(bytes);
         for line in lines {
             if let Err((seq, reason)) = walker.line(line) {
-                return Ok(report(id, segs, &walker, Status::Broken { seq, reason }));
+                return report(id, paths(), &walker, Status::Broken { seq, reason });
             }
         }
         if !torn.is_empty() {
@@ -314,7 +333,7 @@ pub fn verify(dir: &Path, id: &str) -> Result<VerifyReport, LogError> {
                 let seq = walker.expected();
                 let reason =
                     Reason::Malformed(format!("incomplete line at the end of {}", seg.display()));
-                return Ok(report(id, segs, &walker, Status::Broken { seq, reason }));
+                return report(id, paths(), &walker, Status::Broken { seq, reason });
             }
         }
     }
@@ -389,11 +408,11 @@ pub fn verify(dir: &Path, id: &str) -> Result<VerifyReport, LogError> {
             },
         );
     }
-    let mut out = report(id, segs, &walker, status);
+    let mut out = report(id, paths(), &walker, status);
     out.notes.extend(notes);
     out.head = head;
     out.anchors = anchors_checked;
-    Ok(out)
+    out
 }
 
 fn anchor_torn_note(file: &AnchorFile, notes: &mut Vec<Note>) {
@@ -404,9 +423,36 @@ fn anchor_torn_note(file: &AnchorFile, notes: &mut Vec<Note>) {
     }
 }
 
-/// `verify --all`: every plugin with a log in `dir`.
-pub fn verify_all(dir: &Path) -> Result<Vec<VerifyReport>, LogError> {
-    plugin_ids(dir)?.iter().map(|id| verify(dir, id)).collect()
+/// A plugin id and what [`verify`] says of its log.
+pub type Checked = (String, Result<VerifyReport, LogError>);
+
+/// `verify --all`: every plugin with a log in `dir`, or with an anchor that says it had one.
+/// Broken anchors that name no plugin are reported under `anchors`.
+pub fn verify_all(dir: &Path) -> Result<Vec<Checked>, LogError> {
+    let mut ids = plugin_ids(dir)?;
+    let anchor_file = match read_anchor_file(dir) {
+        // Each plugin's own check reports it.
+        Err(_) if !ids.is_empty() => None,
+        file => file?,
+    };
+    if let Some(file) = &anchor_file {
+        ids.extend(file.lines.iter().flatten().map(|a| a.plugin.clone()));
+        if ids.is_empty()
+            && let (_, Some((n, reason))) = check_anchor_chain(file)
+        {
+            let status = Status::AnchorsBroken { n, reason };
+            let id = "anchors".to_string();
+            let report = report(&id, Vec::new(), &Walker::new(&id), status);
+            return Ok(vec![(id, Ok(report))]);
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let report = verify(dir, &id);
+            (id, report)
+        })
+        .collect())
 }
 
 /// Verifies a file written by [`crate::export`]: the chain only, as there is no head or anchor

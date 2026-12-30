@@ -8,7 +8,7 @@
 //! torn line and writes a `load` record with result `unclean-exit`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -200,13 +200,7 @@ impl Writer {
 
         // The tail is consistent with the head: whatever is torn after it is crash residue.
         if torn_bytes > 0 {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&current)
-                .map_err(io_err(&current))?;
-            file.set_len(current_bytes.len() as u64 - torn_bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(io_err(&current))?;
+            cut(&current, current_bytes.len() as u64 - torn_bytes).map_err(io_err(&current))?;
         }
 
         let (last_seq, last_hash) = match &tip {
@@ -366,10 +360,12 @@ impl Writer {
                 count += 1;
             }
             if count > 0 {
-                self.file
-                    .write_all(&chunk)
-                    .and_then(|()| self.file.sync_data())
-                    .map_err(io_err(&self.current))?;
+                let written = self.file.write_all(&chunk);
+                if let Err(error) = written.and_then(|()| self.file.sync_data()) {
+                    // The records still wait. The next flush must not write after half of one.
+                    let _ = cut(&self.current, self.file_len);
+                    return Err(io_err(&self.current)(error));
+                }
                 self.file_len += chunk.len() as u64;
                 let last = &self.pending[count - 1];
                 self.durable = Head {
@@ -458,6 +454,13 @@ impl Writer {
         }
         sync_dir(&self.dir)
     }
+}
+
+/// Shorten a file. Windows allows it only on a handle that was not opened to append.
+fn cut(path: &Path, len: u64) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(len)?;
+    file.sync_all()
 }
 
 impl Drop for Writer {

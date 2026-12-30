@@ -15,6 +15,7 @@ mod net;
 pub use net::fuzz_response;
 pub mod revocation;
 pub mod room_status;
+mod session_log;
 pub mod settings;
 mod spdx;
 pub mod storage;

@@ -154,6 +154,8 @@ impl Client {
         }
     }
 
+    /// Run one request. `started` is called once every check that needs no network has passed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fetch(
         &self,
         scope: &manifest::Net,
@@ -162,6 +164,7 @@ impl Client {
         request: NetRequest,
         audit: &mut Audit,
         live: Live<'_>,
+        started: &mut dyn FnMut() -> Result<()>,
     ) -> Result<NetResponse> {
         let _wait = BrokerWait::start();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -196,6 +199,9 @@ impl Client {
             let host = checked_host(&url, scope)?;
             let head = request_head(&url, host, id, method, &headers, body.len())?;
             quota.start_request(body.len())?;
+            if redirects == 0 {
+                started()?;
+            }
             let port = url
                 .port_or_known_default()
                 .expect("HTTPS has a default port");
@@ -1081,6 +1087,7 @@ mod tests {
                 request,
                 &mut audit,
                 live,
+                &mut || Ok(()),
             )
         }
     }
@@ -1463,7 +1470,8 @@ mod tests {
                 harness.config.path(),
                 request,
                 &mut audit,
-                &|| true
+                &|| true,
+                &mut || Ok(()),
             ),
             Err(limit("daily network byte quota exceeded"))
         );
@@ -1477,7 +1485,8 @@ mod tests {
                     harness.config.path(),
                     request,
                     &mut audit,
-                    &|| true
+                    &|| true,
+                    &mut || Ok(()),
                 )
                 .unwrap()
                 .status,
