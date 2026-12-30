@@ -831,7 +831,8 @@ Verification of one plugin version:
    that `Cargo.lock` names, and runs `build.command` in a container whose image, Rust version and
    `wasm-tools` are pinned by SHA-256. The command has no network and no privileges. The source is
    always at `/src` and Cargo's folder at `/cargo`, because paths end up in the module.
-3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection.
+3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection. When the service
+   itself failed, for example in a download, it says so and nobody is rejected.
 4. Automated checks: manifest valid, imports match the manifest, no never permission, size under
    8 MiB, every data file decodes within limits.
 5. A person reviews the source, with extra care for dangerous permissions. Findings are written in

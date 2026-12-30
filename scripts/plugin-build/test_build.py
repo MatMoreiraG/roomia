@@ -83,7 +83,8 @@ class Build(unittest.TestCase):
         self.assertIn(build.TOOLCHAIN, built.decode())
         newer = MANIFEST.replace(build.TOOLCHAIN, "1.94.0")
         self.refused("builds with Rust", "", manifest__toml=newer)
-        self.refused("ended with code 101", "", Cargo__lock=None)
+        with self.assertRaisesRegex(build.Failed, "ended with code 101"):
+            self.build("", Cargo__lock=None)
 
     def test_a_failed_command_is_no_module(self):
         self.refused("ended with code 3", "touch out/plugin.wasm\nexit 3")
@@ -116,6 +117,58 @@ class Build(unittest.TestCase):
                 build.build(source, "0" * 40)
         with self.assertRaisesRegex(build.Refused, "40 hexadecimal"):
             build.build("https://example.org/x", "main")
+
+
+class Command(unittest.TestCase):
+    """What `build.py` prints, writes and returns."""
+
+    HELLO = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+    def main(self, *args, built=b"hello"):
+        built = {"side_effect": built} if isinstance(built, Exception) else {"return_value": built}
+        out = io.StringIO()
+        with (
+            mock.patch.object(build, "build", **built),
+            mock.patch("sys.argv", ["build.py", "https://example.org/x", "0" * 40, *args]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
+        ):
+            return build.main(), out.getvalue()
+
+    def test_a_module_other_than_the_published_one_is_refused(self):
+        self.assertEqual(self.main("--sha256", self.HELLO), (0, self.HELLO + "\n"))
+        code, text = self.main("--sha256", "0" * 64)
+        self.assertEqual(code, 1)
+        self.assertIn("refused: the module is " + self.HELLO, text)
+
+    def test_a_published_hash_that_is_none_never_passes(self):
+        for sha256 in ("", "0" * 63, self.HELLO.upper()):
+            code, text = self.main("--sha256", sha256)
+            self.assertEqual((code, self.HELLO in text), (2, False))
+
+    def test_a_refusal_and_a_fault_of_the_machine_differ(self):
+        self.assertEqual(self.main(built=build.Refused("x\ny")), (1, "refused: x y\n"))
+        self.assertEqual(self.main(built=build.Failed("x")), (2, "failed: x\n"))
+        self.assertEqual(self.main(built=OSError(28, "No space left"))[0], 2)
+
+    def test_a_failed_write_leaves_the_module_that_was_there(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder, "plugin.wasm")
+            output.write_bytes(b"before")
+            with mock.patch("os.fsync", side_effect=OSError(28, "No space left")):
+                code, text = self.main("--output", str(output))
+            self.assertEqual((code, self.HELLO in text), (2, False))
+            self.assertEqual([p.read_bytes() for p in Path(folder).iterdir()], [b"before"])
+            self.assertEqual(self.main("--output", str(output))[0], 0)
+            self.assertEqual([p.read_bytes() for p in Path(folder).iterdir()], [b"hello"])
+
+    def test_a_source_that_cannot_be_fetched_and_a_missing_docker_say_nothing_about_it(self):
+        with self.assertRaises(build.Failed):
+            build.build("file:///nonexistent", "0" * 40, transport="file")
+        build.image.cache_clear()
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):
+            with self.assertRaises(build.Failed):
+                build.image()
 
 
 if __name__ == "__main__":

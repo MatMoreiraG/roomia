@@ -6,6 +6,9 @@
 SOURCE is an https Git URL. DIR is the folder of `manifest.toml` in it. With --sha256 a module
 that differs is refused. An author runs the same command to learn the `module_sha256` to publish.
 
+Ends with 0 for a module, 1 when it refuses the source or the module, and 2 when it could not tell,
+for example because a download failed or the disk is full.
+
 The source is not trusted. The plugin's own command runs in a container without network or
 privileges, and gets no file of this machine but a copy of the source. It can still use up the
 disk, so the service runs this on a machine that is thrown away afterwards.
@@ -44,7 +47,11 @@ BUILD_SECONDS = 1800
 
 
 class Refused(Exception):
-    pass
+    """Something is wrong with the source or its module."""
+
+
+class Failed(Exception):
+    """This run says nothing about the source."""
 
 
 def one_line(text):
@@ -53,7 +60,7 @@ def one_line(text):
     return text.replace("##[", "## [")
 
 
-def run(command, seconds, **options):
+def run(command, seconds, fault=Refused, **options):
     """Run a command and print what it says, each line after a bar, up to a limit."""
     left = MAX_LOG_BYTES
     # `timeout` ends the command with every process it started.
@@ -75,9 +82,11 @@ def run(command, seconds, **options):
             running.terminate()
             raise
     if running.returncode == 124:
-        raise Refused(f"it took longer than {seconds} seconds")
+        raise fault(f"it took longer than {seconds} seconds")
+    if running.returncode == 125:
+        raise Failed("Docker could not start the container")
     if running.returncode != 0:
-        raise Refused(f"the command above ended with code {running.returncode}")
+        raise fault(f"the command above ended with code {running.returncode}")
 
 
 def git(folder, transport, *args):
@@ -91,7 +100,7 @@ def git(folder, transport, *args):
         "GIT_TERMINAL_PROMPT": "0",
     }
     options = ("-c", f"core.hooksPath={os.devnull}", "-c", "fetch.fsckObjects=true")
-    run(["git", *options, *args], GIT_SECONDS, cwd=folder, env=environment)
+    run(["git", *options, *args], GIT_SECONDS, Failed, cwd=folder, env=environment)
 
 
 def read_file(root, relative, limit):
@@ -137,7 +146,7 @@ def image():
         done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
         if done.returncode == 0:
             return done.stdout.strip()
-    raise Refused("the container image did not build")
+    raise Failed("the container image did not build")
 
 
 def docker(work, *args, network, folder="/"):
@@ -162,7 +171,8 @@ def docker(work, *args, network, folder="/"):
         *(f"--workdir={folder}", image(), *args),
     ]
     try:
-        run(command, BUILD_SECONDS)
+        # A download can fail for reasons of its own.
+        run(command, BUILD_SECONDS, Refused if network == "none" else Failed)
     finally:
         # Ending the client does not always end the container.
         subprocess.run(["docker", "kill", name], capture_output=True)
@@ -197,6 +207,24 @@ def build(source, commit, folder=".", transport="https"):
         subprocess.run(["rm", "-rf", work])
 
 
+def write_file(path, data):
+    """Write the whole file or leave the old one."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as new:
+        try:
+            new.write(data)
+            new.flush()
+            os.fsync(new.fileno())
+            os.chmod(new.name, 0o644)
+            os.replace(new.name, path)
+        except BaseException:
+            os.unlink(new.name)
+            raise
+
+
+def stop(*_):
+    raise Failed("stopped")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("source", help="https Git URL")
@@ -206,18 +234,25 @@ def main():
     parser.add_argument("--output", type=Path, help="also write the module here")
     args = parser.parse_args()
     # Clean up when the service is stopped too.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
+    signal.signal(signal.SIGTERM, stop)
     try:
+        if args.sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+            raise Failed("--sha256 must be 64 hexadecimal digits, in lower case")
         module = build(args.source, args.commit, args.folder)
         digest = hashlib.sha256(module).hexdigest()
-        if args.sha256 and digest != args.sha256.lower():
+        if args.sha256 not in (None, digest):
             raise Refused(f"the module is {digest}, not the published {args.sha256}")
+        if args.output:
+            write_file(args.output, module)
+        print(digest, flush=True)
     except Refused as error:
-        sys.exit(f"refused: {one_line(str(error))}")
-    if args.output:
-        args.output.write_bytes(module)
-    print(digest)
+        print(f"refused: {one_line(str(error))}", file=sys.stderr)
+        return 1
+    except (Failed, OSError) as error:
+        print(f"failed: {one_line(str(error))}", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
