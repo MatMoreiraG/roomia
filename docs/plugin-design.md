@@ -334,9 +334,10 @@ interface guest {  // exported by the plugin
   use types.{error};
   variant event {
     timer(u32),                    // timer id
-    room-changed,                  // only with room-status
+    room-changed,                  // only with room-status; not sent yet
     settings-changed,
-    granted(string), revoked(string),
+    granted(string),               // not sent yet
+    revoked(string),
   }
   init: func() -> result<_, string>;
   on-event: func(e: event) -> result<_, string>;
@@ -802,7 +803,8 @@ Three indexes, all static files served from the plugin index location (a fixed b
 - `<base>/plugins/revoked.toml` and `revoked.toml.sig`
 
 Each file has an Ed25519 signature. The public key is compiled into roomia. The client fetches
-the files on app start and every 6 hours and caches the last good copy. For each channel it
+the files when the Plugins window opens and on `roomia plugin market refresh`, and caches the last
+good copy. Fetching them on app start and every 6 hours is `not built yet`. For each channel it
 refuses invalid signatures, lower `generated` counters and different bytes at the same counter.
 The signed UTC `timestamp` records publication time. Only the counter determines ordering.
 
@@ -916,8 +918,7 @@ absolute path, no control characters, no Windows reserved names, at most 16 comp
 1,024 entries and more than 64 MiB. It reads `manifest.toml`, checks the module and its
 `module_sha256`, and copies only the manifest, the module and the declared data files into the
 install folder. The commit comes from `build.rev` or a `.roomia-pin.toml` in the package. It shows
-the unverified warning and the full permission list. Ask-each-time mode and `--build` are not
-implemented yet.
+the unverified warning and the full permission list. `--build` is `not built yet`.
 
 Also installable: a local folder (`roomia plugin install ./dir`, symlinks and special files are
 refused) and a local archive in the same tar format.
