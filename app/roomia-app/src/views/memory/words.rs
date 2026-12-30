@@ -482,6 +482,25 @@ pub fn mark_outdated() -> &'static str {
 pub fn comment() -> &'static str {
     t("memory.comment", "Comment")
 }
+pub fn comment_placeholder() -> &'static str {
+    t("memory.comment_placeholder", "Write a comment")
+}
+pub fn comment_saved(comment: &str) -> String {
+    t("memory.comment_saved", "Comment saved: {comment}").replace("{comment}", comment)
+}
+pub fn comment_failed(error: &str) -> String {
+    t(
+        "memory.comment_failed",
+        "Could not save the comment: {error}",
+    )
+    .replace("{error}", error)
+}
+pub fn comment_unavailable() -> &'static str {
+    t(
+        "memory.comment_unavailable",
+        "This note does not take comments.",
+    )
+}
 pub fn copy_to_user_note() -> &'static str {
     t("memory.copy_to_user_note", "Copy to user note")
 }

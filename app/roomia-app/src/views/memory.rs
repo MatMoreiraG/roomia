@@ -28,9 +28,9 @@ use crate::{
     state::dropdown::TopCard,
     state::lands::is_wiki,
     state::memory::{
-        self, AffectsRequest, AffectsView, BodyRequest, BodyView, MemoryNote, MemoryView,
-        NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, is_proposed, is_unverified,
-        note_title, outcome_tone, thousands,
+        self, AffectsRequest, AffectsView, BodyRequest, BodyView, CommentStatus, MemoryNote,
+        MemoryView, NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, can_comment,
+        is_proposed, is_unverified, note_title, outcome_tone, thousands,
     },
     state::memory_index::Backlinks,
     state::memory_read,
