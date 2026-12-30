@@ -81,7 +81,13 @@ impl ProjectView {
                 }
                 return;
             }
-            ProjectSub::Changes | ProjectSub::Prs => return,
+            ProjectSub::Changes => {
+                if self.changes.key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Prs => return,
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {

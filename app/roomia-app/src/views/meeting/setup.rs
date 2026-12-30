@@ -5,6 +5,7 @@
 //! - Fixed room leader display
 //! - Guest list (1 to 3 guests) with compact Account / Model / Effort selectors on one row
 //!   (unavailable choices stay visible and disabled with their reason) and add/remove controls
+//! - Instructions button per guest, opening the editor in [`super::instructions`]
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
 use std::{path::Path, sync::Arc};
@@ -25,9 +26,12 @@ use roomia_core::{
     settings::ModelPermission,
 };
 
-use super::super::{
-    Details, RoomiaApp, hsla,
-    widgets::{Icon, button, icon, menu_card, note, wrapped_tip},
+use super::{
+    super::{
+        Details, RoomiaApp, hsla,
+        widgets::{Icon, button, icon, menu_card, note, wrapped_tip},
+    },
+    instructions::InstructionsEditor,
 };
 use crate::{
     state::{
@@ -65,6 +69,7 @@ pub(super) struct SetupUiState {
     pub open_menu: Option<(u8, SelectorKind)>,
     pub starting: bool,
     pub start_error: Option<String>,
+    pub instructions: Option<InstructionsEditor>,
 }
 
 impl SetupUiState {
@@ -77,6 +82,7 @@ impl SetupUiState {
             open_menu: None,
             starting: false,
             start_error: None,
+            instructions: None,
         }
     }
 
@@ -84,6 +90,7 @@ impl SetupUiState {
         self.topic_focused = false;
         self.open_menu = None;
         self.start_error = None;
+        self.instructions = None;
     }
 
     pub(super) fn sync_topic(&mut self, slot: &str, topic: &str) {
@@ -196,7 +203,7 @@ impl RoomiaApp {
         }
 
         let room_bg = room.to_owned();
-        div()
+        let page = div()
             .id(SharedString::from(format!(
                 "planning-setup-{}",
                 room.display()
@@ -219,7 +226,18 @@ impl RoomiaApp {
                     }
                 }),
             )
-            .child(content)
+            .child(content);
+
+        // The dialog is a sibling of the page so that it stays put while the page scrolls.
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .child(page)
+            .children(self.setup_instructions_dialog(room, slot, draft, cx))
             .into_any_element()
     }
 
@@ -628,6 +646,7 @@ impl RoomiaApp {
         let row = div()
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(s.small))
             .p(px(s.small))
@@ -645,6 +664,7 @@ impl RoomiaApp {
             .child(account_selector)
             .child(model_selector)
             .child(effort_selector)
+            .child(self.setup_instructions_button(room, slot, guest, cx))
             .child(remove_btn);
 
         let mut container = div().flex().flex_col().gap(px(s.tiny)).child(row);
