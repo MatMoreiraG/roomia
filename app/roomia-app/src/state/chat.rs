@@ -172,6 +172,7 @@ pub enum ChatRow {
 
 impl ChatRow {
     /// "3 commands, 2 files" for a summary, `None` for an item.
+    #[allow(dead_code)] // The chat view draws summaries as activity folds.
     pub fn label(&self) -> Option<String> {
         match self {
             ChatRow::Summary {

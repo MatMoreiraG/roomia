@@ -938,8 +938,10 @@
 "widget_activity.problems" = "{n} com falha ou negado"
 "widget_activity.unexpected" = "{n} inesperados"
 "widget_activity.unexpected_tag" = "• inesperado"
+"widget_chat.added_context" = "Contexto adicionado"
 "widget_chat.exit_code" = "saída {code}"
 "widget_chat.hide_content" = "Ocultar conteúdo"
+"widget_chat.leader" = "Líder"
 "widget_chat.load_earlier" = "Carregar anteriores"
 "widget_chat.new_messages" = "Novas mensagens"
 "widget_chat.status.completed" = "concluído"
@@ -951,7 +953,6 @@
 "widget_chat.stop_job" = "Parar tarefa"
 "widget_chat.thinking" = "pensando"
 "widget_chat.unexpected" = "• inesperado"
-"widget_chat.who_leader" = "Tarefa"
 
 # Existing leader / takeover dialog
 "existing.title_one" = "Já existe um líder em execução para esta sala"
