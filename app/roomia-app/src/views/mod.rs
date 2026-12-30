@@ -291,8 +291,12 @@ pub struct RoomiaApp {
     settings_path: Option<PathBuf>,
     /// `--roomia FILE`, which wins over `roomia_binary`.
     roomia_flag: Option<PathBuf>,
-    /// The Settings window while it is open; the gear focuses it instead of opening another.
-    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    /// The Settings in-app overlay while it is open.
+    settings_overlay: Option<gpui::Entity<settings::SettingsWindow>>,
+    /// The handle focused before Settings opened, restored on close unless the underlying view changed.
+    settings_return_focus: Option<gpui::FocusHandle>,
+    /// Tracks whether Sign in was open on top of Settings so account state refreshes on return.
+    settings_login_open: bool,
     plugins_window: Option<gpui::WindowHandle<plugins::PluginsWindow>>,
     scores_window: Option<gpui::WindowHandle<scores::ScoresWindow>>,
     delete_window: Option<gpui::WindowHandle<room_menu::DeleteDialog>>,
@@ -614,7 +618,9 @@ impl RoomiaApp {
             settings_problem,
             settings_path,
             roomia_flag: options.roomia,
-            settings_window: None,
+            settings_overlay: None,
+            settings_return_focus: None,
+            settings_login_open: false,
             plugins_window: None,
             scores_window: None,
             delete_window: None,
@@ -862,8 +868,8 @@ impl RoomiaApp {
                     .await;
                 if let Some(catalogs) = refreshed {
                     let alive = this.update(cx, |app, cx| {
-                        if let Some(window) = app.settings_window {
-                            let _ = window.update(cx, |settings, _, cx| {
+                        if let Some(settings) = &app.settings_overlay {
+                            settings.update(cx, |settings, cx| {
                                 settings.sync_model_catalogs(catalogs, cx);
                             });
                         }
@@ -1650,8 +1656,8 @@ impl RoomiaApp {
                     }
                     if let Some((loaded, path, file)) = loaded {
                         app.apply_theme(loaded, path, cx);
-                        if let Some(window) = app.settings_window {
-                            let _ = window.update(cx, |settings, _, cx| {
+                        if let Some(settings) = app.settings_overlay.clone() {
+                            settings.update(cx, |settings, cx| {
                                 settings.sync_theme(app, file, cx);
                             });
                         }
@@ -1935,7 +1941,10 @@ impl RoomiaApp {
             self.reveal = motion::moving().then(|| (Instant::now(), self.theme.clone()));
         }
         self.theme = Arc::new(theme);
-        self.focus_pending |= before != self.shown_tab();
+        if before != self.shown_tab() {
+            self.settings_return_focus = None;
+            self.focus_pending = true;
+        }
         if terminal_changed {
             self.retheme_terminals(cx);
         }
@@ -1982,6 +1991,7 @@ impl RoomiaApp {
             .detach();
         self.memory_input = MemoryInput::None;
         self.memory_editor_focus_pending = false;
+        self.settings_return_focus = None;
         self.jobs_scroll = UniformListScrollHandle::new();
         self.jobs.show_room(&path);
         self.memory.show_room(&path);
@@ -2001,6 +2011,7 @@ impl RoomiaApp {
         self.dropdown.close();
         let shown = self.shown_tab();
         if shown != before {
+            self.settings_return_focus = None;
             self.tab_slide_from = Some(before);
             self.tab_slid_at = Some(Instant::now());
             self.tab_moves += 1;
@@ -2401,6 +2412,18 @@ impl RoomiaApp {
             })
     }
 
+    /// Whether another app-level overlay is currently stacked above the Settings overlay.
+    pub(in crate::views) fn has_overlay_above_settings(&self) -> bool {
+        self.login.is_some()
+            || self.crash_notice.is_some()
+            || self.approvals.current().is_some()
+            || self.takeover.is_some()
+            || self.sidebar_state.new_room.is_some()
+            || self.sidebar_state.room_menu.is_some()
+            || self.sidebar_state.rename_dialog.is_some()
+            || self.closing != Closing::Open
+    }
+
     fn icon_button(
         &self,
         id: &'static str,
@@ -2507,23 +2530,46 @@ impl Render for RoomiaApp {
             motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled);
         apply_appearance(window, &mut self.applied_appearance, transparent);
         let shown = self.shown_tab();
+        let overlay_above_settings = self.has_overlay_above_settings();
         let room_menu_focused =
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
         if self.focus_pending && !room_menu_focused {
-            self.focus_pending = false;
-            // An open chat keeps the keyboard, so keys never go to a terminal under it.
-            if !self.focus_chat(window, cx) {
-                // A job's diff takes the keys, for Escape.
-                if shown == Tab::Jobs && self.jobs.diff().is_some() {
-                    self.jobs_diff_focus.focus(window, cx);
-                } else if shown.on_show().focus_project {
-                    self.project
-                        .update(cx, |project, cx| project.focus(window, cx));
-                } else {
-                    self.focus_leader_pane(window, cx);
+            match settings::resolve_app_focus(
+                overlay_above_settings,
+                self.settings_overlay.is_some(),
+                self.settings_return_focus.is_some(),
+            ) {
+                settings::AppFocusTarget::Defer => {}
+                settings::AppFocusTarget::SettingsOverlay => {
+                    self.focus_pending = false;
+                    if let Some(settings) = self.settings_overlay.clone() {
+                        settings.update(cx, |settings, cx| settings.request_focus(cx));
+                    }
+                }
+                settings::AppFocusTarget::SavedFocus => {
+                    self.focus_pending = false;
+                    if let Some(handle) = self.settings_return_focus.take() {
+                        handle.focus(window, cx);
+                    }
+                }
+                settings::AppFocusTarget::DefaultPane => {
+                    self.focus_pending = false;
+                    // An open chat keeps the keyboard, so keys never go to a terminal under it.
+                    if !self.focus_chat(window, cx) {
+                        // A job's diff takes the keys, for Escape.
+                        if shown == Tab::Jobs && self.jobs.diff().is_some() {
+                            self.jobs_diff_focus.focus(window, cx);
+                        } else if shown.on_show().focus_project {
+                            self.project
+                                .update(cx, |project, cx| project.focus(window, cx));
+                        } else {
+                            self.focus_leader_pane(window, cx);
+                        }
+                    }
                 }
             }
         }
+        self.sync_settings_overlay(overlay_above_settings, window, cx);
         self.sync_login_focus(window, cx);
         if self.memory_editor_focus_pending {
             self.memory_editor_focus_pending = false;
@@ -2595,6 +2641,7 @@ impl Render for RoomiaApp {
                     .then(|| self.vault_dialog(cx))
                     .flatten(),
             )
+            .children(self.settings_overlay(cx))
             .children(self.login_overlay(cx))
             .children(self.low_disk_overlay(cx))
             .children(self.crash_notice_overlay(cx))

@@ -417,15 +417,11 @@ impl RoomiaApp {
             .child(icon(glyph, 16.0, if active { c.text } else { c.muted }))
     }
 
-    /// The header's Settings button; lit while the Settings window is open.
+    /// The header's Settings button; lit while the Settings overlay is open.
     fn settings_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        // A closed window's handle fails to update; the gear then opens a fresh one.
-        let open = match self.settings_window {
-            Some(window) => window.update(cx, |_, _, _| ()).is_ok(),
-            None => false,
-        };
+        let open = self.settings_open();
         self.head_button("open-settings", Icon::Gear, text::settings(), open)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)))
     }
 
     /// The Rooms menu under its header button: New room and Open room, each runs the folder

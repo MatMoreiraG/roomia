@@ -67,6 +67,8 @@ impl PointBudget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DecorativeDot {
     pub(super) point: ProjectedPoint,
+    /// The dot's `z` in shape space, whatever the camera: the Brain is shaded by it.
+    pub(super) z: f32,
     /// `None` for the dots that belong to no region (the World's sea).
     pub(super) region: Option<u8>,
 }
@@ -112,9 +114,11 @@ pub(super) fn project_shape_points(
                 }
             };
             let point = camera.project(position);
-            camera
-                .is_visible(point)
-                .then_some(DecorativeDot { point, region })
+            camera.is_visible(point).then_some(DecorativeDot {
+                point,
+                z: position[2],
+                region,
+            })
         })
         .collect();
     let on_screen = buffer.visible_notes(visible_mask).filter_map(|note| {
