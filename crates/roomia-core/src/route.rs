@@ -354,55 +354,14 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Returns the default [`Strength`] for a built-in adapter, if known.
-    fn default_strength(adapter: &str) -> Option<Strength> {
-        use Tier::{Heavy, Light};
-        let (tiers, weight) = match adapter {
-            "opencode" => (vec![Light], 3),
-            "copilot" => (vec![Light], 2),
-            "cursor" => (vec![Light], 1),
-            "devin" => (vec![Light], 1),
-            "local" => (vec![Light], 2),
-            "codex" => (Tier::ALL.to_vec(), 2),
-            "agy" => (Tier::ALL.to_vec(), 1),
-            "claude" => (vec![Heavy], 1),
-            _ => return None,
-        };
-        Some(Strength {
-            copilot: CopilotSettings::default(),
-            adapter: adapter.into(),
-            config_dir: None,
-            limits: BTreeMap::new(),
-            label: None,
-            tiers,
-            routes: Vec::new(),
-            enabled: true,
-            listed: true,
-            weight,
-            pinned: false,
-            allow_connected_apps: false,
-            conversation: false,
-            conversation_round_trips: DEFAULT_CONVERSATION_ROUND_TRIPS,
-            conversation_on_limit: ConversationOnLimit::default(),
-            models: None,
-            calls: Overrides::default(),
-            args: Vec::new(),
-            effort: None,
-            icon: None,
-            chairs: None,
-            backend: LocalBackend::default(),
-            url: None,
-            power: LocalPower::default(),
-            workspace: None,
-            role: roles::Assignment::default(),
-            sandbox: None,
-            sandbox_fingerprint: None,
-        })
+    /// Returns the default [`Strength`] for a built-in adapter by looking it up in `Settings::default()`.
+    fn default_strength(adapter: &str) -> Option<&Strength> {
+        Self::default().0.get(adapter)
     }
 
     /// Returns the default routing tiers for a built-in adapter.
     pub fn default_tiers(adapter: &str) -> Option<Vec<Tier>> {
-        Self::default_strength(adapter).map(|s| s.tiers)
+        Self::default_strength(adapter).map(|s| s.tiers.clone())
     }
 
     /// Returns the default enabled state for a built-in adapter.
@@ -420,7 +379,7 @@ impl Settings {
         Self::default_strength(adapter).map(|s| s.role.ceiling(adapter).name().to_owned())
     }
 
-    /// Returns the default sandbox mode for a built-in adapter as a string.
+    /// Returns the default sandbox mode string for a built-in adapter.
     pub fn default_sandbox_str(adapter: &str) -> Option<String> {
         Self::default_strength(adapter).and_then(|s| s.sandbox.map(|mode| mode.as_str().to_owned()))
     }

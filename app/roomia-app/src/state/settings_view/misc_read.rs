@@ -559,33 +559,61 @@ pub(super) fn read_routing_with(
                                 ("models" | "args", Some(raw)) if raw.is_array() => raw.to_string(),
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
-                                ("tiers", None) => effective_adapter
-                                    .as_deref()
-                                    .and_then(route::Settings::default_tiers)
-                                    .map_or_else(String::new, |tiers| {
+                                ("tiers", None) => {
+                                    if let Some((tiers, _, _)) = settings.ranking(&name) {
                                         tiers
                                             .iter()
                                             .map(|tier| tier.name())
                                             .collect::<Vec<_>>()
                                             .join(", ")
-                                    }),
-                                ("enabled", None) => effective_adapter
-                                    .as_deref()
-                                    .and_then(route::Settings::default_enabled)
-                                    .unwrap_or(true)
-                                    .to_string(),
-                                ("weight", None) => effective_adapter
-                                    .as_deref()
-                                    .and_then(route::Settings::default_weight)
-                                    .map_or_else(String::new, |w| w.to_string()),
-                                ("role", None) => effective_adapter
-                                    .as_deref()
-                                    .and_then(route::Settings::default_role_name)
-                                    .unwrap_or_default(),
-                                ("sandbox", None) => effective_adapter
-                                    .as_deref()
-                                    .and_then(route::Settings::default_sandbox_str)
-                                    .unwrap_or_default(),
+                                    } else if let Some(adapter) = effective_adapter.as_deref() {
+                                        route::Settings::default_tiers(adapter)
+                                            .map_or_else(String::new, |tiers| {
+                                                tiers
+                                                    .iter()
+                                                    .map(|tier| tier.name())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            })
+                                    } else {
+                                        String::new()
+                                    }
+                                }
+                                ("enabled", None) => {
+                                    if let Some((_, enabled, _)) = settings.ranking(&name) {
+                                        enabled.to_string()
+                                    } else if let Some(adapter) = effective_adapter.as_deref() {
+                                        route::Settings::default_enabled(adapter)
+                                            .unwrap_or(true)
+                                            .to_string()
+                                    } else {
+                                        "true".to_string()
+                                    }
+                                }
+                                ("weight", None) => {
+                                    if let Some((_, _, weight)) = settings.ranking(&name) {
+                                        weight.to_string()
+                                    } else if let Some(adapter) = effective_adapter.as_deref() {
+                                        route::Settings::default_weight(adapter)
+                                            .map_or_else(String::new, |w| w.to_string())
+                                    } else {
+                                        String::new()
+                                    }
+                                }
+                                ("role", None) => {
+                                    if let Some(adapter) = effective_adapter.as_deref() {
+                                        route::Settings::default_role_name(adapter).unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    }
+                                }
+                                ("sandbox", None) => {
+                                    if let Some(adapter) = effective_adapter.as_deref() {
+                                        route::Settings::default_sandbox_str(adapter).unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    }
+                                }
                                 _ => String::new(),
                             };
                             let (field, role_menu) = if field.key == "role" {
