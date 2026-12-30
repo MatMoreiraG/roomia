@@ -130,6 +130,10 @@ pub(super) struct DockMotion {
     dock: f32,
     /// Where each rail entry was painted, by job.
     rail: HashMap<String, Bounds<Pixels>>,
+    /// The width of the chair tiles' grid and the window's height in the last frame; zero
+    /// before the first one.
+    pub(super) chairs_width: f32,
+    pub(super) chairs_window_height: f32,
 }
 
 impl DockMotion {
