@@ -86,6 +86,7 @@ impl RoomiaApp {
             if let Some(tab) = this.meetings.tab_mut(&room_path)
                 && tab.open_overview()
             {
+                this.meetings.close_role(&room_path);
                 cx.notify();
             }
         }));
@@ -181,6 +182,7 @@ impl RoomiaApp {
             if let Some(tab) = this.meetings.tab_mut(&room_path)
                 && tab.select_slot(&slot_name)
             {
+                this.meetings.close_role(&room_path);
                 this.meetings.ensure_setup_ui(&room_path, cx);
                 this.sync_planning_leader(&room_path);
                 if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
@@ -203,50 +205,10 @@ impl RoomiaApp {
             ActiveView::Setup { slot, draft, .. } => {
                 self.planning_setup_view(room, slot, draft, cx)
             }
-            ActiveView::Live { slot, meeting } => {
-                let heading = slot.unwrap_or_else(|| meeting_headline(meeting)).to_owned();
-                let body = words::live_placeholder().to_owned();
-                self.planning_detail_placeholder(room, heading, body)
-            }
-            ActiveView::Archive { meeting, .. } => {
-                let heading = meeting_headline(meeting).to_owned();
-                let body = words::archive_placeholder().to_owned();
-                self.planning_detail_placeholder(room, heading, body)
+            ActiveView::Live { meeting, .. } | ActiveView::Archive { meeting, .. } => {
+                self.planning_conversation(room, meeting, meeting_headline(meeting), cx)
             }
         }
-    }
-
-    fn planning_detail_placeholder(
-        &self,
-        room: &Path,
-        heading: String,
-        body: String,
-    ) -> AnyElement {
-        let c = &self.theme.colors;
-        let s = &self.theme.sizes;
-        div()
-            .id(SharedString::from(format!(
-                "planning-detail-placeholder-{}",
-                room.display()
-            )))
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(s.icon_gap))
-            .p(px(s.pad))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(s.text))
-                    .text_color(hsla(c.text))
-                    .child(heading),
-            )
-            .child(note(&self.theme, body))
-            .into_any_element()
     }
 
     fn planning_overview(
@@ -683,17 +645,5 @@ mod words {
     }
     pub fn minutes() -> &'static str {
         t("meeting.minutes", "Minutes")
-    }
-    pub fn live_placeholder() -> &'static str {
-        t(
-            "meeting.live_placeholder",
-            "Live meeting view will appear here.",
-        )
-    }
-    pub fn archive_placeholder() -> &'static str {
-        t(
-            "meeting.archive_placeholder",
-            "Meeting minutes will appear here.",
-        )
     }
 }
