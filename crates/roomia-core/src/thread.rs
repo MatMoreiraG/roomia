@@ -2,12 +2,13 @@
 //! one file each under `<room>/threads/<id>/`.
 //!
 //! This module only keeps the record; it delivers nothing and runs no agent. Save turns with
-//! [`Thread::append`] and read them back with [`Thread::load`].
+//! [`Thread::append`] and read them back with [`Thread::load`]. `queue` tells which turns wait.
 //!
 //! Files stay readable across versions: fields added later must have a default, fields this
 //! version does not know are written back unchanged, and so are authors and delivery states it
 //! does not know.
 
+mod queue;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -158,6 +159,10 @@ pub struct Turn {
     #[serde(default)]
     pub text: String,
     pub state: DeliveryState,
+    /// Whether the quota check before it is sent also refuses a window that reads 100%, as the
+    /// strict check of a fresh call does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
     #[serde(default)]
     pub created: DateTime<Utc>,
     /// The job that carries or produced the turn.
@@ -178,6 +183,8 @@ pub struct NewTurn {
     pub author: Author,
     pub text: String,
     pub state: DeliveryState,
+    /// See [`Turn::strict`].
+    pub strict: bool,
     pub job: Option<String>,
 }
 
