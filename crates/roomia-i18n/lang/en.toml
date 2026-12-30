@@ -175,6 +175,7 @@
 "changes.draft_preview_hint" = "Review the selected changes below. File paths and diffs are marked as untrusted repository content. The leader will only draft a message for you to edit."
 "changes.draft_ready" = "Leader drafted a commit message. Edit before committing."
 "changes.draft_sending" = "Sending selected changes to the leader…"
+"changes.draft_timed_out" = "The leader did not return a commit message in time."
 "changes.draft_try_again" = "Try again"
 "changes.draft_unavailable" = "Leader unavailable: {reason}"
 "changes.draft_unsupported" = "Drafting commit messages is not available for {program} yet."

@@ -490,7 +490,6 @@ impl ProjectPrs {
                 {
                     if matches!(view.prs.state.list_status(), ListStatus::Ready) {
                         view.prs.new_form.refreshed();
-                        view.prs.actions.refreshed_all();
                     }
                     if let Some((number, detail_gen)) = view.prs.state.ensure_detail_load() {
                         view.prs.load_detail(&view.repo, number, detail_gen, cx);
