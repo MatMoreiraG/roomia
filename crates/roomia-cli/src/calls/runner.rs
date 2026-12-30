@@ -3,6 +3,14 @@ use super::*;
 /// Runs the job, or the review decision its record holds, then lets its plan start the task
 /// ordered after it, if the job landed.
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
+    // Why this process ends is recorded for the recovery of its merge queue entry.
+    merge_queue::watch_runner(room, id);
+    run_work(room, id).inspect_err(|error| {
+        merge_queue::runner_ended(&format!("returned an error: {error:#}"));
+    })
+}
+
+fn run_work(room: &Room, id: &str) -> Result<()> {
     let result = match Jobs::new(room).review_work(id)? {
         Some(ReviewWork::Merge) => merge_queue::run_handed_off_approval(room, id),
         Some(ReviewWork::Revision(note)) => {

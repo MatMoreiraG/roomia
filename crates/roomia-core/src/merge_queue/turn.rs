@@ -216,8 +216,11 @@ pub(super) fn recover(
     // A reboot stops every queue process. That says nothing about this job, so it costs it no
     // recovery.
     let rebooted = jobs::from_earlier_boot(entry.boot);
+    let seen = last_seen(path).map_or_else(String::new, |time| format!(", last seen alive {time}"));
+    let why = recorded_end(room.path(), &id, entry.pid)
+        .map_or_else(String::new, |why| format!("; recorded: {why}"));
     log.line(format!(
-        "the queue process {} {} with this entry in state {}; recovering",
+        "the queue process {} {} with this entry in state {}{seen}{why}; recovering",
         entry.pid,
         if rebooted {
             "was stopped by a reboot"
@@ -387,6 +390,9 @@ pub(super) fn recover(
     // The entry keeps the commit it was queued with: `run_entry` compares the checkout with it.
     entry.source = Some(pending.worktree.merge_source());
     write_entry(path, &entry)?;
+    // This process owns the entry now, also for what is recorded about its end.
+    also_watch(&room, &id);
+    let _beat = heartbeat(path.to_owned());
     // A cancellation signal for this process belongs to its own job, not to the adopted one.
     let cancel = Cancel {
         room: room.path(),

@@ -75,6 +75,32 @@ fn a_dead_holder_already_recovered_once_is_blocked_not_rerun() -> Result<()> {
 }
 
 #[test]
+fn recovery_quotes_the_recorded_end_and_when_the_entry_was_last_alive() -> Result<()> {
+    let fx = Fixture::new()?;
+    let a = fx.pending("a", "a", "a\n")?;
+    let b = fx.pending("b", "b", "b\n")?;
+    let entry = fx.dead_entry("a", EntryState::Testing, &a.head, MAX_RECOVERIES);
+    let path = fx.queue()?.append(&fx.room, &entry)?;
+    touch(
+        &path,
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400),
+    );
+    note_runner_end(fx.room.path(), "a", entry.pid, "ended with\nsignal: 9");
+    // Another runner of the job is not quoted.
+    note_runner_end(fx.room.path(), "a", entry.pid - 1, "returned an error");
+
+    fx.process("b", b);
+    let log = fx.log("a")?;
+    assert!(
+        log.contains(
+            "last seen alive 1970-01-02T00:00:00Z; recorded: ended with signal: 9; recovering"
+        ),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_reboot_does_not_count_against_the_recovery_of_an_entry() -> Result<()> {
     let fx = Fixture::new()?;
     let a = fx.pending("a", "a", "a\n")?;

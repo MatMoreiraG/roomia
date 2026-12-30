@@ -432,6 +432,10 @@ pub(crate) fn install_forwarding() -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn record_fatal_signals(_file: &Path) -> io::Result<()> {
+    unsupported("recording signals")
+}
+
 /// The child shares the console and gets its events directly: nothing to forward.
 pub(crate) fn forward_stop_to(_child: u32) -> io::Result<()> {
     Ok(())
