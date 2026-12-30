@@ -971,10 +971,11 @@ impl RoomiaApp {
         let docked = self.docked_chat().is_some();
         let chat = self.chat.as_ref()?;
         let theme = self.theme.clone();
+        let window_width = f32::from(window.viewport_size().width);
         let width = center_width(
-            f32::from(window.viewport_size().width),
+            window_width,
             self.sidebar_open,
-            theme.sizes.sidebar_width,
+            theme.sizes.sidebar_width_at(window_width),
         );
         let width = if docked {
             self.dock_conversation_width(width)
