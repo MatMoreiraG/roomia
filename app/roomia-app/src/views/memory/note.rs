@@ -120,6 +120,8 @@ impl RoomiaApp {
                 .into_any_element()
         } else {
             div()
+                .flex_none()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .children(backlinks.iter().filter_map(|&index| {
@@ -128,6 +130,7 @@ impl RoomiaApp {
                         div()
                             .id(SharedString::from(format!("backlink-{path}")))
                             .flex_none()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -138,7 +141,7 @@ impl RoomiaApp {
                             .map(|el| pressable(el, &theme, theme.radii.button))
                             .text_color(hsla(c.blue))
                             .child(icon(Icon::Memory, 15., c.blue))
-                            .child(note_title(backlink))
+                            .child(div().min_w_0().child(note_title(backlink)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.open_link(&path);
                                 this.memory_input = super::MemoryInput::None;
@@ -163,7 +166,7 @@ impl RoomiaApp {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(s.pad_small))
+                    .gap(px(8.))
                     .when(can_back, |el| {
                         el.child(
                             button(&theme, "memory-back", words::back(), false).on_click(
@@ -177,7 +180,8 @@ impl RoomiaApp {
                     })
                     .flex_wrap()
                     .child(icon(Icon::Folder, 16., c.text))
-                    .child(div().flex_1().min_w_0().text_size(px(14.)).child(format!(
+                    // A floor, so the actions wrap below the path instead of crushing it.
+                    .child(div().flex_1().min_w(px(120.)).text_size(px(14.)).child(format!(
                         "{} / {}",
                         selected.path.rsplit_once('/').map_or("", |(dir, _)| dir),
                         words::view_notes()
