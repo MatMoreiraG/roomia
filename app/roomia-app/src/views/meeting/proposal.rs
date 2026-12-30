@@ -225,9 +225,9 @@ impl RoomiaApp {
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
             ui.topic_focused = false;
-            ui.start_error = None;
             ui.instructions = None;
         }
+        self.meetings.dismiss_start_error(room);
         let ready = self
             .proposal_leader(room)
             .and_then(|program| Ok((program, self.roomia.clone()?)));

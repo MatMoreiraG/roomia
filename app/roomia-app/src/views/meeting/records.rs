@@ -18,7 +18,7 @@ use super::{
     },
     spending,
 };
-use crate::state::meeting::PlanningTab;
+use crate::state::meeting::{Operation, PlanningTab};
 
 impl RoomiaApp {
     /// The records page of a concluded or archived meeting: its minutes, spending and resume.
@@ -31,8 +31,8 @@ impl RoomiaApp {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let key = (room.to_owned(), meeting.id().to_owned());
-        let resuming = self.meetings.resume_tasks.contains_key(&key);
+        let operation = Operation::Resume(room.to_owned(), meeting.id().to_owned());
+        let resuming = self.meetings.operations.is_pending(&operation);
 
         let status = match meeting.status() {
             Status::Archived => words::archived(),
@@ -120,12 +120,12 @@ impl RoomiaApp {
                     .child(div().flex_1())
                     .child(resume),
             );
-            if let Some(error) = self.meetings.resume_errors.get(&key) {
+            if let Some(error) = self.meetings.operations.error(&operation) {
                 column = column.child(
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.bad))
-                        .child(error.clone()),
+                        .child(error.to_owned()),
                 );
             }
         }
@@ -159,22 +159,21 @@ impl RoomiaApp {
     /// Reopens an incomplete concluded meeting through [`Meeting::resume`], then reloads the
     /// room's meetings so the record moves back to its slot or overflow.
     fn resume_meeting(&mut self, room: &Path, meeting: &Meeting, cx: &mut Context<Self>) {
-        let key = (room.to_owned(), meeting.id().to_owned());
-        if self.meetings.resume_tasks.contains_key(&key) {
+        if !PlanningTab::is_resumable(meeting) {
             return;
         }
-        if !PlanningTab::is_resumable(meeting) {
+        let operation = Operation::Resume(room.to_owned(), meeting.id().to_owned());
+        if !self.meetings.operations.begin(&operation) {
             return;
         }
         let limits = meeting.setup().limits;
         if let Some(tab) = self.meetings.tab_mut(room) {
             tab.invalidate_refresh();
         }
-        self.meetings.resume_errors.remove(&key);
 
         let room_path = room.to_owned();
         let meeting_id = meeting.id().to_owned();
-        let task_key = key.clone();
+        let task_operation = operation.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -192,9 +191,9 @@ impl RoomiaApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.meetings.resume_tasks.remove(&task_key);
                 match result {
                     Ok(rooms) => {
+                        this.meetings.finish(&task_operation, Ok(()));
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
                             && let Some(token) = tab.begin_refresh()
                         {
@@ -202,13 +201,13 @@ impl RoomiaApp {
                         }
                     }
                     Err(error) => {
-                        this.meetings.resume_errors.insert(task_key.clone(), error);
+                        this.meetings.finish(&task_operation, Err(error));
                     }
                 }
                 cx.notify();
             });
         });
-        self.meetings.resume_tasks.insert(key, task);
+        self.meetings.operation_tasks.insert(operation, task);
         cx.notify();
     }
 }
