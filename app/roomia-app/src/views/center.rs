@@ -3,7 +3,7 @@
 //! control (`terminal.rs`).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -77,6 +77,7 @@ pub(super) struct Center {
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
     pub(super) dock: ChairDock,
+    motion: Rc<RefCell<dock::DockMotion>>,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
     close_prompt: Option<PaneClosePrompt>,
 }
@@ -119,6 +120,7 @@ impl Center {
             focus: cx.focus_handle(),
             divider_origin: Rc::new(Cell::new(px(0.0))),
             dock: ChairDock::default(),
+            motion: Rc::default(),
             room_drag_preview: None,
             close_prompt: None,
         }
@@ -296,26 +298,7 @@ impl RoomiaApp {
                     }
                 },
             ));
-        let panes = match self.raised_chair().zip(conversation) {
-            Some(((room, job_id), conversation)) => {
-                panes.children(self.raised_dock(&room, &job_id, conversation, cx))
-            }
-            None => panes
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .p(px(s.pad_small + s.tiny))
-                        .rounded(px(theme.radii.region))
-                        .border_1()
-                        .border_color(hsla(theme.colors.line_soft))
-                        .bg(hsla(theme.colors.region))
-                        .child(self.pane_grid(layout, cx)),
-                )
-                .child(self.lowered_chairs(focused_room, cx)),
-        };
+        let panes = panes.children(self.dock_panes(layout, focused_room, conversation, cx));
 
         div()
             .flex_1()

@@ -1,5 +1,277 @@
+use gpui::{Bounds, linear_color_stop, linear_gradient};
+
 use super::*;
 use crate::state::chair_dock::{self, DockKey, Seat};
+
+/// The mockup's Kinetic lift: the rows move for `LIFT_MS`, the divider glows a little longer
+/// and the last chair card has arrived by `LIFT_END_MS`.
+const LIFT_MS: f32 = 720.0;
+const GLOW_MS: f32 = LIFT_MS + 170.0;
+const LIFT_END_MS: f32 = 1200.0;
+const RAYS: usize = 19;
+/// The rail cursor's slide, and the rail entries' arrival and nudge.
+const CURSOR_MS: f32 = 530.0;
+const RAIL_END_MS: f32 = 1200.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct Lift {
+    at: Instant,
+    opening: bool,
+    /// The dock's height when it started.
+    from: f32,
+}
+
+/// The chair chosen in the rail changed, or the rail appeared (`from` is then `None`).
+#[derive(Clone, Copy)]
+struct Switch {
+    at: Instant,
+    from: Option<Bounds<Pixels>>,
+}
+
+#[derive(Clone, Copy)]
+struct Hover {
+    over: bool,
+    at: Instant,
+    from: f32,
+}
+
+impl Hover {
+    fn value(self, ms: f32) -> f32 {
+        let target = if self.over { 1.0 } else { 0.0 };
+        self.from + (target - self.from) * motion::eased(self.at, 0.0, ms, motion::EASE)
+    }
+}
+
+/// What the dock's transitions remember between frames. GPUI has no CSS transitions, so each
+/// frame draws them from the time they started.
+#[derive(Default)]
+pub(super) struct DockMotion {
+    /// Alive only while the Leader tab was drawn in the last frame: coming back to the tab
+    /// must not play the lift.
+    mounted: Option<WeakEntity<()>>,
+    room: Option<PathBuf>,
+    /// The job of the raised chair, `None` while the dock is lowered.
+    job: Option<String>,
+    lift: Option<Lift>,
+    switch: Option<Switch>,
+    hovers: HashMap<String, Hover>,
+    /// Heights measured in the last frame.
+    area: f32,
+    leader: f32,
+    lowered: f32,
+    dock: f32,
+    /// Where each rail entry was painted, by job.
+    rail: HashMap<String, Bounds<Pixels>>,
+}
+
+impl DockMotion {
+    /// Called once a frame with what the Leader tab is about to show.
+    fn track(&mut self, room: Option<&Path>, job: Option<&str>, moving: bool) {
+        let mounted = self
+            .mounted
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some();
+        let same_room = self.room.as_deref() == room;
+        // Cards that leave the tree never report that the pointer left them.
+        if !mounted || !same_room || self.job.is_some() != job.is_some() {
+            self.hovers.clear();
+        }
+        if !mounted || !same_room || !moving {
+            self.lift = None;
+            self.switch = None;
+        } else if self.job.as_deref() != job {
+            let opening = job.is_some();
+            if opening != self.job.is_some() {
+                let from = if opening { self.lowered } else { self.dock };
+                // Without a measured height there is nothing to move from, or back to.
+                self.lift = (from > 0.0 && self.lowered > 0.0).then(|| Lift {
+                    at: Instant::now(),
+                    opening,
+                    from,
+                });
+                self.switch = opening.then(|| Switch {
+                    at: Instant::now(),
+                    from: None,
+                });
+            } else {
+                self.switch = Some(Switch {
+                    at: Instant::now(),
+                    from: self
+                        .job
+                        .as_ref()
+                        .and_then(|job| self.rail.get(job))
+                        .copied(),
+                });
+            }
+        }
+        let age = |at: Instant| at.elapsed().as_secs_f32() * 1000.0;
+        self.lift = self.lift.filter(|lift| age(lift.at) < LIFT_END_MS);
+        self.switch = self.switch.filter(|switch| age(switch.at) < RAIL_END_MS);
+        self.room = room.map(Path::to_owned);
+        self.job = job.map(str::to_owned);
+    }
+
+    /// The hover progress of `key` and whether it is still moving; without `ms` it jumps.
+    pub(super) fn hover(&self, key: &str, ms: Option<f32>) -> (f32, bool) {
+        let Some(hover) = self.hovers.get(key) else {
+            return (0.0, false);
+        };
+        match ms {
+            Some(ms) => (
+                hover.value(ms),
+                hover.at.elapsed().as_secs_f32() * 1000.0 < ms,
+            ),
+            None => (if hover.over { 1.0 } else { 0.0 }, false),
+        }
+    }
+
+    pub(super) fn set_hover(&mut self, key: &str, over: bool, ms: f32) {
+        let from = self.hovers.get(key).map_or(0.0, |hover| hover.value(ms));
+        self.hovers.insert(
+            key.to_owned(),
+            Hover {
+                over,
+                at: Instant::now(),
+                from,
+            },
+        );
+    }
+
+    /// The progress of the card at `index` as it arrives in a lowering dock (1 at rest), and
+    /// whether it is still on its way.
+    pub(super) fn card_arrival(&self, index: usize) -> (f32, bool) {
+        let Some(lift) = self.lift.filter(|lift| !lift.opening) else {
+            return (1.0, false);
+        };
+        let delay = LIFT_MS * 0.25 + index as f32 * 49.0;
+        let arrival = motion::eased(lift.at, delay, 460.0, motion::SPRING);
+        let arriving = lift.at.elapsed().as_secs_f32() * 1000.0 < delay + 460.0;
+        (arrival, arriving)
+    }
+
+    /// The sideways offset and opacity of the rail entry at `index`, `distance` entries away
+    /// from the chosen one.
+    fn rail_offset(&self, index: usize, distance: usize) -> (f32, f32) {
+        let Some(switch) = self.switch else {
+            return (0.0, 1.0);
+        };
+        if switch.from.is_none() {
+            let delay = 80.0 + index as f32 * 57.0;
+            let t = motion::eased(switch.at, delay, CURSOR_MS * 0.85, motion::SPRING);
+            ((-24.0 - index as f32 * 11.0) * (1.0 - t), t.clamp(0.0, 1.0))
+        } else {
+            let delay = distance as f32 * 72.0;
+            let t = motion::eased(switch.at, delay, 320.0, motion::EASE_OUT);
+            (
+                motion::keyframes(&[(0.0, 0.0), (0.5, 10.0), (1.0, 0.0)], t),
+                1.0,
+            )
+        }
+    }
+}
+
+/// The mockup's `random(seed)`.
+fn random(seed: usize) -> f32 {
+    let n = ((seed as f64 + 4.0) * 43.12).sin() * 15236.24;
+    (n - n.floor()) as f32
+}
+
+/// The rainbow bar and its light rays along the dock's top edge at `top`.
+fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pixels>, top: f32) {
+    let c = &theme.colors;
+    let elapsed = lift.at.elapsed().as_secs_f32() * 1000.0;
+    if elapsed >= GLOW_MS {
+        return;
+    }
+    let t = motion::eased(lift.at, 0.0, GLOW_MS, motion::EASE_OUT);
+    let stretch = motion::keyframes(&[(0.0, 0.02), (0.3, 1.0), (1.0, 0.2)], t);
+    let fade = motion::keyframes(&[(0.0, 0.0), (0.3, 1.0), (0.68, 0.85), (1.0, 0.0)], t);
+    let width = f32::from(area.size.width);
+    let middle = f32::from(area.origin.x) + width * 0.5;
+    let y = f32::from(area.origin.y) + top - 1.0;
+    let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(w), px(h)),
+    };
+    let left = middle - width * stretch * 0.5;
+    if motion::glow() {
+        window.paint_drop_shadows(
+            rect(left, y, width * stretch, 2.0),
+            gpui::Corners::default(),
+            &[BoxShadow::new(px(0.), px(0.), hsla(c.accent_2.fade(fade))).blur_radius(px(10.0))],
+        );
+    }
+    let (purple, cyan) = (motion::purple(c), motion::cyan(c));
+    let stops = [
+        purple.fade(0.0),
+        purple,
+        cyan,
+        c.accent_3,
+        c.accent_2,
+        c.accent_2.fade(0.0),
+    ];
+    let segment = width * stretch / (stops.len() - 1) as f32;
+    for (index, pair) in stops.windows(2).enumerate() {
+        window.paint_quad(fill(
+            rect(left + segment * index as f32, y, segment, 2.0),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hsla(pair[0].fade(fade)), 0.0),
+                linear_color_stop(hsla(pair[1].fade(fade)), 1.0),
+            ),
+        ));
+    }
+    // The rays go down as the dock rises and up as it lowers.
+    let direction = if lift.opening { 1.0 } else { -1.0 };
+    for index in 0..RAYS {
+        let delay = LIFT_MS * 0.38 * random(index + 4);
+        let (start, end) = (delay, delay + LIFT_MS * 0.6);
+        if elapsed < start || elapsed >= end {
+            continue;
+        }
+        let t = motion::eased(lift.at, delay, LIFT_MS * 0.6, motion::EASE_OUT);
+        let scale = motion::keyframes(&[(0.0, 0.0), (0.45, 1.0), (1.0, 0.05)], t);
+        let shift = motion::keyframes(&[(0.0, 0.0), (0.45, 0.0), (1.0, 40.0)], t) * direction;
+        let opacity = motion::keyframes(&[(0.0, 0.0), (0.45, 0.65), (1.0, 0.0)], t) * fade;
+        let length = (18.0 + random(index) * 78.0) * scale;
+        let x = (index * 37 % 100) as f32 / 100.0 * width + 0.75 - width * 0.5;
+        let color = if index % 3 == 2 { purple } else { cyan };
+        let (ray_top, angle) = if lift.opening {
+            (y + shift, 180.0)
+        } else {
+            (y + shift - length, 0.0)
+        };
+        window.paint_quad(fill(
+            rect(
+                middle + (x - 0.75) * stretch,
+                ray_top,
+                1.5 * stretch,
+                length,
+            ),
+            linear_gradient(
+                angle,
+                linear_color_stop(hsla(color.fade(opacity)), 0.0),
+                linear_color_stop(hsla(color.fade(0.0)), 1.0),
+            ),
+        ));
+    }
+}
+
+/// Writes the height of its parent into the dock's motion state.
+fn measure(
+    state: Rc<RefCell<DockMotion>>,
+    store: impl Fn(&mut DockMotion, f32) + 'static,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| store(&mut state.borrow_mut(), f32::from(bounds.size.height)),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
 
 /// Share of the dock's width the rail takes.
 const RAIL_SHARE: f32 = 0.2;
@@ -110,16 +382,16 @@ impl RoomiaApp {
     /// a drag sizes the dock.
     fn dock_grip(&self, room: &Path, raised: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let s = &theme.sizes;
         let room = room.to_owned();
         div()
             .id("chair-dock-grip")
+            .group("dock-grip")
             .absolute()
-            .top_0()
+            .top(px(-8.0))
             .left(relative(0.5))
             .ml(px(-32.0))
             .w(px(64.0))
-            .h(px(s.pad_small))
+            .h(px(15.0))
             .flex()
             .items_center()
             .justify_center()
@@ -127,9 +399,10 @@ impl RoomiaApp {
             .child(
                 div()
                     .w(px(46.0))
-                    .h(px(s.tiny))
-                    .rounded_full()
-                    .bg(hsla(theme.colors.line)),
+                    .h(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(hsla(theme.colors.text.alpha(0.21)))
+                    .group_hover("dock-grip", |style| style.bg(hsla(theme.colors.accent_2))),
             )
             .on_drag(DockDrag, |_, _, _, cx| cx.new(|_| DockDrag))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -185,7 +458,6 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .child(self.chairs_strip(room, toggle, cx))
-            .children(room_to_raise.map(|room| self.dock_grip(room, false, cx)))
     }
 
     /// The leader while a chair is raised: its head only. The terminal or chat under it is not
@@ -304,7 +576,7 @@ impl RoomiaApp {
                 room: room.to_owned(),
                 job_id: job.id.clone(),
             };
-            Some(
+            Some((
                 self.rail_entry(
                     format!("rail-{}", job.id),
                     (glyph, color),
@@ -313,29 +585,61 @@ impl RoomiaApp {
                     job.id == job_id,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.open_seat(seat.clone(), cx))),
-            )
+                job.id.clone(),
+            ))
         });
-        let own: Vec<_> = own.collect();
-        let foreign: Vec<_> = self
-            .center
-            .busy_elsewhere
+        let mut entries: Vec<_> = own.collect();
+        entries.extend(
+            self.center
+                .busy_elsewhere
+                .iter()
+                .filter(|chair| chair.room != room)
+                .map(|chair| {
+                    let seat = Seat {
+                        room: chair.room.clone(),
+                        job_id: chair.job_id.clone(),
+                    };
+                    let entry = self
+                        .rail_entry(
+                            format!("rail-foreign-{}-{}", chair.room.display(), chair.job_id),
+                            agent_icon::chair_icon(None, None, theme),
+                            chair.agent.clone(),
+                            format!("{} #{}", self.room_name(&chair.room), chair.number),
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.open_seat(seat.clone(), cx)),
+                        );
+                    (entry, chair.job_id.clone())
+                }),
+        );
+        let chosen = entries
             .iter()
-            .filter(|chair| chair.room != room)
-            .map(|chair| {
-                let seat = Seat {
-                    room: chair.room.clone(),
-                    job_id: chair.job_id.clone(),
-                };
-                self.rail_entry(
-                    format!("rail-foreign-{}-{}", chair.room.display(), chair.job_id),
-                    agent_icon::chair_icon(None, None, theme),
-                    chair.agent.clone(),
-                    format!("{} #{}", self.room_name(&chair.room), chair.number),
-                    false,
+            .position(|(_, job)| job == job_id)
+            .unwrap_or(0);
+        let state = &self.center.motion;
+        let switching = state.borrow().switch.is_some();
+        let entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (entry, job))| {
+                let (dx, opacity) = state.borrow().rail_offset(index, index.abs_diff(chosen));
+                let state = state.clone();
+                // Records where the entry rests, for the cursor that slides between them.
+                let record = canvas(
+                    |_, _, _| (),
+                    move |mut bounds: Bounds<Pixels>, _, _, _| {
+                        bounds.origin.x -= px(dx);
+                        state.borrow_mut().rail.insert(job.clone(), bounds);
+                    },
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.open_seat(seat.clone(), cx)))
-            })
-            .collect();
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full();
+                entry.relative().left(px(dx)).opacity(opacity).child(record)
+            });
+        let entries: Vec<_> = entries.collect();
         div()
             .id("chair-rail")
             .flex_none()
@@ -349,17 +653,72 @@ impl RoomiaApp {
             .p(px(s.pad_small))
             .border_r_1()
             .border_color(hsla(theme.colors.line_soft))
-            .children(own)
-            .children(foreign)
+            .children(entries)
+            .when(switching, |el| el.child(motion::frames()))
+    }
+
+    /// The outline that slides from the chair chosen before to the one chosen now.
+    fn rail_cursor(&self, job_id: &str) -> impl IntoElement {
+        let state = self.center.motion.clone();
+        let job = job_id.to_owned();
+        let cyan = motion::cyan(&self.theme.colors);
+        // The mockup's `--wash`.
+        let wash = self.theme.colors.accent_2.alpha(0.13);
+        let radius = self.theme.radii.chair;
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let state = state.borrow();
+                let Some((switch, from)) =
+                    state.switch.and_then(|switch| Some((switch, switch.from?)))
+                else {
+                    return;
+                };
+                let Some(&to) = state.rail.get(&job) else {
+                    return;
+                };
+                if switch.at.elapsed().as_secs_f32() * 1000.0 >= CURSOR_MS {
+                    return;
+                }
+                let left = 1.0 - motion::eased(switch.at, 0.0, CURSOR_MS, motion::SPRING);
+                let bounds = Bounds {
+                    origin: to.origin
+                        + point(
+                            (from.origin.x - to.origin.x) * left,
+                            (from.origin.y - to.origin.y) * left,
+                        ),
+                    size: to.size,
+                };
+                let corners = gpui::Corners::all(px(radius));
+                if motion::glow() {
+                    window.paint_inset_shadows(
+                        bounds,
+                        corners,
+                        &[BoxShadow::new(px(0.), px(0.), hsla(wash))
+                            .blur_radius(px(15.0))
+                            .inset()],
+                    );
+                }
+                window.paint_quad(
+                    gpui::outline(bounds, hsla(cyan), gpui::BorderStyle::Solid)
+                        .corner_radii(px(radius)),
+                );
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     /// The raised state: the leader strip over the dock, which fills the rest until it is
-    /// resized.
-    pub(super) fn raised_dock(
+    /// resized. While it rises, the dock's height is the transition's.
+    fn raised_dock(
         &self,
         room: &Path,
         job_id: &str,
         conversation: AnyElement,
+        lift: Option<Lift>,
         cx: &mut Context<Self>,
     ) -> [AnyElement; 2] {
         let theme = &self.theme;
@@ -370,15 +729,39 @@ impl RoomiaApp {
             _ => 0,
         };
         let share = self.center.dock.share();
+        let height = lift.map(|lift| {
+            let area = self.center.motion.borrow().area;
+            let to = share.map_or(area - s.pane_head_height - s.gap, |share| area * share);
+            lift.from + (to - lift.from) * motion::eased(lift.at, 0.0, LIFT_MS, motion::LIFT)
+        });
+        // The strip arrives from below at 92% of its size.
+        let (arrival, arriving) = lift.map_or((1.0, false), |lift| {
+            let delay = LIFT_MS * 0.6;
+            (
+                motion::eased(lift.at, delay, 320.0, motion::EASE_OUT),
+                lift.at.elapsed().as_secs_f32() * 1000.0 < delay + 320.0,
+            )
+        });
+        let scale = 0.92 + 0.08 * arrival;
         let leader = div()
             .flex()
             .flex_col()
             .min_h_0()
-            .map(|el| match share {
-                Some(_) => el.flex_1(),
-                None => el.flex_none(),
+            .map(|el| match (height, share) {
+                (None, None) => el.flex_none(),
+                _ => el.flex_1(),
             })
-            .child(self.leader_strip(room, cx));
+            .child(
+                div()
+                    .relative()
+                    .top(px(19.0 * (1.0 - arrival)))
+                    .mx_auto()
+                    .w(relative(scale))
+                    .flex_none()
+                    .opacity(arrival)
+                    .child(self.leader_strip(room, cx))
+                    .when(arriving, |el| el.child(motion::frames())),
+            );
         let head = div()
             .relative()
             .flex_none()
@@ -408,16 +791,16 @@ impl RoomiaApp {
                     ),
             )
             .child(div().flex_1())
-            .child(self.dock_toggle(room, true, cx))
-            .child(self.dock_grip(room, true, cx));
+            .child(self.dock_toggle(room, true, cx));
         let dock = div()
             .flex()
             .flex_col()
             .min_h_0()
-            .map(|el| match share {
-                Some(share) => el.flex_none().h(relative(share)),
-                None => el.flex_1(),
+            .map(|el| match (height, share) {
+                (Some(height), _) => el.flex_none().h(px(height.max(0.0))),
+                (None, _) => el.flex_1(),
             })
+            .relative()
             .rounded(px(theme.radii.region))
             .overflow_hidden()
             .border_1()
@@ -428,11 +811,207 @@ impl RoomiaApp {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .flex()
                     .child(self.rail(room, job_id, cx))
-                    .child(conversation),
-            );
+                    .child(conversation)
+                    .child(self.rail_cursor(job_id)),
+            )
+            .child(measure(self.center.motion.clone(), |state, height| {
+                state.dock = height
+            }));
+        // The grip sits over the top edge, outside what the dock clips.
+        let dock = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .relative()
+            .map(|el| match (height, share) {
+                (None, None) => el.flex_1(),
+                _ => el.flex_none(),
+            })
+            .when_some(share.filter(|_| height.is_none()), |el, share| {
+                el.h(relative(share))
+            })
+            .child(dock)
+            .child(self.dock_grip(room, true, cx));
         [leader.into_any_element(), dock.into_any_element()]
+    }
+
+    /// The leader and the chairs below the top cards: lowered, raised, or on the way between.
+    pub(super) fn dock_panes(
+        &self,
+        layout: Option<&Layout>,
+        focused_room: Option<&Path>,
+        conversation: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let raised = self.raised_chair().zip(conversation);
+        let lift = {
+            let mut state = self.center.motion.borrow_mut();
+            let room = raised
+                .as_ref()
+                .map(|((room, _), _)| room.as_path())
+                .or(focused_room);
+            let job = raised.as_ref().map(|((_, job_id), _)| job_id.as_str());
+            state.track(room, job, motion::moving());
+            state.lift
+        };
+        let state = self.center.motion.clone();
+        let mounted = canvas(
+            move |_, window, cx| {
+                let token = window.use_keyed_state("dock-mounted", cx, |_, _| ());
+                state.borrow_mut().mounted = Some(token.downgrade());
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .size_full();
+        let area = measure(self.center.motion.clone(), |state, height| {
+            state.area = height
+        });
+        let mut panes = vec![mounted.into_any_element(), area.into_any_element()];
+        match raised {
+            Some(((room, job_id), conversation)) => {
+                panes.extend(self.raised_dock(&room, &job_id, conversation, lift, cx));
+                panes.extend(lift.and_then(|lift| self.leaving_leader(layout, lift, cx)));
+            }
+            None => panes.extend(self.lowered_dock(layout, focused_room, lift, cx)),
+        }
+        if let Some(lift) = lift {
+            let theme = self.theme.clone();
+            let state = self.center.motion.clone();
+            panes.push(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds: Bounds<Pixels>, _, window, _| {
+                        let top = f32::from(bounds.size.height) - state.borrow().dock;
+                        paint_divider(window, &theme, lift, bounds, top);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .into_any_element(),
+            );
+            panes.push(motion::frames().into_any_element());
+        }
+        panes
+    }
+
+    /// The leader's panes in their bounded region.
+    fn leader_region(&self, layout: Option<&Layout>, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        div()
+            .relative()
+            .min_h_0()
+            .flex()
+            .p(px(s.pad_small + s.tiny))
+            .rounded(px(theme.radii.region))
+            .border_1()
+            .border_color(hsla(theme.colors.line_soft))
+            .bg(hsla(theme.colors.region))
+            .child(self.pane_grid(layout, cx))
+    }
+
+    /// The leader on its way out of a rising dock: it moves up by 36% and closes to 32% of its
+    /// height while it fades. It keeps its own size, so no terminal is resized.
+    fn leaving_leader(
+        &self,
+        layout: Option<&Layout>,
+        lift: Lift,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ms = LIFT_MS * 0.76;
+        let height = self.center.motion.borrow().leader;
+        if !lift.opening || height <= 0.0 || lift.at.elapsed().as_secs_f32() * 1000.0 >= ms {
+            return None;
+        }
+        let t = motion::eased(lift.at, 0.0, ms, motion::LIFT);
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .top(px(-0.36 * height * t))
+                .h(px((height * (1.0 - 0.68 * t)).max(0.0)))
+                .overflow_hidden()
+                .opacity((1.0 - t).clamp(0.0, 1.0))
+                .child(
+                    self.leader_region(layout, cx)
+                        .h(px(height))
+                        .w_full()
+                        .flex_none(),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The lowered state: the leader's region over the chairs card.
+    fn lowered_dock(
+        &self,
+        layout: Option<&Layout>,
+        focused_room: Option<&Path>,
+        lift: Option<Lift>,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let (height, rest) = {
+            let state = self.center.motion.borrow();
+            let height = lift.map(|lift| {
+                let t = motion::eased(lift.at, 0.0, LIFT_MS, motion::LIFT);
+                lift.from + (state.lowered - lift.from) * t
+            });
+            (height, state.leader)
+        };
+        // While the chairs lower, the leader is drawn at the size it will rest at, so its
+        // terminal is resized once, and slides down into place.
+        let leader = match lift.filter(|_| rest > 0.0) {
+            Some(lift) => {
+                let t = motion::eased(lift.at, LIFT_MS * 0.2, LIFT_MS * 0.8, motion::EASE_OUT);
+                div().relative().flex_1().min_h_0().overflow_hidden().child(
+                    self.leader_region(layout, cx)
+                        .top(px(-40.0 * (1.0 - t)))
+                        .h(px(rest))
+                        .w_full()
+                        .opacity(t.clamp(0.0, 1.0)),
+                )
+            }
+            None => self
+                .leader_region(layout, cx)
+                .flex_1()
+                .child(measure(self.center.motion.clone(), |state, height| {
+                    state.leader = height
+                })),
+        };
+        let resting = height.is_none();
+        let chairs = div()
+            .flex_none()
+            .relative()
+            .flex()
+            .flex_col()
+            .when_some(height, |el, height| {
+                el.h(px(height.max(0.0))).overflow_hidden()
+            })
+            .child(self.lowered_chairs(focused_room, cx))
+            .child(measure(self.center.motion.clone(), move |state, height| {
+                state.dock = height;
+                if resting {
+                    state.lowered = height;
+                }
+            }));
+        let grip = focused_room
+            .filter(|room| !self.seats(room).is_empty())
+            .map(|room| self.dock_grip(room, false, cx));
+        let chairs = div()
+            .flex_none()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(chairs)
+            .children(grip);
+        [leader.into_any_element(), chairs.into_any_element()]
     }
 
     /// The width the dock's conversation has in a center area `center` wide.
