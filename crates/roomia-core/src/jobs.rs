@@ -335,6 +335,10 @@ pub(crate) struct Job {
     /// merges alone from then on, also after a fix round or a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_alone: bool,
+    /// The job was launched for a meeting guest (#319): whatever it changed waits for an
+    /// explicit review, whatever the room's review settings say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    meeting_guest: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<Stop>,

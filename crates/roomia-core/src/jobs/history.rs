@@ -782,6 +782,8 @@ impl Jobs {
             .with_context(|| format!("job {parent} has no saved work"))?;
         let mut job = self.read(id)?;
         job.from_saved = Some(parent.to_owned());
+        // A guest's saved work stays a guest's work (#319).
+        job.meeting_guest |= parent_job.meeting_guest;
         job.chain = parent_job.chain.clone();
         job.chain.push(parent.to_owned());
         self.save(&job)?;

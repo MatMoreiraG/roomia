@@ -315,6 +315,7 @@ fn options(ask: &Ask, meeting: &str, access: Option<JobAccess>) -> Options<'stat
         model_reason: Some(reason.clone()),
         conversation_reason: Some(reason),
         role: Some(ask.role.name().to_owned()),
+        meeting_guest: true,
         read_only: true,
         conversation: true,
         continuation: ask.job.clone().map(Continue::Job),
@@ -675,13 +676,13 @@ mod tests {
         assert_eq!(ask.role, Role::Contributor);
 
         let opening = options(&ask, &id, None);
-        assert!(opening.read_only && opening.conversation);
+        assert!(opening.read_only && opening.conversation && opening.meeting_guest);
         assert_eq!(opening.role.as_deref(), Some("junior"));
         assert_eq!(opening.effort.as_deref(), Some("high"));
         assert!(opening.continuation.is_none());
         ask.job = Some("job-1".into());
         let next = options(&ask, &id, None);
-        assert!(next.read_only && next.conversation);
+        assert!(next.read_only && next.conversation && next.meeting_guest);
         assert_eq!(next.continuation, Some(Continue::Job("job-1".into())));
         Ok(())
     }

@@ -20,6 +20,10 @@ impl Jobs {
         self.read(id).is_ok_and(|job| !job.reviews.is_empty())
     }
 
+    pub(crate) fn is_meeting_guest(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| job.meeting_guest)
+    }
+
     pub(crate) fn waiting_for_review(&self, id: &str) -> bool {
         self.read(id).is_ok_and(|job| job.status == Status::Review)
     }

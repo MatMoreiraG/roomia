@@ -323,7 +323,7 @@ pub(super) fn asks_for_review(
     id: &str,
     worktree: &Worktree,
 ) -> Result<bool> {
-    if jobs.has_review(id) || !worktree.dropped_parents().is_empty() {
+    if jobs.has_review(id) || jobs.is_meeting_guest(id) || !worktree.dropped_parents().is_empty() {
         return Ok(true);
     }
     let merge = RoomPolicy::load(room.path())?.merge;

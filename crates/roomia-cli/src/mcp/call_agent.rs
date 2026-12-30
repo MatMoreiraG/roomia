@@ -278,6 +278,7 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             exact: false,
             kept: None,
             model_reason,
+            meeting_guest: false,
             role_reason,
             caps_reason,
             conversation_reason,
