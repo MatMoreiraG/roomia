@@ -372,9 +372,16 @@ fn standing(request: &Request) -> String {
     }
 }
 
-/// A check can outlive the event sequence at which it was sent. The oldest unanswered
-/// check owns every check question from its request event until its result is recorded.
-fn interrupted_check(store: &Store, meeting: &Meeting, start: u64) -> Result<Option<Request>> {
+/// A check can outlive the event sequence at which it was sent. When several checks
+/// were queued together, the next one could only have been asked after the previous result.
+fn interrupted_check(store: &Store, meeting: &Meeting, requested: u64) -> Result<Option<Request>> {
+    let start = meeting
+        .events()
+        .iter()
+        .rev()
+        .take_while(|event| event.sequence > requested)
+        .find(|event| matches!(event.kind, EventKind::CheckResult { .. }))
+        .map_or(requested, |event| event.sequence);
     let prefix = format!("check.{}.", meeting.id());
     Ok(store.requests()?.into_iter().rfind(|request| {
         !request.dismissed
@@ -798,8 +805,12 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
     if conclude {
         meeting.conclude_rounds(Actor::Leader, now)?;
     }
+    // Declining the last finish request can leave a hand review or round decision next.
     ensure!(
-        preempted || !decision.hands.is_empty() || meeting.phase() != Some(Phase::Complete),
+        preempted
+            || decision.finish.is_some()
+            || !decision.hands.is_empty()
+            || meeting.phase() != Some(Phase::Complete),
         "the round is over: admit a hand, or set \"next\" to \"round\" or \"conclude\""
     );
     Ok(())
