@@ -390,6 +390,8 @@ pub(super) fn recover(
     // The entry keeps the commit it was queued with: `run_entry` compares the checkout with it.
     entry.source = Some(pending.worktree.merge_source());
     write_entry(path, &entry)?;
+    // Running the job again tests and lands it under this turn.
+    let _awake = crate::power::keep_awake(room.path(), |line| log.line(line));
     // This process owns the entry now, also for what is recorded about its end.
     also_watch(&room, &id);
     let _beat = heartbeat(path.to_owned());

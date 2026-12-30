@@ -132,6 +132,8 @@ fn queue_and_run(
                 return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
             }
         };
+        // Released with the turn, on every way out of this pass.
+        let _awake = crate::power::keep_awake(room.path(), |line| log.line(line));
         log.line("first in the queue");
         // Recovering the entry of this job's dead process can show that its work had landed.
         if let Some(outcome) = jobs.finished_landing(id) {
