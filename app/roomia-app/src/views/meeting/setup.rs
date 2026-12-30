@@ -26,7 +26,9 @@ use gpui::{
 use roomia_core::{
     adapter::Effort,
     instances::Agent,
-    meeting::{Actor, Guest, MAX_GUESTS, Meeting, Status, slots::Rooms, validate::Participant},
+    meeting::{
+        Actor, Guest, MAX_GUESTS, Meeting, Status, slots::RunningUpdate, validate::Participant,
+    },
     roles,
     room::Room,
     route,
@@ -1545,24 +1547,31 @@ impl RoomiaApp {
 
     fn setup_start_meeting(&mut self, room: &Path, slot: &str, cx: &mut Context<Self>) {
         let empty_catalog = ParticipantCatalog::default();
-        let catalog = self.meetings.catalog(room).unwrap_or(&empty_catalog);
-        let Some(draft) = self.meetings.tab(room).and_then(|t| t.draft(slot)).cloned() else {
+        let Some(tab) = self.meetings.tab(room) else {
             return;
         };
-        if start_block_reason(&draft, catalog).is_some() {
+        let Some(draft) = tab.draft(slot).cloned() else {
+            return;
+        };
+        let catalog = self.meetings.catalog(room).unwrap_or(&empty_catalog);
+        if !tab
+            .slots()
+            .iter()
+            .any(|entry| entry.name == slot && entry.active.is_none())
+            || start_block_reason(&draft, catalog).is_some()
+        {
             return;
         }
         let operation = Operation::Start(room.to_owned());
         if !self.meetings.operations.begin(&operation) {
             return;
         }
-        let ui = self.meetings.ensure_setup_ui(room, cx);
-        ui.open_menu = None;
-        ui.topic_focused = false;
-
         if let Some(tab) = self.meetings.tab_mut(room) {
             tab.invalidate_refresh();
         }
+        let ui = self.meetings.ensure_setup_ui(room, cx);
+        ui.open_menu = None;
+        ui.topic_focused = false;
 
         let room_path = room.to_owned();
         let load_path = room_path.clone();
@@ -1581,7 +1590,7 @@ impl RoomiaApp {
 
         let task = cx.spawn(async move |this, cx| {
             type StartErr = (String, Option<String>, Option<ParticipantCatalog>);
-            let result: Result<(Rooms, ParticipantCatalog), StartErr> = cx
+            let result: Result<(String, RunningUpdate, ParticipantCatalog), StartErr> = cx
                 .background_executor()
                 .spawn(async move {
                     let now = Utc::now();
@@ -1594,18 +1603,15 @@ impl RoomiaApp {
                     let catalog = meeting_catalog::load(Some(&load_path), &settings, now);
                     let participants = catalog_to_participants(&catalog);
 
-                    let (id, created_new) = match meeting_id {
-                        Some(id) => (id, false),
-                        None => (
-                            Meeting::create(&load_path, &title, &topic, now)
-                                .map_err(|e| (format!("{e:#}"), None, Some(catalog.clone())))?
-                                .id()
-                                .to_owned(),
-                            true,
-                        ),
+                    let id = match meeting_id {
+                        Some(id) => id,
+                        None => Meeting::create(&load_path, &title, &topic, now)
+                            .map_err(|e| (format!("{e:#}"), None, Some(catalog.clone())))?
+                            .id()
+                            .to_owned(),
                     };
 
-                    let update_result = Meeting::update(&load_path, &id, now, |meeting| {
+                    let update = Meeting::update_running(&load_path, &id, now, |meeting| {
                         meeting.set_subject(&title, &topic)?;
                         meeting.select_slot(&slot_name)?;
                         if let Some(leader) = leader {
@@ -1621,34 +1627,26 @@ impl RoomiaApp {
                         )?;
                         Ok(())
                     });
-                    if let Err(error) = update_result {
-                        let mut kept_id = None;
-                        if created_new {
-                            let removed = Meeting::path(&load_path, &id)
-                                .ok()
-                                .is_some_and(|path| std::fs::remove_file(path).is_ok());
-                            if !removed {
-                                kept_id = Some(id);
-                            }
-                        }
-                        return Err((format!("{error:#}"), kept_id, Some(catalog)));
+                    match update {
+                        Ok(update) => Ok((id, update, catalog)),
+                        Err(error) => Err((format!("{error:#}"), Some(id), Some(catalog))),
                     }
-
-                    let rooms = Rooms::load(&load_path)
-                        .map_err(|e| (format!("{e:#}"), None, Some(catalog.clone())))?;
-                    Ok((rooms, catalog))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 let operation = Operation::Start(room_path.clone());
                 match result {
-                    Ok((rooms, catalog)) => {
+                    Ok((id, update, catalog)) => {
                         this.meetings.finish(&operation, Ok(()));
                         this.meetings.set_catalog(&room_path, catalog);
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
                             && let Some(token) = tab.begin_refresh()
                         {
+                            if let Some(draft) = tab.draft_mut(&slot_for_ui) {
+                                draft.meeting_id = Some(id);
+                            }
+                            let rooms = update.into_rooms(tab.rooms());
                             tab.apply_refresh(token, Ok(rooms));
                         }
                         this.sync_planning_leader(&room_path);

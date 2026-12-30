@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
-use roomia_core::meeting::{Actor, Meeting, Status, slots::Rooms};
+use roomia_core::meeting::{Actor, Meeting, Status};
 
 use super::{
     super::{
@@ -182,21 +182,21 @@ impl RoomiaApp {
                     let id = meeting_id.clone();
                     async move {
                         let now = Utc::now();
-                        Meeting::update(&room, &id, now, |meeting| {
+                        Meeting::update_running(&room, &id, now, |meeting| {
                             meeting.resume(Actor::Person, limits, now)
                         })
-                        .map_err(|error| format!("{error:#}"))?;
-                        Rooms::load(&room).map_err(|error| format!("{error:#}"))
+                        .map_err(|error| format!("{error:#}"))
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(rooms) => {
+                    Ok(update) => {
                         this.meetings.finish(&task_operation, Ok(()));
                         if let Some(tab) = this.meetings.tab_mut(&room_path)
                             && let Some(token) = tab.begin_refresh()
                         {
+                            let rooms = update.into_rooms(tab.rooms());
                             tab.apply_refresh(token, Ok(rooms));
                         }
                     }
