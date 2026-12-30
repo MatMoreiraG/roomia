@@ -10,7 +10,7 @@ mod tests;
 pub use actions::*;
 pub use pulls::*;
 
-use std::{process::Command, time::Duration};
+use std::{path::Path, process::Command, time::Duration};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -19,6 +19,8 @@ use crate::adapter;
 
 #[derive(Clone)]
 pub struct Github {
+    host: String,
+    owner_repo: String,
     repo: String,
     execute: fn(Command) -> Result<Vec<u8>>,
 }
@@ -144,28 +146,130 @@ pub struct Created {
 
 const ISSUE_FIELDS: &str = "number,title,state,labels,author,createdAt,closedAt,url";
 
+fn valid_segment(part: &str) -> bool {
+    !part.is_empty()
+        && !matches!(part, "." | "..")
+        && !part.starts_with('-')
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn valid_host(host: &str) -> bool {
+    host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_repo_url(url: &str) -> Result<String> {
+    let (_, rest) = url
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("unexpected repository URL from gh"))?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("unexpected repository URL from gh"))?;
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("unexpected repository URL from gh"))?;
+    ensure!(
+        !name.contains('/') && valid_host(&host) && valid_segment(owner) && valid_segment(name),
+        "unexpected repository URL from gh"
+    );
+    if matches!(host.as_str(), "github.com" | "www.github.com") {
+        Ok(format!("{owner}/{name}"))
+    } else {
+        Ok(format!("{host}/{owner}/{name}"))
+    }
+}
+
 impl Github {
-    /// Accept a selected owner/name only. Never infer a target from cwd or parse
-    /// a remote URL that might contain credentials.
+    /// Accept a selected `owner/name` (github.com) or `host/owner/name` (GitHub Enterprise).
+    /// Never infer a target from cwd or parse a remote URL that might contain credentials.
     pub fn new(repo: &str) -> Result<Self> {
-        let Some((owner, name)) = repo.split_once('/') else {
-            bail!("no GitHub remote selected. Supply owner/repository");
+        let mut parts = repo.split('/');
+        let (host, owner, name) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(owner), Some(name), None, None) => ("github.com", owner, name),
+            (Some(host), Some(owner), Some(name), None) => {
+                ensure!(valid_host(host), "invalid GitHub host/owner/repository");
+                (host, owner, name)
+            }
+            (Some(_), None, None, None) => {
+                bail!("no GitHub remote selected. Supply owner/repository");
+            }
+            _ => bail!("invalid GitHub owner/repository"),
         };
-        for part in [owner, name] {
-            ensure!(
-                !part.is_empty()
-                    && !matches!(part, "." | "..")
-                    && !part.starts_with('-')
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-                "invalid GitHub owner/repository"
-            );
-        }
+        ensure!(
+            valid_segment(owner) && valid_segment(name),
+            "invalid GitHub owner/repository"
+        );
         Ok(Self {
+            host: host.to_ascii_lowercase(),
+            owner_repo: format!("{owner}/{name}"),
             repo: repo.into(),
             execute,
         })
+    }
+
+    /// Returns whether `gh` is logged in to `host` (for GitHub Enterprise hosts).
+    pub fn auth_status_host(host: &str) -> bool {
+        if !valid_host(host) {
+            return false;
+        }
+        let mut cmd = roomia_platform::cli::command("gh");
+        cmd.args(["auth", "status", "--hostname", host])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_COLOR", "1")
+            .env_remove("GH_DEBUG")
+            .env_remove("DEBUG")
+            .env_remove("GH_FORCE_TTY");
+        execute(cmd).is_ok()
+    }
+
+    /// Lets `gh` resolve the repository in `root` (e.g. for an SSH config host alias),
+    /// returning `owner/name` on github.com or `host/owner/name` on GitHub Enterprise.
+    pub fn resolve_repository(root: &Path) -> Result<String> {
+        Self::resolve_repository_with(root, execute)
+    }
+
+    fn resolve_repository_with(root: &Path, run: fn(Command) -> Result<Vec<u8>>) -> Result<String> {
+        #[derive(Deserialize)]
+        struct RepoUrl {
+            url: String,
+        }
+        let mut cmd = roomia_platform::cli::command("gh");
+        cmd.current_dir(root)
+            .args(["repo", "view", "--json", "url"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("NO_COLOR", "1")
+            .env_remove("GH_HOST")
+            .env_remove("GH_REPO")
+            .env_remove("GH_DEBUG")
+            .env_remove("DEBUG")
+            .env_remove("GH_FORCE_TTY");
+        let bytes = run(cmd)?;
+        let viewed: RepoUrl = parse("resolve repository", &bytes)?;
+        let target = parse_repo_url(&viewed.url)?;
+        Self::new(&target)?;
+        Ok(target)
     }
 
     pub fn repository(&self) -> &str {
@@ -177,7 +281,7 @@ impl Github {
         cmd.env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
-            .env("GH_HOST", "github.com")
+            .env("GH_HOST", &self.host)
             .env("GH_REPO", &self.repo)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("NO_COLOR", "1")
@@ -196,8 +300,8 @@ impl Github {
     // Raw fields keep @file, placeholders and flag-looking user text literal.
     fn api(&self, method: &str, path: &str, fields: &[(&str, &str)]) -> Command {
         let mut cmd = self.command();
-        cmd.args(["api", "--hostname", "github.com", "--method", method])
-            .arg(format!("repos/{}{}", self.repo, path));
+        cmd.args(["api", "--hostname", &self.host, "--method", method])
+            .arg(format!("repos/{}{}", self.owner_repo, path));
         for (key, value) in fields {
             cmd.arg("--raw-field").arg(format!("{key}={value}"));
         }

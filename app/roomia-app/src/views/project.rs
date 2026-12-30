@@ -164,7 +164,7 @@ pub(super) struct ProjectView {
     every: Duration,
     file_cap: usize,
     watch: Option<Task<()>>,
-    repo: ProjectRepoState,
+    pub(super) repo: ProjectRepoState,
     repo_watch: Option<Task<()>>,
     remotes: remotes::ProjectRemotes,
     history: watch::History,
@@ -338,8 +338,12 @@ impl ProjectView {
             .sync(root.map(|root| (root.to_owned(), self.room_dir(root))));
         self.changes
             .sync(root, shown && self.sub == ProjectSub::Changes, cx);
-        self.issues
-            .sync(root, shown && self.sub == ProjectSub::Issues, cx);
+        self.issues.sync(
+            root,
+            &self.repo,
+            shown && self.sub == ProjectSub::Issues,
+            cx,
+        );
         self.ci
             .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
         self.commits

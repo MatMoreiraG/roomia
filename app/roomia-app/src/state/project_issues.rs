@@ -1,15 +1,15 @@
-//! State of the Project tab's Issues sub-tab, pure: the JSON `gh` prints, the work state read
-//! from commit messages, the filters and the one-line reasons for a failed `gh` call. The view
-//! runs `gh` and git; nothing here does I/O and nothing is written back to GitHub.
+//! State of the Project tab's Issues sub-tab, pure: typed GitHub issues, the work state read
+//! from commit messages, the filters and GitHub remote extraction. The view runs git and
+//! [`super::project_remote`] off-thread; nothing here does I/O and nothing is written to GitHub.
 
 use std::{
     collections::{BTreeSet, HashSet},
     time::Duration,
 };
 
-use serde::Deserialize;
+use roomia_core::github;
 
-/// How many issues one refresh asks `gh` for.
+/// How many issues one refresh asks GitHub for.
 pub const LIMIT: usize = 300;
 
 /// Data older than this is read again when the sub-tab is opened.
@@ -64,34 +64,14 @@ pub struct Issue {
     pub title: String,
     pub state: IssueState,
     pub labels: Vec<String>,
-    /// RFC 3339 in UTC, as `gh` prints it, so text order is time order.
+    /// RFC 3339 in UTC, as GitHub prints it, so text order is time order.
     pub created_at: String,
     pub closed_at: Option<String>,
     pub url: String,
 }
 
-#[derive(Deserialize)]
-struct RawLabel {
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawIssue {
-    number: u64,
-    title: String,
-    state: String,
-    #[serde(default)]
-    labels: Vec<RawLabel>,
-    created_at: String,
-    closed_at: Option<String>,
-    url: String,
-}
-
-/// `gh issue list --json number,title,state,labels,createdAt,closedAt,url`, newest first.
-pub fn parse_issues(json: &[u8]) -> Result<Vec<Issue>, String> {
-    let raw: Vec<RawIssue> = serde_json::from_slice(json)
-        .map_err(|error| format!("Could not read gh's issue list: {error}"))?;
+/// Converts typed GitHub issues from [`roomia_core::github`], newest first.
+pub fn from_github_issues(raw: Vec<github::Issue>) -> Vec<Issue> {
     let mut issues: Vec<Issue> = raw
         .into_iter()
         .map(|raw| Issue {
@@ -109,7 +89,7 @@ pub fn parse_issues(json: &[u8]) -> Result<Vec<Issue>, String> {
         })
         .collect();
     issues.sort_by(|a, b| (&b.created_at, b.number).cmp(&(&a.created_at, a.number)));
-    Ok(issues)
+    issues
 }
 
 /// The day of an RFC 3339 time.
@@ -130,36 +110,10 @@ pub struct Detail {
     pub comments: Vec<Comment>,
 }
 
-#[derive(Deserialize)]
-struct RawAuthor {
-    #[serde(default)]
-    login: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawComment {
-    author: Option<RawAuthor>,
-    #[serde(default)]
-    created_at: String,
-    #[serde(default)]
-    body: String,
-}
-
-#[derive(Deserialize)]
-struct RawDetail {
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    comments: Vec<RawComment>,
-}
-
-/// `gh issue view N --json body,comments`. Carriage returns are dropped.
-pub fn parse_detail(json: &[u8]) -> Result<Detail, String> {
-    let raw: RawDetail = serde_json::from_slice(json)
-        .map_err(|error| format!("Could not read gh's issue: {error}"))?;
+/// Converts a typed GitHub issue detail from [`roomia_core::github`]. Carriage returns are dropped.
+pub fn from_github_detail(raw: github::IssueDetail) -> Detail {
     let clean = |text: String| text.replace('\r', "").trim_end().to_owned();
-    Ok(Detail {
+    Detail {
         body: clean(raw.body),
         comments: raw
             .comments
@@ -174,7 +128,7 @@ pub fn parse_detail(json: &[u8]) -> Result<Detail, String> {
                 body: clean(comment.body),
             })
             .collect(),
-    })
+    }
 }
 
 /// The issue numbers a commit message cites as `#N`. A `#N` glued to a word or a path
@@ -311,6 +265,103 @@ pub fn categories(issues: &[Issue]) -> Vec<String> {
 /// What to say when the repository has no remote on GitHub.
 pub const NOT_ON_GITHUB: &str = "This project is not on GitHub: it has no GitHub remote.";
 
+/// The remote name of an upstream tracking ref like `origin/main`.
+pub fn remote_name(upstream: &str) -> Option<&str> {
+    upstream
+        .split_once('/')
+        .map(|(remote, _)| remote)
+        .filter(|remote| !remote.is_empty())
+}
+
+/// A remote on a custom host that `gh auth status --hostname` may know as GitHub Enterprise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCandidate {
+    pub host: String,
+    /// `HOST/OWNER/REPO` target to pass to the remote service when `gh` knows `host`.
+    pub repository: String,
+}
+
+/// How to target GitHub for a repository's configured remotes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteTarget {
+    /// A known GitHub (`OWNER/REPO`) or GitHub Enterprise (`HOST/OWNER/REPO`) repository.
+    Repository(String),
+    /// A dotless SSH host alias (e.g. `git@work:owner/repo.git`) that only `gh` resolves.
+    SshAlias,
+    /// Non-GitHub-named remotes whose host `gh auth status --hostname` may still know as GHE.
+    CheckHosts(Vec<HostCandidate>),
+    /// No remote that could be on GitHub.
+    NotOnGithub,
+}
+
+enum ParsedRemote {
+    Direct(String),
+    SshAlias,
+    OtherHost(HostCandidate),
+}
+
+fn split_remote_url(url: &str) -> Option<(&str, &str, bool)> {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme == "file" {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        Some((authority, path, scheme.contains("ssh")))
+    } else {
+        // `user@host:path` is ssh; anything else, a drive letter included, is a local path.
+        let (host, path) = url.split_once(':')?;
+        if host.len() > 1 && !host.contains(['/', '\\']) {
+            Some((host, path, true))
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_remote_url(url: &str) -> Option<ParsedRemote> {
+    let (authority, path, ssh) = split_remote_url(url)?;
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    // A dotless ssh host is an alias from the ssh config, which only `gh` resolves.
+    if ssh && !host.contains('.') {
+        return Some(ParsedRemote::SshAlias);
+    }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    let valid = |part: &str| {
+        !part.is_empty()
+            && !matches!(part, "." | "..")
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if !valid(owner) || !valid(repo) {
+        return None;
+    }
+    if matches!(
+        host.as_str(),
+        "github.com" | "ssh.github.com" | "www.github.com"
+    ) {
+        Some(ParsedRemote::Direct(format!("{owner}/{repo}")))
+    } else if host.contains("github") || host.ends_with(".ghe.com") {
+        Some(ParsedRemote::Direct(format!("{host}/{owner}/{repo}")))
+    } else {
+        Some(ParsedRemote::OtherHost(HostCandidate {
+            repository: format!("{host}/{owner}/{repo}"),
+            host,
+        }))
+    }
+}
+
 /// Reads `git remote -v`. `None` when some remote is, or may be, on GitHub; otherwise the
 /// hosts of the other remotes, which `gh` may still know as GitHub Enterprise.
 pub fn other_hosts(remotes: &str) -> Option<Vec<String>> {
@@ -319,20 +370,8 @@ pub fn other_hosts(remotes: &str) -> Option<Vec<String>> {
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
     {
-        let (authority, ssh) = if let Some((scheme, rest)) = url.split_once("://") {
-            if scheme == "file" {
-                continue;
-            }
-            (
-                rest.split('/').next().unwrap_or(rest),
-                scheme.contains("ssh"),
-            )
-        } else {
-            // `user@host:path` is ssh; anything else, a drive letter included, is a local path.
-            match url.split_once(':') {
-                Some((host, _)) if host.len() > 1 && !host.contains(['/', '\\']) => (host, true),
-                _ => continue,
-            }
+        let Some((authority, _, ssh)) = split_remote_url(url) else {
+            continue;
         };
         let host = authority.rsplit('@').next().unwrap_or(authority);
         let host = host.split(':').next().unwrap_or(host).to_lowercase();
@@ -345,62 +384,136 @@ pub fn other_hosts(remotes: &str) -> Option<Vec<String>> {
     Some(hosts.into_iter().collect())
 }
 
-/// Why a `gh` call that ran and failed did so, in one line. The order matters: the message
-/// for a remote on another host also mentions `gh auth login`.
-pub fn gh_reason(code: Option<i32>, stderr: &str) -> String {
-    let text = stderr.to_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if has(&[
-        "no git remotes found",
-        "point to a known github host",
-        "not a git repository",
-    ]) {
-        NOT_ON_GITHUB.to_owned()
-    } else if has(&["has disabled issues"]) {
-        "Issues are disabled for this repository.".to_owned()
-    } else if has(&[
-        "error connecting to",
-        "check your internet connection",
-        "dial tcp",
-        "no such host",
-        "network is unreachable",
-        "connection refused",
-        "i/o timeout",
-        "tls handshake timeout",
-    ]) {
-        "Cannot reach GitHub. Check the network and press Refresh.".to_owned()
-    } else if code == Some(4) || has(&["gh auth login", "http 401", "bad credentials"]) {
-        "gh is not logged in. Run \"gh auth login\" in a terminal, then press Refresh.".to_owned()
-    } else {
-        let first = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("no message");
-        format!("gh failed: {first}")
+/// Reads `git remote -v` and determines how to target GitHub for this repository.
+/// Prefers `preferred_remote` (when given), then `origin`, then any other remote,
+/// preferring `(fetch)` entries over `(push)`.
+pub fn remote_target(remotes: &str, preferred_remote: Option<&str>) -> RemoteTarget {
+    if let Some(hosts) = other_hosts(remotes) {
+        if hosts.is_empty() {
+            return RemoteTarget::NotOnGithub;
+        }
+        let mut other: Vec<(u8, HostCandidate)> = Vec::new();
+        for line in remotes.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Some(ParsedRemote::OtherHost(candidate)) = parse_remote_url(url) else {
+                continue;
+            };
+            let push_penalty = u8::from(parts.next() == Some("(push)"));
+            let name_rank = if preferred_remote.is_some_and(|preferred| name == preferred) {
+                0
+            } else if name == "origin" {
+                2
+            } else {
+                4
+            };
+            other.push((name_rank + push_penalty, candidate));
+        }
+        if other.is_empty() {
+            return RemoteTarget::NotOnGithub;
+        }
+        other.sort_by_key(|(rank, _)| *rank);
+        let mut candidates = Vec::new();
+        for (_, candidate) in other {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        return RemoteTarget::CheckHosts(candidates);
     }
+
+    let mut best_direct: Option<(u8, RemoteTarget)> = None;
+    for line in remotes.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(parsed) = parse_remote_url(url) else {
+            continue;
+        };
+        let push_penalty = u8::from(parts.next() == Some("(push)"));
+        let name_rank = if preferred_remote.is_some_and(|preferred| name == preferred) {
+            0
+        } else if name == "origin" {
+            2
+        } else {
+            4
+        };
+        let rank = name_rank + push_penalty;
+        let target = match parsed {
+            ParsedRemote::Direct(repo) => RemoteTarget::Repository(repo),
+            ParsedRemote::SshAlias => RemoteTarget::SshAlias,
+            ParsedRemote::OtherHost(_) => continue,
+        };
+        if best_direct
+            .as_ref()
+            .is_none_or(|(best_rank, _)| rank < *best_rank)
+        {
+            best_direct = Some((rank, target));
+        }
+    }
+    best_direct.map_or(RemoteTarget::NotOnGithub, |(_, target)| target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const LIST: &str = r#"[
-        {"number":3,"title":"Older open bug","state":"OPEN","createdAt":"2026-01-01T10:00:00Z",
-         "closedAt":null,"url":"https://github.com/example/repo/issues/3",
-         "labels":[{"id":"a","name":"bug","description":"","color":"d73a4a"}]},
-        {"number":9,"title":"Newest feature","state":"OPEN","createdAt":"2026-03-01T10:00:00Z",
-         "closedAt":null,"url":"https://github.com/example/repo/issues/9",
-         "labels":[{"name":"ui"},{"name":"bug"}]},
-        {"number":5,"title":"Done thing","state":"CLOSED","createdAt":"2026-02-01T10:00:00Z",
-         "closedAt":"2026-02-02T10:00:00Z","url":"https://github.com/example/repo/issues/5",
-         "labels":[]},
-        {"number":7,"title":"Half done","state":"OPEN","createdAt":"2026-02-15T10:00:00Z",
-         "closedAt":null,"url":"https://github.com/example/repo/issues/7","labels":[]}
-    ]"#;
+    fn raw_issue(
+        number: u64,
+        title: &str,
+        state: &str,
+        created_at: &str,
+        closed_at: Option<&str>,
+        labels: &[&str],
+    ) -> github::Issue {
+        github::Issue {
+            number,
+            title: title.to_owned(),
+            state: state.to_owned(),
+            labels: labels
+                .iter()
+                .map(|name| github::Label {
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+            author: None,
+            created_at: created_at.to_owned(),
+            closed_at: closed_at.map(str::to_owned),
+            url: format!("https://github.com/example/repo/issues/{number}"),
+        }
+    }
 
     fn issues() -> Vec<Issue> {
-        parse_issues(LIST.as_bytes()).unwrap()
+        from_github_issues(vec![
+            raw_issue(
+                3,
+                "Older open bug",
+                "OPEN",
+                "2026-01-01T10:00:00Z",
+                None,
+                &["bug"],
+            ),
+            raw_issue(
+                9,
+                "Newest feature",
+                "OPEN",
+                "2026-03-01T10:00:00Z",
+                None,
+                &["ui", "bug"],
+            ),
+            raw_issue(
+                5,
+                "Done thing",
+                "CLOSED",
+                "2026-02-01T10:00:00Z",
+                Some("2026-02-02T10:00:00Z"),
+                &[],
+            ),
+            raw_issue(7, "Half done", "OPEN", "2026-02-15T10:00:00Z", None, &[]),
+        ])
     }
 
     /// Commit `a1` is on main; `b2` and `c3` are only on the branch.
@@ -420,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_list_newest_first() {
+    fn converts_the_list_newest_first() {
         let issues = issues();
         let order: Vec<_> = issues.iter().map(|issue| issue.number).collect();
         assert_eq!(order, [9, 7, 5, 3]);
@@ -430,24 +543,42 @@ mod tests {
         assert_eq!(issues[3].closed_at, None);
         assert_eq!(day(&issues[3].created_at), "2026-01-01");
         assert_eq!(categories(&issues), ["bug", "ui"]);
-        assert_eq!(parse_issues(b"[]"), Ok(Vec::new()));
-        assert!(parse_issues(b"not json").is_err());
+        assert_eq!(from_github_issues(Vec::new()), Vec::new());
     }
 
     #[test]
-    fn parses_the_body_and_comments_of_one_issue() {
-        let json = br#"{"body":"Line one\r\nLine two\r\n","comments":[
-            {"author":{"login":"someone"},"body":"Seen","createdAt":"2026-01-02T00:00:00Z"},
-            {"author":null,"body":"Gone","createdAt":"2026-01-03T00:00:00Z"}]}"#;
-        let detail = parse_detail(json).unwrap();
+    fn converts_the_body_and_comments_of_one_issue() {
+        let detail = from_github_detail(github::IssueDetail {
+            issue: raw_issue(3, "Bug", "OPEN", "2026-01-01T10:00:00Z", None, &[]),
+            body: "Line one\r\nLine two\r\n".to_owned(),
+            comments: vec![
+                github::Comment {
+                    author: Some(github::Author {
+                        login: "someone".to_owned(),
+                    }),
+                    body: "Seen".to_owned(),
+                    created_at: "2026-01-02T00:00:00Z".to_owned(),
+                    url: String::new(),
+                },
+                github::Comment {
+                    author: None,
+                    body: "Gone".to_owned(),
+                    created_at: "2026-01-03T00:00:00Z".to_owned(),
+                    url: String::new(),
+                },
+            ],
+        });
         assert_eq!(detail.body, "Line one\nLine two");
         assert_eq!(detail.comments[0].author, "someone");
         assert_eq!(detail.comments[1].author, "unknown");
         assert_eq!(
-            parse_detail(br#"{"body":"","comments":[]}"#),
-            Ok(Detail::default())
+            from_github_detail(github::IssueDetail {
+                issue: raw_issue(3, "Bug", "OPEN", "2026-01-01T10:00:00Z", None, &[]),
+                body: String::new(),
+                comments: Vec::new(),
+            }),
+            Detail::default()
         );
-        assert!(parse_detail(b"[").is_err());
     }
 
     #[test]
@@ -549,48 +680,65 @@ mod tests {
     }
 
     #[test]
-    fn failures_get_one_clear_line() {
-        let remote = NOT_ON_GITHUB;
-        assert_eq!(gh_reason(Some(1), "no git remotes found\n"), remote);
-        assert_eq!(
-            gh_reason(
-                Some(1),
-                "none of the git remotes configured for this repository point to a known GitHub \
-                 host. To tell gh about a new GitHub host, please use `gh auth login`"
-            ),
-            remote
-        );
-        assert_eq!(
-            gh_reason(Some(1), "failed to run git: fatal: not a git repository"),
-            remote
-        );
-        for (code, stderr) in [
-            (
-                4,
-                "To get started with GitHub CLI, please run:  gh auth login",
-            ),
-            (
-                1,
-                "HTTP 401: Bad credentials (https://api.github.com/graphql)",
-            ),
+    fn resolves_github_enterprise_and_ssh_alias_targets() {
+        for url in [
+            "https://github.com/example/repo.git",
+            "https://token@github.com/example/repo.git",
+            "git@github.com:example/repo.git",
+            "ssh://git@ssh.github.com:443/example/repo.git",
+            "https://www.github.com/example/repo/",
         ] {
-            assert!(gh_reason(Some(code), stderr).contains("not logged in"));
+            let remotes = format!("origin\t{url} (fetch)\n");
+            assert_eq!(
+                remote_target(&remotes, None),
+                RemoteTarget::Repository("example/repo".to_owned()),
+                "{url}"
+            );
         }
-        assert!(
-            gh_reason(
-                Some(1),
-                "error connecting to api.github.com\ncheck your internet connection"
-            )
-            .starts_with("Cannot reach GitHub")
+        assert_eq!(
+            remote_target("origin\thttps://acme.ghe.com/example/repo (fetch)\n", None),
+            RemoteTarget::Repository("acme.ghe.com/example/repo".to_owned())
         );
         assert_eq!(
-            gh_reason(Some(1), "the 'example/repo' repository has disabled issues"),
-            "Issues are disabled for this repository."
+            remote_target(
+                "origin\thttps://github.corp.example/example/repo.git (fetch)\n",
+                None
+            ),
+            RemoteTarget::Repository("github.corp.example/example/repo".to_owned())
         );
         assert_eq!(
-            gh_reason(Some(1), "\nsomething odd\nmore"),
-            "gh failed: something odd"
+            remote_target("origin\tgit@work:example/repo.git (fetch)\n", None),
+            RemoteTarget::SshAlias
         );
-        assert_eq!(gh_reason(None, ""), "gh failed: no message");
+        let multi = "upstream\thttps://github.com/org/main.git (fetch)\n\
+                     origin\thttps://github.com/me/fork.git (fetch)\n";
+        assert_eq!(
+            remote_target(multi, Some("upstream")),
+            RemoteTarget::Repository("org/main".to_owned())
+        );
+        assert_eq!(
+            remote_target(multi, None),
+            RemoteTarget::Repository("me/fork".to_owned())
+        );
+        assert_eq!(remote_name("upstream/main"), Some("upstream"));
+        assert_eq!(remote_name("main"), None);
+
+        let custom_host = "a\t/srv/repo.git (fetch)\n\
+                           b\tfile:///srv/repo.git (fetch)\n\
+                           c\tC:\\repo (fetch)\n\
+                           d\thttps://user@GitLab.com:8443/example/repo (fetch)\n\
+                           d\thttps://user@GitLab.com:8443/example/repo (push)\n";
+        assert_eq!(
+            remote_target(custom_host, None),
+            RemoteTarget::CheckHosts(vec![HostCandidate {
+                host: "gitlab.com".to_owned(),
+                repository: "gitlab.com/example/repo".to_owned(),
+            }])
+        );
+        assert_eq!(
+            remote_target("e\thttps://github.com/../repo.git (fetch)\n", None),
+            RemoteTarget::NotOnGithub
+        );
+        assert_eq!(remote_target("", None), RemoteTarget::NotOnGithub);
     }
 }
