@@ -50,6 +50,7 @@ mod header;
 pub(super) mod issue_form;
 mod keys;
 mod listing;
+pub(super) use listing::search_icon;
 mod pull_actions;
 mod pull_threads;
 mod pulls;
@@ -528,7 +529,7 @@ impl ProjectView {
     }
 
     fn list_row_height(&self) -> f32 {
-        self.theme.sizes.project_row_height
+        self.theme.sizes.project_row_height + self.theme.sizes.tiny
     }
 
     fn remember_scroll(&mut self) {
@@ -671,7 +672,7 @@ impl Render for ProjectView {
             ),
             ProjectSub::Issues => Some(
                 self.issues
-                    .render(&theme, &self.source, cx)
+                    .render(&theme, &self.code.font, &self.source, cx)
                     .into_any_element(),
             ),
             ProjectSub::Prs => Some(self.prs.render(self, cx).into_any_element()),
