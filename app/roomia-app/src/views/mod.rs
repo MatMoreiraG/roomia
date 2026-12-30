@@ -336,6 +336,11 @@ pub struct RoomiaApp {
     tab_moves: u64,
     /// Each tab's left edge in the top bar, recorded for the slide's offset.
     tab_positions: Rc<RefCell<HashMap<Tab, f32>>>,
+    /// The last frame's view and the running page transition.
+    shown: Option<Shown>,
+    page_turn: Option<motion::Turn>,
+    /// When the palette last changed, and the theme it replaced.
+    reveal: Option<(Instant, Arc<Theme>)>,
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
     room_read_revision: u64,
@@ -457,6 +462,16 @@ pub struct RoomiaApp {
     _quit: Subscription,
     _keys: Subscription,
     _project_events: Subscription,
+}
+
+/// What the center area shows; a change plays the page transition.
+#[derive(PartialEq)]
+struct Shown {
+    tab: Tab,
+    room: Option<PathBuf>,
+    memory: Option<MemoryView>,
+    diff: bool,
+    live: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -616,6 +631,9 @@ impl RoomiaApp {
             sidebar_moves: 0,
             sidebar_toggled_at: None,
             selected_at: None,
+            shown: None,
+            page_turn: None,
+            reveal: None,
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
@@ -1905,6 +1923,9 @@ impl RoomiaApp {
         self.follow_theme_fps(theme.debug.fps_overlay);
         let before = self.shown_tab();
         let terminal_changed = theme.terminal != self.theme.terminal;
+        if theme.colors != self.theme.colors {
+            self.reveal = motion::moving().then(|| (Instant::now(), self.theme.clone()));
+        }
         self.theme = Arc::new(theme);
         self.focus_pending |= before != self.shown_tab();
         if terminal_changed {
@@ -2168,6 +2189,31 @@ impl RoomiaApp {
 
     fn short(&self, path: &Path) -> String {
         crate::state::room::short_path(path, self.home.as_deref())
+    }
+
+    /// Starts the page transition when the center area shows something else.
+    fn follow_view(&mut self) {
+        let tab = self.shown_tab();
+        let room = self.shell.selected().map(Path::to_owned);
+        let shown = Shown {
+            tab,
+            live: room
+                .as_ref()
+                .and_then(|room| self.leaders.get(room))
+                .is_some_and(|pane| pane.live()),
+            room,
+            memory: (tab == Tab::Memory).then_some(self.memory.view),
+            diff: tab == Tab::Jobs && self.jobs.diff().is_some(),
+        };
+        if self.shown.as_ref() == Some(&shown) {
+            return;
+        }
+        let from = self.shown.replace(shown).map(|previous| previous.tab);
+        let back = from.is_some_and(|from| from as usize > tab as usize);
+        self.page_turn = motion::moving().then(|| motion::Turn {
+            at: Instant::now(),
+            dir: if back { -1.0 } else { 1.0 },
+        });
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2474,6 +2520,22 @@ impl Render for RoomiaApp {
         if shown != Tab::Memory || self.memory.view != MemoryView::Graph {
             self.memory.graph.hide();
         }
+        self.follow_view();
+        // The graph has its own entrance.
+        let graph = shown == Tab::Memory && self.memory.view == MemoryView::Graph;
+        let turn = self.page_turn.filter(|_| !graph);
+        let content = match self.chat_view(window, cx) {
+            Some(chat) if self.docked_chat().is_some() => {
+                self.leader_view(Some(chat), cx).into_any_element()
+            }
+            Some(chat) => chat,
+            None => match shown {
+                Tab::Leader => self.leader_view(None, cx).into_any_element(),
+                Tab::Jobs => self.jobs_view(window, cx),
+                Tab::Memory => self.memory_view(cx).into_any_element(),
+                Tab::Project => self.project.clone().into_any_element(),
+            },
+        };
         let main = div()
             .flex_1()
             .min_w_0()
@@ -2481,18 +2543,14 @@ impl Render for RoomiaApp {
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .child(match self.chat_view(window, cx) {
-                Some(chat) if self.docked_chat().is_some() => {
-                    self.leader_view(Some(chat), cx).into_any_element()
-                }
-                Some(chat) => chat,
-                None => match shown {
-                    Tab::Leader => self.leader_view(None, cx).into_any_element(),
-                    Tab::Jobs => self.jobs_view(window, cx),
-                    Tab::Memory => self.memory_view(cx).into_any_element(),
-                    Tab::Project => self.project.clone().into_any_element(),
-                },
-            });
+            .child(motion::page(content, turn, motion::cue("page"), &theme));
+        let reveal = self
+            .reveal
+            .as_ref()
+            .and_then(|(at, old)| motion::theme_reveal(*at, old, &theme, self.sidebar_open));
+        if reveal.is_none() {
+            self.reveal = None;
+        }
         if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
             self.spawn_card_layout(job, cx);
         }
@@ -2531,6 +2589,7 @@ impl Render for RoomiaApp {
             .children(self.room_dialog_overlay(cx))
             .children(self.closing_overlay(cx))
             .children(self.toast_overlay())
+            .children(reveal)
             .children(self.fps_overlay(frame_started))
             .children({
                 // Last: the render's time is known once the tree is built.

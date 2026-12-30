@@ -2,16 +2,12 @@ use gpui::{Bounds, linear_color_stop, linear_gradient};
 
 use super::*;
 use crate::state::chair_dock::{self, DockKey, Seat};
+use crate::views::widgets::Effect;
 
-/// The mockup's Kinetic lift: the rows move for `LIFT_MS`, the divider glows a little longer
-/// and the last chair card has arrived by `LIFT_END_MS`.
-const LIFT_MS: f32 = 720.0;
-const GLOW_MS: f32 = LIFT_MS + 170.0;
-const LIFT_END_MS: f32 = 1200.0;
-const RAYS: usize = 19;
-/// The rail cursor's slide, and the rail entries' arrival and nudge.
-const CURSOR_MS: f32 = 530.0;
+/// The rail entries' arrival and nudge, and the Prism sweep, are over by then.
 const RAIL_END_MS: f32 = 1200.0;
+/// How long the Calm style's fade lasts.
+const FADE_MS: f32 = 135.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct Lift {
@@ -19,6 +15,46 @@ pub(super) struct Lift {
     opening: bool,
     /// The dock's height when it started.
     from: f32,
+    style: Effect,
+}
+
+impl Lift {
+    /// Calm only fades the dock: nothing moves and the divider stays dark.
+    fn calm(self) -> bool {
+        self.style == Effect::Calm
+    }
+
+    /// How long the rows move.
+    fn ms(self) -> f32 {
+        match self.style {
+            Effect::Calm => FADE_MS,
+            Effect::Orbit => 850.0,
+            Effect::Prism => 780.0,
+            _ => 720.0,
+        }
+    }
+
+    fn curve(self) -> [f32; 4] {
+        match self.style {
+            Effect::Orbit => motion::ORBIT_LIFT,
+            Effect::Prism => motion::PRISM_LIFT,
+            _ => motion::LIFT,
+        }
+    }
+
+    /// When the last of its parts (the glow, the chair cards) is at rest.
+    fn end(self) -> f32 {
+        if self.calm() {
+            FADE_MS
+        } else {
+            self.ms() + 480.0
+        }
+    }
+
+    /// The opacity of the dock under the Calm style.
+    fn fade(self) -> f32 {
+        0.66 + 0.34 * motion::eased(self.at, 0.0, FADE_MS, motion::EASE_OUT)
+    }
 }
 
 /// The chair chosen in the rail changed, or the rail appeared (`from` is then `None`).
@@ -26,6 +62,35 @@ pub(super) struct Lift {
 struct Switch {
     at: Instant,
     from: Option<Bounds<Pixels>>,
+    style: Effect,
+}
+
+impl Switch {
+    fn cursor_ms(self) -> f32 {
+        if self.style == Effect::Orbit {
+            740.0
+        } else {
+            530.0
+        }
+    }
+
+    fn curve(self) -> [f32; 4] {
+        if self.style == Effect::Kinetic {
+            motion::SPRING
+        } else {
+            motion::EASE_OUT
+        }
+    }
+}
+
+/// How a rail entry is drawn while the chosen chair changes.
+struct RailPose {
+    dx: f32,
+    opacity: f32,
+    /// The share of its height hidden at the top and at the bottom (Orbit's flip).
+    cover: f32,
+    /// The progress of the Prism sweep over it.
+    sweep: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,7 +103,9 @@ struct Hover {
 impl Hover {
     fn value(self, ms: f32) -> f32 {
         let target = if self.over { 1.0 } else { 0.0 };
-        self.from + (target - self.from) * motion::eased(self.at, 0.0, ms, motion::EASE)
+        // Hover is a CSS transition: the animation speed does not apply to it.
+        let t = self.at.elapsed().as_secs_f32() * 1000.0 / ms;
+        self.from + (target - self.from) * motion::bezier(motion::EASE, t)
     }
 }
 
@@ -55,7 +122,8 @@ pub(super) struct DockMotion {
     lift: Option<Lift>,
     switch: Option<Switch>,
     hovers: HashMap<String, Hover>,
-    /// Heights measured in the last frame.
+    /// Heights measured in the last frame, and the width of the rows.
+    width: f32,
     area: f32,
     leader: f32,
     lowered: f32,
@@ -82,32 +150,35 @@ impl DockMotion {
             self.switch = None;
         } else if self.job.as_deref() != job {
             let opening = job.is_some();
+            let lift = motion::cue("lift");
+            let picker = motion::cue("picker");
+            let switch = |from| {
+                (picker != Effect::Off).then(|| Switch {
+                    at: Instant::now(),
+                    from,
+                    style: picker,
+                })
+            };
             if opening != self.job.is_some() {
                 let from = if opening { self.lowered } else { self.dock };
                 // Without a measured height there is nothing to move from, or back to.
-                self.lift = (from > 0.0 && self.lowered > 0.0).then(|| Lift {
+                let measured = from > 0.0 && self.lowered > 0.0;
+                self.lift = (measured && lift != Effect::Off).then(|| Lift {
                     at: Instant::now(),
                     opening,
                     from,
+                    style: lift,
                 });
-                self.switch = opening.then(|| Switch {
-                    at: Instant::now(),
-                    from: None,
-                });
+                self.switch = if opening { switch(None) } else { None };
             } else {
-                self.switch = Some(Switch {
-                    at: Instant::now(),
-                    from: self
-                        .job
-                        .as_ref()
-                        .and_then(|job| self.rail.get(job))
-                        .copied(),
-                });
+                let from = self.job.as_ref().and_then(|job| self.rail.get(job));
+                self.switch = switch(from.copied());
             }
         }
-        let age = |at: Instant| at.elapsed().as_secs_f32() * 1000.0;
-        self.lift = self.lift.filter(|lift| age(lift.at) < LIFT_END_MS);
-        self.switch = self.switch.filter(|switch| age(switch.at) < RAIL_END_MS);
+        self.lift = self.lift.filter(|lift| motion::since(lift.at) < lift.end());
+        self.switch = self
+            .switch
+            .filter(|switch| motion::since(switch.at) < RAIL_END_MS);
         self.room = room.map(Path::to_owned);
         self.job = job.map(str::to_owned);
     }
@@ -141,33 +212,57 @@ impl DockMotion {
     /// The progress of the card at `index` as it arrives in a lowering dock (1 at rest), and
     /// whether it is still on its way.
     pub(super) fn card_arrival(&self, index: usize) -> (f32, bool) {
-        let Some(lift) = self.lift.filter(|lift| !lift.opening) else {
+        let Some(lift) = self.lift.filter(|lift| !lift.opening && !lift.calm()) else {
             return (1.0, false);
         };
-        let delay = LIFT_MS * 0.25 + index as f32 * 49.0;
+        let delay = lift.ms() * 0.25 + index as f32 * 49.0;
         let arrival = motion::eased(lift.at, delay, 460.0, motion::SPRING);
-        let arriving = lift.at.elapsed().as_secs_f32() * 1000.0 < delay + 460.0;
+        let arriving = motion::since(lift.at) < delay + 460.0;
         (arrival, arriving)
     }
 
-    /// The sideways offset and opacity of the rail entry at `index`, `distance` entries away
-    /// from the chosen one.
-    fn rail_offset(&self, index: usize, distance: usize) -> (f32, f32) {
-        let Some(switch) = self.switch else {
-            return (0.0, 1.0);
+    /// The pose of the rail entry at `index`, `distance` entries away from the chosen one.
+    fn rail_pose(&self, index: usize, distance: usize) -> RailPose {
+        let mut pose = RailPose {
+            dx: 0.0,
+            opacity: 1.0,
+            cover: 0.0,
+            sweep: None,
         };
-        if switch.from.is_none() {
-            let delay = 80.0 + index as f32 * 57.0;
-            let t = motion::eased(switch.at, delay, CURSOR_MS * 0.85, motion::SPRING);
-            ((-24.0 - index as f32 * 11.0) * (1.0 - t), t.clamp(0.0, 1.0))
+        let Some(switch) = self.switch else {
+            return pose;
+        };
+        let appearing = switch.from.is_none();
+        let start = if appearing { 80.0 } else { 0.0 };
+        if switch.style == Effect::Calm {
+            if distance == 0 {
+                let t = motion::eased(switch.at, 0.0, FADE_MS, motion::EASE_OUT);
+                pose.opacity = 0.66 + 0.34 * t;
+            }
+            return pose;
+        }
+        // Prism's light runs over the chosen entry.
+        if switch.style == Effect::Prism && distance == 0 {
+            let t = (motion::since(switch.at) - start) / 600.0;
+            pose.sweep = (0.0..1.0).contains(&t).then_some(t);
+        }
+        let delay = start + index as f32 * 57.0;
+        let ms = switch.cursor_ms() * 0.85;
+        if switch.style == Effect::Orbit {
+            // A flip about the middle: the entry's height grows from its centre.
+            let t = motion::eased(switch.at, delay, ms, switch.curve());
+            pose.cover = (0.5 * (1.0 - (89_f32.to_radians() * (1.0 - t)).cos())).max(0.0);
+            pose.opacity = t.clamp(0.0, 1.0);
+        } else if appearing {
+            let t = motion::eased(switch.at, delay, ms, switch.curve());
+            pose.dx = (-24.0 - index as f32 * 11.0) * (1.0 - t);
+            pose.opacity = t.clamp(0.0, 1.0);
         } else {
             let delay = distance as f32 * 72.0;
             let t = motion::eased(switch.at, delay, 320.0, motion::EASE_OUT);
-            (
-                motion::keyframes(&[(0.0, 0.0), (0.5, 10.0), (1.0, 0.0)], t),
-                1.0,
-            )
+            pose.dx = motion::keyframes(&[(0.0, 0.0), (0.5, 10.0), (1.0, 0.0)], t);
         }
+        pose
     }
 }
 
@@ -180,11 +275,12 @@ fn random(seed: usize) -> f32 {
 /// The rainbow bar and its light rays along the dock's top edge at `top`.
 fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pixels>, top: f32) {
     let c = &theme.colors;
-    let elapsed = lift.at.elapsed().as_secs_f32() * 1000.0;
-    if elapsed >= GLOW_MS {
+    let elapsed = motion::since(lift.at);
+    let (ms, glow_ms) = (lift.ms(), lift.ms() + 170.0);
+    if lift.calm() || elapsed >= glow_ms {
         return;
     }
-    let t = motion::eased(lift.at, 0.0, GLOW_MS, motion::EASE_OUT);
+    let t = motion::eased(lift.at, 0.0, glow_ms, motion::EASE_OUT);
     let stretch = motion::keyframes(&[(0.0, 0.02), (0.3, 1.0), (1.0, 0.2)], t);
     let fade = motion::keyframes(&[(0.0, 0.0), (0.3, 1.0), (0.68, 0.85), (1.0, 0.0)], t);
     let width = f32::from(area.size.width);
@@ -199,7 +295,8 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
         window.paint_drop_shadows(
             rect(left, y, width * stretch, 2.0),
             gpui::Corners::default(),
-            &[BoxShadow::new(px(0.), px(0.), hsla(c.accent_2.fade(fade))).blur_radius(px(10.0))],
+            // GPUI takes the Gaussian's sigma, half of the CSS blur radius.
+            &[BoxShadow::new(px(0.), px(0.), hsla(c.accent_2.fade(fade))).blur_radius(px(5.0))],
         );
     }
     let (purple, cyan) = (motion::purple(c), motion::cyan(c));
@@ -224,13 +321,14 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
     }
     // The rays go down as the dock rises and up as it lowers.
     let direction = if lift.opening { 1.0 } else { -1.0 };
-    for index in 0..RAYS {
-        let delay = LIFT_MS * 0.38 * random(index + 4);
-        let (start, end) = (delay, delay + LIFT_MS * 0.6);
+    let rays = if lift.style == Effect::Prism { 38 } else { 19 };
+    for index in 0..rays {
+        let delay = ms * 0.38 * random(index + 4);
+        let (start, end) = (delay, delay + ms * 0.6);
         if elapsed < start || elapsed >= end {
             continue;
         }
-        let t = motion::eased(lift.at, delay, LIFT_MS * 0.6, motion::EASE_OUT);
+        let t = motion::eased(lift.at, delay, ms * 0.6, motion::EASE_OUT);
         let scale = motion::keyframes(&[(0.0, 0.0), (0.45, 1.0), (1.0, 0.05)], t);
         let shift = motion::keyframes(&[(0.0, 0.0), (0.45, 0.0), (1.0, 40.0)], t) * direction;
         let opacity = motion::keyframes(&[(0.0, 0.0), (0.45, 0.65), (1.0, 0.0)], t) * fade;
@@ -258,14 +356,21 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
     }
 }
 
-/// Writes the height of its parent into the dock's motion state.
+/// Writes the size of its parent into the dock's motion state.
 fn measure(
     state: Rc<RefCell<DockMotion>>,
-    store: impl Fn(&mut DockMotion, f32) + 'static,
+    store: impl Fn(&mut DockMotion, f32, f32) + 'static,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, _, _| store(&mut state.borrow_mut(), f32::from(bounds.size.height)),
+        move |bounds, _, _, _| {
+            let size = bounds.size;
+            store(
+                &mut state.borrow_mut(),
+                f32::from(size.height),
+                f32::from(size.width),
+            )
+        },
     )
     .absolute()
     .top_0()
@@ -619,11 +724,21 @@ impl RoomiaApp {
             .unwrap_or(0);
         let state = &self.center.motion;
         let switching = state.borrow().switch.is_some();
+        let paper = hsla(theme.colors.base);
         let entries = entries
             .into_iter()
             .enumerate()
             .map(|(index, (entry, job))| {
-                let (dx, opacity) = state.borrow().rail_offset(index, index.abs_diff(chosen));
+                let pose = state.borrow().rail_pose(index, index.abs_diff(chosen));
+                let dx = pose.dx;
+                let mask = |cover: f32| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(relative(cover))
+                        .bg(paper)
+                };
                 let state = state.clone();
                 // Records where the entry rests, for the cursor that slides between them.
                 let record = canvas(
@@ -637,7 +752,18 @@ impl RoomiaApp {
                 .top_0()
                 .left_0()
                 .size_full();
-                entry.relative().left(px(dx)).opacity(opacity).child(record)
+                entry
+                    .relative()
+                    .left(px(dx))
+                    .opacity(pose.opacity)
+                    .child(record)
+                    .when(pose.cover > 0.0, |el| {
+                        el.child(mask(pose.cover).top_0())
+                            .child(mask(pose.cover).bottom_0())
+                    })
+                    .when_some(pose.sweep, |el, t| {
+                        el.child(crate::views::jobs::sweep(theme, t))
+                    })
             });
         let entries: Vec<_> = entries.collect();
         div()
@@ -677,10 +803,11 @@ impl RoomiaApp {
                 let Some(&to) = state.rail.get(&job) else {
                     return;
                 };
-                if switch.at.elapsed().as_secs_f32() * 1000.0 >= CURSOR_MS {
+                let ms = switch.cursor_ms();
+                if switch.style == Effect::Calm || motion::since(switch.at) >= ms {
                     return;
                 }
-                let left = 1.0 - motion::eased(switch.at, 0.0, CURSOR_MS, motion::SPRING);
+                let left = 1.0 - motion::eased(switch.at, 0.0, ms, switch.curve());
                 let bounds = Bounds {
                     origin: to.origin
                         + point(
@@ -695,7 +822,7 @@ impl RoomiaApp {
                         bounds,
                         corners,
                         &[BoxShadow::new(px(0.), px(0.), hsla(wash))
-                            .blur_radius(px(15.0))
+                            .blur_radius(px(7.5))
                             .inset()],
                     );
                 }
@@ -729,17 +856,20 @@ impl RoomiaApp {
             _ => 0,
         };
         let share = self.center.dock.share();
+        let fade = lift.filter(|lift| lift.calm()).map(Lift::fade);
+        let lift = lift.filter(|lift| !lift.calm());
         let height = lift.map(|lift| {
             let area = self.center.motion.borrow().area;
             let to = share.map_or(area - s.pane_head_height - s.gap, |share| area * share);
-            lift.from + (to - lift.from) * motion::eased(lift.at, 0.0, LIFT_MS, motion::LIFT)
+            let t = motion::eased(lift.at, 0.0, lift.ms(), lift.curve());
+            lift.from + (to - lift.from) * t
         });
         // The strip arrives from below at 92% of its size.
         let (arrival, arriving) = lift.map_or((1.0, false), |lift| {
-            let delay = LIFT_MS * 0.6;
+            let delay = lift.ms() * 0.6;
             (
                 motion::eased(lift.at, delay, 320.0, motion::EASE_OUT),
-                lift.at.elapsed().as_secs_f32() * 1000.0 < delay + 320.0,
+                motion::since(lift.at) < delay + 320.0,
             )
         });
         let scale = 0.92 + 0.08 * arrival;
@@ -817,7 +947,7 @@ impl RoomiaApp {
                     .child(conversation)
                     .child(self.rail_cursor(job_id)),
             )
-            .child(measure(self.center.motion.clone(), |state, height| {
+            .child(measure(self.center.motion.clone(), |state, height, _| {
                 state.dock = height
             }));
         // The grip sits over the top edge, outside what the dock clips.
@@ -826,6 +956,7 @@ impl RoomiaApp {
             .flex_col()
             .min_h_0()
             .relative()
+            .when_some(fade, |el, fade| el.opacity(fade))
             .map(|el| match (height, share) {
                 (None, None) => el.flex_1(),
                 _ => el.flex_none(),
@@ -867,8 +998,9 @@ impl RoomiaApp {
         )
         .absolute()
         .size_full();
-        let area = measure(self.center.motion.clone(), |state, height| {
-            state.area = height
+        let area = measure(self.center.motion.clone(), |state, height, width| {
+            state.area = height;
+            state.width = width;
         });
         let mut panes = vec![mounted.into_any_element(), area.into_any_element()];
         match raised {
@@ -916,35 +1048,71 @@ impl RoomiaApp {
             .child(self.pane_grid(layout, cx))
     }
 
-    /// The leader on its way out of a rising dock: it moves up by 36% and closes to 32% of its
-    /// height while it fades. It keeps its own size, so no terminal is resized.
+    /// The leader on its way out of a rising dock while it fades. Kinetic moves it up by 36% and
+    /// closes it to 32% of its height, Orbit tips it back, Prism closes it towards the top
+    /// middle. It keeps its own size, so no terminal is resized.
     fn leaving_leader(
         &self,
         layout: Option<&Layout>,
         lift: Lift,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ms = LIFT_MS * 0.76;
-        let height = self.center.motion.borrow().leader;
-        if !lift.opening || height <= 0.0 || lift.at.elapsed().as_secs_f32() * 1000.0 >= ms {
+        let ms = lift.ms() * 0.76;
+        let (height, width) = {
+            let state = self.center.motion.borrow();
+            (state.leader, state.width)
+        };
+        if !lift.opening
+            || lift.calm()
+            || height <= 0.0
+            || width <= 0.0
+            || motion::since(lift.at) >= ms
+        {
             return None;
         }
-        let t = motion::eased(lift.at, 0.0, ms, motion::LIFT);
+        let t = motion::eased(lift.at, 0.0, ms, lift.curve());
+        let mut tipped = None;
+        let (top, inset, shown) = match lift.style {
+            Effect::Orbit => {
+                // `perspective(950px) rotateX(-86deg) scale(.82)` about the top middle.
+                let (sin, cos) = (-86.0 * t).to_radians().sin_cos();
+                let k = 1.0 - 0.18 * t;
+                let [half, bottom] =
+                    motion::project(950.0, [k * width * 0.5, k * height * cos, k * height * sin]);
+                tipped = Some((k * width * 0.5, half, bottom));
+                (0.0, 0.0, bottom)
+            }
+            Effect::Prism => (0.0, 0.225 * width * t, height * (1.0 - 0.86 * t)),
+            _ => (-0.36 * height * t, 0.0, height * (1.0 - 0.68 * t)),
+        };
+        let paper = self.theme.colors.base;
         Some(
             div()
                 .absolute()
-                .left_0()
-                .w_full()
-                .top(px(-0.36 * height * t))
-                .h(px((height * (1.0 - 0.68 * t)).max(0.0)))
+                .left(px(inset))
+                .w(px((width - 2.0 * inset).max(0.0)))
+                .top(px(top))
+                .h(px(shown.max(0.0)))
                 .overflow_hidden()
                 .opacity((1.0 - t).clamp(0.0, 1.0))
                 .child(
                     self.leader_region(layout, cx)
+                        .left(px(-inset))
                         .h(px(height))
-                        .w_full()
+                        .w(px(width))
                         .flex_none(),
                 )
+                .when_some(tipped, |el, (upper, lower, bottom)| {
+                    el.child(motion::cover(paper, move |w, _| {
+                        let middle = w * 0.5;
+                        vec![
+                            [middle - upper, 0.0],
+                            [middle + upper, 0.0],
+                            [middle + lower, bottom],
+                            [middle - lower, bottom],
+                        ]
+                    }))
+                })
                 .into_any_element(),
         )
     }
@@ -957,31 +1125,60 @@ impl RoomiaApp {
         lift: Option<Lift>,
         cx: &mut Context<Self>,
     ) -> [AnyElement; 2] {
+        let fade = lift.filter(|lift| lift.calm()).map(Lift::fade);
+        let lift = lift.filter(|lift| !lift.calm());
         let (height, rest) = {
             let state = self.center.motion.borrow();
             let height = lift.map(|lift| {
-                let t = motion::eased(lift.at, 0.0, LIFT_MS, motion::LIFT);
+                let t = motion::eased(lift.at, 0.0, lift.ms(), lift.curve());
                 lift.from + (state.lowered - lift.from) * t
             });
             (height, state.leader)
         };
         // While the chairs lower, the leader is drawn at the size it will rest at, so its
-        // terminal is resized once, and slides down into place.
+        // terminal is resized once, and slides down into place (Orbit tips it up instead).
         let leader = match lift.filter(|_| rest > 0.0) {
             Some(lift) => {
-                let t = motion::eased(lift.at, LIFT_MS * 0.2, LIFT_MS * 0.8, motion::EASE_OUT);
-                div().relative().flex_1().min_h_0().overflow_hidden().child(
-                    self.leader_region(layout, cx)
-                        .top(px(-40.0 * (1.0 - t)))
-                        .h(px(rest))
-                        .w_full()
-                        .opacity(t.clamp(0.0, 1.0)),
-                )
+                let t = motion::eased(lift.at, lift.ms() * 0.2, lift.ms() * 0.8, motion::EASE_OUT);
+                let orbit = lift.style == Effect::Orbit;
+                let dy = if orbit { 0.0 } else { -40.0 * (1.0 - t) };
+                let paper = self.theme.colors.base;
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        self.leader_region(layout, cx)
+                            .top(px(dy))
+                            .h(px(rest))
+                            .w_full()
+                            .opacity(t.clamp(0.0, 1.0)),
+                    )
+                    // The shape of the CSS transform, about the top middle.
+                    .child(motion::cover(paper, move |w, _| {
+                        let middle = w * 0.5;
+                        let (upper, lower, bottom) = if orbit {
+                            let (sin, cos) = (58.0 * (1.0 - t)).to_radians().sin_cos();
+                            let [lower, bottom] =
+                                motion::project(900.0, [middle, rest * cos, rest * sin]);
+                            (middle, lower, bottom)
+                        } else {
+                            let k = 0.89 + 0.11 * t;
+                            (middle * k, middle * k, rest * k)
+                        };
+                        vec![
+                            [middle - upper, dy],
+                            [middle + upper, dy],
+                            [middle + lower, dy + bottom],
+                            [middle - lower, dy + bottom],
+                        ]
+                    }))
             }
             None => self
                 .leader_region(layout, cx)
                 .flex_1()
-                .child(measure(self.center.motion.clone(), |state, height| {
+                .child(measure(self.center.motion.clone(), |state, height, _| {
                     state.leader = height
                 })),
         };
@@ -994,13 +1191,17 @@ impl RoomiaApp {
             .when_some(height, |el, height| {
                 el.h(px(height.max(0.0))).overflow_hidden()
             })
+            .when_some(fade, |el, fade| el.opacity(fade))
             .child(self.lowered_chairs(focused_room, cx))
-            .child(measure(self.center.motion.clone(), move |state, height| {
-                state.dock = height;
-                if resting {
-                    state.lowered = height;
-                }
-            }));
+            .child(measure(
+                self.center.motion.clone(),
+                move |state, height, _| {
+                    state.dock = height;
+                    if resting {
+                        state.lowered = height;
+                    }
+                },
+            ));
         let grip = focused_room
             .filter(|room| !self.seats(room).is_empty())
             .map(|room| self.dock_grip(room, false, cx));
