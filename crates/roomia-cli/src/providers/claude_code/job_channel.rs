@@ -944,17 +944,25 @@ mod tests {
         let jobs_dir = temp.path().join("jobs");
         fs::create_dir(&jobs_dir)?;
         let room_toml = temp.path().join("room.toml");
-        let before = ReviewStamp::read(&jobs_dir, &room_toml);
-        fs::write(&room_toml, b"")?;
-        assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
-        let before = ReviewStamp::read(&jobs_dir, &room_toml);
-        // Windows may give a new file the same folder time as the read before it.
-        roomia_core::platform::os::fs::set_dir_modified(&jobs_dir, SystemTime::UNIX_EPOCH)?;
-        let before_time = ReviewStamp::read(&jobs_dir, &room_toml);
-        assert_ne!(before_time, before);
-        let before = before_time;
-        fs::write(jobs_dir.join("j1.json"), b"{}")?;
-        assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
+        // Windows can give a change made within a few milliseconds of the last one the same
+        // time, so each change is repeated until the clock has moved on. A change missed that
+        // way is caught by the rescan every `REVIEW_RESCAN`.
+        let follows = |change: &dyn Fn(u32) -> std::io::Result<()>| -> anyhow::Result<bool> {
+            let before = ReviewStamp::read(&jobs_dir, &room_toml);
+            for n in 0..200 {
+                change(n)?;
+                if ReviewStamp::read(&jobs_dir, &room_toml) != before {
+                    return Ok(true);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(false)
+        };
+        assert!(follows(&|n| fs::write(&room_toml, n.to_string()))?);
+        assert!(follows(&|n| fs::write(
+            jobs_dir.join(format!("j{n}.json")),
+            b"{}"
+        ))?);
         Ok(())
     }
 

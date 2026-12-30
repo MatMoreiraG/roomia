@@ -293,6 +293,7 @@ mod linux {
                 self.agent == Agent::Codex
                     || (name.as_encoded_bytes().starts_with(b".")
                         && name != ".claude.json"
+                        && name != ".config.json"
                         && name != ".mcp.json")
             })
             .context("cannot inspect CLI login filenames")?
