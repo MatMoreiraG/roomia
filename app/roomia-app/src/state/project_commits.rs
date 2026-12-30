@@ -73,7 +73,6 @@ impl CommitAttribution {
     }
 
     /// Attaches a recorded task title (normalized to its first non-empty line, if any).
-    #[allow(dead_code)] // Consumed by the Commits view when resolving job facts (F32).
     pub fn with_task_title(mut self, task_title: Option<String>) -> Self {
         self.task_title = task_title.and_then(|text| {
             text.lines()
@@ -87,7 +86,6 @@ impl CommitAttribution {
     /// Builds attribution from a resolved [`Origin`] and optional room [`JobFacts`]. Only
     /// non-missing facts whose job id matches `origin` are applied; otherwise trailer metadata
     /// is preserved and `task_title` stays `None`.
-    #[allow(dead_code)] // Consumed by the Commits view when resolving job facts (F32).
     pub fn from_job_facts(origin: Origin, facts: Option<&JobFacts>) -> Self {
         match &origin {
             Origin::Job { id, .. } => {
@@ -230,14 +228,12 @@ impl CommitRow {
     }
 
     /// The original Git commit subject as recorded in history.
-    #[allow(dead_code)] // Consumed by commit detail to keep the original subject discoverable (F32).
     pub fn original_subject(&self) -> &str {
         &self.summary.subject
     }
 
     /// True when [`CommitRow::subject`] presents a resolved task title distinct from
     /// [`CommitRow::original_subject`].
-    #[allow(dead_code)] // Consumed by commit detail to show the original subject when replaced (F32).
     pub fn has_resolved_subject(&self) -> bool {
         self.subject() != self.summary.subject
     }
