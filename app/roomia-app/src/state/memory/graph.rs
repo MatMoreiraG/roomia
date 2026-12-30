@@ -117,6 +117,8 @@ impl PartialEq for SceneBaseStamp {
 #[derive(Debug, Default)]
 pub struct GraphState {
     pub focus_on_entry: Option<String>,
+    /// Entry resolved by begin_shape_frame, for the view's section and note card.
+    pub(crate) entered_note: Option<(String, usize)>,
     pub(super) motion: ShapeMotion,
     pub(super) runner: Option<SimRunner>,
     pub(super) input: Arc<GraphInput>,
@@ -1069,12 +1071,13 @@ impl GraphState {
         if viewport[0] <= 1. || viewport[1] <= 1. {
             return;
         }
-        let focus = self
-            .focus_on_entry
-            .take()
-            .and_then(|path| self.index_of(&path))
+        let entry_path = self.focus_on_entry.take();
+        let focus = entry_path
+            .as_deref()
+            .and_then(|path| self.index_of(path))
             .and_then(|n| target.note(n));
         if let Some(note) = focus {
+            self.entered_note = entry_path.map(|path| (path, note.region as usize));
             *pose = pose.focus_point_pose(target.shape, viewport, note.position);
             self.camera
                 .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
