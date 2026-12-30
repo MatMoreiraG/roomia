@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fuzz/run.sh TARGET SECONDS: fuzz one built target on every core and print what the review
-# record needs. Fails on a crash, a hang or memory use over 2 GB, without showing any of it: the
-# libFuzzer log and the input stay in $RUNNER_TEMP/fuzz.
+# record needs. Fails on a crash, a hang, memory use over 2 GB or a run that measured nothing,
+# without showing any of it: the libFuzzer log and the input stay in $RUNNER_TEMP/fuzz.
 set -euo pipefail
 target=$1 seconds=$2
 out=${RUNNER_TEMP:-$(mktemp -d)}/fuzz
@@ -20,8 +20,12 @@ echo "- commit: $(git rev-parse HEAD)"
 echo "- CPU hours: $cpu"
 echo "- inputs run, coverage, corpus: ${last:-none}"
 echo "- first corpus: $(cat fuzz/corpus/"$target"/* | sha256sum | cut -c1-16)"
-if [ "$status" != 0 ]; then
-  echo "- result: stopped early, see the private report"
+if [ "$status" != 0 ] || [ -z "$last" ]; then
+  echo "- result: FAILED, stopped early or ran nothing. The private report has the reason"
   exit 1
 fi
-echo "- result: no crash, hang or memory over the limit"
+if awk "BEGIN { exit $cpu >= 8 }"; then
+  echo "- result: no crash, hang or memory over the limit, but under the 8 CPU hours of the gate"
+else
+  echo "- result: no crash, hang or memory over the limit"
+fi
