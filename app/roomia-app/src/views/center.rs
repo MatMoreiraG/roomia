@@ -298,7 +298,32 @@ impl RoomiaApp {
                     }
                 },
             ));
-        let panes = panes.children(self.dock_panes(layout, focused_room, conversation, cx));
+        // A live meeting on screen takes the chairs' place with its participants. A raised chair
+        // keeps the dock.
+        let participants = focused_room
+            .filter(|_| self.raised_chair().is_none())
+            .and_then(|room| {
+                let tint = self.pane_tint(Some(room), self.pane_details(room));
+                self.meeting_participants(room, tint, cx)
+            });
+        let panes = match participants {
+            Some(participants) => panes
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .p(px(s.pad_small + s.tiny))
+                        .rounded(px(theme.radii.region))
+                        .border_1()
+                        .border_color(hsla(theme.colors.line_soft))
+                        .bg(hsla(theme.colors.region))
+                        .child(self.pane_grid(layout, cx)),
+                )
+                .child(participants),
+            None => panes.children(self.dock_panes(layout, focused_room, conversation, cx)),
+        };
 
         div()
             .flex_1()

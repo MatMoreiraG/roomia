@@ -1,14 +1,18 @@
-//! The discussion shared by running meetings and saved conversations.
-use std::{collections::HashSet, path::Path};
+//! The discussion shared by running meetings and saved conversations. A running meeting adds the
+//! person's priority message box under it.
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, Context, Div, FocusHandle, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use roomia_core::meeting::{
-    Guest, Meeting, Seat, Speaker, Turn, TurnKind,
+    Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
     events::{EventKind, HandAction},
 };
 use roomia_i18n::t;
@@ -17,7 +21,59 @@ use super::super::{
     RoomiaApp, hsla,
     widgets::{Icon, button, chat, icon, modal_backdrop, modal_card, modal_title},
 };
-use crate::{state::chat::ChatAuthor, theme::Theme};
+use crate::{
+    state::{
+        chat::ChatAuthor,
+        line_input::{self, LineInput, Outcome},
+    },
+    theme::{Color, Theme},
+};
+
+// A child of this module, so `meeting/mod.rs` does not list it.
+#[path = "participants.rs"]
+mod participants;
+
+/// The person's message box of one meeting.
+struct Composer {
+    input: LineInput,
+    focus: FocusHandle,
+    /// A message is being written to the meeting file; the draft is locked meanwhile.
+    sending: bool,
+    /// The event ID and text of the last attempt, so a retry is not recorded twice.
+    attempt: Option<(String, String)>,
+    error: Option<String>,
+}
+
+/// Message boxes by room and meeting ID, kept while the Planning view is closed.
+#[derive(Default)]
+struct Composers(HashMap<(PathBuf, String), Composer>);
+
+impl Global for Composers {}
+
+/// The draft text, with a cursor while its box has the keyboard.
+#[derive(IntoElement)]
+struct Draft {
+    before: String,
+    after: String,
+    focus: FocusHandle,
+    placeholder: &'static str,
+    ink: Color,
+    faint: Color,
+}
+
+impl RenderOnce for Draft {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let empty = self.before.is_empty() && self.after.is_empty();
+        let (text, color) = if self.focus.is_focused(window) {
+            (format!("{}▏{}", self.before, self.after), self.ink)
+        } else if empty {
+            (self.placeholder.to_owned(), self.faint)
+        } else {
+            (self.before + &self.after, self.ink)
+        };
+        div().min_w_0().text_color(hsla(color)).child(text)
+    }
+}
 
 struct Message<'a> {
     round: u32,
@@ -165,6 +221,24 @@ struct Participant<'a> {
     guest: Option<&'a Guest>,
 }
 
+fn ensure_composer(key: &(PathBuf, String), cx: &mut Context<RoomiaApp>) {
+    let exists = cx
+        .try_global::<Composers>()
+        .is_some_and(|composers| composers.0.contains_key(key));
+    if !exists {
+        let composer = Composer {
+            input: LineInput::default(),
+            focus: cx.focus_handle(),
+            sending: false,
+            attempt: None,
+            error: None,
+        };
+        cx.default_global::<Composers>()
+            .0
+            .insert(key.clone(), composer);
+    }
+}
+
 fn participant(meeting: &Meeting, speaker: Speaker) -> Option<Participant<'_>> {
     match speaker {
         Speaker::Leader => {
@@ -250,6 +324,9 @@ impl RoomiaApp {
                     .overflow_y_scroll()
                     .child(Column(column)),
             );
+        if meeting.status() == Status::Running {
+            pane = pane.child(self.meeting_composer(room, meeting, cx));
+        }
         if let Some((path, id, speaker)) = &self.meetings.role
             && path == room
             && id == meeting.id()
@@ -258,6 +335,214 @@ impl RoomiaApp {
             pane = pane.child(self.role_dialog(meeting, *speaker, person, cx));
         }
         pane.into_any_element()
+    }
+
+    fn meeting_composer(&self, room: &Path, meeting: &Meeting, cx: &mut Context<Self>) -> Column {
+        let key = (room.to_owned(), meeting.id().to_owned());
+        ensure_composer(&key, cx);
+        let composer = &cx.global::<Composers>().0[&key];
+        let (before, after) = composer.input.split();
+        let blank = composer.input.text().trim().is_empty();
+        let sending = composer.sending;
+        let error = composer.error.clone();
+        let focus = composer.focus.clone();
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let placeholder = if meeting.person_joined() {
+            t("meeting.composer_placeholder", "Message the meeting…")
+        } else {
+            t("meeting.composer_join", "Send a message to join…")
+        };
+        let label = if sending {
+            t("meeting.composer_sending", "Sending…")
+        } else {
+            t("meeting.composer_send", "Send")
+        };
+        let send_key = key.clone();
+        let click_focus = focus.clone();
+        let send = button(theme, "meeting-send", label, !blank && !sending).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.send_priority(&send_key, cx);
+            },
+        ));
+        let field = div()
+            .id("meeting-composer")
+            .track_focus(&focus)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .my(px(8.))
+            .p(px(10.))
+            .bg(hsla(c.raised))
+            .border_1()
+            .border_color(hsla(c.line))
+            .focus(|style| style.border_color(hsla(c.accent_2)))
+            .rounded(px(9.))
+            .cursor_text()
+            .child(Draft {
+                before,
+                after,
+                focus: focus.clone(),
+                placeholder,
+                ink: c.ink,
+                faint: c.faint,
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .child(icon(Icon::Person, 13., c.muted))
+                    .child(t("leader_chat.you", "You"))
+                    .child(
+                        div()
+                            .text_color(hsla(c.faint))
+                            .child(t("meeting.chat_priority", "Priority")),
+                    )
+                    .child(div().flex_1())
+                    .child(send),
+            )
+            .when_some(error, |el, error| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(hsla(c.bad))
+                        .child(error),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                click_focus.focus(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                this.composer_key(&key, event, cx);
+            }));
+        Column(div().flex_none().child(field))
+    }
+
+    fn composer_key(
+        &mut self,
+        key: &(PathBuf, String),
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &event.keystroke.modifiers;
+        let name = event.keystroke.key.as_str();
+        let paste = (m.control || m.platform) && name == "v";
+        // Escape and the other shortcuts stay with the app.
+        if name == "escape" || ((m.control || m.platform) && !paste) {
+            return;
+        }
+        let pasted = paste
+            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
+            .flatten();
+        cx.stop_propagation();
+        let Some(composer) = cx.default_global::<Composers>().0.get_mut(key) else {
+            return;
+        };
+        if composer.sending {
+            return;
+        }
+        if paste {
+            for ch in pasted.unwrap_or_default().chars() {
+                let ch = match ch {
+                    '\n' | '\r' | '\t' => ' ',
+                    ch if ch.is_control() => continue,
+                    ch => ch,
+                };
+                let mut buffer = [0u8; 4];
+                let text = ch.encode_utf8(&mut buffer);
+                composer.input.key(text, Some(text));
+            }
+        } else {
+            let typed =
+                line_input::typed(event.keystroke.key_char.as_deref(), m.control, m.platform);
+            if composer.input.key(name, typed) == Outcome::Submit {
+                self.send_priority(key, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Writes the draft as a priority message. The draft is cleared only once it is saved.
+    fn send_priority(&mut self, key: &(PathBuf, String), cx: &mut Context<Self>) {
+        let Some(composer) = cx.default_global::<Composers>().0.get_mut(key) else {
+            return;
+        };
+        let text = composer.input.text().trim().to_owned();
+        if composer.sending || text.is_empty() {
+            return;
+        }
+        let event = match &composer.attempt {
+            Some((id, attempted)) if *attempted == text => id.clone(),
+            _ => format!("priority-{}", Utc::now().timestamp_micros()),
+        };
+        composer.attempt = Some((event.clone(), text.clone()));
+        composer.sending = true;
+        composer.error = None;
+        self.change_meeting(key, true, cx, move |meeting, now| {
+            meeting.record_priority_input(Actor::Person, &event, &text, now)?;
+            Ok(())
+        });
+    }
+
+    /// Seats the person in the meeting, or unseats them.
+    fn seat_person(&mut self, key: &(PathBuf, String), join: bool, cx: &mut Context<Self>) {
+        ensure_composer(key, cx);
+        self.change_meeting(key, false, cx, move |meeting, _| {
+            if join {
+                meeting.join_person(Actor::Person)?;
+            } else {
+                meeting.leave_person(Actor::Person)?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Saves `change` in the background, so the meeting goes on meanwhile. A failure shows in the
+    /// message box. `sends_draft` says the change is the draft's message.
+    fn change_meeting(
+        &mut self,
+        key: &(PathBuf, String),
+        sends_draft: bool,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Meeting, DateTime<Utc>) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let key = key.clone();
+        let (room, id) = key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let now = Utc::now();
+                    Meeting::update(&room, &id, now, |meeting| change(meeting, now))
+                        .map(drop)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let saved = result.is_ok();
+                if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&key) {
+                    if sends_draft {
+                        composer.sending = false;
+                        if saved {
+                            composer.input = LineInput::default();
+                            composer.attempt = None;
+                        }
+                    }
+                    composer.error = result.err();
+                }
+                if saved {
+                    this.refresh_planning(&key.0, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn discussion_row(
