@@ -342,46 +342,73 @@ impl RoomiaApp {
             .min_h_0()
             .into_any_element(),
         };
+        let queue_entry = self.history_merge_queue_entry(cx);
+        let has_queue = queue_entry.is_some();
         let head = div()
+            .relative()
             .flex_none()
             .flex()
             .items_center()
             .gap(px(s.pad_small))
             .px(px(s.pad + s.small))
-            .pt(px(s.pad_small + s.tiny))
-            .pb(px(s.small))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .child(text::history_heading())
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(text::history_heading()),
+            )
             .child(div().flex_1())
+            .children(queue_entry)
+            .when(has_queue && count > 0, |el| {
+                el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(hsla(c.line)))
+            })
             .when(count > 0, |el| {
-                el.child(if shown < count {
-                    text::count_of(shown, count)
-                } else if count == 1 {
-                    text::count_one().to_owned()
-                } else {
-                    text::count_many(count)
-                })
-            });
+                el.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(if shown < count {
+                            text::count_of(shown, count)
+                        } else if count == 1 {
+                            text::count_one().to_owned()
+                        } else {
+                            text::count_many(count)
+                        }),
+                )
+            })
+            .children(self.merge_queue_dropdown(cx));
         let list = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(head)
             .when(count > 0, |el| el.child(self.jobs_filter_row(window, cx)))
             .child(body);
         let panel = self.job_panel(window, cx);
+        let split = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .map(|el| match theme.layout.jobs_panel {
+                Side::Right => el.child(list).children(panel),
+                Side::Left => el.children(panel).child(list),
+            });
         div()
             .flex_1()
             .min_h_0()
             .flex()
+            .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
-            .map(|el| match theme.layout.jobs_panel {
-                Side::Right => el.child(list).children(panel),
-                Side::Left => el.children(panel).child(list),
-            })
+            .child(head)
+            .child(split)
             .into_any_element()
     }
 
@@ -1861,7 +1888,7 @@ impl RoomiaApp {
     }
 
     /// Back to the list, from the arrow or Escape.
-    fn close_job_diff(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_job_diff(&mut self, cx: &mut Context<Self>) {
         if self.jobs.close_diff() {
             self.focus_pending = true;
             cx.notify();
