@@ -353,20 +353,22 @@ pub fn park_unfinished(
 ) -> MergeOutcome {
     let log = MergeLog::new(room, id);
     let worktree = &pending.worktree;
-    if worktree
+    // A job with no sealed paths and no deliverables has nothing to land, so it ends as
+    // unfinished (Blocked), never Parked, even with untracked files such as build output (#412).
+    let no_sealed = worktree
         .sealed_paths(&pending.head)
-        .is_ok_and(|paths| paths.is_empty())
-        && worktree
-            .deliverable_paths(&jobs.declared_paths(id))
-            .is_ok_and(|files| files.is_empty())
-        && worktree.ensure_no_untracked_files(&[]).is_ok()
-    {
-        // finish() adds recovery instructions for a retained checkout.
+        .is_ok_and(|paths| paths.is_empty());
+    let no_deliverables = worktree
+        .deliverable_paths(&jobs.declared_paths(id))
+        .is_ok_and(|files| files.is_empty());
+    if no_sealed && no_deliverables {
         let mut outcome = MergeOutcome::new(MergeState::Blocked, format!("unfinished: {left}"));
         outcome.log = Some(log.path.clone());
-        if worktree
-            .cleanup_with_deliverables(&pending.head, &[])
-            .is_some()
+        // Untracked files keep the checkout; it is also retained when cleanup fails.
+        if worktree.ensure_no_untracked_files(&[]).is_err()
+            || worktree
+                .cleanup_with_deliverables(&pending.head, &[])
+                .is_some()
         {
             outcome.recovery = Some(worktree.recovery());
         }

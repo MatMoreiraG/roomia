@@ -650,6 +650,7 @@ fn is_sha(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merge_queue::TestSummary;
 
     fn landing(was: Option<&str>, by: &str) -> OutsideLanding {
         OutsideLanding {
@@ -758,5 +759,29 @@ mod tests {
         assert!(outcome.state.landed());
         assert_eq!(recorded(&outcome.to_value()), Some(landing));
         assert_eq!(recorded(&serde_json::json!({"state": "parked"})), None);
+    }
+
+    /// #413: tests that passed on a commit count for it, so its landing is not a hand landing.
+    #[test]
+    fn previous_passed_tests_prevents_hand_landing_classification() {
+        let commit = "a".repeat(40);
+        // Built from the type: a stored test entry always has every field of `TestSummary`.
+        let previous = MergeOutcome {
+            state: MergeState::Accepted,
+            reason: Some("tests passed; landed".into()),
+            tested: Some(commit.clone()),
+            tests: vec![TestSummary {
+                state: "passed".into(),
+                ..TestSummary::default()
+            }],
+            ..MergeOutcome::default()
+        }
+        .to_value();
+        assert!(gate_passed_on(Some(&previous), &commit));
+        assert!(!gate_passed_on(Some(&previous), &"b".repeat(40)));
+        let mut landing = landing(None, "Test (no Roomia mark)");
+        landing.was = was(&previous);
+        landing.settle_kind();
+        assert_eq!(landing.kind, Some(OutsideKind::Bypass));
     }
 }
