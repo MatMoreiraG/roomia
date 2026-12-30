@@ -38,7 +38,7 @@ mod widgets;
 mod wiki_parts;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     future::poll_fn,
     path::{Path, PathBuf},
@@ -49,8 +49,9 @@ use std::{
 };
 
 use gpui::{
-    Context, FutureExt, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
+    Animation, AnimationExt, Context, FutureExt, IntoElement, ParentElement, Render, SharedString,
+    Styled, Subscription, Task, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    canvas, div, prelude::*, px,
 };
 
 use crate::{
@@ -90,7 +91,7 @@ use widgets::{Fonts, Icon, apply_appearance, hsla, icon, pressable};
 // its interval again after every pass, so a change applies without a restart. The registry read
 // parses every entry and the Jobs read every job record, so their defaults are slower.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Leader,
     Jobs,
@@ -327,6 +328,14 @@ pub struct RoomiaApp {
     /// When the selected room last changed; selection animations only play while it is young.
     selected_at: Option<Instant>,
     tab: Tab,
+    /// The tab shown before the latest switch, while its top-bar slide plays.
+    tab_slide_from: Option<Tab>,
+    /// When the shown tab last changed; the slide only plays while it is young.
+    tab_slid_at: Option<Instant>,
+    /// Counts tab switches, so each one starts its own slide animation.
+    tab_moves: u64,
+    /// Each tab's left edge in the top bar, recorded for the slide's offset.
+    tab_positions: Rc<RefCell<HashMap<Tab, f32>>>,
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
     room_read_revision: u64,
@@ -575,6 +584,10 @@ impl RoomiaApp {
             theme_note,
             wanted: app_settings::startup_room(options.room, &settings),
             tab: Tab::from_setting(&settings.startup.tab),
+            tab_slide_from: None,
+            tab_slid_at: None,
+            tab_moves: 0,
+            tab_positions: Rc::new(RefCell::new(HashMap::new())),
             settings: Arc::new(settings),
             settings_file,
             settings_problem,
@@ -1957,6 +1970,11 @@ impl RoomiaApp {
         self.drop_chat();
         self.dropdown.close();
         let shown = self.shown_tab();
+        if shown != before {
+            self.tab_slide_from = Some(before);
+            self.tab_slid_at = Some(Instant::now());
+            self.tab_moves += 1;
+        }
         let work = shown.on_show();
         // Clicking the tab already shown keeps the keyboard where it is (the Memory editor).
         if shown != before || work.focus_terminal || work.focus_project {
@@ -2156,21 +2174,38 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        let shown = self.shown_tab();
         let (free, free_hover) = match self.shell.details() {
             Some(crate::state::Details::Ready(d)) => (
-                crate::state::free_tokens::label(&d.free_tokens),
+                crate::state::free_tokens::label_parts(&d.free_tokens),
                 crate::state::free_tokens::breakdown(&d.free_tokens),
             ),
             _ => (None, String::new()),
         };
+        // The slide of the tab a switch just activated, while it is young (motion.js).
+        let slide_from = self.tab_slide_from.filter(|_| {
+            sidebar::slide_plays(
+                self.tab_slid_at.map(|at| at.elapsed().as_millis() as u64),
+                theme.motion.tab_slide_ms,
+                motion::moving(),
+            )
+        });
+        // `translateX(old.x - r.x)`: the new tab starts where the old one was.
+        let slide_dx = slide_from.and_then(|from| {
+            let positions = self.tab_positions.borrow();
+            positions
+                .get(&from)
+                .zip(positions.get(&shown))
+                .map(|(from_x, to_x)| from_x - to_x)
+        });
         div()
             .h(px(s.top_bar_height))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.tiny))
-            .px(px(s.pad_small))
-            .bg(hsla(theme.backdrop(c.bar)))
+            .gap(px(s.small))
+            .px(px(14.))
+            .bg(hsla(theme.backdrop(c.sidebar)))
             .border_b_1()
             .border_color(hsla(c.line))
             .when(!self.sidebar_open, |el| {
@@ -2180,48 +2215,126 @@ impl RoomiaApp {
                 )
             })
             .children(self.tabs().into_iter().map(|tab| {
-                let active = tab == self.shown_tab();
-                div()
+                let active = tab == shown;
+                let inner = div()
                     .id(SharedString::from(tab.label()))
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
+                    .h_full()
+                    .px(px(15.))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(s.icon_gap))
-                    .text_size(px(s.text_label))
+                    .gap(px(8.))
+                    .whitespace_nowrap()
+                    .text_size(px(s.text))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| pressable(el, &theme, theme.radii.row))
+                    .text_color(hsla(if active { c.ink } else { c.muted }))
+                    .map(|el| pressable(el, &theme, 0.))
                     .child(icon(
                         tab.icon(),
-                        s.icon_small,
-                        if active { c.text } else { c.faint },
+                        17.0,
+                        if active { c.highlight } else { c.muted },
                     ))
                     .child(tab.label())
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(-1.))
+                                .left(px(8.))
+                                .right(px(8.))
+                                .h(px(2.))
+                                .rounded(px(2.))
+                                .bg(hsla(c.accent_2)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_tab(tab, cx);
                         cx.notify();
-                    }))
+                    }));
+                let body = if active && slide_from.is_some() {
+                    let dx = slide_dx.unwrap_or(0.);
+                    inner
+                        .with_animation(
+                            gpui::ElementId::NamedInteger("tab-slide".into(), self.tab_moves),
+                            Animation::new(Duration::from_millis(theme.motion.tab_slide_ms))
+                                .with_easing(|t| motion::bezier(motion::EASE_OUT, t)),
+                            move |el, t| {
+                                el.relative()
+                                    .left(px(dx * (1. - t)))
+                                    .opacity(0.24 + 0.76 * t)
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    inner.into_any_element()
+                };
+                // Records the wrapper's left edge for the next switch's slide offset; kept
+                // outside the animated tab so the offset does not feed back into it.
+                let positions = self.tab_positions.clone();
+                div().h_full().flex_none().relative().child(body).child(
+                    canvas(
+                        move |bounds, _, _| {
+                            positions
+                                .borrow_mut()
+                                .insert(tab, f32::from(bounds.origin.x));
+                        },
+                        |_, _, _, _| (),
+                    )
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size(px(0.)),
+                )
             }))
             .child(div().flex_1())
-            .when_some(free, |el, text| {
+            .when_some(free, |el, (free, amount, tokens)| {
+                let mut tnum = self.fonts.ui.clone();
+                tnum.features = gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
                 el.child(
                     div()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mx(px(5.))
+                        .flex_none()
+                        .bg(hsla(c.line)),
+                )
+                .child(
+                    div()
                         .id("free-tokens")
+                        .h_full()
                         .max_w(relative_width(0.5))
-                        .overflow_hidden()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .px(px(5.))
+                        .font(tnum)
                         .whitespace_nowrap()
-                        .text_ellipsis()
                         .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
+                        .text_color(hsla(c.muted))
                         .tooltip(widgets::tip(
                             free_hover.into(),
                             theme.clone(),
                             self.fonts.mono.clone(),
                         ))
-                        .child(text),
+                        .map(|el| pressable(el, &theme, 0.))
+                        .child(icon(Icon::Token, 15.0, c.warn))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(free)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(hsla(c.ink))
+                                        .child(amount),
+                                )
+                                .child(tokens),
+                        ),
                 )
             })
     }

@@ -845,6 +845,8 @@ pub struct Motion {
     pub select_ms: u64,
     /// Sidebar opening and closing.
     pub sidebar_ms: u64,
+    /// The slide of the tab a top-bar switch activates.
+    pub tab_slide_ms: u64,
     /// The custom plugin import form opening and closing.
     pub plugin_import_ms: u64,
     /// Chair lines that do not fit scroll; off, they are cut with an ellipsis.
@@ -1313,7 +1315,7 @@ impl Default for Sizes {
             page_pad: 21.0,
             sidebar_width: 244.0,
             bar_height: 40.0,
-            top_bar_height: 48.0,
+            top_bar_height: 51.0,
             sidebar_logo: 25.0,
             sidebar_title: 19.0,
             row_height: 28.0,
@@ -1515,6 +1517,7 @@ impl Default for Motion {
         Self {
             select_ms: 160,
             sidebar_ms: 180,
+            tab_slide_ms: 390,
             plugin_import_ms: 160,
             chair_marquee: true,
             chair_marquee_pause_ms: 700,
