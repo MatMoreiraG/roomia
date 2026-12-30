@@ -20,7 +20,7 @@ use roomia_core::project_git::{self, CommitDetail, CommitFile, DiffText, FileSta
 use super::{
     ProjectView,
     blame::relative_age,
-    commits::{attribution_label, no_ligatures, publish_label},
+    commits::{attribution_label, publish_label},
     file_view::Code,
     revert::revert_button,
 };
@@ -30,7 +30,7 @@ use crate::{
         project_file,
     },
     theme::{Color, Theme},
-    views::widgets::{button, hsla},
+    views::widgets::{button, hsla, no_ligatures},
 };
 
 /// Cap on rendered characters per diff line so minified files do not stall text shaping.
