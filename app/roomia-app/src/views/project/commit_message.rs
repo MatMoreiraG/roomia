@@ -100,7 +100,7 @@ pub(super) mod labels {
     pub fn deferred() -> &'static str {
         t(
             "changes.draft_deferred",
-            "Leader returned a draft, but your message changed meanwhile.",
+            "The leader returned a draft. Your text was kept.",
         )
     }
     pub fn diff_empty() -> &'static str {
@@ -230,10 +230,7 @@ pub(super) enum DraftStatus {
     /// Waiting for the person to review and confirm sending the bounded diff to the leader.
     Confirming(Box<PreparedDraft>),
     /// Submitting or delivering the `leader_input` request.
-    Sending {
-        request_id: Option<String>,
-        snapshot_version: u64,
-    },
+    Sending { snapshot_version: u64 },
     /// Delivered and acknowledged; waiting for the leader's drafted commit message.
     Waiting {
         request_id: String,
@@ -255,16 +252,14 @@ pub(super) enum DraftStatus {
         request_id: Option<String>,
         reason: String,
     },
-    /// The leader returned a draft after the person typed in the message box; never overwrites
-    /// unless the person clicks "Use draft".
+    /// The leader returned a draft that could not go into the message box without replacing the
+    /// person's text; it replaces it only if the person clicks "Use draft".
     Deferred { draft: String },
 }
 
 /// Update emitted by [`RoomiaApp`] as the `leader_input` request progresses.
 pub(super) enum DraftUpdate {
-    Sending {
-        request_id: Option<String>,
-    },
+    Sending,
     Waiting {
         request_id: String,
     },
@@ -380,11 +375,13 @@ impl CommitDraft {
                 .background_spawn(async move {
                     let room = Room::open(&room_dir)?;
                     let plan = commit_plan::prepare(&room, &selected)?;
-                    Ok::<_, anyhow::Error>(build_prepared_draft(plan.paths(), plan.diff()))
+                    Ok::<_, anyhow::Error>(plan)
                 })
                 .await
                 .map_err(|error| format!("{error:#}"));
             this.update(cx, |view, cx| {
+                // Built here: the preview's scroll handle cannot cross threads.
+                let prepared = prepared.map(|plan| build_prepared_draft(plan.paths(), plan.diff()));
                 view.changes.commit.draft.finish_prepare(generation, prepared);
                 cx.notify();
             })
@@ -432,7 +429,6 @@ impl CommitDraft {
             return;
         };
         self.status = DraftStatus::Sending {
-            request_id: None,
             snapshot_version: edit_version,
         };
         cx.emit(ProjectEvent::SendCommitMessage {
@@ -493,11 +489,8 @@ impl CommitDraft {
         }
         let snapshot_version = self.snapshot_version().unwrap_or(edit_version);
         match update {
-            DraftUpdate::Sending { request_id } => {
-                self.status = DraftStatus::Sending {
-                    request_id,
-                    snapshot_version,
-                };
+            DraftUpdate::Sending => {
+                self.status = DraftStatus::Sending { snapshot_version };
                 (true, None)
             }
             DraftUpdate::Waiting { request_id } => {
@@ -1183,13 +1176,7 @@ impl RoomiaApp {
                     if !app.project.read(cx).commit_draft_is_current(generation) {
                         return Ok(false);
                     }
-                    app.update_commit_draft(
-                        generation,
-                        DraftUpdate::Sending {
-                            request_id: Some(submitted_id.clone()),
-                        },
-                        cx,
-                    );
+                    app.update_commit_draft(generation, DraftUpdate::Sending, cx);
                     app.deliver_to_claude(&room, &submitted_id, cx)?;
                     Ok::<bool, &'static str>(true)
                 });
@@ -1275,12 +1262,9 @@ impl RoomiaApp {
                 };
                 let submitted_id = req.id.clone();
                 let (initial, stop) = match req.state {
-                    LeaderInputState::Queued | LeaderInputState::Sending => (
-                        DraftUpdate::Sending {
-                            request_id: Some(submitted_id.clone()),
-                        },
-                        false,
-                    ),
+                    LeaderInputState::Queued | LeaderInputState::Sending => {
+                        (DraftUpdate::Sending, false)
+                    }
                     LeaderInputState::Acknowledged => (
                         DraftUpdate::Waiting {
                             request_id: submitted_id.clone(),
@@ -1372,12 +1356,9 @@ impl RoomiaApp {
                     true,
                 ),
                 None => match input_state {
-                    Ok(LeaderInputState::Queued | LeaderInputState::Sending) => (
-                        DraftUpdate::Sending {
-                            request_id: Some(request_id.clone()),
-                        },
-                        false,
-                    ),
+                    Ok(LeaderInputState::Queued | LeaderInputState::Sending) => {
+                        (DraftUpdate::Sending, false)
+                    }
                     Ok(LeaderInputState::Acknowledged) => (
                         DraftUpdate::Waiting {
                             request_id: request_id.clone(),

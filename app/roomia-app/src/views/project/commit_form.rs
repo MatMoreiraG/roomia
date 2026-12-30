@@ -29,6 +29,7 @@ use roomia_core::{
 use super::{
     ProjectView,
     commit_detail::{ParsedDiff, parse_diff, render_diff_rows, render_truncated_banner},
+    commit_message::{self, CommitDraft, DraftUpdate},
     commits::no_ligatures,
     file_view::Code,
 };
@@ -168,8 +169,12 @@ pub(super) struct CommitForm {
     phase: Phase,
     /// In-flight prepare or commit task.
     task: Option<Task<()>>,
-    /// Brief non-modal confirmation shown after a clean commit.
+    /// Brief non-modal confirmation shown after a clean commit or an applied leader draft.
     notice: Option<String>,
+    /// Counts changes to `message`, so a leader draft never replaces later typing.
+    edit_version: u64,
+    /// "Ask the leader to write it" request.
+    pub(super) draft: CommitDraft,
 }
 
 impl CommitForm {
@@ -180,6 +185,8 @@ impl CommitForm {
             phase: Phase::Idle,
             task: None,
             notice: None,
+            edit_version: 0,
+            draft: CommitDraft::default(),
         }
     }
 
@@ -189,6 +196,7 @@ impl CommitForm {
         self.phase = Phase::Idle;
         self.task = None;
         self.notice = None;
+        self.draft.reset();
     }
 
     /// Called when the Changes sub-tab leaves the screen. Keeps a running commit so it finishes
@@ -198,19 +206,72 @@ impl CommitForm {
             self.phase = Phase::Idle;
             self.task = None;
         }
+        self.draft.on_hide();
     }
 
     pub(super) fn is_modal_open(&self) -> bool {
-        !matches!(self.phase, Phase::Idle)
+        !matches!(self.phase, Phase::Idle) || self.draft.is_modal_open()
     }
 
     /// Closes the modal unless a commit is actively executing.
     pub(super) fn close_modal(&mut self, cx: &mut Context<ProjectView>) {
+        self.draft.close_modal(cx);
         if !matches!(self.phase, Phase::Idle | Phase::Committing) {
             self.phase = Phase::Idle;
             self.task = None;
             cx.notify();
         }
+    }
+
+    /// Opens the review of the checked files' diff before asking the leader for a message.
+    pub(super) fn start_draft(
+        &mut self,
+        state: &state::ProjectChanges,
+        room_dir: PathBuf,
+        cx: &mut Context<ProjectView>,
+    ) {
+        if !matches!(self.phase, Phase::Idle) {
+            return;
+        }
+        self.notice = None;
+        self.draft.start_prepare(state, room_dir, cx);
+    }
+
+    pub(super) fn confirm_draft_send(
+        &mut self,
+        room: Option<PathBuf>,
+        cx: &mut Context<ProjectView>,
+    ) {
+        self.draft.confirm_send(room, self.edit_version, cx);
+    }
+
+    /// Applies a leader request update. The draft goes into the message box only if the box is
+    /// empty and untouched since the request was sent.
+    pub(super) fn apply_draft_update(&mut self, generation: u64, update: DraftUpdate) -> bool {
+        let can_apply = matches!(self.phase, Phase::Idle) && self.message.text().trim().is_empty();
+        let (changed, draft) =
+            self.draft.apply_update(generation, update, self.edit_version, can_apply);
+        if let Some(draft) = draft {
+            self.set_draft_message(draft);
+        }
+        changed
+    }
+
+    /// Replaces the message with a kept draft, on the person's explicit request.
+    pub(super) fn apply_deferred_draft(&mut self, cx: &mut Context<ProjectView>) {
+        if !matches!(self.phase, Phase::Idle) {
+            return;
+        }
+        if let Some(draft) = self.draft.take_deferred() {
+            self.set_draft_message(draft);
+            cx.notify();
+        }
+    }
+
+    fn set_draft_message(&mut self, draft: String) {
+        self.message.set_text(draft);
+        self.edit_version = self.edit_version.wrapping_add(1);
+        self.notice = Some(commit_message::labels::ready().to_owned());
     }
 
     /// Builds a [`CommitPlan`] off-thread from the exact checked rows and opens the preview modal.
@@ -314,6 +375,8 @@ impl CommitForm {
         match result {
             Ok(committed) => {
                 self.message = ComposerState::new();
+                // A draft asked for the committed changes is stale.
+                self.draft.reset();
                 if committed.warnings.is_empty() {
                     self.phase = Phase::Idle;
                     self.notice = Some(labels::committed(short_sha(&committed.oid)));
@@ -375,6 +438,7 @@ impl CommitForm {
             return InputKeyEffect::Handled;
         }
         self.notice = None;
+        let before = self.message.text().to_owned();
         match key {
             "enter" => {
                 self.message.insert_newline();
@@ -402,6 +466,9 @@ impl CommitForm {
                     self.message.insert_text(typed);
                 }
             },
+        }
+        if self.message.text() != before {
+            self.edit_version = self.edit_version.wrapping_add(1);
         }
         InputKeyEffect::Handled
     }
@@ -482,6 +549,21 @@ impl CommitForm {
                 }))
             });
 
+        let can_ask = !busy && !self.draft.is_busy() && !conflicts && checked > 0;
+        let ask_btn = button(theme, "changes-draft-ask", commit_message::labels::ask(), false)
+            .when(!can_ask, |el| {
+                el.cursor_default().opacity(theme.opacity.stopped)
+            })
+            .when(can_ask, |el| {
+                el.on_click(cx.listener(|view, _, window, cx| {
+                    view.focus(window, cx);
+                    if let Some(root) = view.changes.root().map(Path::to_owned) {
+                        let room_dir = view.room_dir(&root);
+                        view.changes.start_commit_message_draft(room_dir, cx);
+                    }
+                }))
+            });
+
         Some(
             div()
                 .flex_none()
@@ -507,12 +589,15 @@ impl CommitForm {
                         .child(notice)
                 }))
                 .child(input)
+                .children(self.draft.render_status(theme, cx))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(s.pad_small))
+                        .child(ask_btn)
                         .child(commit_btn),
                 ),
         )
@@ -526,7 +611,7 @@ impl CommitForm {
         cx: &mut Context<ProjectView>,
     ) -> Option<Stateful<Div>> {
         if matches!(self.phase, Phase::Idle) {
-            return None;
+            return self.draft.render_modal(theme, code, cx);
         }
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -634,7 +719,7 @@ enum InputKeyEffect {
 }
 
 /// True when any working-tree change is conflicted.
-fn has_conflicts(state: &state::ProjectChanges) -> bool {
+pub(super) fn has_conflicts(state: &state::ProjectChanges) -> bool {
     state
         .rows()
         .iter()

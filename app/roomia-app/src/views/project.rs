@@ -416,7 +416,7 @@ impl ProjectView {
         self.changes.commit.draft.is_current(generation)
     }
 
-    pub(super) fn apply_commit_draft_update(
+    fn apply_commit_draft_update(
         &mut self,
         generation: u64,
         update: commit_message::DraftUpdate,
