@@ -1121,7 +1121,7 @@ impl ProjectPrs {
 
         let pane = pane.child(self.render_toolbar(theme, cx));
 
-        if self.remote_task.is_some() {
+        if self.remote_task.is_some() && self.state.repository().is_none() {
             return pane.child(message(labels::loading().into()));
         }
         if let Some(error) = self.state.remote_error() {
