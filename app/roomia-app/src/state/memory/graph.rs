@@ -1,5 +1,17 @@
 use super::*;
 
+/// All 3D memory graph shapes in selector display order.
+pub const GRAPH_SHAPES: [GraphShape; 3] =
+    [GraphShape::Brain, GraphShape::World, GraphShape::Galaxy];
+
+const fn shape_index(shape: GraphShape) -> usize {
+    match shape {
+        GraphShape::Brain => 0,
+        GraphShape::World => 1,
+        GraphShape::Galaxy => 2,
+    }
+}
+
 /// Where the graph was last painted, in window pixels. The paint writes it; pointer events and
 /// the next frame read it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -186,6 +198,8 @@ pub struct GraphState {
     pub(super) filter_rev: u64,
     /// Active 3D memory graph shape (`Brain`, `World`, or `Galaxy`).
     pub(super) shape: GraphShape,
+    /// Last camera state saved per 3D shape so switching shapes keeps each view's pan and zoom.
+    pub(super) shape_cameras: [Option<Camera>; 3],
     /// Immutable 3D shape and note buffers prepared off the UI thread, swapped in O(1).
     pub(super) shape_buffer: Option<Arc<ShapeBuffer>>,
 }
@@ -476,9 +490,50 @@ impl GraphState {
     }
 
     /// Active 3D memory graph shape (`Brain`, `World`, or `Galaxy`).
-    #[allow(dead_code)]
     pub fn shape(&self) -> GraphShape {
         self.shape
+    }
+
+    /// Switches the active 3D shape, saving the current shape's camera and restoring the target
+    /// shape's last camera (or the default overview if it has not been visited yet). Returns
+    /// whether the active shape changed.
+    pub fn set_shape(&mut self, target: GraphShape) -> bool {
+        if self.shape == target {
+            return false;
+        }
+        self.switch_shape_camera(target);
+        true
+    }
+
+    /// Sets the active shape before any buffer is loaded (or restores the chosen shape when an
+    /// older rebuild lands) without altering saved per-shape cameras.
+    pub(super) fn set_initial_shape(&mut self, shape: GraphShape) {
+        self.shape = shape;
+    }
+
+    /// Saved or active camera state for `shape`.
+    #[cfg(test)]
+    pub fn camera_for_shape(&self, shape: GraphShape) -> Camera {
+        if self.shape == shape {
+            self.camera
+        } else {
+            self.shape_cameras[shape_index(shape)].unwrap_or_default()
+        }
+    }
+
+    fn switch_shape_camera(&mut self, target: GraphShape) {
+        let viewport = self.camera.viewport;
+        let mut leaving = self.camera;
+        leaving.fling([0.0, 0.0]);
+        self.shape_cameras[shape_index(self.shape)] = Some(leaving);
+        self.shape = target;
+        let mut next = self.shape_cameras[shape_index(target)].unwrap_or_default();
+        next.viewport = viewport;
+        next.fling([0.0, 0.0]);
+        self.camera = next;
+        self.hover = None;
+        self.hover_region = None;
+        self.drag = Drag::None;
     }
 
     /// Immutable 3D shape and note buffers prepared off the UI thread for the whole vault.
@@ -492,7 +547,6 @@ impl GraphState {
     /// Creates an off-thread job to re-project the current shape buffer onto `target` without
     /// rebuilding adjacency, importance, lands, or filters. Returns `None` when the active
     /// buffer is already prepared for `target`.
-    #[allow(dead_code)]
     pub fn shape_switch_job(&self, target: GraphShape) -> Option<ShapeSwitchJob> {
         let current = self.shape_buffer();
         if current.is_some_and(|buf| buf.shape == target) {
@@ -507,12 +561,13 @@ impl GraphState {
 
     /// Swaps in a finished off-thread shape re-projection in O(1), returning the retired buffer
     /// so the caller can drop it off the UI thread. Ignores stale jobs from an older graph build.
-    #[allow(dead_code)]
     pub fn apply_shape_switch(&mut self, built: BuiltShape) -> Option<Arc<ShapeBuffer>> {
         if built.build != self.build {
             return None;
         }
-        self.shape = built.buffer.shape;
+        if self.shape != built.buffer.shape {
+            self.switch_shape_camera(built.buffer.shape);
+        }
         if let Some(open) = &mut self.region {
             open.whole.shape_buffer = Some(built.buffer.clone());
         }
