@@ -337,6 +337,33 @@ impl Jobs {
         }))
     }
 
+    /// Cancels one turn of the conversation on `selector`. Earlier replies and results stay.
+    ///
+    /// A waiting turn is the only one that changes. The running turn is cancelled as
+    /// [`Jobs::cancel`] cancels its job: the process stops and, as after every turn that does not
+    /// finish, the conversation is over, so the turns behind it are cancelled too.
+    pub fn cancel_turn(&self, selector: &str, turn: TurnId) -> Result<Value> {
+        let lock = self.lock()?;
+        let job = self.read_selected(selector)?;
+        if job.status.pending() && running_turn(&job) == Some(turn) {
+            // The cancel takes the lock itself and checks the turn again.
+            drop(lock);
+            let leader = std::env::var_os("ROOMIA_ROLE").is_none();
+            let mut cancelled = self.cancel_for(&job.id, leader, Some(turn))?;
+            cancelled["turn"] = json!(turn);
+            return Ok(cancelled);
+        }
+        let thread = ThreadId::new(job.id.clone())?;
+        Thread::cancel_queued(self.room_dir()?, &thread, turn, CANCELLED_ERROR)?;
+        Ok(json!({
+            "id": job.id,
+            "chair": job.chair,
+            "label": job.label(),
+            "status": job.status,
+            "turn": turn,
+        }))
+    }
+
     /// Saves `new` at the end of the queue of the conversation on `selector`, or finds the turn
     /// its operation already saved. The caller holds the jobs lock.
     fn enqueue_turn(&self, selector: &str, mut new: NewTurn) -> Result<(Job, Turn)> {
@@ -759,6 +786,59 @@ mod tests {
             [done("one"), done("two"), done("reply 2"), done("reply 3")]
         );
         assert_eq!(fs::read_to_string(jobs.path(id, "md")?)?, "reply 4");
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_turn_keeps_earlier_replies_and_the_other_turns() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let id = "cv0024";
+        conversation_job(&jobs, id)?;
+        fs::write(jobs.path(id, "md")?, "reply 1")?;
+        jobs.hold_conversation(id, 6, ConversationOnLimit::Cancel)?;
+        let one = enqueue(&jobs, id, "one")?.id;
+        let two = enqueue(&jobs, id, "two")?.id;
+        enqueue(&jobs, id, "three")?;
+        assert_eq!(start_queued(&jobs, id)?.as_deref(), Some("one"));
+
+        jobs.cancel_turn(id, two)?;
+        assert_eq!(jobs.read(id)?.status, Status::Running);
+        jobs.finish(id, Ok(conversation_reply()))?;
+        assert!(jobs.cancel_turn(id, one).is_err());
+
+        // A turn prepared for its runner still reads queued, and is the running one. No
+        // process is signalled for a job that has no seat yet.
+        let mut job = jobs
+            .locked(|| jobs.prepare_next_turn(id))?
+            .context("no turn to start")?;
+        let three = running_turn(&job).context("not a queued turn")?;
+        job.pid = process::id();
+        job.stamp_process();
+        job.status = Status::Queued;
+        jobs.save(&job)?;
+        let four = enqueue(&jobs, id, "four")?.id;
+        assert!(jobs.cancel_for(id, true, Some(four)).is_err());
+        jobs.cancel_turn(id, three)?;
+
+        let job = jobs.read(id)?;
+        assert_eq!(job.status, Status::Failed);
+        assert!(job.conversation.is_none());
+        let turn = |text: &str, state| (text.to_owned(), state);
+        assert_eq!(
+            turn_states(&jobs, id)?,
+            [
+                turn("one", DeliveryState::Completed),
+                turn("two", DeliveryState::Cancelled),
+                turn("three", DeliveryState::Cancelled),
+                turn("reply 1", DeliveryState::Completed),
+                turn("next reply", DeliveryState::Completed),
+                turn("four", DeliveryState::Cancelled),
+            ]
+        );
+        assert_eq!(fs::read_to_string(jobs.path(id, "md")?)?, "next reply");
         Ok(())
     }
 
