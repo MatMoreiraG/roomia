@@ -10,14 +10,16 @@ use gpui::{
 use roomia_term::element::CellMetrics;
 
 use super::{
-    project::{ProjectView, render_claims_panel},
+    project::{ProjectView, render_claims_panel, words as file_words},
     widgets::hsla,
 };
 use crate::{
     state::{
         highlight::{TokenClass, class_color},
         line_claims::LineClaimsState,
-        project_file::{Preview, load_preview, row_spans},
+        project_file::{
+            Preview, grouped, human_bytes, load_preview, preview_line_label, row_spans,
+        },
     },
     theme::Theme,
 };
@@ -32,10 +34,7 @@ mod words {
         t("project_preview.reading", "Reading file…")
     }
     pub fn binary_file() -> &'static str {
-        t("project_preview.binary_file", "binary file")
-    }
-    pub fn empty_file() -> &'static str {
-        t("project.file_empty", "This file is empty.")
+        t("project_preview.binary_file", "Binary file")
     }
     pub fn too_large() -> &'static str {
         t(
@@ -51,6 +50,7 @@ struct RowStyle {
     pad: f32,
     raised: gpui::Hsla,
     hover: gpui::Hsla,
+    muted: gpui::Hsla,
     /// Indexed by `TokenClass`.
     colors: [gpui::Hsla; 8],
 }
@@ -114,6 +114,7 @@ impl ProjectPreview {
             pad,
             raised,
             hover,
+            muted,
             colors,
         } = style;
         let Some(Ok(Preview::Text {
@@ -127,11 +128,14 @@ impl ProjectPreview {
             return Vec::new();
         };
         let selected_line = self.claims.target().map(|(_, line)| line);
-        let width = *max_cols as f32 * cell.width + 2. * pad;
+        let number_width =
+            line_numbers.last().map_or(1, |line| line.ilog10() + 1) as f32 * cell.width + pad;
+        let width = *max_cols as f32 * cell.width + number_width + 2. * pad;
         range
             .filter_map(|ix| rows.get(ix).map(|line| (ix, line)))
             .map(|(ix, line)| {
-                let line_number = line_numbers.get(ix).copied().unwrap_or(ix + 1);
+                let line_number = line_numbers[ix];
+                let label = preview_line_label(line_numbers, ix);
                 let active = selected_line == Some(line_number);
                 let row = row_spans(line, tokens.get(ix).map_or(&[], Vec::as_slice));
                 let highlights = row
@@ -151,6 +155,7 @@ impl ProjectPreview {
                 div()
                     .id(("project-preview-line", ix))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .h(px(cell.height))
                     .w(px(width))
@@ -159,6 +164,15 @@ impl ProjectPreview {
                     .cursor_pointer()
                     .when(active, |el| el.bg(raised))
                     .hover(move |style| style.bg(hover))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(number_width))
+                            .pr(px(pad))
+                            .text_right()
+                            .text_color(muted)
+                            .children(label.map(|number| number.to_string())),
+                    )
                     .child(StyledText::new(row.text).with_highlights(highlights))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_preview_line(line_number, window, cx);
@@ -183,6 +197,7 @@ impl ProjectPreview {
             pad,
             raised: hsla(c.raised),
             hover: hsla(c.hover),
+            muted: hsla(c.muted),
             // In the order of `TokenClass`.
             colors: [
                 TokenClass::Plain,
@@ -231,18 +246,47 @@ impl ProjectPreview {
                 .child(div().min_w_0().truncate().child(path.clone()))
                 .children(actions),
         );
+        let pane = pane.children(self.result.as_ref().and_then(|result| {
+            let preview = result.as_ref().ok()?;
+            let mut facts = Vec::new();
+            if let Preview::Text {
+                line_numbers,
+                truncated: false,
+                ..
+            } = preview
+            {
+                facts.push(file_words::lines_count(&grouped(
+                    line_numbers.last().copied().unwrap_or(0),
+                )));
+            }
+            facts.push(human_bytes(preview.bytes()));
+            facts.extend(preview.language_name().map(str::to_owned));
+            Some(
+                message(facts.join(" · ").into())
+                    .text_size(px(s.text_small))
+                    .border_b_1()
+                    .border_color(hsla(c.line_soft)),
+            )
+        }));
         match &self.result {
             None => pane.child(message(words::reading().into())),
-            Some(Err(error)) => pane.child(message(error.clone().into())),
-            Some(Ok(Preview::Binary)) => pane.child(message(words::binary_file().into())),
+            Some(Err(error)) => pane.child(message(error.clone().into()).text_color(hsla(c.warn))),
+            Some(Ok(Preview::Binary { .. })) => pane.child(message(words::binary_file().into())),
+            Some(Ok(Preview::Image { .. })) => pane.child(message(file_words::image_file().into())),
             Some(Ok(Preview::Text { rows, .. })) if rows.is_empty() => {
-                pane.child(message(words::empty_file().into()))
+                pane.child(message(file_words::file_empty().into()))
             }
             Some(Ok(Preview::Text {
-                rows, truncated, ..
+                rows,
+                truncated,
+                lossy,
+                ..
             })) => pane
                 .when(*truncated, |el| {
-                    el.child(message(words::too_large().into()))
+                    el.child(message(words::too_large().into()).text_color(hsla(c.warn)))
+                })
+                .when(*lossy, |el| {
+                    el.child(message(file_words::not_utf8().into()).text_color(hsla(c.warn)))
                 })
                 .child(
                     div()
