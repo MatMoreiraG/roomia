@@ -46,8 +46,9 @@ fn a_provides_only_plugin_can_omit_the_module() {
 
 #[test]
 fn a_manifest_can_declare_build_details_and_scoped_permissions() {
-    let text = HELLO
-        .replace(
+    let text = HELLO.split("[build]").next().unwrap();
+    let text =
+        text.replace(
             "api = \"0.1\"",
             r#"api = "0.1"
 min_roomia = "0.13.0"
@@ -59,8 +60,7 @@ lease_days = 2"#,
             "common = [\"settings\", \"timer\"]",
             r#"common = ["settings", "timer", "surface", "data"]
 dangerous = ["net", "notes", "jobs", "files"]"#,
-        )
-        + r#"
+        ) + r#"
 
 [build]
 rev = "4b1d9c0e7a2f3b6d8e1c4a5f9b0d2e7c3a6f8b1d"
