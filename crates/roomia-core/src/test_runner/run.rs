@@ -45,11 +45,47 @@ pub(crate) fn run_with_progress(
     finished: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
+    run_plan(
+        checkout,
+        CommandPlan {
+            normal: cmds,
+            ..CommandPlan::default()
+        },
+        opts,
+        sandbox,
+        cancelled,
+        starting,
+        finished,
+        waiting,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct CommandPlan<'a> {
+    pub quick: &'a [TestCmd],
+    pub normal: &'a [TestCmd],
+    pub quick_timeout: Duration,
+    /// On a job's own checkout, a timeout or a missing tool is left to the candidate.
+    pub defer_unavailable: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_plan(
+    checkout: &Path,
+    plan: CommandPlan<'_>,
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: impl Fn() -> bool,
+    starting: impl Fn(&TestCmd),
+    finished: impl Fn(&TestCmd),
+    waiting: impl Fn(&str),
+) -> TestOutcome {
     // Remove any waiting mark left before the run (e.g. by a slot or memory wait) even when
     // the run returns early because it was cancelled before `admission::acquire` ran.
     let _waiting = opts.admission.as_ref().and_then(admission::waiting_guard);
     let _queued = opts.admission.as_ref().and_then(admission::queued_guard);
-    if cmds.is_empty() {
+    let command_count = plan.quick.len() + plan.normal.len();
+    if command_count == 0 {
         return TestOutcome::unverified("no test command configured or detected");
     }
 
@@ -72,9 +108,9 @@ pub(crate) fn run_with_progress(
         },
         None => None,
     };
-    let mut commands = Vec::with_capacity(cmds.len());
+    let mut commands = Vec::with_capacity(command_count);
     let mut stop_reason: Option<String> = None;
-    for cmd in cmds {
+    for (index, cmd) in plan.quick.iter().chain(plan.normal).enumerate() {
         if let Some(reason) = &stop_reason {
             commands.push(TestCommandOutcome::skipped(cmd, reason.clone()));
             continue;
@@ -105,11 +141,25 @@ pub(crate) fn run_with_progress(
             core_share(cores.get(), admission::held_gate_slots(gate))
         });
         let test_threads = nextest::test_threads(opts, share);
+        let quick = index < plan.quick.len();
         let opts = RunOpts {
+            timeout: if quick {
+                plan.quick_timeout
+            } else {
+                opts.timeout
+            },
             gate_test_threads: opts.gate_test_threads.or(share),
             ..opts.clone()
         };
-        let outcome = run_one(checkout, cmd, &opts, test_threads, sandbox, &cancelled);
+        let outcome = run_one(
+            checkout,
+            cmd,
+            &opts,
+            test_threads,
+            sandbox,
+            &cancelled,
+            quick && plan.defer_unavailable,
+        );
         finished(cmd);
         if matches!(outcome.state, TestState::Failed | TestState::TimedOut) && !cancelled() {
             stop_reason = Some(skip_reason_for(&outcome));
@@ -118,7 +168,7 @@ pub(crate) fn run_with_progress(
     }
     // A cancel that stopped before every command ran must not read as a pass, nor may a run with
     // any skipped command.
-    let cancelled_short = commands.len() < cmds.len();
+    let cancelled_short = commands.len() < command_count;
     let has_skipped = commands.iter().any(|cmd| cmd.state == TestState::Skipped);
 
     let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
@@ -157,9 +207,8 @@ pub(crate) fn run_with_progress(
 
     let reason = (state == TestState::Unverified).then(|| {
         format!(
-            "cancelled after {} of {} test commands",
+            "cancelled after {} of {command_count} test commands",
             commands.len(),
-            cmds.len()
         )
     });
 
@@ -209,6 +258,7 @@ fn run_one(
     test_threads: usize,
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
+    defer_unavailable: bool,
 ) -> TestCommandOutcome {
     let folder = command_folder(checkout, cmd);
     let cargo = is_cargo_test(&cmd.command);
@@ -226,7 +276,7 @@ fn run_one(
     let root = checkout.join(cargo_root(checkout, &cmd.folder));
     let as_written = match nextest::steps(&cmd.command, &folder, &root, opts, sandbox, cancelled) {
         nextest::Choice::Nextest(steps) => {
-            return nextest::Runner {
+            let mut outcome = nextest::Runner {
                 cmd,
                 dir: &folder,
                 steps,
@@ -237,6 +287,15 @@ fn run_one(
                 learn,
             }
             .run();
+            if defer_unavailable && outcome.timed_out {
+                outcome.state = TestState::Skipped;
+                outcome.timed_out = false;
+                outcome.skip_reason = Some(format!(
+                    "timed out after {} s on the job checkout; deferred to the candidate",
+                    opts.timeout.as_secs_f64()
+                ));
+            }
+            return outcome;
         }
         nextest::Choice::AsWritten(why) => why,
     };
@@ -262,6 +321,7 @@ fn run_one(
     if !execution.success
         && !execution.timed_out
         && !execution.killed
+        && !(defer_unavailable && execution.program_missing)
         && opts.retry_failed
         && !cancelled()
     {
@@ -306,7 +366,19 @@ fn run_one(
         };
     }
 
-    let state = if execution.timed_out {
+    let skip_reason = if defer_unavailable && execution.timed_out {
+        Some(format!(
+            "timed out after {} s on the job checkout; deferred to the candidate",
+            opts.timeout.as_secs_f64()
+        ))
+    } else if defer_unavailable && execution.program_missing {
+        Some("program not found on the job checkout; deferred to the candidate".into())
+    } else {
+        None
+    };
+    let state = if skip_reason.is_some() {
+        TestState::Skipped
+    } else if execution.timed_out {
         TestState::TimedOut
     } else if execution.success {
         if retried {
@@ -332,14 +404,14 @@ fn run_one(
         command: cmd.command.clone(),
         state,
         status: execution.status,
-        timed_out: execution.timed_out,
+        timed_out: execution.timed_out && skip_reason.is_none(),
         killed: execution.killed,
         low_memory: execution.low_memory,
         retried,
         first_failure,
         excerpt,
         counts,
-        skip_reason: None,
+        skip_reason,
     }
 }
 
@@ -497,9 +569,14 @@ mod tests {
             .dir
             .join(format!("{}.slot", std::process::id()));
         let held_at_start = std::cell::Cell::new(0);
-        let outcome = run_with_progress(
+        let outcome = run_plan(
             dir.path(),
-            &[cmd("", "true"), cmd("", "true")],
+            CommandPlan {
+                quick: &[cmd("", "true")],
+                normal: &[cmd("", "true")],
+                quick_timeout: Duration::from_secs(5),
+                defer_unavailable: false,
+            },
             &options,
             None,
             || false,

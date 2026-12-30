@@ -249,7 +249,7 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize, timeout: Duration
 /// not a code failure, followed by any commands skipped after it. A timeout has no failing test
 /// to list, so no failure lines follow.
 fn timeout_digest(outcome: &TestOutcome, timeout: Duration) -> String {
-    let secs = timeout.as_secs();
+    let secs = timeout.as_secs_f64();
     let mut lines: Vec<String> = outcome
         .commands
         .iter()

@@ -264,7 +264,7 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             return Ok(outcome);
         }
-        if let Tested::Ran { run, .. } = &tested
+        if let Tested::Ran { run, timeout, .. } = &tested
             && !run.is_passed()
         {
             let reason = if let Some(reason) = out_of_memory_reason(run, &step.entry.id) {
@@ -272,7 +272,7 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else if run.state == TestState::TimedOut {
                 format!(
                     "a test command timed out after {} s on the candidate; nothing landed",
-                    policy.merge.test_timeout.as_secs()
+                    timeout.as_secs_f64()
                 )
             } else if run.killed() {
                 "oom: a test command was killed by SIGKILL on the candidate, most likely because \

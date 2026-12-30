@@ -481,7 +481,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Text,
         applies: Applies::Live,
         default: DefaultValue::Text(""),
-        help: "Root verification command; empty means no test gate.",
+        help: "Verification command for the workspace root.",
     },
     RoomField {
         key: "tests.always",
@@ -491,6 +491,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::StringList(&[]),
         help: "Relative folders whose tests run on every change.",
+    },
+    RoomField {
+        key: "tests.quick_timeout",
+        section: "tests",
+        label: "Quick check timeout",
+        kind: FieldKind::Duration,
+        applies: Applies::Live,
+        default: DefaultValue::Text("120s"),
+        help: "Time limit per quick check on the job checkout and merge candidate.",
     },
     RoomField {
         key: "check.enabled",
@@ -1041,6 +1050,21 @@ mod tests {
 
     fn no_accounts(_: &str) -> Result<Option<AccountDir>> {
         Ok(None)
+    }
+
+    #[test]
+    fn room_settings_show_quick_checks_as_configured() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = "[tests]\nquick = ['style', {command = 'platform', folder = 'app'}]\nquick_timeout = '5s'";
+        fs::write(dir.path().join("room.toml"), config)?;
+        let table: toml::Table = toml::from_str(config)?;
+        let rows = for_room(dir.path(), None, no_accounts)?;
+        for name in ["quick", "quick_timeout"] {
+            let key = format!("tests.{name}");
+            let row = rows.iter().find(|row| row.key == key).unwrap();
+            assert_eq!(row.value.as_ref(), table["tests"].get(name));
+        }
+        Ok(())
     }
 
     #[test]

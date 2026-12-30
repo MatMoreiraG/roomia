@@ -15,6 +15,7 @@ pub(super) struct Execution {
     pub(super) success: bool,
     pub(super) status: Option<i32>,
     pub(super) timed_out: bool,
+    pub(super) program_missing: bool,
     pub(super) killed: bool,
     pub(super) low_memory: bool,
     pub(super) tail: String,
@@ -309,6 +310,17 @@ pub(super) fn execute_capturing(
         capture.stop_leftovers();
     }
 
+    // POSIX shells use 127 when a program cannot be found. A missing executable can also
+    // prevent the shell from starting, so recognize ENOENT when its working directory exists.
+    let program_missing = match &result {
+        Ok(output) => output.status.code() == Some(127),
+        Err(error) => {
+            dir.is_dir()
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        }
+    };
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
@@ -379,6 +391,7 @@ pub(super) fn execute_capturing(
         success,
         status,
         timed_out,
+        program_missing,
         killed,
         low_memory,
         tail,
