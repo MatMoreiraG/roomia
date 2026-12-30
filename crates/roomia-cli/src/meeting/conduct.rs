@@ -91,9 +91,9 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
     let question = conduct(
         room.path(),
         meeting,
-        |seat| {
+        |session, seat| {
             eprintln!("Guest {seat} has the floor.");
-            guest::turn_command(room, meeting, seat).map(|_| ())
+            guest::run_turn(room, session, seat).map(|_| ())
         },
         |meeting| {
             let live = live_leader(room)?;
@@ -162,9 +162,10 @@ pub(super) fn decide_command(room: &Room, meeting: &str, request: &str) -> Resul
 fn conduct(
     room: &Path,
     id: &str,
-    mut call: impl FnMut(u8) -> Result<()>,
+    mut call: impl FnMut(&guest::Session<'_>, u8) -> Result<()>,
     mut leader: impl FnMut(&Meeting) -> Result<ControlFlow<String>>,
 ) -> Result<Option<String>> {
+    let session = guest::Session::open(room, id)?;
     loop {
         let meeting = Meeting::load(room, id)?;
         let Some(step) = meeting.next_step() else {
@@ -175,7 +176,8 @@ fn conduct(
             NextAction::Planned(Phase::Guest(seat))
                 if !meeting.time_is_up(Utc::now()) && !meeting.has_pending_checks() =>
             {
-                if let Err(error) = call(seat) {
+                if let Err(error) = call(&session, seat) {
+                    session.ensure_finished().context(error.to_string())?;
                     eprintln!("Guest {seat}: {error:#}");
                     skip(room, id, seat, &error)?;
                 }
@@ -626,12 +628,13 @@ mod tests {
     fn run(
         room: &Path,
         id: &str,
-        call: impl FnMut(u8) -> Result<()>,
+        mut call: impl FnMut(u8) -> Result<()>,
         answers: &[&str],
     ) -> Result<Vec<String>> {
         let mut answers = answers.iter();
         let mut questions = Vec::new();
-        let stopped = conduct(room, id, call, |_| {
+        let guest = |_: &guest::Session<'_>, seat| call(seat);
+        let stopped = conduct(room, id, guest, |_| {
             let request = question(room, id)?;
             let answer = answers
                 .next()
@@ -643,6 +646,31 @@ mod tests {
         assert_eq!(stopped, None);
         assert!(answers.next().is_none(), "the leader was not asked enough");
         Ok(questions)
+    }
+
+    #[test]
+    fn conductor_keeps_the_session_while_waiting_for_the_leader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let stopped = conduct(
+            room,
+            &id,
+            |_, _| panic!("unexpected guest"),
+            |_| {
+                let contender = conduct(
+                    room,
+                    &id,
+                    |_, _| panic!("second call"),
+                    |_| panic!("second question"),
+                );
+                assert!(contender.is_err());
+                Ok(ControlFlow::Break("waiting".into()))
+            },
+        )?;
+        assert_eq!(stopped.as_deref(), Some("waiting"));
+        guest::Session::open(room, &id)?;
+        Ok(())
     }
 
     #[test]
@@ -871,7 +899,7 @@ mod tests {
         let id = started(room, Limits::default())?;
         let called = std::cell::RefCell::new(Vec::new());
         let mut leader_steps = Vec::new();
-        let call = |seat| {
+        let call = |_: &guest::Session<'_>, seat| {
             called.borrow_mut().push(seat);
             reply(room, &id, seat, &format!("Point of {seat}."))?;
             if seat == 1 {
@@ -928,7 +956,7 @@ mod tests {
         let id = started(room, Limits::default())?;
         let called = std::cell::RefCell::new(Vec::new());
         let mut leader_steps = Vec::new();
-        let call = |seat| {
+        let call = |_: &guest::Session<'_>, seat| {
             called.borrow_mut().push(seat);
             reply(room, &id, seat, &format!("Point of {seat}."))?;
             if seat == 1 {

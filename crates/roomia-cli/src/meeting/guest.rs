@@ -4,10 +4,13 @@
 //! turns are follow-ups on that job, so they resume the same session or fail: a guest never goes
 //! on in another session. Every turn here is read-only, also for a guest that may edit.
 
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use roomia_core::{
     access::JobAccess,
     adapter::{Effort, Turn, Usage},
@@ -22,9 +25,10 @@ use roomia_core::{
     },
     prompt_checks::asks_to_run_tests,
     roles::{Policy, Role},
-    room::Room,
+    room::{Room, atomic_write},
     route::Settings as Routing,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::calls::{self, Options};
@@ -42,12 +46,153 @@ struct Ask {
 }
 
 pub(super) fn turn_command(room: &Room, meeting: &str, seat: u8) -> Result<String> {
+    let session = Session::open(room.path(), meeting)?;
+    run_turn(room, &session, seat)
+}
+
+/// A conductor and a standalone guest command share this lock. Leader answers and
+/// priority input still use only the short lock in Meeting::update.
+pub(super) struct Session<'a> {
+    room: &'a Path,
+    id: &'a str,
+    journal: PathBuf,
+    _lock: roomia_platform::lock::HeldLock,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Action {
+    seat: u8,
+    round: u32,
+    sequence: u64,
+    reply: Option<Reply>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    job: String,
+    text: String,
+    usage: Usage,
+    at: DateTime<Utc>,
+}
+
+impl Action {
+    fn start(meeting: &Meeting, seat: u8) -> Self {
+        Self {
+            seat,
+            round: meeting.round(),
+            sequence: super::conduct::last_sequence(meeting),
+            reply: None,
+        }
+    }
+
+    // Priority input does not take the floor away. A skip or speech consumes it,
+    // even if the same seat immediately gets another turn.
+    fn current(&self, meeting: &Meeting) -> bool {
+        meeting.round() == self.round
+            && meeting.phase() == Some(Phase::Guest(self.seat))
+            && !meeting
+                .events()
+                .iter()
+                .rev()
+                .take_while(|e| e.sequence > self.sequence)
+                .any(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::Speaker {
+                            speaker: Speaker::Guest(_),
+                            ..
+                        } | EventKind::Skip { .. }
+                    )
+                })
+    }
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn open(room: &'a Path, id: &'a str) -> Result<Self> {
+        let path = Meeting::path(room, id)?;
+        let lock = roomia_platform::lock::hold(&path.with_extension("session.lock"))
+            .with_context(|| format!("cannot acquire meeting {id} session"))?;
+        let session = Self {
+            room,
+            id,
+            journal: path.with_extension("action"),
+            _lock: lock,
+        };
+        if session.journal.try_exists()? {
+            let action = serde_json::from_slice(&fs::read(&session.journal)?)?;
+            session.finish(&action)?;
+        }
+        Ok(session)
+    }
+
+    fn save(&self, action: &Action) -> Result<()> {
+        atomic_write(&self.journal, &serde_json::to_vec(action)?)
+    }
+
+    /// Commit speech and usage together. After a crash between commit and cleanup,
+    /// the consumed floor makes replay a no-op. Never resend an uncertain call.
+    fn finish(&self, action: &Action) -> Result<()> {
+        let seat = action.seat;
+        let event = format!("guest.{seat}.{}.{}", action.round, action.sequence);
+        let now = Utc::now();
+        Meeting::update(self.room, self.id, now, |meeting| {
+            if !action.current(meeting) {
+                return Ok(());
+            }
+            let Some(reply) = &action.reply else {
+                meeting.skip_guest(
+                    &event,
+                    seat,
+                    "Guest call interrupted before its reply was saved.",
+                    now,
+                )?;
+                return Ok(());
+            };
+            let speaker = Speaker::Guest(seat);
+            let job = Some(reply.job.clone());
+            meeting.speak(
+                &event,
+                NewTurn {
+                    speaker,
+                    kind: TurnKind::Message,
+                    text: reply.text.clone(),
+                    job: job.clone(),
+                    edited: false,
+                },
+                reply.at,
+            )?;
+            meeting.add_event(
+                &format!("{event}.usage"),
+                EventKind::Usage {
+                    speaker,
+                    job,
+                    tokens: (reply.usage != Usage::default()).then_some(reply.usage),
+                },
+                reply.at,
+            )?;
+            Ok(())
+        })?;
+        fs::remove_file(&self.journal)?;
+        Ok(())
+    }
+
+    pub(super) fn ensure_finished(&self) -> Result<()> {
+        ensure!(
+            !self.journal.try_exists()?,
+            "guest action still pending; restart the meeting conductor to recover it"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn run_turn(room: &Room, session: &Session<'_>, seat: u8) -> Result<String> {
+    let meeting = session.id;
     let permissions = |guest: &Guest| {
         let routing = Routing::load(room.path())?;
         let instance = Instance::resolve(room, &routing, &guest.runs_on.account)?;
         guest.permissions(instance.adapter(), &routing, &Policy::load(room)?)
     };
-    let (job, text) = take_turn(room.path(), meeting, seat, permissions, |mut ask| {
+    let (job, text) = take_turn(session, seat, permissions, |mut ask| {
         // The first turn is sent as a packet, which this check skips. A follow-up has no such
         // mark, and a refused one ends the conversation and its session with it.
         if ask.job.is_some() && RoomPolicy::load(room.path())?.check.enabled {
@@ -64,13 +209,12 @@ pub(super) fn turn_command(room: &Room, meeting: &str, seat: u8) -> Result<Strin
 /// Gives guest `seat` its turn through `call` and records the reply with its spending. Returns
 /// the job and the reply. A failed call records nothing.
 fn take_turn(
-    room: &Path,
-    id: &str,
+    session: &Session<'_>,
     seat: u8,
     permissions: impl FnOnce(&Guest) -> Result<Permissions>,
     call: impl FnOnce(Ask) -> Result<Value>,
 ) -> Result<(String, String)> {
-    let meeting = Meeting::load(room, id)?;
+    let meeting = Meeting::load(session.room, session.id)?;
     match meeting.next_step() {
         None => bail!("the meeting is not running"),
         Some(NextAction::Priority(_)) => bail!("the leader has not answered the person yet"),
@@ -95,51 +239,62 @@ fn take_turn(
         guest.runs_on.account
     );
 
-    let jobs: Vec<&str> = meeting
+    let previous = meeting
         .turns()
         .iter()
         .filter(|turn| turn.speaker == Speaker::Guest(seat))
-        .filter_map(|turn| turn.job.as_deref())
-        .collect();
-    let previous = jobs.last().map(|job| (*job).to_owned());
-    let number = jobs.len() + 1;
+        .rev()
+        .find_map(|turn| turn.job.clone());
+    let mut action = Action::start(&meeting, seat);
     let ask = Ask {
         role,
         job: previous.clone(),
         prompt: prompt(&meeting, &guest, previous.is_none()),
         guest,
     };
-    let result = call(ask)?;
-
-    let job = result["id"].as_str().context("the call has no job ID")?;
-    ensure!(
-        previous.as_deref().is_none_or(|previous| previous == job),
-        "guest {seat} answered in job {job} instead of its own"
-    );
-    let reply = Turn::from_job_result(&result);
-    let event = format!("guest.{seat}.{number}");
-    let turn = NewTurn {
-        speaker: Speaker::Guest(seat),
-        kind: TurnKind::Message,
-        text: reply.text.clone(),
-        job: Some(job.to_owned()),
-        edited: false,
+    session.save(&action)?;
+    let result = call(ask).and_then(|result| {
+        let job = result["id"].as_str().context("the call has no job ID")?;
+        ensure!(
+            previous.as_deref().is_none_or(|previous| previous == job),
+            "guest {seat} answered in job {job} instead of its own"
+        );
+        let reply = Turn::from_job_result(&result);
+        ensure!(
+            !reply.text.trim().is_empty(),
+            "job {job} returned an empty reply"
+        );
+        let at = Utc::now();
+        ensure!(
+            !meeting.time_is_up(at),
+            "the time limit is spent; job {job} has the reply"
+        );
+        Ok(Reply {
+            job: job.to_owned(),
+            text: reply.text,
+            usage: reply.usage,
+            at,
+        })
+    });
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(error) => {
+            fs::remove_file(&session.journal)?;
+            return Err(error);
+        }
     };
-    let usage = EventKind::Usage {
-        speaker: Speaker::Guest(seat),
-        job: Some(job.to_owned()),
-        // An agent that reported nothing is not one that spent nothing.
-        tokens: (reply.usage != Usage::default()).then_some(reply.usage),
-    };
-    let now = Utc::now();
-    Meeting::update(room, id, now, |meeting| {
-        meeting.speak(&event, turn, now)?;
-        meeting.add_event(&format!("{event}.usage"), usage, now)
-    })
-    .with_context(|| {
-        format!("guest {seat} replied, but the meeting did not record it; job {job} has the reply")
-    })?;
-    Ok((job.to_owned(), reply.text))
+    let output = (reply.job.clone(), reply.text.clone());
+    action.reply = Some(reply);
+    session
+        .save(&action)
+        .and_then(|()| session.finish(&action))
+        .with_context(|| {
+            format!(
+                "guest {seat} replied in job {}, but saving its turn failed",
+                output.0
+            )
+        })?;
+    Ok(output)
 }
 
 /// The options of a read-only turn. A follow-up takes its model and role from its job.
@@ -361,11 +516,92 @@ mod tests {
     /// One turn with a fake agent; returns what the agent was asked.
     fn turn(room: &Path, id: &str, seat: u8, reply: Result<Value>) -> (Option<Ask>, Result<()>) {
         let mut asked = None;
-        let done = take_turn(room, id, seat, permissions(""), |ask| {
-            asked = Some(ask);
-            reply
+        let done = Session::open(room, id).and_then(|session| {
+            take_turn(&session, seat, permissions(""), |ask| {
+                asked = Some(ask);
+                reply
+            })
         });
         (asked, done.map(|_| ()))
+    }
+
+    #[test]
+    fn a_live_call_excludes_only_its_own_meeting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        let other = started(room)?;
+        let session = Session::open(room, &id)?;
+        take_turn(&session, 1, permissions(""), |_| {
+            let (ask, result) = turn(room, &id, 1, Ok(reply("duplicate", "Again.")));
+            assert!(ask.is_none() && result.is_err());
+            turn(room, &other, 1, Ok(reply("other", "Independent."))).1?;
+            Meeting::update(room, &id, Utc::now(), |meeting| {
+                meeting.record_priority_input(Actor::Person, "p", "Wait.", Utc::now())
+            })?;
+            Ok(reply("first", "Done."))
+        })?;
+        let meeting = Meeting::load(room, &id)?;
+        assert!(meeting.has_pending_priority());
+        assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_call_is_skipped_once_without_resending() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        let action = Action::start(&Meeting::load(room, &id)?, 1);
+        Session::open(room, &id)?.save(&action)?;
+        let (asked, result) = turn(room, &id, 1, Ok(reply("duplicate", "Again.")));
+        assert!(asked.is_none() && result.is_err());
+        turn(room, &id, 2, Ok(reply("second", "Next."))).1?;
+        let meeting = Meeting::load(room, &id)?;
+        assert_eq!(meeting.phase(), Some(Phase::Complete));
+        assert_eq!(
+            meeting
+                .events()
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::Skip { seat: 1, .. }))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_replays_a_saved_reply_and_usage_only_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        let mut action = Action::start(&Meeting::load(room, &id)?, 1);
+        action.reply = Some(Reply {
+            job: "first".into(),
+            text: "Done.".into(),
+            at: Utc::now(),
+            usage: Usage {
+                input_tokens: 7,
+                ..Usage::default()
+            },
+        });
+        Session::open(room, &id)?.save(&action)?;
+        // Simulate a second interruption after commit but before journal removal.
+        Session::open(room, &id)?.save(&action)?;
+        let (asked, result) = turn(room, &id, 1, Ok(reply("duplicate", "Again.")));
+        assert!(asked.is_none() && result.is_err());
+        let meeting = Meeting::load(room, &id)?;
+        assert_eq!(meeting.turns().len(), 2);
+        assert_eq!(meeting.turns()[1].job.as_deref(), Some("first"));
+        let spent = meeting.token_usage();
+        assert_eq!(
+            spent
+                .of(Speaker::Guest(1))
+                .and_then(|s| s.exact())
+                .map(|s| s.input_tokens),
+            Some(7)
+        );
+        Ok(())
     }
 
     #[test]
@@ -446,7 +682,9 @@ mod tests {
         assert!(ask.is_none() && done.is_err());
 
         let intern = permissions("[codex]\nrole = 'intern'");
-        let refused = take_turn(room, &id, 1, intern, |_| panic!("called an intern"));
+        let refused = take_turn(&Session::open(room, &id)?, 1, intern, |_| {
+            panic!("called an intern")
+        });
         assert!(refused.is_err());
 
         Meeting::update(room, &id, Utc::now(), |meeting| {
