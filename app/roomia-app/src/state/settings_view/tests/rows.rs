@@ -133,18 +133,18 @@ fn advanced_rows_are_listed_apart_whether_or_not_their_key_is_set() -> anyhow::R
     .run(&page, false)?;
     let page = read_routing_with(Some(dir.path()), None, &[])?;
     MiscAction {
-        key: "routing.codex.tiers".into(),
-        value: Some(vec!["heavy".to_owned()].into()),
+        key: "routing.codex.routes".into(),
+        value: Some(vec!["review".to_owned()].into()),
     }
     .run(&page, false)?;
     let page = read_routing_with(Some(dir.path()), None, &[])?;
     let row = routing_row(&page, "routing.codex.weight").unwrap();
     assert!(row.field.advanced && row.editable && row.resettable);
     assert_eq!(row.value, "13");
-    let tiers = routing_row(&page, "routing.codex.tiers").unwrap();
-    assert!(tiers.field.advanced && tiers.editable);
-    assert_eq!(tiers.value, "heavy");
-    assert_eq!(tiers.marker, Some("(custom)"));
+    let routes = routing_row(&page, "routing.codex.routes").unwrap();
+    assert!(!routes.field.advanced && routes.editable);
+    assert_eq!(routes.value, "review");
+    assert_eq!(routes.marker, Some("(custom)"));
     Ok(())
 }
 

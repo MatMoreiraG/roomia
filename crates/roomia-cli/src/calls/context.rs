@@ -15,7 +15,8 @@ pub(super) struct CallContext<'a> {
     pub(super) detached: bool,
     pub(super) strict: bool,
     pub(super) auto: bool,
-    pub(super) tier: Tier,
+    /// The level the leader names, else the one guessed from the task.
+    pub(super) level: Level,
 }
 
 impl<'a> CallContext<'a> {
@@ -42,7 +43,11 @@ impl<'a> CallContext<'a> {
         let detached = policy.runner()? == Runner::Detached;
         let strict = options.mcp || detached;
         let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
-        let tier = options.tier.unwrap_or_else(|| infer_tier(task));
+        let level = options
+            .leader
+            .as_ref()
+            .and_then(|ask| ask.level)
+            .unwrap_or_else(|| menu::guess(task).1);
         Ok(Self {
             room,
             task,
@@ -55,7 +60,7 @@ impl<'a> CallContext<'a> {
             detached,
             strict,
             auto,
-            tier,
+            level,
         })
     }
 }
@@ -72,7 +77,6 @@ pub(super) fn choose_agents(
         ref settings,
         ref jobs,
         auto,
-        tier,
         ..
     } = *cx;
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
@@ -92,15 +96,7 @@ pub(super) fn choose_agents(
         *id = job.id;
         vec![instance]
     } else if auto {
-        let decision = route_task(
-            room,
-            task,
-            options
-                .tier
-                .or_else(|| options.kind.is_none().then_some(tier)),
-            options.kind.as_deref(),
-            settings,
-        )?;
+        let decision = route_task(room, task, options.kind.as_deref(), settings)?;
         // Auto skips an agent another room reserved (#178); when every candidate is reserved the
         // call is refused with the first reason, the same words an explicit call gets.
         let mut reserved = None;

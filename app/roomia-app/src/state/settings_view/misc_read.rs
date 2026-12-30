@@ -562,20 +562,11 @@ pub(super) fn read_routing_with(
                                 ("models" | "args", Some(raw)) if raw.is_array() => raw.to_string(),
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
-                                ("tiers", None) => {
-                                    ranking.map_or_else(String::new, |(tiers, _, _)| {
-                                        tiers
-                                            .iter()
-                                            .map(|tier| tier.name())
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    })
-                                }
                                 ("enabled", None) => {
-                                    ranking.is_some_and(|(_, enabled, _)| enabled).to_string()
+                                    ranking.is_some_and(|(enabled, _)| enabled).to_string()
                                 }
                                 ("weight", None) => ranking
-                                    .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
+                                    .map_or_else(String::new, |(_, weight)| weight.to_string()),
                                 _ => String::new(),
                             };
                             let (field, role_menu) = if field.key == "role" {
