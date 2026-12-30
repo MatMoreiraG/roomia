@@ -48,6 +48,7 @@ mod listing;
 #[allow(dead_code)]
 mod pull_threads;
 mod pulls;
+mod remotes;
 mod watch;
 use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
 pub(super) use claims::render_claims_panel;
@@ -144,6 +145,7 @@ pub(super) struct ProjectView {
     watch: Option<Task<()>>,
     repo: ProjectRepoState,
     repo_watch: Option<Task<()>>,
+    remotes: remotes::ProjectRemotes,
     history: watch::History,
 
     editor: String,
@@ -197,6 +199,7 @@ impl ProjectView {
             watch: None,
             repo: ProjectRepoState::new(),
             repo_watch: None,
+            remotes: remotes::ProjectRemotes::new(cx),
             history: Default::default(),
             editor: String::new(),
             project_editor: String::new(),
@@ -301,6 +304,8 @@ impl ProjectView {
             self.repo_watch = None;
             cx.notify();
         }
+        self.remotes
+            .sync(root.map(|root| (root.to_owned(), self.room_dir(root))));
         self.issues
             .sync(root, shown && self.sub == ProjectSub::Issues, cx);
         self.ci
@@ -508,6 +513,7 @@ impl Render for ProjectView {
         };
         if let Some(body) = body {
             let header = self.header(cx);
+            let remotes = self.remotes_panel(window, cx);
             return div()
                 .id("project")
                 .track_focus(&self.focus)
@@ -519,6 +525,7 @@ impl Render for ProjectView {
                 .flex_col()
                 .bg(hsla(theme.backdrop(c.base)))
                 .child(header)
+                .children(remotes)
                 .child(body);
         }
         self.load_history(cx);
@@ -537,6 +544,7 @@ impl Render for ProjectView {
         };
         let index = self.read.as_ref().and_then(|read| read.as_ref().ok());
         let header = self.header(cx);
+        let remotes = self.remotes_panel(window, cx);
 
         let list = match (&self.source, &self.read) {
             (ProjectSource::NoRoom, _) => self.message(words::select_room()).into_any_element(),
@@ -635,6 +643,7 @@ impl Render for ProjectView {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .child(header)
+            .children(remotes)
             .when(index.is_some_and(|read| read.index.capped), |el| {
                 el.child(self.message(words::showing_up_to(self.file_cap)))
             })
