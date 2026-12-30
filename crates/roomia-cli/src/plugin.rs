@@ -21,6 +21,8 @@ use roomia_plugin::{
     market,
 };
 
+use crate::cli::common::{plain_line, redraws_terminal};
+
 #[derive(Subcommand)]
 pub enum Action {
     /// Validate DIR/manifest.toml.
@@ -67,7 +69,7 @@ pub enum LogAction {
         /// Only this call, such as net.fetch, or every call of one interface, such as net.
         #[arg(long)]
         call: Option<String>,
-        /// Print each record as it is stored, as one JSON object per line.
+        /// Print each record as one JSON object per line.
         #[arg(long)]
         json: bool,
     },
@@ -167,14 +169,11 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                 }
                 LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&dir)),
                 LogAction::Export { id, file } => {
-                    ensure!(
-                        file.symlink_metadata().is_err(),
-                        "{} already exists",
-                        file.display()
-                    );
-                    let exported = activity_log::export(&dir, &id, &std::path::absolute(&file)?)?;
-                    println!("{}: {} records.", file.display(), exported.lines);
-                    exit_with(report_log("", Ok(exported.report)));
+                    let report = activity_log::export(&dir, &id, &file).map(|exported| {
+                        println!("{}: {} records.", file.display(), exported.lines);
+                        exported.report
+                    });
+                    exit_with(report_log("", report));
                 }
             }
         }
@@ -206,13 +205,6 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `text` for the terminal. A log holds text that a plugin or whoever changed the file chose.
-fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
 fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
     let shown = match activity_log::show(dir, id, filter) {
         Ok(shown) => shown,
@@ -225,9 +217,9 @@ fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     for record in &shown.records {
         if json {
-            // JSON leaves DEL and the C1 controls bare. Escaped, the line means the same.
+            // JSON leaves some of these bare. Escaped, the line means the same.
             for c in record.to_line().trim_end().chars() {
-                if c.is_control() {
+                if redraws_terminal(c) {
                     write!(out, "\\u{:04x}", u32::from(c))?;
                 } else {
                     write!(out, "{c}")?;
@@ -235,7 +227,7 @@ fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
             }
             writeln!(out)?;
         } else {
-            writeln!(out, "{}", plain(&activity_log::format_record(record)))?;
+            writeln!(out, "{}", plain_line(&activity_log::format_record(record)))?;
         }
     }
     if shown.unreadable_lines > 0 {
@@ -249,7 +241,7 @@ fn report_log(prefix: &str, report: Result<VerifyReport, LogError>) -> i32 {
     let report = match report {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("{prefix}{}", plain(&error.to_string()));
+            eprintln!("{prefix}{}", plain_line(&error.to_string()));
             return error.exit_code();
         }
     };
@@ -261,7 +253,7 @@ fn report_log(prefix: &str, report: Result<VerifyReport, LogError>) -> i32 {
         Status::Broken { seq, reason } => format!("Broken at seq {seq}: {reason}"),
         Status::AnchorsBroken { n, reason } => format!("Broken at anchor {n}: {reason}"),
     };
-    println!("{prefix}{}", plain(&line));
+    println!("{prefix}{}", plain_line(&line));
     report.exit_code()
 }
 
@@ -277,7 +269,7 @@ fn verify_all_logs(dir: &Path) -> i32 {
     }
     let codes: Vec<i32> = reports
         .into_iter()
-        .map(|(id, report)| report_log(&format!("{}: ", plain(&id)), report))
+        .map(|(id, report)| report_log(&format!("{}: ", plain_line(&id)), report))
         .collect();
     if codes.contains(&1) {
         return 1;

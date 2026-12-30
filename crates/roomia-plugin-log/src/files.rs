@@ -92,8 +92,8 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> LogError + '_ {
 /// `$XDG_STATE_HOME/roomia/plugins/log`, falling back to `~/.local/state/roomia/plugins/log`.
 pub fn default_dir() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
@@ -181,6 +181,36 @@ pub fn segments(dir: &Path, id: &str) -> Result<Vec<PathBuf>, LogError> {
     Ok(paths)
 }
 
+/// One segment's path and bytes.
+pub(crate) type Segment = (PathBuf, Vec<u8>);
+
+/// Every segment in chain order. A running plugin may rotate its log during the read, which would
+/// skip a segment, so the read starts again when the list changed meanwhile, up to ten times.
+pub(crate) fn read_segments(dir: &Path, id: &str) -> Result<Vec<Segment>, LogError> {
+    let mut paths = segments(dir, id)?;
+    let mut tries = 0;
+    loop {
+        let read = paths
+            .iter()
+            .map(|path| Ok((path.clone(), read_file(path).map_err(io_err(path))?)))
+            .collect();
+        let now = segments(dir, id)?;
+        tries += 1;
+        if now == paths || tries == 10 {
+            return read;
+        }
+        paths = now;
+    }
+}
+
+/// Reading a pipe or a device could wait or go on forever.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    fs::read(path)
+}
+
 /// Plugin ids that have a segment or a head in `dir`.
 pub(crate) fn plugin_ids(dir: &Path) -> Result<BTreeSet<String>, LogError> {
     let mut ids = BTreeSet::new();
@@ -260,7 +290,7 @@ pub enum HeadState {
 
 pub fn read_head(dir: &Path, id: &str) -> Result<HeadState, LogError> {
     let path = head_path(dir, id);
-    let bytes = match fs::read(&path) {
+    let bytes = match read_file(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HeadState::Missing),
         Err(e) => return Err(io_err(&path)(e)),

@@ -6,7 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use roomia_plugin_log::{
     Anchors, Decision, Entry, Filter, Kind, Note, Options, Plugin, Reason, Status, Writer,
-    current_path, export, head_path, segments, show, verify, verify_all, verify_export,
+    anchors_path, current_path, export, head_path, segments, show, verify, verify_all,
+    verify_export,
 };
 
 const ID: &str = "hello";
@@ -591,4 +592,45 @@ fn anchor_is_due_after_the_count() {
     assert_eq!(anchor.n, 3);
     writer.close().unwrap();
     assert_eq!(assert_intact(dir).anchors, 3);
+}
+
+#[test]
+fn a_log_that_rotates_while_it_is_read_verifies_and_exports_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("log");
+    let options = Options {
+        max_segment_bytes: 1_500,
+        flush_interval: std::time::Duration::ZERO,
+        ..Options::default()
+    };
+    let mut writer = open(&dir, options);
+    writer.append(entry(1)).unwrap();
+    let running = std::thread::spawn(move || {
+        for i in 2..=150 {
+            writer.append(entry(i)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        writer.close().unwrap();
+    });
+    let mut n = 0;
+    while !running.is_finished() {
+        n += 1;
+        assert_intact(&dir);
+        let dest = tmp.path().join(format!("{n}.jsonl"));
+        let exported = export(&dir, ID, &dest).unwrap();
+        assert_eq!(exported.lines, exported.report.records);
+        assert!(verify_export(&dest, ID).unwrap().is_intact());
+    }
+    running.join().unwrap();
+    assert_eq!(assert_intact(&dir).records, 150);
+}
+
+#[test]
+fn verify_all_reports_broken_anchors_that_name_no_plugin() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(verify_all(tmp.path()).unwrap().is_empty());
+    fs::write(anchors_path(tmp.path()), "garbage\n").unwrap();
+    let checked = verify_all(tmp.path()).unwrap();
+    assert_eq!(checked[0].0, "anchors");
+    assert_eq!(checked[0].1.as_ref().unwrap().exit_code(), 1);
 }

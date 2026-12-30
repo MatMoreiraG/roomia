@@ -150,7 +150,7 @@ not checked against what roomia uses there today):
 | `$XDG_CONFIG_HOME/roomia/plugins/grants.toml` | grants, written only by the app or a terminal |
 | `$XDG_CONFIG_HOME/roomia/plugins/market/` | fetched marketplace indexes and revocation list |
 | `$XDG_STATE_HOME/roomia/plugins/log/ID.jsonl` | activity log, plus `ID.head` |
-| `$XDG_STATE_HOME/roomia/plugins/anchors.jsonl` | chain anchors for all plugins |
+| `$XDG_STATE_HOME/roomia/plugins/log/anchors.jsonl` | chain anchors for all plugins |
 
 There is no list of enabled plugins and no quarantine folder. An installed plugin runs when the
 user starts it, and quarantine revokes its grants and stops its runtime.
