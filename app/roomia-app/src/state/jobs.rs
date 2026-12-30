@@ -21,6 +21,7 @@ use roomia_core::{
 };
 
 use super::{
+    chat_format::{self, SpanKind},
     line_input::{LineInput, Outcome},
     merge::Diff,
     room::JobState,
@@ -1045,8 +1046,21 @@ fn report_label(line: &str) -> Option<(usize, &str)> {
 pub fn done_and_left(reply: &str) -> (Option<String>, Option<String>) {
     let mut found: [Vec<&str>; 2] = Default::default();
     let mut current = None;
-    for line in display_report(reply).lines() {
-        let text = if let Some((label, rest)) = report_label(line) {
+    let reply = display_report(reply);
+    // Lines of a fenced block are kept as written: no labels, headings or dropped blank lines.
+    let fences: Vec<_> = chat_format::parse(reply)
+        .into_iter()
+        .filter(|span| matches!(span.kind, SpanKind::FencedCode { .. }))
+        .map(|span| span.range)
+        .collect();
+    let mut offset = 0;
+    for whole in reply.split_inclusive('\n') {
+        let fenced = fences.iter().any(|fence| fence.contains(&offset));
+        offset += whole.len();
+        let line = whole.trim_end_matches(['\r', '\n']);
+        let text = if fenced {
+            line
+        } else if let Some((label, rest)) = report_label(line) {
             current = Some(label);
             rest
         } else if line.starts_with('#') {
@@ -1056,7 +1070,7 @@ pub fn done_and_left(reply: &str) -> (Option<String>, Option<String>) {
             line.trim_end()
         };
         if let Some(lines) = current.and_then(|label| found.get_mut(label))
-            && !text.is_empty()
+            && (fenced || !text.is_empty())
         {
             lines.push(text);
         }
@@ -1898,6 +1912,18 @@ mod tests {
         assert_eq!(
             done_and_left(example).0.as_deref(),
             Some("documented.\n```\n@@claim Example\n@@quote x 1-2\n```")
+        );
+    }
+
+    #[test]
+    fn done_keeps_fenced_code_as_written() {
+        let reply = "Done: added.\n```sh\n# build\n\nleft: x  \n```\nLeft: nothing";
+        assert_eq!(
+            done_and_left(reply),
+            (
+                Some("added.\n```sh\n# build\n\nleft: x  \n```".into()),
+                Some("nothing".into())
+            )
         );
     }
 

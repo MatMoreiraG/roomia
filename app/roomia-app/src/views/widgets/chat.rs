@@ -19,7 +19,7 @@ use super::{
     Fonts, Icon, agent_icon,
     chat_activity::{ActivityEmit, ActivityEvent, ActivityExpansion, activity_fold},
     chat_links::{LinkContext, LinkTarget, resolve_message},
-    chat_prose::ChatProse,
+    chat_prose::Prose,
     hsla, icon,
 };
 use crate::{
@@ -271,30 +271,6 @@ impl Rich {
             links: LinkContext::new(tasks, files),
             additions,
         }
-    }
-}
-
-/// The text of one message. Its selection lives as long as the row is drawn.
-#[derive(IntoElement)]
-struct Prose {
-    key: SharedString,
-    text: String,
-    theme: Arc<Theme>,
-    fonts: Fonts,
-}
-
-impl RenderOnce for Prose {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            key,
-            text,
-            theme,
-            fonts,
-        } = self;
-        let prose =
-            window.use_keyed_state(key, cx, |_, cx| ChatProse::new(&text, theme, fonts, cx));
-        prose.update(cx, |prose, cx| prose.set_text(&text, cx));
-        prose
     }
 }
 
