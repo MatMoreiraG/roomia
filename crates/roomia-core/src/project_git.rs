@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::workspace;
 
 pub mod branches;
+pub mod sync;
 pub mod write_guard;
 
 /// Default maximum number of bytes read from a single diff command before truncating.

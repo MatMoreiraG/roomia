@@ -226,23 +226,25 @@ impl RoomiaApp {
             words::update_summaries(),
             words::about_summaries(),
         );
-        let PageRebuild::Planned { days, agents } = self.memory.page_rebuild else {
+        let Some((days, agents)) = self.memory.page_rebuild.counts() else {
             return card
                 .child(words::computing_plan())
                 .child(self.vault_buttons(None, cx))
                 .into_any_element();
         };
-        let start = button(
-            &self.theme,
-            "memory-summaries-run",
-            words::start_rebuild(),
-            true,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)));
+        let start = self.memory.page_rebuild.run_selection().is_some().then(|| {
+            button(
+                &self.theme,
+                "memory-summaries-run",
+                words::start_rebuild(),
+                true,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
+        });
         card.child(self.vault_count(words::day_pages(), days))
             .child(self.vault_count(words::agent_pages(), agents))
             .child(self.vault_cost(words::free().to_owned()))
-            .child(self.vault_buttons(Some(start), cx))
+            .child(self.vault_buttons(start, cx))
             .into_any_element()
     }
 
@@ -275,9 +277,13 @@ impl RoomiaApp {
         .detach();
     }
 
-    /// `Vault::rebuild` on a background thread, then reads the notes again.
+    /// `Vault::rebuild_selected` for the pages chosen in the dialog, on a background thread, then
+    /// reads the notes again.
     pub(super) fn rebuild_memory_pages(&mut self, cx: &mut Context<Self>) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some(selection) = self.memory.page_rebuild.run_selection() else {
             return;
         };
         if !self.memory.page_rebuild.start() {
@@ -285,10 +291,12 @@ impl RoomiaApp {
         }
         let rebuild_room = room.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::state::memory_read::rebuild_pages(&rebuild_room) })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::state::memory_read::rebuild_pages(&rebuild_room, selection)
+                    })
+                    .await;
             let _ = this.update(cx, |app, cx| {
                 app.memory.page_rebuild.finish(result);
                 if app.shell.selected() == Some(room.as_path()) {

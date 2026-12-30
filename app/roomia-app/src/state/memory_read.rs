@@ -14,7 +14,7 @@ use roomia_core::{
     room::Room,
     settings::TomlFile,
     vault::{
-        NoteActor, RebuildReport, Vault,
+        NoteActor, RebuildReport, RebuildSelection, Vault,
         affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
         inventory, is_user_note,
@@ -603,10 +603,8 @@ pub fn states_of(snapshot: &Snapshot) -> HashMap<String, Staleness> {
         .collect()
 }
 
-/// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages again from
-/// the session notes and commits them. Runs no agent. Blocking: call it off the UI thread.
-/// The day and agent pages "Update summaries" covers. Writes nothing. Blocking: call it off the
-/// UI thread.
+/// The day and agent pages "Update summaries" covers, all of them. Writes nothing. Blocking: call
+/// it off the UI thread.
 pub fn summary_counts(room_path: &Path) -> Result<(usize, usize), String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
@@ -616,13 +614,21 @@ pub fn summary_counts(room_path: &Path) -> Result<(usize, usize), String> {
     Ok(vault.rebuild_counts())
 }
 
-pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
+/// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages `selection`
+/// takes again from the session notes and commits them. Runs no agent. Blocking: call it off the
+/// UI thread.
+pub fn rebuild_pages(
+    room_path: &Path,
+    selection: RebuildSelection,
+) -> Result<RebuildReport, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
         return Err(words::no_vault().to_owned());
     }
-    vault.rebuild().map_err(|error| format!("{error:#}"))
+    vault
+        .rebuild_selected(selection)
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// Builds what the garden plan reads when the room has no readable inventory: `roomia vault
@@ -672,9 +678,13 @@ fn vault_command(binary: &Path, room: &Path, args: &[&str]) -> std::process::Com
 }
 
 /// The garden plan for the Memory tab's "Update notes" dialog: the batches `roomia vault
-/// garden --plan` lists, each packet measured once, today's spending and limit, and the agents
-/// routing `vault`. Calls no agent. Blocking: call it off the UI thread.
-pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
+/// garden --plan --category ...` lists for the notes `selection` takes, each packet measured
+/// once, today's spending and limit, and the agents routing `vault`. Calls no agent. Blocking:
+/// call it off the UI thread.
+pub fn garden_plan(
+    room_path: &Path,
+    selection: garden::GardenSelection,
+) -> Result<GardenPlan, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
@@ -683,7 +693,9 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let found =
         inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE)).map_err(error)?;
-    let batches = vault.garden_plan(&found, None).map_err(error)?;
+    let batches = vault
+        .garden_plan_selected(&found, None, selection)
+        .map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
     let ages = vault.plan_ages(&batches);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -875,6 +887,12 @@ fn review_command(
     if let Some(model) = &run.model {
         command.args(["--model", model]);
     }
+    if let Some(categories) = category_flag(&[
+        (run.selection.never, "never"),
+        (run.selection.changed, "changed"),
+    ]) {
+        command.arg("--category").arg(categories);
+    }
     command.stdin(std::process::Stdio::null());
     command
 }
@@ -1032,11 +1050,23 @@ pub fn garden_runs_since(room_path: &Path, start: usize) -> Vec<GardenRun> {
     garden::runs(room_path).into_iter().skip(start).collect()
 }
 
+/// The `--category` value of the names a selection takes; `None` when it takes all of them, so
+/// the CLI gets no flag and selects the same notes.
+fn category_flag(names: &[(bool, &str)]) -> Option<String> {
+    let taken: Vec<&str> = names
+        .iter()
+        .filter(|(taken, _)| *taken)
+        .map(|(_, name)| *name)
+        .collect();
+    (taken.len() < names.len()).then(|| taken.join(","))
+}
+
 /// `writer` is the picked gardener and its model; a model is never passed without one.
 fn garden_command(
     binary: &Path,
     room: &Path,
     count: usize,
+    selection: garden::GardenSelection,
     writer: Option<(&str, Option<&str>)>,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
@@ -1046,6 +1076,11 @@ fn garden_command(
         .args(["vault", "garden", "--apply", "--count"])
         .arg(count.to_string())
         .stdin(std::process::Stdio::null());
+    if let Some(categories) =
+        category_flag(&[(selection.empty, "empty"), (selection.stale, "stale")])
+    {
+        command.arg("--category").arg(categories);
+    }
     if let Some((agent, model)) = writer {
         command.args(["--agent", agent]);
         if let Some(model) = model {
@@ -1067,20 +1102,22 @@ fn garden_done(stdout: &str) -> Option<(usize, usize)> {
     Some((filed.parse().ok()?, failed.parse().ok()?))
 }
 
-/// `roomia vault garden --apply --count N [--agent A [--model M]]` for the card's Run: the
-/// agents write the first `count` notes of the plan through the CLI's own apply path. Returns
-/// the notes filed and failed. Blocking for the whole run: call it off the UI thread.
+/// `roomia vault garden --apply --count N [--category ...] [--agent A [--model M]]` for the
+/// card's Run: the agents write the first `count` notes of the plan for `selection` through the
+/// CLI's own apply path. Returns the notes filed and failed. Blocking for the whole run: call it
+/// off the UI thread.
 pub fn run_garden(
     binary: Result<PathBuf, String>,
     room_path: &Path,
     count: usize,
+    selection: garden::GardenSelection,
     writer: Option<(&str, Option<&str>)>,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
-        garden_command(&binary, room_path, count, writer),
+        garden_command(&binary, room_path, count, selection, writer),
         "roomia vault garden",
     )?;
     Ok(garden_done(&stdout).unwrap_or_else(|| {
@@ -1216,6 +1253,8 @@ fn open_room(path: &Path) -> Result<Room, String> {
 mod tests {
     use std::process::Command;
 
+    use roomia_core::vault::garden::{self, ReviewSelection};
+
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
         // The room, the note count, the picked agent and model, and the arguments after those.
@@ -1238,6 +1277,7 @@ mod tests {
                 std::path::Path::new("/opt/roomia"),
                 std::path::Path::new(room),
                 count,
+                garden::GardenSelection::default(),
                 writer,
             );
             let args: Vec<_> = command
@@ -1251,6 +1291,61 @@ mod tests {
             expected.extend_from_slice(picked);
             assert_eq!(args, expected);
         }
+    }
+
+    #[test]
+    fn the_chosen_garden_and_review_categories_are_the_cli_flags() {
+        let flag = ["--category".to_owned(), "stale".to_owned()];
+        let garden_args = |selection| {
+            super::garden_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new("/work/room"),
+                8,
+                selection,
+                None,
+            )
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        let stale_only = garden::GardenSelection {
+            empty: false,
+            stale: true,
+        };
+        assert!(garden_args(stale_only).ends_with(&flag));
+        assert!(
+            !garden_args(garden::GardenSelection::default())
+                .iter()
+                .any(|arg| arg == "--category")
+        );
+
+        let review = |selection| crate::state::memory::ReviewRun {
+            count: 2,
+            agent: "auto".into(),
+            model: None,
+            selection,
+        };
+        let never_only = ReviewSelection {
+            never: true,
+            changed: false,
+        };
+        let path = std::path::Path::new("/work/room");
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            path,
+            &review(never_only),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.ends_with(&["--category".to_owned(), "never".to_owned()]));
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            path,
+            &review(ReviewSelection::default()),
+        );
+        assert!(!command.get_args().any(|arg| arg == "--category"));
     }
 
     #[test]
@@ -1335,6 +1430,7 @@ mod tests {
             count: 25,
             agent: "claude2".into(),
             model: Some("opus".into()),
+            selection: ReviewSelection::default(),
         };
         let command = super::review_command(
             std::path::Path::new("/opt/roomia"),

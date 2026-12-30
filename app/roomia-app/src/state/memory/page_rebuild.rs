@@ -1,17 +1,22 @@
+use roomia_core::vault::RebuildSelection;
+
 use super::*;
 
-/// The "Update summaries" action: its dialog with the pages to write, `Vault::rebuild` run off
-/// the UI thread, and the one line it leaves behind. Pure, so a test drives it without a window.
+/// The "Update summaries" action: its dialog with the pages to write, `Vault::rebuild_selected`
+/// run off the UI thread, and the one line it leaves behind. Pure, so a test drives it without a
+/// window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PageRebuild {
     #[default]
     Idle,
     /// The dialog is open and the pages are being counted.
     Planning,
-    /// The dialog shows the day and agent pages the run covers.
+    /// The dialog shows the day and agent pages the vault holds (`days`, `agents`) and the
+    /// `selection` Run writes; [`Self::counts`] gives the counts of the selected ones.
     Planned {
         days: usize,
         agents: usize,
+        selection: RebuildSelection,
     },
     Running,
     Done {
@@ -38,9 +43,46 @@ impl PageRebuild {
             return;
         }
         *self = match result {
-            Ok((days, agents)) => Self::Planned { days, agents },
+            Ok((days, agents)) => Self::Planned {
+                days,
+                agents,
+                selection: RebuildSelection::default(),
+            },
             Err(error) => Self::Failed(error),
         };
+    }
+
+    /// Picks the pages Run writes, as `--category` does in the CLI. Pure: the counts follow.
+    /// Ignored unless planned.
+    pub fn select(&mut self, picked: RebuildSelection) {
+        if let Self::Planned { selection, .. } = self {
+            *selection = picked;
+        }
+    }
+
+    /// The day and agent pages the selection takes: the counts Run writes. The others count 0.
+    pub fn counts(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Planned {
+                days,
+                agents,
+                selection,
+            } => Some((
+                if selection.days { *days } else { 0 },
+                if selection.agents { *agents } else { 0 },
+            )),
+            _ => None,
+        }
+    }
+
+    /// The selection Run sends: `None` unless the dialog is planned and takes a page.
+    pub fn run_selection(&self) -> Option<RebuildSelection> {
+        match self {
+            Self::Planned { selection, .. } if selection.days || selection.agents => {
+                Some(*selection)
+            }
+            _ => None,
+        }
     }
 
     pub fn close(&mut self) {
@@ -110,7 +152,7 @@ impl PageRebuild {
 #[cfg(test)]
 mod page_rebuild_tests {
     use super::PageRebuild;
-    use roomia_core::vault::RebuildReport;
+    use roomia_core::vault::{RebuildReport, RebuildSelection};
 
     fn report(days: usize, agents: usize, committed: bool) -> RebuildReport {
         RebuildReport {
@@ -177,12 +219,63 @@ mod page_rebuild_tests {
         assert!(state.open());
         assert!(!state.open());
         state.planned(Ok((3, 2)));
-        assert_eq!(state, PageRebuild::Planned { days: 3, agents: 2 });
+        assert_eq!(
+            state,
+            PageRebuild::Planned {
+                days: 3,
+                agents: 2,
+                selection: RebuildSelection::default(),
+            }
+        );
         assert_eq!(state.message(), None);
         state.close();
         assert_eq!(state, PageRebuild::Idle);
         state.planned(Ok((3, 2)));
         assert_eq!(state, PageRebuild::Idle, "a late count is dropped");
+    }
+
+    #[test]
+    fn the_chosen_pages_set_the_counts_and_what_run_writes() {
+        let days_only = RebuildSelection {
+            days: true,
+            agents: false,
+        };
+        let agents_only = RebuildSelection {
+            days: false,
+            agents: true,
+        };
+        let none = RebuildSelection {
+            days: false,
+            agents: false,
+        };
+        let mut state = PageRebuild::default();
+        assert!(state.open());
+        state.planned(Ok((3, 2)));
+        assert_eq!(state.counts(), Some((3, 2)));
+        assert_eq!(state.run_selection(), Some(RebuildSelection::default()));
+
+        state.select(agents_only);
+        assert_eq!(state.counts(), Some((0, 2)));
+        assert_eq!(state.run_selection(), Some(agents_only));
+
+        state.select(days_only);
+        assert_eq!(state.counts(), Some((3, 0)));
+
+        state.select(none);
+        assert_eq!(state.counts(), Some((0, 0)));
+        assert_eq!(state.run_selection(), None, "no page chosen, Run is off");
+
+        state.select(RebuildSelection::default());
+        assert_eq!(state.counts(), Some((3, 2)));
+
+        let mut idle = PageRebuild::default();
+        idle.select(agents_only);
+        assert_eq!(
+            idle,
+            PageRebuild::Idle,
+            "only a planned dialog takes a choice"
+        );
+        assert_eq!(idle.counts(), None);
     }
 
     #[test]
