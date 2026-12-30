@@ -10,6 +10,8 @@ use super::*;
 pub(in crate::views) struct SceneCache {
     base: Option<BaseEntry>,
     kept: Option<(u64, memory::SceneViewStamp, Rc<Scene>)>,
+    /// The last frame of the 3D shape view (see `shape_scene`).
+    pub(super) shape: Option<shape_scene::ShapeKept>,
     /// How many bases were made, read by the tests.
     pub(super) base_builds: u64,
 }
@@ -49,7 +51,8 @@ impl BaseKey {
 impl SceneCache {
     /// What the kept scene holds, for the memory log. Paths are what the GPU is handed.
     pub(in crate::views) fn sizes(&self) -> Vec<(&'static str, u64)> {
-        let Some((_, _, scene)) = &self.kept else {
+        let flat = self.kept.as_ref().map(|(_, _, scene)| scene);
+        let Some(scene) = flat.or_else(|| self.shape.as_ref().map(|kept| &kept.scene)) else {
             return Vec::new();
         };
         let paths = scene.paths.borrow().as_ref().map_or(0, |(_, paths)| {

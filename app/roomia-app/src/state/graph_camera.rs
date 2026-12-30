@@ -5,6 +5,8 @@
 //! shortest-angle camera flights, ambient rotation, and perspective projection with camera-space
 //! depth values.
 
+// The shape view uses the pose and projection; orbit, spin, fits, flights and the mini preview
+// wait for later steps.
 #![allow(dead_code)]
 
 use std::f32::consts::PI;

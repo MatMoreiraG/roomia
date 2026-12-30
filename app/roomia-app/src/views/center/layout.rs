@@ -241,7 +241,12 @@ impl RoomiaApp {
         }
     }
 
-    fn select_pane_room(&mut self, room: PathBuf, tab: Tab, cx: &mut Context<Self>) {
+    pub(in crate::views) fn select_pane_room(
+        &mut self,
+        room: PathBuf,
+        tab: Tab,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(previous) = self.shell.selected()
             && previous != room
             && self
