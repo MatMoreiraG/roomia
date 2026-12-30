@@ -2,8 +2,9 @@
 //!
 //! Layout:
 //! - One card with the topic input over the fixed room leader
-//! - Guest list (1 to 3 guests): agent mark, model over account and effort pickers (unavailable
-//!   choices stay visible and disabled with their reason), role and remove control
+//! - Guest list (1 to 3 guests): agent mark, guest, model and effort columns (unavailable
+//!   choices stay visible and disabled with their reason), role and remove control. The role moves
+//!   under the columns when the row is narrow
 //! - Role button per guest, opening the editor in [`super::instructions`]
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
@@ -57,6 +58,14 @@ use crate::{
 const SETUP_MAX_WIDTH: f32 = 704.0;
 const CARD_RADIUS: f32 = 9.0;
 const BUTTON_RADIUS: f32 = 6.5;
+// Columns of a guest row. The model takes what the others leave and is never the narrowest
+// while the row has `SEAT_COLUMNS_WIDTH`.
+const GUEST_WIDTH: f32 = 104.0;
+const MODEL_WIDTH: f32 = 190.0;
+const EFFORT_WIDTH: f32 = 120.0;
+const ROLE_WIDTH: f32 = 132.0;
+const COLUMN_GAP: f32 = 10.0;
+const SEAT_COLUMNS_WIDTH: f32 = GUEST_WIDTH + MODEL_WIDTH + EFFORT_WIDTH + 2.0 * COLUMN_GAP;
 const SPINNER_PERIOD_S: f32 = 1.25;
 
 /// Which selector dropdown on a guest row is currently open.
@@ -756,26 +765,34 @@ impl RoomiaApp {
             |entry| entry.program.clone(),
         );
 
-        // The model is the headline, the agent and effort sit under it.
+        let column = || div().flex().flex_col().items_start().min_w_0();
+        let columns = div()
+            .flex()
+            .items_center()
+            .gap(px(COLUMN_GAP))
+            .text_size(px(13.0))
+            .text_color(hsla(c.muted))
+            .child(
+                column()
+                    .flex_none()
+                    .w(px(GUEST_WIDTH))
+                    .child(account_selector),
+            )
+            .child(column().flex_1().child(model_selector))
+            .child(
+                column()
+                    .flex_none()
+                    .w(px(EFFORT_WIDTH))
+                    .child(effort_selector),
+            );
+
         let mut config = div()
             .flex_1()
+            .flex_basis(px(SEAT_COLUMNS_WIDTH))
             .min_w_0()
             .flex()
             .flex_col()
-            .items_start()
-            .child(model_selector)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .max_w_full()
-                    .text_size(px(13.0))
-                    .text_color(hsla(c.muted))
-                    .child(account_selector)
-                    .child(div().flex_none().text_color(hsla(c.faint)).child("·"))
-                    .child(effort_selector),
-            );
+            .child(columns);
 
         if let Err(rejection) = validation {
             config = config.child(
@@ -785,6 +802,24 @@ impl RoomiaApp {
                     .child(seat_rejection_reason(&rejection)),
             );
         }
+
+        // The role wraps under the columns when both do not fit.
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(COLUMN_GAP))
+            .gap_y(px(4.0))
+            .child(config)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(ROLE_WIDTH))
+                    .flex()
+                    .child(self.setup_instructions_button(room, slot, guest, cx)),
+            );
 
         div()
             .w_full()
@@ -800,16 +835,7 @@ impl RoomiaApp {
                 23.0,
                 theme.tint(&program),
             ))
-            .child(config)
-            .child(
-                div()
-                    .flex_none()
-                    .w(relative(0.36))
-                    .min_w_0()
-                    .flex()
-                    .justify_start()
-                    .child(self.setup_instructions_button(room, slot, guest, cx)),
-            )
+            .child(body)
             .child(remove_btn)
     }
 
@@ -886,6 +912,7 @@ impl RoomiaApp {
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Account), trigger, menu, cx)
+            .max_w_full()
             .min_w_0()
     }
 
