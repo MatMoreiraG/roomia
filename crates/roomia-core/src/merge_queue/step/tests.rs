@@ -200,6 +200,117 @@ fn failing_tests_keep_the_worktree_and_cap_the_excerpt() -> Result<()> {
 }
 
 #[test]
+fn a_final_failure_skips_later_commands_in_summary_and_log_and_never_lands() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    fs::create_dir(fx.project.join("app"))?;
+    let before = commit(&fx.project, "app/lib.rs", "pub fn a() {}\n")?;
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+retry_failed_test = true
+[check]
+enabled = true
+[tests]
+always = ["app", "."]
+command = 'echo root >> "$RUNS"'
+[tests.folders]
+app = 'echo app >> "$RUNS"; echo "---- app::breaks stdout ----"; echo boom; exit 1'
+[tests.env]
+RUNS = {}
+"#,
+        serde_json::to_string(&runs)?,
+    ))?;
+
+    let pending = fx.pending("fail-skip", "app/lib.rs", "pub fn a() { 1; }\n")?;
+    let outcome = fx.process("fail-skip", pending);
+
+    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+    assert!(!outcome.state.landed());
+    assert_eq!(fx.head()?, before);
+    assert_eq!(
+        fs::read_to_string(&runs)?.lines().collect::<Vec<_>>(),
+        ["app", "app"]
+    );
+    assert_eq!(outcome.tests.len(), 2);
+    assert_eq!(outcome.tests[0].folder, PathBuf::from("app"));
+    assert_eq!(outcome.tests[0].state, "failed");
+    assert!(outcome.tests[0].retried);
+    assert_eq!(outcome.tests[0].reason, None);
+    assert_eq!(outcome.tests[1].folder, PathBuf::new());
+    assert_eq!(outcome.tests[1].command, "echo root >> \"$RUNS\"");
+    assert_eq!(outcome.tests[1].state, "skipped");
+    assert_eq!(outcome.tests[1].exit, None);
+    assert!(!outcome.tests[1].retried);
+    let reason = outcome.tests[1].reason.as_deref().expect("skip reason");
+    assert!(reason.contains("in app failed"), "{reason}");
+
+    let log = fx.log("fail-skip")?;
+    assert!(
+        log.contains(&format!(
+            "$ echo root >> \"$RUNS\" (in .): skipped ({reason})"
+        )),
+        "{log}"
+    );
+    let CheckRun::Failed { digest } = outcome.check.expect("check run") else {
+        panic!("expected CheckRun::Failed");
+    };
+    assert!(
+        digest.contains("`echo root >> \"$RUNS\"` was not run"),
+        "{digest}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_command_passing_on_retry_runs_remaining_commands_and_lands() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    let marker = fx.dir.join("retried");
+    fs::create_dir(fx.project.join("app"))?;
+    commit(&fx.project, "app/lib.rs", "pub fn a() {}\n")?;
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+retry_failed_test = true
+[tests]
+always = ["app", "."]
+command = 'echo root >> "$RUNS"'
+[tests.folders]
+app = 'if [ -f "$MARKER" ]; then echo app-ok >> "$RUNS"; exit 0; else touch "$MARKER"; echo app-fail >> "$RUNS"; exit 1; fi'
+[tests.env]
+RUNS = {}
+MARKER = {}
+"#,
+        serde_json::to_string(&runs)?,
+        serde_json::to_string(&marker)?,
+    ))?;
+
+    let pending = fx.pending("retry-pass", "app/lib.rs", "pub fn a() { 2; }\n")?;
+    let head = pending.head.clone();
+    let outcome = fx.process("retry-pass", pending);
+
+    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+    assert!(outcome.passed_on_retry);
+    assert_eq!(fx.head()?, head);
+    assert_eq!(
+        fs::read_to_string(&runs)?.lines().collect::<Vec<_>>(),
+        ["app-fail", "app-ok", "root"]
+    );
+    assert_eq!(outcome.tests.len(), 2);
+    assert_eq!(outcome.tests[0].folder, PathBuf::from("app"));
+    assert_eq!(outcome.tests[0].state, "passed_on_retry");
+    assert!(outcome.tests[0].retried);
+    assert_eq!(outcome.tests[1].folder, PathBuf::new());
+    assert_eq!(outcome.tests[1].state, "passed");
+    assert!(!outcome.tests[1].retried);
+    assert_eq!(outcome.tests[1].reason, None);
+    Ok(())
+}
+
+#[test]
 fn excerpt_keeps_the_last_lines_and_at_most_2000_characters() {
     let text = (0..100)
         .map(|i| format!("line {i}"))

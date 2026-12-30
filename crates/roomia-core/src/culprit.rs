@@ -83,7 +83,10 @@ fn single_job(
     let mut found = None;
     let mut evidence: Vec<String> = Vec::new();
     for command in commands {
-        if matches!(command.state, TestState::Passed | TestState::PassedOnRetry) {
+        if matches!(
+            command.state,
+            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+        ) {
             continue;
         }
         let shown = &command.command;
@@ -769,6 +772,7 @@ error: test failed, to rerun pass `-p roomia-i18n --test catalog`
             first_failure: None,
             excerpt: output.into(),
             counts: None,
+            skip_reason: None,
         }
     }
 
@@ -969,6 +973,18 @@ error: doctest failed, to rerun pass `-p calc --doc`
             failed("app", "cargo test", "error: no matching package\n"),
         ];
         assert_none(run(&commands, &jobs()), "nothing matches");
+        // Commands skipped after an earlier failure do not block attributing the failing one.
+        let skipped = TestCommandOutcome::skipped(
+            &crate::test_runner::TestCmd {
+                folder: PathBuf::from("app"),
+                command: "cargo test".into(),
+            },
+            "earlier command `cargo test` failed",
+        );
+        assert!(matches!(
+            run(&[failed("", "cargo test", ONE_ERROR), skipped], &jobs()),
+            Culprit::Member { index: 0, .. }
+        ));
     }
 
     #[test]
