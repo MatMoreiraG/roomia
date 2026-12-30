@@ -1317,9 +1317,9 @@ impl Default for Sizes {
             sidebar_logo: 20.0,
             sidebar_title: 16.0,
             row_height: 28.0,
-            project_row_height: 28.0,
-            project_list_width: 320.0,
-            project_list_text: 16.0,
+            project_row_height: 36.0,
+            project_list_width: 440.0,
+            project_list_text: 14.0,
             zone_height: 128.0,
             card_border_width: 1.0,
             card_head_height: 28.0,
@@ -2329,8 +2329,7 @@ mod tests {
         let colors = Colors::default();
         assert_eq!(colors.line, Color::rgba(0xc0caf5, 0.12));
         assert_eq!(colors.button_text, Color::rgb(0xffffff));
-        let theme =
-            Theme::parse("[colors]\ntext = \"#102030\"\nquiet = \"#010203\"\n").unwrap();
+        let theme = Theme::parse("[colors]\ntext = \"#102030\"\nquiet = \"#010203\"\n").unwrap();
         assert_eq!(theme.colors.line, Color::rgba(0x102030, 0.12));
         assert_eq!(theme.colors.quiet, Color::rgb(0x010203));
     }

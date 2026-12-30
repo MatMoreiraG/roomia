@@ -520,15 +520,13 @@ impl ProjectCi {
         .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0()
-        .w_full()
-        .px(px(s.pad_small))
-        .py(px(s.tiny));
+        .w_full();
 
         let list_pane = div()
             .flex_none()
-            .w(relative(0.36))
-            .min_w(px(s.project_list_width * 0.85))
-            .max_w(px(420.0))
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
             .min_h_0()
             .flex()
             .flex_col()
@@ -569,7 +567,6 @@ impl ProjectCi {
         let now = Utc::now().timestamp();
         let selected_id = self.state.selected_run_id();
         let runs = self.state.runs();
-        let row_height = (s.project_row_height * 1.85).ceil();
 
         range
             .filter_map(|ix| runs.get(ix).map(|run| (ix, run)))
@@ -579,66 +576,61 @@ impl ProjectCi {
                     .timestamp()
                     .map(|ts| relative_age((now - ts).max(0)))
                     .unwrap_or_else(|| labels::time_unknown().to_owned());
-                div()
-                    .id(("project-ci-run", ix))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .h(px(row_height))
-                    .px(px(s.pad_small))
-                    .gap(px(s.pad_small))
-                    .rounded(px(theme.radii.row))
-                    .when(is_selected, |el| el.bg(hsla(c.raised)))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .child(tint_dot(theme, result_color(theme, run.result), true))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(s.project_list_text))
-                                    .font_weight(if is_selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(hsla(c.text))
-                                    .child(run.subject.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(s.tiny))
-                                    .whitespace_nowrap()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(c.muted))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font(font.clone())
-                                            .child(run.git_ref.clone()),
-                                    )
-                                    .child(div().flex_none().child("·"))
-                                    .child(div().flex_none().child(labels::run_number(run.number)))
-                                    .child(div().flex_none().child("·"))
-                                    .child(div().flex_none().text_color(hsla(c.faint)).child(age)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.ci.select_row(ix, &view.repo, cx);
-                    }))
-                    .into_any_element()
+                crate::views::project::list_row(
+                    div().id(("project-ci-run", ix)),
+                    theme,
+                    is_selected,
+                )
+                .items_start()
+                .gap(px(s.pad))
+                .child(div().flex_none().pt(px(5.)).child(tint_dot(
+                    theme,
+                    result_color(theme, run.result),
+                    true,
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(s.icon_gap))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(s.project_list_text))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(c.ink))
+                                .child(run.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(s.tiny))
+                                .whitespace_nowrap()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font(font.clone())
+                                        .child(run.git_ref.clone()),
+                                )
+                                .child(div().flex_none().child("·"))
+                                .child(div().flex_none().child(labels::run_number(run.number)))
+                                .child(div().flex_none().child("·"))
+                                .child(div().flex_none().text_color(hsla(c.faint)).child(age)),
+                        ),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.ci.select_row(ix, &view.repo, cx);
+                }))
+                .into_any_element()
             })
             .collect()
     }
@@ -664,19 +656,17 @@ impl ProjectCi {
 
         let header = div()
             .flex_none()
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .border_b_1()
-            .border_color(hsla(c.line))
+            .px(px(s.page_pad))
+            .pt(px(s.page_pad))
             .flex()
             .flex_col()
-            .gap(px(s.tiny))
+            .gap(px(s.gap))
             .child(
                 div()
                     .truncate()
-                    .text_size(px(s.text))
+                    .text_size(px(s.h1))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
+                    .text_color(hsla(c.ink))
                     .child(run.subject.clone()),
             )
             .child(
@@ -772,21 +762,13 @@ impl ProjectCi {
                     }),
                 )
                 .track_scroll(&self.jobs_scroll)
-                .w_full()
-                .px(px(s.pad_small))
-                .py(px(s.tiny));
-                let container = div()
-                    .mx(px(s.pad))
-                    .mb(px(s.pad_small))
-                    .rounded(px(theme.radii.row))
-                    .border_1()
-                    .border_color(hsla(c.line))
-                    .bg(hsla(c.bar))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col();
+                .w_full();
+                let container = detail_box(theme)
+                    .mx(px(s.page_pad))
+                    .my(px(s.gap))
+                    .overflow_hidden();
                 if log_open || fix_open {
-                    let natural = (jobs.len() as f32 * s.project_row_height + s.tiny * 2.0)
+                    let natural = (jobs.len() as f32 * s.project_row_height + s.pad * 2.0 + 2.)
                         .max(s.project_row_height);
                     container
                         .flex_none()
@@ -879,19 +861,17 @@ fn check_row(
         .flex()
         .items_center()
         .h(px(row_height))
-        .px(px(s.pad_small))
-        .gap(px(s.icon_gap))
+        .gap(px(9.))
         .whitespace_nowrap()
-        .rounded(px(theme.radii.row))
         .text_size(px(s.project_list_text))
-        .when(log_selected, |el| el.bg(hsla(c.raised)))
+        .when(log_selected, |el| selected_row(el, theme))
         .when(is_failed, |el| {
-            el.cursor_pointer()
-                .hover(|style| style.bg(hsla(c.hover)))
-                .on_click(cx.listener(move |view, _, window, cx| {
+            crate::views::widgets::pressable(el, theme, 0.).on_click(cx.listener(
+                move |view, _, window, cx| {
                     view.focus(window, cx);
                     view.ci.load_failed_log(&view.repo, job_id, cx);
-                }))
+                },
+            ))
         })
         .child(tint_dot(theme, result_color(theme, check.result), true))
         .child(

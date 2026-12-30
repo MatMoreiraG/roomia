@@ -80,6 +80,40 @@ use crate::{
     theme::Theme,
 };
 
+pub(super) fn list_row(
+    row: gpui::Stateful<Div>,
+    theme: &Theme,
+    selected: bool,
+) -> gpui::Stateful<Div> {
+    let c = &theme.colors;
+    super::widgets::pressable(row, theme, 0.)
+        .w_full()
+        .flex()
+        .px(px(theme.sizes.page_pad))
+        .py(px(14.))
+        .border_b_1()
+        .border_color(hsla(c.line))
+        .when(selected, |row| selected_row(row, theme))
+}
+
+fn selected_row(row: gpui::Stateful<Div>, theme: &Theme) -> gpui::Stateful<Div> {
+    row.bg(hsla(theme.colors.wash)).shadow(vec![
+        gpui::BoxShadow::new(px(theme.sizes.marker), px(0.), hsla(theme.colors.accent_2)).inset(),
+    ])
+}
+
+fn detail_box(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .border_1()
+        .border_color(hsla(theme.colors.line))
+        .rounded(px(theme.radii.card))
+        .py(px(theme.sizes.pad))
+        .px(px(theme.sizes.gap))
+        .gap(px(theme.sizes.pad_small))
+}
+
 /// What the Project pane takes from the app's settings and hardware level.
 pub(super) struct ProjectConfig {
     pub room: Option<PathBuf>,
@@ -283,7 +317,9 @@ impl ProjectView {
             return false;
         }
         match sub {
-            ProjectSub::Files => self.read.is_some() || !matches!(self.source, ProjectSource::Workspace(_)),
+            ProjectSub::Files => {
+                self.read.is_some() || !matches!(self.source, ProjectSource::Workspace(_))
+            }
             ProjectSub::Changes => self.changes.is_ready(),
             ProjectSub::Commits => self.commits.is_ready(),
             ProjectSub::Issues | ProjectSub::Prs | ProjectSub::Ci => true,
@@ -706,8 +742,6 @@ impl Render for ProjectView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
             .into_any_element(),
         };
         // The listing shows why a file did not open; an open file shows it in its bar.
@@ -722,6 +756,13 @@ impl Render for ProjectView {
                 .render(&theme, &self.code.font, self.code.cell, actions, cx)
         });
         let list_pane = div()
+            .bg(hsla(c.sidebar))
+            .py(px(18.))
+            .px(px(s.gap))
+            .gap(px(s.tiny))
+            .when(preview_pane.is_none(), |el| {
+                el.border_r_1().border_color(hsla(c.line))
+            })
             .min_h_0()
             .flex()
             .flex_col()
@@ -748,8 +789,8 @@ impl Render for ProjectView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .border_l_1()
-                .border_color(hsla(c.line))
+                .p(px(s.page_pad))
+                .gap(px(10.))
                 .child(bar)
                 .child(body)
         });
