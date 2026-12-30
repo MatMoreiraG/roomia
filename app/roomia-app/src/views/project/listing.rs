@@ -60,7 +60,11 @@ impl ProjectView {
         let s = &theme.sizes;
         let c = &theme.colors;
         let now = Utc::now();
-        let open = self.listing.file().map(OpenFile::path);
+        let open = self
+            .listing
+            .file()
+            .filter(|_| self.listing.keys_in_file())
+            .map(OpenFile::path);
         range
             .filter_map(|ix| self.listing.rows().get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
@@ -74,7 +78,7 @@ impl ProjectView {
                 } else {
                     read.index.change(&child.path).is_some()
                 };
-                // Beside an open file its row is the highlighted one; otherwise the keyboard's.
+                // With the keys in an open file its row is highlighted; otherwise the tree's.
                 let highlighted = match open {
                     Some(open) => child.path == open,
                     None => ix == self.listing.selected(),
@@ -200,27 +204,13 @@ impl ProjectView {
                             ))
                         })
                         .on_click({
-                            let path = child.path.clone();
                             let is_dir = child.is_dir;
                             cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
                                 if is_dir {
                                     view.toggle_dir(ix, window, cx);
                                 } else {
                                     view.focus(window, cx);
-                                    if event.click_count() >= 2 {
-                                        view.open_file(path.clone(), cx);
-                                    } else {
-                                        view.loading = None;
-                                        view.notice = None;
-                                        view.preview = ProjectPreview::default();
-                                        if view.listing.file().is_some() {
-                                            view.listing.close_file();
-                                            view.drop_file();
-                                        }
-                                        view.listing.select(ix);
-                                        view.select_preview(cx);
-                                        cx.notify();
-                                    }
+                                    view.click_file(ix, event.click_count() >= 2, cx);
                                 }
                             })
                         });

@@ -1213,6 +1213,7 @@
 "project.age_month_one" = "1 month ago"
 "project.age_year_many" = "{count} years ago"
 "project.age_year_one" = "1 year ago"
+"project.back_to_files" = "Back to files"
 "project.binary_file" = "Binary file"
 "project.binary_file_size" = "Binary file · {size}"
 "project.blaming" = "Blaming..."
