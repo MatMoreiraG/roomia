@@ -15,6 +15,7 @@
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
 pub mod events;
+pub mod hands;
 pub mod permissions;
 pub mod priority;
 pub mod rounds;
@@ -22,6 +23,7 @@ pub mod slots;
 mod store;
 #[cfg(test)]
 mod tests;
+pub mod validate;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
