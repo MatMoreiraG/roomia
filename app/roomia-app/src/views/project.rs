@@ -62,7 +62,7 @@ pub(super) use claims::render_claims_panel;
 use file_view::{Code, OpenImageCache, TokenWindow};
 pub(super) use watch::git;
 use watch::{ProjectRead, parent_dir};
-mod words;
+pub(super) mod words;
 use crate::{
     state::{
         editor,
