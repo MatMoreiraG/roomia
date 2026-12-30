@@ -9,7 +9,7 @@ use std::{
 };
 
 use roomia_core::{
-    attribution::{self, Ancestry, CommitFacts, Origin},
+    attribution::{self, Ancestry, CommitFacts, FactsSource, JobFacts, Origin},
     project_git::{CommitDetail, CommitPage, CommitSummary, DEFAULT_MAX_DIFF_BYTES, RepoState},
 };
 
@@ -40,6 +40,8 @@ pub struct CommitAttribution {
     pub agent: Option<String>,
     /// Resolved model name (from `Roomia-Model` trailer or room job facts).
     pub model: Option<String>,
+    /// Recorded task title from the room's job record or session note, when verified.
+    pub task_title: Option<String>,
 }
 
 impl CommitAttribution {
@@ -66,6 +68,46 @@ impl CommitAttribution {
             origin,
             agent: agent.or(trailer_agent),
             model: model.or(trailer_model),
+            task_title: None,
+        }
+    }
+
+    /// Attaches a recorded task title (normalized to its first non-empty line, if any).
+    #[allow(dead_code)] // Consumed by the Commits view when resolving job facts (F32).
+    pub fn with_task_title(mut self, task_title: Option<String>) -> Self {
+        self.task_title = task_title.and_then(|text| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        });
+        self
+    }
+
+    /// Builds attribution from a resolved [`Origin`] and optional room [`JobFacts`]. Only
+    /// non-missing facts whose job id matches `origin` are applied; otherwise trailer metadata
+    /// is preserved and `task_title` stays `None`.
+    #[allow(dead_code)] // Consumed by the Commits view when resolving job facts (F32).
+    pub fn from_job_facts(origin: Origin, facts: Option<&JobFacts>) -> Self {
+        match &origin {
+            Origin::Job { id, .. } => {
+                let verified =
+                    facts.filter(|facts| facts.source != FactsSource::Missing && facts.id == *id);
+                let agent = verified
+                    .and_then(|facts| facts.agent.clone().or_else(|| facts.account.clone()));
+                let model = verified.and_then(|facts| facts.model.clone());
+                let task_title = verified.and_then(|facts| facts.task.clone());
+                Self::from_origin(origin, agent, model).with_task_title(task_title)
+            }
+            Origin::Leader { account } => {
+                let agent = Some(account.clone());
+                Self::from_origin(origin, agent, None)
+            }
+            Origin::OutsideAi { tool } => {
+                let agent = Some(tool.clone());
+                Self::from_origin(origin, agent, None)
+            }
+            Origin::Unmarked { .. } | Origin::NotCommitted => Self::from_origin(origin, None, None),
         }
     }
 
@@ -177,8 +219,27 @@ impl CommitRow {
         short_sha(&self.summary.sha)
     }
 
+    /// Subject presented for this commit: the recorded task title when the commit carries a
+    /// verified queue-generated chair-job subject, otherwise the original Git subject.
     pub fn subject(&self) -> &str {
+        attribution::display_subject(
+            &self.summary.subject,
+            &self.attribution.origin,
+            self.attribution.task_title.as_deref(),
+        )
+    }
+
+    /// The original Git commit subject as recorded in history.
+    #[allow(dead_code)] // Consumed by commit detail to keep the original subject discoverable (F32).
+    pub fn original_subject(&self) -> &str {
         &self.summary.subject
+    }
+
+    /// True when [`CommitRow::subject`] presents a resolved task title distinct from
+    /// [`CommitRow::original_subject`].
+    #[allow(dead_code)] // Consumed by commit detail to show the original subject when replaced (F32).
+    pub fn has_resolved_subject(&self) -> bool {
+        self.subject() != self.summary.subject
     }
 
     pub fn author_name(&self) -> &str {
@@ -1289,5 +1350,163 @@ mod tests {
         // Clearing repo resets everything.
         assert_eq!(state.sync_repo_state(None), RepoSync::Cleared);
         assert_eq!(state.list_status(), &ListStatus::Idle);
+    }
+
+    #[test]
+    fn queue_subjects_present_recorded_task_title_and_preserve_genuine_git_subjects() {
+        let mut state = ProjectCommitsState::new(10);
+        let req = state.begin_refresh();
+        let commits = vec![
+            summary("1111111", "Roomia chair job ab12c", vec![]),
+            summary("2222222", "Roomia chair job ab12c (staged changes)", vec![]),
+            summary("3333333", "Merge roomia chair job cd34e", vec![]),
+            summary(
+                "4444444",
+                "Fix the lexer",
+                vec![("Roomia-Job", "ab12c"), ("Roomia-Agent", "claude2")],
+            ),
+            summary("5555555", "Roomia chair job xy98z", vec![]),
+            summary(
+                "6666666",
+                "Roomia chair job ab12c",
+                vec![("Roomia-Job", "cd34e")],
+            ),
+        ];
+        state.apply_page(req.generation, Ok(page(commits, 0, 10, false)));
+
+        // Before job facts arrive, queue subjects fall back safely to the raw Git subject.
+        assert_eq!(state.commits()[0].subject(), "Roomia chair job ab12c");
+        assert!(!state.commits()[0].has_resolved_subject());
+
+        let record_ab = JobFacts {
+            id: "ab12c".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Record {
+                path: PathBuf::from("/room/jobs/ab12c.json"),
+            },
+            agent: Some("claude2".into()),
+            account: Some("claude2".into()),
+            model: Some("opus".into()),
+            effort: None,
+            role: None,
+            task: Some("Fix the parser.\nMore details".into()),
+            status: Some("done".into()),
+            started: None,
+            finished: None,
+        };
+        let note_cd = JobFacts {
+            id: "cd34e".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::SessionNote {
+                path: PathBuf::from("/room/vault/sessions/2026-12/Job cd34e (2026-12-30).md"),
+            },
+            agent: Some("codex1".into()),
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            task: Some("Add retry backoff.".into()),
+            status: Some("merged".into()),
+            started: None,
+            finished: None,
+        };
+        let missing_xy = JobFacts {
+            id: "xy98z".into(),
+            room: PathBuf::from("/room"),
+            source: FactsSource::Missing,
+            agent: None,
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            task: Some("Should be ignored when missing".into()),
+            status: None,
+            started: None,
+            finished: None,
+        };
+
+        let mut enriched = HashMap::new();
+        enriched.insert(
+            "1111111".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[0].attribution.origin.clone(),
+                Some(&record_ab),
+            ),
+        );
+        enriched.insert(
+            "2222222".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[1].attribution.origin.clone(),
+                Some(&record_ab),
+            ),
+        );
+        enriched.insert(
+            "3333333".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[2].attribution.origin.clone(),
+                Some(&note_cd),
+            ),
+        );
+        enriched.insert(
+            "4444444".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[3].attribution.origin.clone(),
+                Some(&record_ab),
+            ),
+        );
+        enriched.insert(
+            "5555555".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[4].attribution.origin.clone(),
+                Some(&missing_xy),
+            ),
+        );
+        enriched.insert(
+            "6666666".into(),
+            CommitAttribution::from_job_facts(
+                state.commits()[5].attribution.origin.clone(),
+                Some(&note_cd),
+            ),
+        );
+
+        assert_eq!(state.apply_attributions(req.generation, enriched), 5);
+        let rows = state.commits();
+
+        // Verified chair, staged-chair, and merge-queue subjects show the task title while
+        // preserving the original Git subject.
+        assert_eq!(rows[0].subject(), "Fix the parser.");
+        assert_eq!(rows[0].original_subject(), "Roomia chair job ab12c");
+        assert!(rows[0].has_resolved_subject());
+
+        assert_eq!(rows[1].subject(), "Fix the parser.");
+        assert_eq!(
+            rows[1].original_subject(),
+            "Roomia chair job ab12c (staged changes)"
+        );
+        assert!(rows[1].has_resolved_subject());
+
+        assert_eq!(rows[2].subject(), "Add retry backoff.");
+        assert_eq!(rows[2].original_subject(), "Merge roomia chair job cd34e");
+        assert!(rows[2].has_resolved_subject());
+
+        // Genuine Git subject stays untouched even with verified job facts attached.
+        assert_eq!(rows[3].subject(), "Fix the lexer");
+        assert_eq!(rows[3].original_subject(), "Fix the lexer");
+        assert!(!rows[3].has_resolved_subject());
+
+        // Missing job facts fall back safely to the original subject.
+        assert_eq!(rows[4].subject(), "Roomia chair job xy98z");
+        assert_eq!(rows[4].attribution.task_title, None);
+        assert!(!rows[4].has_resolved_subject());
+
+        // Mismatched trailer vs subject refuses to substitute the other job's task title.
+        assert_eq!(rows[5].subject(), "Roomia chair job ab12c");
+        assert!(!rows[5].has_resolved_subject());
+
+        // Mismatched JobFacts id is ignored by from_job_facts.
+        let mismatched =
+            CommitAttribution::from_job_facts(rows[0].attribution.origin.clone(), Some(&note_cd));
+        assert_eq!(mismatched.task_title, None);
+        assert_eq!(mismatched.agent, None);
     }
 }
