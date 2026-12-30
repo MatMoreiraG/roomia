@@ -188,6 +188,8 @@ pub struct Composer {
     placeholder: SharedString,
     model: Option<String>,
     context: ContextReading,
+    /// Why the model named here cannot be changed here.
+    model_note: Option<&'static str>,
     context_open: bool,
     scroll_y: f32,
     keep_cursor_visible: bool,
@@ -213,6 +215,7 @@ impl Composer {
             placeholder: SharedString::from("Message…"),
             model: None,
             context: ContextReading::default(),
+            model_note: None,
             context_open: false,
             scroll_y: 0.0,
             keep_cursor_visible: false,
@@ -239,6 +242,13 @@ impl Composer {
         if self.model != model || self.context != context {
             self.model = model;
             self.context = context;
+            cx.notify();
+        }
+    }
+
+    pub fn set_model_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.model_note != note {
+            self.model_note = note;
             cx.notify();
         }
     }
@@ -1025,6 +1035,10 @@ impl Composer {
             .child(t("composer.context", "Context window"))
             .child(div().text_color(hsla(c.muted)).child(model.to_owned()))
             .child(context_counts(self.context))
+            .children(
+                self.model_note
+                    .map(|note| div().text_color(hsla(c.muted)).child(note)),
+            )
     }
 }
 

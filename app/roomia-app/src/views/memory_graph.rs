@@ -123,9 +123,27 @@ mod words {
         t("memory_graph.writer_all", "All")
     }
     pub fn visible_count(visible: &dyn std::fmt::Display, total: &dyn std::fmt::Display) -> String {
-        t("memory_graph.visible_count", "{visible} of {total} visible")
+        t("memory_graph.visible_count", "{visible} of {total} notes")
             .replace("{visible}", &visible.to_string())
             .replace("{total}", &total.to_string())
+    }
+    pub fn filters() -> &'static str {
+        t("memory_graph.filters", "Filters ▾")
+    }
+    pub fn group_folder() -> &'static str {
+        t("memory_graph.group_folder", "Folder")
+    }
+    pub fn group_agent() -> &'static str {
+        t("memory_graph.group_agent", "Agent")
+    }
+    pub fn group_tip() -> &'static str {
+        t("memory_graph.group_tip", "Group by folder or agent")
+    }
+    pub fn overview() -> &'static str {
+        t("memory_graph.overview", "← Overview")
+    }
+    pub fn overview_tip() -> &'static str {
+        t("memory_graph.overview_tip", "Back to overview · Esc")
     }
     pub fn vault() -> &'static str {
         t("memory_graph.vault", "vault")
@@ -151,6 +169,13 @@ pub(super) const CARD_LIMITS: CardLimits = CardLimits {
     point_limit: POINT_LIMIT,
 };
 
+/// A list the toolbar drops over the graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolMenu {
+    Group,
+    Filters,
+}
+
 /// State local to this graph. Previewing a note never changes the reader's selection.
 #[derive(Default)]
 pub(super) struct GraphNav {
@@ -168,6 +193,8 @@ pub(super) struct GraphNav {
     agents: bool,
     /// The legend's list of the other groups is open.
     more_open: bool,
+    /// The toolbar list that is open.
+    menu: Option<ToolMenu>,
     pub(super) agent_colors: Option<Rc<Vec<Color>>>,
     colors_for: Option<(u64, std::sync::Weak<Theme>)>,
     pointer: Option<Vec2>,
@@ -506,7 +533,12 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        button(&theme, "graph-overview", "← Overview", false)
+                        button(&theme, "graph-overview", words::overview(), false)
+                            .tooltip(tip(
+                                words::overview_tip().into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                            ))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.graph_overview();
@@ -528,7 +560,12 @@ impl RoomiaApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(shape_label(self.memory.graph_shape()))
             })
-            .child(format!("{visible_total} of {vault_total} notes"));
+            .child(
+                div()
+                    .mt(px(5.))
+                    .text_size(px(12.))
+                    .child(words::visible_count(&visible_total, &vault_total)),
+            );
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),
             _ => words::back_to_map(),
@@ -578,189 +615,13 @@ impl RoomiaApp {
         let folders = graph_state.folders.clone();
         let filter = self.memory.graph_filter.clone();
         let writers = self.memory.graph_writers();
-        let chip_style = |active: bool| {
-            let (bg, fg) = if active {
-                (c.accent.alpha(0.18), c.accent)
-            } else {
-                (c.raised.alpha(0.0), c.faint)
-            };
-            (bg, fg)
-        };
         let globe_lands = self
             .memory
             .graph
             .map()
             .map(|map| globe::lands_of(map, |land| land_colors.get(land)))
             .unwrap_or_default();
-        let active_shape = self.memory.graph_shape();
-        let filter_bar = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.small))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_small))
-            .text_color(hsla(c.faint))
-            // Brain, World and Galaxy segmented selector (3D graph only).
-            .when(!flat, |bar| {
-                bar.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .p(px(2.0))
-                        .rounded(px(theme.radii.button))
-                        .bg(hsla(c.raised))
-                        .children(GRAPH_SHAPES.into_iter().map(|shape| {
-                            let active = active_shape == shape;
-                            let (bg, fg) = if active {
-                                (c.hover, c.text)
-                            } else {
-                                (c.raised.alpha(0.0), c.faint)
-                            };
-                            div()
-                                .id(shape_id(shape))
-                                .flex()
-                                .items_center()
-                                .gap(px(s.tiny))
-                                .px(px(s.pad_small))
-                                .py(px(2.0))
-                                .rounded(px(theme.radii.button))
-                                .cursor_pointer()
-                                .bg(hsla(bg))
-                                .text_color(hsla(fg))
-                                .when(!active, |el| {
-                                    el.hover(|style| style.bg(hsla(c.hover.alpha(0.6))))
-                                })
-                                .child(shape_icon(shape, fg))
-                                .child(shape_label(shape))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(job) = this.memory.set_graph_shape(shape) {
-                                        this.spawn_shape_switch(job, cx);
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            })
-            // Session age selector: none / 3d / 7d / 30d / all.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .child(words::sessions())
-                    .children(SessionAge::ALL.into_iter().map(|age| {
-                        let active = filter.sessions == age;
-                        let (bg, fg) = chip_style(active);
-                        div()
-                            .id(ElementId::Name(
-                                format!("memory-graph-sessions-{}", age.as_str()).into(),
-                            ))
-                            .map(|el| chip(el, &theme, active, (bg, fg)))
-                            .child(age.as_str())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.memory.set_session_age(age);
-                                cx.notify();
-                            }))
-                    })),
-            )
-            // Bulletin toggle (default off).
-            .child({
-                let active = filter.bulletin;
-                let (bg, fg) = chip_style(active);
-                div()
-                    .id("memory-graph-bulletin")
-                    .map(|el| chip(el, &theme, active, (bg, fg)))
-                    .child(words::bulletin())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.memory.toggle_bulletin();
-                        cx.notify();
-                    }))
-            })
-            // Compact inactive status toggle (hide superseded/removed/rejected, default on).
-            .child({
-                let active = filter.hide_inactive_status;
-                let (bg, fg) = chip_style(active);
-                div()
-                    .id("memory-graph-inactive")
-                    .map(|el| chip(el, &theme, active, (bg, fg)))
-                    .child(words::hide_inactive())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.memory.toggle_inactive_status();
-                        cx.notify();
-                    }))
-            })
-            .when(!flat && !writers.is_empty(), |bar| {
-                bar.child(
-                    button(
-                        &theme,
-                        "graph-group",
-                        if nav.agents {
-                            "Agent ▾"
-                        } else {
-                            "Folder ▾"
-                        },
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.graph_scene.nav.agents = !this.graph_scene.nav.agents;
-                        this.memory.clear_writers();
-                        cx.notify();
-                    })),
-                )
-            })
-            // The flat map keeps its writer chips above the graph.
-            .when(flat && !writers.is_empty(), |bar| {
-                let all_active = filter.writers.is_empty();
-                let (all_bg, all_fg) = chip_style(all_active);
-                bar.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(s.tiny))
-                        .child(words::writer())
-                        .child(
-                            div()
-                                .id("memory-graph-writer-all")
-                                .map(|el| chip(el, &theme, all_active, (all_bg, all_fg)))
-                                .child(words::writer_all())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.memory.clear_writers();
-                                    cx.notify();
-                                })),
-                        )
-                        .children(writers.iter().cloned().map(|writer| {
-                            let active = filter.writers.contains(&writer);
-                            let (bg, fg) = chip_style(active);
-                            let name = writer.clone();
-                            div()
-                                .id(ElementId::Name(
-                                    format!("memory-graph-writer-{writer}").into(),
-                                ))
-                                .map(|el| chip(el, &theme, active, (bg, fg)))
-                                .child(writer)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.memory.toggle_writer(&name);
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            })
-            // Visible count indicator.
-            .child(
-                div()
-                    .ml_auto()
-                    .text_color(hsla(c.faint))
-                    .child(words::visible_count(&visible_total, &vault_total)),
-            )
-            // Find a note (3D graph only: the flat map has no point to aim the camera at).
-            .when(!flat, |bar| bar.child(self.graph_find_box(cx)));
+        let toolbar = self.graph_toolbar(cx);
         // In an open region the legend starts with where the reader is: `vault / region` or
         // `vault / region / sub-region`, with clickable parent segments.
         let path = open.map(|(name, sub_name, ..)| {
@@ -877,23 +738,19 @@ impl RoomiaApp {
                     .px(px(8.))
                     .py(px(5.))
                     .when(
-                        if nav.agents {
-                            filter.writers.is_empty()
-                        } else {
-                            filter.hidden_folders.is_empty() && section.is_none()
-                        },
+                        filter.writers.is_empty()
+                            && filter.hidden_folders.is_empty()
+                            && section.is_none(),
                         |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)),
                     )
                     .hover(|el| el.bg(hsla(c.hover)))
                     .child(words::writer_all())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.graph_scene.nav.agents {
-                            this.memory.clear_writers();
-                        } else {
-                            let hidden = this.memory.graph_filter.hidden_folders.clone();
-                            for folder in hidden {
-                                this.memory.toggle_graph_folder(&folder);
-                            }
+                        // Both groupings, so nothing stays hidden behind the other's legend.
+                        this.memory.clear_writers();
+                        let hidden = this.memory.graph_filter.hidden_folders.clone();
+                        for folder in hidden {
+                            this.memory.toggle_graph_folder(&folder);
                         }
                         if !flat_graph() {
                             this.graph_overview();
@@ -998,7 +855,7 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(filter_bar)
+            .child(toolbar)
             .child(
                 div()
                     .id("memory-graph")
@@ -1046,9 +903,13 @@ impl RoomiaApp {
                     .track_focus(&self.graph_focus)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         let key = &event.keystroke;
-                        if flat_graph() {
-                            if key.key != "escape" || !this.memory.graph.leave_region() {
-                                return;
+                        if key.key == "escape" && this.graph_scene.nav.menu.take().is_some() {
+                            // Escape closes the toolbar's list before it leaves a level.
+                        } else if flat_graph() {
+                            match key.key.as_str() {
+                                "home" => this.memory.graph.camera.fit(),
+                                "escape" if this.memory.graph.leave_region() => {}
+                                _ => return,
                             }
                         } else {
                             if key.modifiers.control || key.modifiers.platform || key.modifiers.alt
@@ -1059,7 +920,7 @@ impl RoomiaApp {
                             let cam = &mut this.memory.graph.camera;
                             match key.key.as_str() {
                                 "escape" | "0" => this.graph_overview(),
-                                "f" => this.graph_fit(None),
+                                "f" | "home" => this.graph_fit(None),
                                 "+" | "=" | "-" => {
                                     let factor = if key.key == "-" {
                                         KEY_ZOOM_OUT
@@ -1120,6 +981,265 @@ impl RoomiaApp {
                     })),
             )
             .child(legend)
+            .into_any_element()
+    }
+
+    /// The graph's one toolbar: the shape, Find a note, the grouping and the filters.
+    fn graph_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let flat = flat_graph();
+        let nav = &self.graph_scene.nav;
+        let filter = &self.memory.graph_filter;
+        let active_shape = self.memory.graph_shape();
+        // The flat map has no shape, no grouping and no point to aim a search at.
+        let shapes = (!flat).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(3.0))
+                .rounded(px(theme.radii.button))
+                .bg(hsla(c.sidebar))
+                .children(GRAPH_SHAPES.into_iter().map(|shape| {
+                    let active = active_shape == shape;
+                    let (bg, fg) = if active {
+                        (c.hover, c.ink)
+                    } else {
+                        (c.raised.alpha(0.0), c.muted)
+                    };
+                    div()
+                        .id(shape_id(shape))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(theme.radii.button))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .bg(hsla(bg))
+                        .text_color(hsla(fg))
+                        .when(!active, |el| {
+                            el.hover(|style| style.bg(hsla(c.hover.alpha(0.6))))
+                        })
+                        .child(shape_icon(shape, fg))
+                        .child(shape_label(shape))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(job) = this.memory.set_graph_shape(shape) {
+                                this.spawn_shape_switch(job, cx);
+                            }
+                            cx.notify();
+                        }))
+                }))
+        });
+        let grouped = !flat && (nav.agents || !self.memory.graph_writers().is_empty());
+        let group = grouped.then(|| {
+            let label = if nav.agents {
+                words::group_agent()
+            } else {
+                words::group_folder()
+            };
+            let trigger = button(&theme, "graph-group", format!("{label} ▾"), false).tooltip(tip(
+                words::group_tip().into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ));
+            self.graph_tool_menu(ToolMenu::Group, trigger, false, cx)
+        });
+        let filtered = filter.sessions != SessionAge::None
+            || filter.bulletin
+            || !filter.hide_inactive_status
+            || (flat && !filter.writers.is_empty());
+        let filters = button(&theme, "graph-filters", words::filters(), false);
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_h(px(50.))
+            .gap(px(7.))
+            .px(px(s.pad))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_size(px(13.))
+            .text_color(hsla(c.muted))
+            .children(shapes)
+            .child(div().flex_1().min_w_0())
+            .when(!flat, |bar| bar.child(self.graph_find_box(cx)))
+            .children(group)
+            .child(self.graph_tool_menu(ToolMenu::Filters, filters, filtered, cx))
+            .into_any_element()
+    }
+
+    /// A toolbar button and, while it is open, the list under it.
+    fn graph_tool_menu(
+        &self,
+        menu: ToolMenu,
+        trigger: gpui::Stateful<gpui::Div>,
+        marked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let open = self.graph_scene.nav.menu == Some(menu);
+        let list = open.then(|| {
+            let id = match menu {
+                ToolMenu::Group => "graph-group-list",
+                ToolMenu::Filters => "graph-filters-list",
+            };
+            let list = menu_surface(&theme)
+                .id(id)
+                .absolute()
+                .top(relative(1.))
+                .right_0()
+                .mt(px(s.tiny))
+                .gap(px(s.tiny))
+                .occlude()
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    // Another button's press may already have opened its own list.
+                    if this.graph_scene.nav.menu == Some(menu) {
+                        this.graph_scene.nav.menu = None;
+                        cx.notify();
+                    }
+                }));
+            let list = match menu {
+                ToolMenu::Group => list.children([false, true].map(|agents| {
+                    let active = self.graph_scene.nav.agents == agents;
+                    div()
+                        .id(("graph-group-by", usize::from(agents)))
+                        .map(|el| chip(el, &theme, active, chip_colors(&theme, active)))
+                        .child(if agents {
+                            words::group_agent()
+                        } else {
+                            words::group_folder()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let nav = &mut this.graph_scene.nav;
+                            nav.menu = None;
+                            nav.more_open = false;
+                            if nav.agents != agents {
+                                nav.agents = agents;
+                                this.memory.clear_writers();
+                            }
+                            cx.notify();
+                        }))
+                })),
+                ToolMenu::Filters => list.child(self.graph_filter_list(cx)),
+            };
+            deferred(list).with_priority(1)
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                trigger
+                    .when(open || marked, |el| {
+                        el.bg(hsla(c.hover)).text_color(hsla(c.text))
+                    })
+                    // On the press, so it wins over the list closing on a press outside it.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.graph_scene.nav.menu = (!open).then_some(menu);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .children(list)
+            .into_any_element()
+    }
+
+    /// The filters that the legend does not hold.
+    fn graph_filter_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let filter = &self.memory.graph_filter;
+        // The flat map has no grouping, so its writers are picked here.
+        let writers = flat_graph()
+            .then(|| self.memory.graph_writers())
+            .filter(|writers| !writers.is_empty());
+        let row = || div().flex().flex_wrap().items_center().gap(px(s.tiny));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            // Session age selector: none / 3d / 7d / 30d / all.
+            .child(
+                row()
+                    .child(words::sessions())
+                    .children(SessionAge::ALL.into_iter().map(|age| {
+                        let active = filter.sessions == age;
+                        div()
+                            .id(ElementId::Name(
+                                format!("memory-graph-sessions-{}", age.as_str()).into(),
+                            ))
+                            .map(|el| chip(el, &theme, active, chip_colors(&theme, active)))
+                            .child(age.as_str())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.memory.set_session_age(age);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            // Bulletin toggle (default off).
+            .child({
+                let active = filter.bulletin;
+                div()
+                    .id("memory-graph-bulletin")
+                    .map(|el| chip(el, &theme, active, chip_colors(&theme, active)))
+                    .child(words::bulletin())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.toggle_bulletin();
+                        cx.notify();
+                    }))
+            })
+            // Inactive status toggle (hide superseded/removed/rejected, default on).
+            .child({
+                let active = filter.hide_inactive_status;
+                div()
+                    .id("memory-graph-inactive")
+                    .map(|el| chip(el, &theme, active, chip_colors(&theme, active)))
+                    .child(words::hide_inactive())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.toggle_inactive_status();
+                        cx.notify();
+                    }))
+            })
+            .when_some(writers, |list, writers| {
+                let all = filter.writers.is_empty();
+                list.child(
+                    row()
+                        .child(words::writer())
+                        .child(
+                            div()
+                                .id("memory-graph-writer-all")
+                                .map(|el| chip(el, &theme, all, chip_colors(&theme, all)))
+                                .child(words::writer_all())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.memory.clear_writers();
+                                    cx.notify();
+                                })),
+                        )
+                        .children(writers.iter().cloned().map(|writer| {
+                            let active = filter.writers.contains(&writer);
+                            let name = writer.clone();
+                            div()
+                                .id(ElementId::Name(
+                                    format!("memory-graph-writer-{writer}").into(),
+                                ))
+                                .map(|el| chip(el, &theme, active, chip_colors(&theme, active)))
+                                .child(writer)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.memory.toggle_writer(&name);
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -2273,7 +2393,17 @@ fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
     map_input(seed, &notes)
 }
 
-/// The look of a toolbar chip in the graph's filter bar.
+/// A chip's background and text.
+fn chip_colors(theme: &Theme, active: bool) -> (Color, Color) {
+    let c = &theme.colors;
+    if active {
+        (c.accent.alpha(0.18), c.accent)
+    } else {
+        (c.raised.alpha(0.0), c.faint)
+    }
+}
+
+/// The look of a chip in the toolbar's lists.
 fn chip<E>(element: E, theme: &Theme, active: bool, (bg, fg): (Color, Color)) -> E
 where
     E: Styled + StatefulInteractiveElement + FluentBuilder,
