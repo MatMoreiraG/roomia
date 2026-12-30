@@ -7,7 +7,7 @@ SOURCE is an https Git URL. DIR is the folder of `manifest.toml` in it. With --s
 that differs is refused. An author runs the same command to learn the `module_sha256` to publish.
 
 Ends with 0 for a module, 1 when it refuses the source or the module, and 2 when it could not tell,
-for example because a download failed or the disk is full.
+for example because a download failed. A build that runs out of disk or memory is a refusal.
 
 The source is not trusted. The plugin's own command runs in a container without network or
 privileges, and gets no file of this machine but a copy of the source. It can still use up the
@@ -84,7 +84,7 @@ def run(command, seconds, fault=Refused, **options):
     if running.returncode == 124:
         raise fault(f"it took longer than {seconds} seconds")
     if running.returncode == 125:
-        raise Failed("Docker could not start the container")
+        raise Failed("the command above could not be started")
     if running.returncode != 0:
         raise fault(f"the command above ended with code {running.returncode}")
 
@@ -110,7 +110,7 @@ def read_file(root, relative, limit):
         if parts.is_absolute() or ".." in parts.parts or (root / parts).resolve() != root / parts:
             raise Refused(f"{relative} is not a plain path in the source")
         file = os.open(root / parts, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise Refused(f"{relative} cannot be read: {error}") from None
     try:
         if not stat.S_ISREG(os.fstat(file).st_mode):
@@ -199,7 +199,9 @@ def build(source, commit, folder=".", transport="https"):
         # From another folder, so that no Cargo setup of the source counts while there is network.
         fetch = ("cargo", "fetch", "--locked", f"--target={TARGET}")
         docker(work, *fetch, f"--manifest-path={inside}/Cargo.toml", network="bridge")
-        docker(work, "sh", "-c", command, network="none", folder=inside)
+        # 125 is Docker's own code for a container that did not start.
+        script = 'sh -c "$0"; code=$?; [ $code != 125 ] || code=1; exit $code'
+        docker(work, "sh", "-c", script, command, network="none", folder=inside)
         return read_file(root, f"{folder}/{output}", MAX_MODULE_BYTES)
     finally:
         # Python 3.11 cannot delete folders as deep as a source can make them.

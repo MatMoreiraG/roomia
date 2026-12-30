@@ -67,6 +67,7 @@ class Build(unittest.TestCase):
         self.refused("is not a file", "mkfifo out/plugin.wasm")
         self.refused("is not a file", "mkdir out/plugin.wasm")
         self.refused("cannot be read", "true")
+        self.refused("cannot be read|plain path", "ln -s plugin.wasm out/plugin.wasm")
         self.refused("cannot be read", "", manifest__toml=MANIFEST.replace("out/", r"\u0000"))
         self.refused("is larger than", "truncate -s 8388609 out/plugin.wasm")
         outside = MANIFEST.replace("out/plugin.wasm", "../cargo/plugin.wasm")
@@ -88,6 +89,7 @@ class Build(unittest.TestCase):
 
     def test_a_failed_command_is_no_module(self):
         self.refused("ended with code 3", "touch out/plugin.wasm\nexit 3")
+        self.refused("ended with code 1$", "exit 125")
 
     def test_a_command_cannot_flood_hang_or_leave_anything(self):
         script = (
