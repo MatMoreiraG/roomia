@@ -179,7 +179,7 @@ fn prompt(meeting: &Meeting, guest: &Guest, first: bool) -> String {
         .map_or(0, |last| last + 1);
     let said: String = events[heard..]
         .iter()
-        .filter_map(|event| remark(meeting, guest.seat, event))
+        .filter_map(|event| remark(meeting, Some(guest.seat), event))
         .collect();
     let opening = if first {
         format!(
@@ -211,8 +211,9 @@ fn prompt(meeting: &Meeting, guest: &Guest, first: bool) -> String {
     .replace('\0', "")
 }
 
-/// One entry of the discussion; `None` for an event the guest does not need.
-fn remark(meeting: &Meeting, seat: u8, event: &Event) -> Option<String> {
+/// One entry of the discussion, for the guest in `seat` or, without one, for the leader. `None`
+/// for an event that reader does not need.
+pub(super) fn remark(meeting: &Meeting, seat: Option<u8>, event: &Event) -> Option<String> {
     let name = |speaker| match speaker {
         Speaker::Person => "Person".to_owned(),
         Speaker::Leader => "Leader".to_owned(),
@@ -250,14 +251,18 @@ fn remark(meeting: &Meeting, seat: u8, event: &Event) -> Option<String> {
             seat: hand,
             action: HandAction::Admit,
             reason,
-        } if *hand == seat => (
+        } if Some(*hand) == seat => (
             "The leader admitted your raised hand".to_owned(),
             reason.as_str(),
         ),
         EventKind::Finish {
             seat: asked,
             action: FinishAction::Allow,
-        } if *asked == seat => ("The leader lets you go on".to_owned(), ""),
+        } if Some(*asked) == seat => ("The leader lets you go on".to_owned(), ""),
+        EventKind::Skip { seat, reason } => (
+            format!("Roomia skipped {}", name(Speaker::Guest(*seat))),
+            reason.as_str(),
+        ),
         EventKind::Hand { .. } | EventKind::Finish { .. } | EventKind::Usage { .. } => return None,
     };
     Some(format!(
@@ -268,7 +273,7 @@ fn remark(meeting: &Meeting, seat: u8, event: &Event) -> Option<String> {
 }
 
 /// Marks every line, so no text can pass for an entry of somebody else.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     text.lines()
         .map(|line| format!("> {line}"))
         .collect::<Vec<_>>()
