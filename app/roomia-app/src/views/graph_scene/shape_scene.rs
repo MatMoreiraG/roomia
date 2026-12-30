@@ -6,7 +6,7 @@
 //! from the viewport's centre.
 
 use super::shape_edges::shape_edges;
-use super::shape_labels::{LabelSizes, LabelTarget, SelectedNote, place_shape_labels};
+use super::shape_labels::{Callouts, LabelTarget, shape_anchors};
 use super::shape_pick::{pick_note, pick_region};
 use super::shape_points::{LitNote, PointBudget, ShapePoints, project_shape_points};
 use super::*;
@@ -19,7 +19,7 @@ use crate::state::{
 /// Strength of the dot's glow for this top share of the notes, by importance.
 const GLOW_WEIGHT: f32 = 0.955;
 /// Opacity of the backing behind a label.
-const BACKING_ALPHA: f32 = 0.85;
+const BACKING_ALPHA: f32 = 0.94;
 
 /// The Galaxy's radius over the projection's scale; its glows are sized by it.
 const GALAXY_RADIUS: f32 = 0.95;
@@ -38,6 +38,10 @@ struct ShapeKey {
     selected: Option<usize>,
     hover: Option<usize>,
     hover_region: Option<u8>,
+    labels: bool,
+    links: bool,
+    section: Option<usize>,
+    agent_colors: Option<Rc<Vec<Color>>>,
     build: u64,
     filter_rev: u64,
     budget: Budget,
@@ -52,16 +56,17 @@ pub(super) struct ShapeKept {
     pub(super) scene: Rc<Scene>,
     points: ShapePoints,
     projection: CameraProjection,
+    callouts: Rc<Callouts>,
 }
 
 /// The shape camera that shows what the graph's 2D camera looks at.
-fn shape_camera(graph: &GraphState, buffer: &ShapeBuffer) -> GraphCamera {
+fn shape_camera(graph: &GraphState, orientation: GraphCamera) -> GraphCamera {
     let view = graph.camera;
     GraphCamera {
         zoom: view.zoom,
         x: -view.center[0] * view.zoom,
         y: -view.center[1] * view.zoom,
-        ..GraphCamera::overview(buffer.shape)
+        ..orientation
     }
 }
 
@@ -104,7 +109,11 @@ impl SceneCache {
     ) -> Option<Rc<Scene>> {
         let buffer = graph.shape_buffer()?;
         let key = ShapeKey {
-            camera: shape_camera(graph, buffer),
+            camera: shape_camera(graph, self.nav.pose),
+            labels: !self.nav.hide_labels,
+            links: !self.nav.hide_links,
+            section: self.nav.section,
+            agent_colors: self.nav.agent_colors.clone(),
             viewport: graph.camera.viewport,
             selected,
             hover: graph.hover,
@@ -121,7 +130,7 @@ impl SceneCache {
             return Some(kept.scene.clone());
         }
         let projection = key.camera.projection(buffer.shape, key.viewport);
-        let (scene, points) = build_shape_scene(buffer, &projection, &key, graph, theme);
+        let (scene, points, callouts) = build_shape_scene(buffer, &projection, &key, graph, theme);
         let scene = Rc::new(scene);
         self.shape = Some(ShapeKept {
             key,
@@ -130,13 +139,23 @@ impl SceneCache {
             scene: scene.clone(),
             points,
             projection,
+            callouts: Rc::new(callouts),
         });
         Some(scene)
+    }
+
+    pub(in crate::views) fn callouts(&self) -> Option<Rc<Callouts>> {
+        Some(self.shape.as_ref()?.callouts.clone())
     }
 
     /// The note under `at` (pixels from the graph's top left) in the last shape frame.
     pub(in crate::views) fn shape_note_at(&self, at: Vec2) -> Option<usize> {
         let kept = self.shape.as_ref()?;
+        match kept.callouts.hit(at) {
+            Some(LabelTarget::Note(node)) => return Some(node),
+            Some(_) => return None,
+            None => {}
+        }
         pick_note(&kept.points, at, |node| {
             note_radius(&kept.buffer, node, &kept.projection, kept.key.camera.zoom)
         })
@@ -151,13 +170,11 @@ impl SceneCache {
 
     /// The region under `at` in the last shape frame.
     pub(in crate::views) fn shape_region_at(&self, at: Vec2) -> Option<u8> {
-        pick_region(&self.shape.as_ref()?.points, at)
-    }
-
-    /// The name and note count of region `id` of the last shape frame.
-    pub(in crate::views) fn shape_region(&self, id: u8) -> Option<(&str, usize)> {
-        let region = self.shape.as_ref()?.buffer.regions().get(id as usize)?;
-        Some((&region.label, region.note_count))
+        let kept = self.shape.as_ref()?;
+        if let Some(LabelTarget::Region(index)) = kept.callouts.hit(at) {
+            return u8::try_from(index).ok();
+        }
+        pick_region(&kept.points, at)
     }
 }
 
@@ -204,7 +221,7 @@ fn build_shape_scene(
     key: &ShapeKey,
     graph: &GraphState,
     theme: &crate::theme::Theme,
-) -> (Scene, ShapePoints) {
+) -> (Scene, ShapePoints, Callouts) {
     let c = &theme.colors;
     let budget = &key.budget;
     let zoom = key.camera.zoom;
@@ -241,6 +258,13 @@ fn build_shape_scene(
     };
     let region_colors: Vec<Color> = region_keys.iter().map(|key| lands.get(key)).collect();
     let note_color = |node: usize| {
+        if let Some(color) = key
+            .agent_colors
+            .as_ref()
+            .and_then(|colors| colors.get(node))
+        {
+            return *color;
+        }
         graph
             .info
             .get(node)
@@ -306,61 +330,114 @@ fn build_shape_scene(
     nodes.extend(top);
 
     let mut edges = Vec::new();
-    for edge in shape_edges(
-        buffer.shape,
-        &points,
-        &graph.neighbours,
-        focus,
-        budget.edge_limit,
-    ) {
-        let source = match focus {
-            Some(node) if edge.selected => node,
-            _ => edge.nodes[0],
-        };
-        push_edge(
-            &mut edges,
-            note_color(source).alpha(edge.alpha),
-            EdgeShape {
-                from: edge.from,
-                to: edge.to,
-                start_width: edge.width,
-                end_width: edge.width,
-                bow: 0.0,
-            },
-        );
-    }
-
-    let named = focus.and_then(|node| {
-        graph.info.get(node).map(|info| SelectedNote {
-            node,
-            text: info.stem.clone(),
-            radius: note_radius(buffer, node, projection, zoom),
-        })
-    });
-    let sizes = LabelSizes {
-        region: theme.sizes.text_small,
-        note: theme.sizes.text_small,
-    };
-    let labels = place_shape_labels(&points, projection, buffer.regions(), named.as_ref(), sizes)
-        .into_iter()
-        .rev()
-        .map(|label| {
-            let (color, bold) = match label.target {
-                LabelTarget::Region(region) => {
-                    (region_colors.get(region).copied().unwrap_or(c.text), true)
-                }
-                LabelTarget::Note(_) => (c.text, false),
+    if key.links {
+        for edge in shape_edges(
+            buffer.shape,
+            &points,
+            &graph.neighbours,
+            focus,
+            budget.edge_limit,
+        ) {
+            let source = match focus {
+                Some(node) if edge.selected => node,
+                _ => edge.nodes[0],
             };
-            LabelDraw {
-                text: label.text,
-                at: label.at,
-                color,
-                size: label.size,
-                bold,
-                backing: Some(c.raised.alpha(BACKING_ALPHA)),
+            push_edge(
+                &mut edges,
+                note_color(source).alpha(edge.alpha),
+                EdgeShape {
+                    from: edge.from,
+                    to: edge.to,
+                    start_width: edge.width,
+                    end_width: edge.width,
+                    bow: 0.0,
+                },
+            );
+        }
+    }
+    let mut callouts = Callouts::new(*projection);
+    let mut labels = Vec::new();
+    if key.labels {
+        let mut anchors = shape_anchors(
+            &points,
+            projection,
+            if key.section.is_some() {
+                &[]
+            } else {
+                buffer.regions()
+            },
+            focus,
+        );
+        if let Some(section) = key.section {
+            // A section labels up to 18 notes, prioritising the focus and its links.
+            let links: std::collections::HashSet<_> = focus
+                .and_then(|i| graph.neighbours.get(i))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            let mut candidates = Vec::new();
+            for lit in &points.notes {
+                if Some(lit.node) == focus {
+                    continue;
+                }
+                let Some(note) = buffer.note(lit.node) else {
+                    continue;
+                };
+                if note.region as usize != section {
+                    continue;
+                }
+                let linked = links.contains(&lit.node);
+                if linked
+                    || weight(buffer, lit.node) > 0.92
+                    || buffer.region_notes(section).len() < 45
+                {
+                    candidates.push((!linked, note.importance_rank, lit.node, lit.point.screen()));
+                }
             }
-        })
-        .collect();
+            let limit = 18usize.saturating_sub(anchors.len());
+            if candidates.len() > limit {
+                candidates
+                    .select_nth_unstable_by_key(limit, |&(weak, rank, node, _)| (weak, rank, node));
+                candidates.truncate(limit);
+            }
+            candidates.sort_unstable_by_key(|&(weak, rank, node, _)| (weak, rank, node));
+            anchors.extend(
+                candidates
+                    .into_iter()
+                    .map(|(_, _, node, at)| (LabelTarget::Note(node), at)),
+            );
+        }
+        for (target, at) in anchors {
+            let (text, tint, bold) = match target {
+                LabelTarget::Region(index) => {
+                    let Some(region) = buffer.regions().get(index) else {
+                        continue;
+                    };
+                    (
+                        SharedString::from(region.label.clone()),
+                        region_colors[index],
+                        true,
+                    )
+                }
+                LabelTarget::Note(node) => {
+                    let Some(info) = graph.info.get(node) else {
+                        continue;
+                    };
+                    (info.stem.clone(), note_color(node), false)
+                }
+            };
+            callouts.targets.push((target, tint));
+            labels.push(LabelDraw {
+                text,
+                at,
+                color: c.text,
+                bold,
+                size: if bold { 13.0 } else { 12.0 },
+                backing: Some(c.raised.alpha(BACKING_ALPHA)),
+            });
+        }
+    }
 
     let (core_glows, arm_glows) = if buffer.shape == GraphShape::Galaxy {
         let glow = |radius: f32, color: Color| Halo {
@@ -393,7 +470,7 @@ fn build_shape_scene(
         labels,
         ..Scene::default()
     };
-    (scene, points)
+    (scene, points, callouts)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use super::*;
 /// layout at rest; those frames reuse the scene and its paths.
 #[derive(Default)]
 pub(in crate::views) struct SceneCache {
+    pub(in crate::views) nav: super::super::memory_graph::GraphNav,
     base: Option<BaseEntry>,
     kept: Option<(u64, memory::SceneViewStamp, Rc<Scene>)>,
     /// The last frame of the 3D shape view (see `shape_scene`).
