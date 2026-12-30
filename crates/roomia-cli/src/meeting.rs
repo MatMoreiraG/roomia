@@ -7,12 +7,12 @@ mod propose;
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use chrono::Utc;
 use clap::Subcommand;
 use roomia_core::{meeting::Meeting, room::Room};
 
-use crate::human_command;
+use crate::{human_command, plain_line};
 
 pub const NAME: &str = "meeting";
 
@@ -99,15 +99,23 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
         Action::ReturnProposal { meeting, request } => {
             propose::return_command(&room, &meeting, &request)?
         }
-        Action::GuestTurn { meeting, seat } => guest::turn_command(&room, &meeting, seat)?,
+        Action::GuestTurn { meeting, seat } => guest::turn_command(&room, &meeting, seat)
+            .map_err(|error| anyhow!(plain_text(&format!("{error:#}"))))?,
         Action::Conduct { meeting } => conduct::conduct_command(&room, &meeting)?,
         Action::Decide { meeting, request } => conduct::decide_command(&room, &meeting, &request)?,
         Action::ReportCheck { meeting, request } => {
             checks::report_command(&room, &meeting, &request)?
         }
     };
-    println!("{done}");
+    println!("{}", plain_text(&done));
     Ok(())
+}
+
+/// Agents' words reach the terminal: [`plain_line`] for each part between line breaks and tabs,
+/// which stay.
+fn plain_text(text: &str) -> String {
+    let line = |line: &str| line.split('\t').map(plain_line).collect::<Vec<_>>().join("\t");
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The room's meetings oldest first, as JSON. Unreadable files are reported by `Meeting::list`.
@@ -202,6 +210,11 @@ mod tests {
         assert!(format!("{missing:#}").contains("no meeting"));
         assert!(show_command(room, "../atlas").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn printed_text_keeps_lines_and_tabs_but_no_control_characters() {
+        assert_eq!(plain_text("a\n\tb\u{1b}[2J\r\u{202e}"), "a\n\tb [2J  ");
     }
 
     #[test]

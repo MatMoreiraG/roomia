@@ -141,6 +141,17 @@ impl<'a> Session<'a> {
             if !action.current(meeting) {
                 return Ok(());
             }
+            // The limits can change during a call. A late reply is dropped, or the saved action
+            // would fail on every restart.
+            if let Some(reply) = &action.reply
+                && meeting.time_is_up(reply.at)
+            {
+                eprintln!(
+                    "Guest {seat}: the time limit is spent; job {} has the reply.",
+                    reply.job
+                );
+                return Ok(());
+            }
             let Some(reply) = &action.reply else {
                 meeting.skip_guest(
                     &event,
@@ -271,7 +282,7 @@ fn take_turn(
         );
         let at = Utc::now();
         ensure!(
-            !meeting.time_is_up(at),
+            !Meeting::load(session.room, session.id)?.time_is_up(at),
             "the time limit is spent; job {job} has the reply"
         );
         Ok(Reply {
@@ -615,6 +626,32 @@ mod tests {
                 .map(|s| s.input_tokens),
             Some(7)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_reply_past_a_shortened_limit_is_dropped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        let mut action = Action::start(&Meeting::load(room, &id)?, 1);
+        action.reply = Some(Reply {
+            job: "late".into(),
+            text: "Done.".into(),
+            at: Utc::now(),
+            usage: Usage::default(),
+        });
+        Session::open(room, &id)?.save(&action)?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.conclude(true, Utc::now() + chrono::TimeDelta::minutes(2))?;
+            let limits = roomia_core::meeting::Limits {
+                rounds: None,
+                minutes: Some(1),
+            };
+            meeting.resume(Actor::Person, limits, Utc::now())
+        })?;
+        Session::open(room, &id)?.ensure_finished()?;
+        assert_eq!(Meeting::load(room, &id)?.turns().len(), 1);
         Ok(())
     }
 
