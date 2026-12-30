@@ -8,17 +8,19 @@
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
 use std::{
+    cell::RefCell,
     path::Path,
+    rc::Rc,
     sync::{Arc, OnceLock},
     time::Instant,
 };
 
 use chrono::{Local, Utc};
 use gpui::{
-    AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle,
-    SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, canvas, deferred,
-    div, point, prelude::FluentBuilder, px, relative,
+    AnyElement, AvailableSpace, Context, Div, ElementId, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement,
+    PathBuilder, PathStyle, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    StrokeOptions, Styled, canvas, div, point, prelude::FluentBuilder, px, relative, size,
 };
 use roomia_core::{
     adapter::Effort,
@@ -33,9 +35,7 @@ use roomia_core::{
 use super::{
     super::{
         Details, RoomiaApp, hsla,
-        widgets::{
-            MenuCard, agent_icon, button, disabled, menu_card, note, pressable, wrapped_tip,
-        },
+        widgets::{agent_icon, button, card_shadow, disabled, note, pressable, wrapped_tip},
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
@@ -74,6 +74,8 @@ pub(super) struct SetupUiState {
     pub topic_slot: Option<String>,
     pub topic_focused: bool,
     pub open_menu: Option<(u8, SelectorKind)>,
+    menu_cursor: Option<usize>,
+    menu_scroll: ScrollHandle,
     pub starting: bool,
     pub start_error: Option<String>,
     pub instructions: Option<InstructionsEditor>,
@@ -87,6 +89,8 @@ impl SetupUiState {
             topic_slot: None,
             topic_focused: false,
             open_menu: None,
+            menu_cursor: None,
+            menu_scroll: ScrollHandle::new(),
             starting: false,
             start_error: None,
             instructions: None,
@@ -231,6 +235,7 @@ impl RoomiaApp {
         }
 
         let room_bg = room.to_owned();
+        let room_tab = room.to_owned();
         let page = div()
             .id(SharedString::from(format!(
                 "planning-setup-{}",
@@ -241,6 +246,24 @@ impl RoomiaApp {
             .min_h_0()
             .overflow_y_scroll()
             .py(px(20.0))
+            .focusable()
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let mods = &event.keystroke.modifiers;
+                if event.keystroke.key != "tab" || mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_tab) {
+                    ui.open_menu = None;
+                    ui.topic_focused = false;
+                    cx.notify();
+                }
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -713,8 +736,7 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .justify_center()
-            .px(px(9.0))
-            .py(px(6.0))
+            .p(px(6.0))
             .rounded(px(BUTTON_RADIUS))
             .map(|el| pressable(el, theme, BUTTON_RADIUS))
             .tooltip(wrapped_tip(
@@ -727,7 +749,7 @@ impl RoomiaApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.setup_remove_guest(&room_rm, &slot_rm, seat, cx);
             }))
-            .child(hover_glyph(remove_id, Glyph::Close, 17.0, c.faint, c.bad));
+            .child(hover_glyph(remove_id, Glyph::Close, 16.0, c.faint, c.bad));
 
         let program = current_entry.map_or_else(
             || program_of(catalog, &guest.runs_on.account),
@@ -808,7 +830,6 @@ impl RoomiaApp {
             Err(SeatRejection::UnknownAccount)
         );
 
-        let room_toggle = room.to_owned();
         let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-account-{seat}-{}", room.display())),
@@ -817,16 +838,14 @@ impl RoomiaApp {
             has_error,
             true,
             false,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.setup_toggle_menu(&room_toggle, seat, SelectorKind::Account, cx);
-        }));
+        );
 
         let menu = open.then(|| {
             let accounts = catalog.accounts();
-            let mut card = seat_menu(
-                theme,
+            let mut menu = SeatMenu::new(
+                self.meetings
+                    .setup_ui(room)
+                    .expect("open setup menu has UI state"),
                 SharedString::from(format!("setup-account-menu-{seat}-{}", room.display())),
             );
 
@@ -843,32 +862,31 @@ impl RoomiaApp {
                     let room_pick = room.to_owned();
                     let slot_pick = slot.to_owned();
                     let picked_account = account.to_owned();
-                    card = card.child(
-                        menu_row(theme, row_id, account, selected)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.setup_pick_account(
-                                    &room_pick,
-                                    &slot_pick,
-                                    seat,
-                                    &picked_account,
-                                    cx,
-                                );
-                            })),
+                    menu.choice(
+                        menu_row(theme, row_id, account, selected),
+                        selected,
+                        theme,
+                        cx,
+                        move |this, cx| {
+                            this.setup_pick_account(
+                                &room_pick,
+                                &slot_pick,
+                                seat,
+                                &picked_account,
+                                cx,
+                            )
+                        },
                     );
                 } else {
                     let reason = account_unavailability_reason(catalog, account);
-                    card = card.child(disabled_menu_row(theme, row_id, account, &reason));
+                    menu.row(disabled_menu_row(theme, row_id, account, &reason));
                 }
             }
-            deferred(card).with_priority(1)
+            menu
         });
 
-        div()
-            .relative()
+        self.setup_seat_picker(room, slot, (seat, SelectorKind::Account), trigger, menu, cx)
             .min_w_0()
-            .child(trigger)
-            .when_some(menu, |el, card| el.child(card))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -915,7 +933,6 @@ impl RoomiaApp {
                 | SeatRejection::Unavailable(_))
         );
 
-        let room_toggle = room.to_owned();
         let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-model-{seat}-{}", room.display())),
@@ -924,17 +941,16 @@ impl RoomiaApp {
             has_error,
             !only_default,
             true,
-        )
-        .when(!only_default, |el| {
-            el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.setup_toggle_menu(&room_toggle, seat, SelectorKind::Model, cx);
-                }))
-        });
+        );
+        if only_default {
+            return div().max_w_full().min_w_0().child(trigger);
+        }
 
-        let menu = (open && !only_default).then(|| {
-            let mut card = seat_menu(
-                theme,
+        let menu = open.then(|| {
+            let mut menu = SeatMenu::new(
+                self.meetings
+                    .setup_ui(room)
+                    .expect("open setup menu has UI state"),
                 SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
             );
             let mut group: Option<&str> = None;
@@ -945,8 +961,8 @@ impl RoomiaApp {
                 {
                     let separated = group.is_some();
                     group = Some(provider);
-                    card = card.child(
-                        small_text(theme, provider.to_owned())
+                    menu.row(
+                        small_text(theme, provider_group_title(provider, &entries))
                             .flex_none()
                             .px(px(9.0))
                             .pt(px(6.0))
@@ -976,41 +992,37 @@ impl RoomiaApp {
                         }
                         _ => None,
                     };
-                    card = card.child(
-                        menu_row(theme, row_id, label, selected)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.setup_pick_model(
-                                    &room_pick,
-                                    &slot_pick,
-                                    seat,
-                                    picked_model.as_deref(),
-                                    cx,
-                                );
-                            }))
-                            .when_some(degraded, |el, note_text| {
-                                el.child(
-                                    div()
-                                        .text_size(px(s.text_small))
-                                        .text_color(hsla(c.warn))
-                                        .child(note_text),
-                                )
-                            }),
+                    let row = menu_row(theme, row_id, label, selected).when_some(
+                        degraded,
+                        |el, note_text| {
+                            el.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(note_text),
+                            )
+                        },
                     );
+                    menu.choice(row, selected, theme, cx, move |this, cx| {
+                        this.setup_pick_model(
+                            &room_pick,
+                            &slot_pick,
+                            seat,
+                            picked_model.as_deref(),
+                            cx,
+                        );
+                    });
                 } else {
                     let reason = participant_unavailability_reason(entry);
-                    card = card.child(disabled_menu_row(theme, row_id, label, &reason));
+                    menu.row(disabled_menu_row(theme, row_id, label, &reason));
                 }
             }
-            deferred(card).with_priority(1)
+            menu
         });
 
-        div()
-            .relative()
+        self.setup_seat_picker(room, slot, (seat, SelectorKind::Model), trigger, menu, cx)
             .max_w_full()
             .min_w_0()
-            .child(trigger)
-            .when_some(menu, |el, card| el.child(card))
     }
 
     fn setup_effort_selector(
@@ -1061,7 +1073,6 @@ impl RoomiaApp {
             })
         });
 
-        let room_toggle = room.to_owned();
         let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
@@ -1070,16 +1081,14 @@ impl RoomiaApp {
             has_error,
             true,
             false,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.setup_toggle_menu(&room_toggle, seat, SelectorKind::Effort, cx);
-        }));
+        );
 
         let menu = open.then(|| {
             let efforts = current_entry.map_or(&[][..], |entry| entry.efforts.as_slice());
-            let mut card = seat_menu(
-                theme,
+            let mut menu = SeatMenu::new(
+                self.meetings
+                    .setup_ui(room)
+                    .expect("open setup menu has UI state"),
                 SharedString::from(format!("setup-effort-menu-{seat}-{}", room.display())),
             );
 
@@ -1094,32 +1103,151 @@ impl RoomiaApp {
                     let room_pick = room.to_owned();
                     let slot_pick = slot.to_owned();
                     let picked_effort = option.effort;
-                    card = card.child(
-                        menu_row(theme, row_id, &label, selected)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.setup_pick_effort(
-                                    &room_pick,
-                                    &slot_pick,
-                                    seat,
-                                    picked_effort,
-                                    cx,
-                                );
-                            })),
+                    menu.choice(
+                        menu_row(theme, row_id, &label, selected),
+                        selected,
+                        theme,
+                        cx,
+                        move |this, cx| {
+                            this.setup_pick_effort(&room_pick, &slot_pick, seat, picked_effort, cx)
+                        },
                     );
                 } else {
                     let reason = effort_unavailability_reason(option);
-                    card = card.child(disabled_menu_row(theme, row_id, &label, &reason));
+                    menu.row(disabled_menu_row(theme, row_id, &label, &reason));
                 }
             }
-            deferred(card).with_priority(1)
+            menu
         });
 
-        div()
-            .relative()
+        self.setup_seat_picker(room, slot, (seat, SelectorKind::Effort), trigger, menu, cx)
             .flex_none()
-            .child(trigger)
-            .when_some(menu, |el, card| el.child(card))
+    }
+
+    fn setup_seat_picker(
+        &self,
+        room: &Path,
+        slot: &str,
+        (seat, kind): (u8, SelectorKind),
+        trigger: Stateful<Div>,
+        menu: Option<SeatMenu>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.proposal_pending(room, slot) {
+            return div().child(trigger);
+        }
+        let room_click = room.to_owned();
+        let room_key = room.to_owned();
+        let open = menu.is_some();
+        let (choices, popup) = menu.map_or_else(
+            || (Vec::new(), None),
+            |mut menu| {
+                let popup = menu.popup(&self.theme);
+                (menu.choices, Some(popup))
+            },
+        );
+        let trigger = trigger
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.bg(hsla(self.theme.colors.hover)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, event, _, cx| {
+                if matches!(event, gpui::ClickEvent::Mouse(_)) {
+                    this.setup_toggle_menu(&room_click, seat, kind, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let mods = &event.keystroke.modifiers;
+                if mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if !open {
+                    if matches!(key, "enter" | "space" | "up" | "down") {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            this.setup_toggle_menu(&room_key, seat, kind, cx);
+                        }
+                    }
+                    return;
+                }
+
+                let Some(ui) = this.meetings.setup_ui_mut(&room_key) else {
+                    return;
+                };
+                let len = choices.len();
+                let current = ui
+                    .menu_cursor
+                    .filter(|index| *index < len)
+                    .or_else(|| choices.iter().position(|choice| choice.selected));
+                let next = match key {
+                    "escape" => {
+                        ui.open_menu = None;
+                        cx.notify();
+                        None
+                    }
+                    "enter" | "space" => {
+                        if !event.is_held
+                            && let Some(choice) = choices.get(current.unwrap_or(0))
+                        {
+                            (choice.pick)(this, cx);
+                        }
+                        None
+                    }
+                    "up" if len > 0 => Some(current.map_or(len - 1, |i| (i + len - 1) % len)),
+                    "down" if len > 0 => Some(current.map_or(0, |i| (i + 1) % len)),
+                    "home" if len > 0 => Some(0),
+                    "end" if len > 0 => Some(len - 1),
+                    "up" | "down" | "home" | "end" => None,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if let Some(next) = next
+                    && let Some(ui) = this.meetings.setup_ui_mut(&room_key)
+                {
+                    ui.menu_cursor = Some(next);
+                    ui.menu_scroll.scroll_to_item(choices[next].row);
+                    cx.notify();
+                }
+            }));
+
+        div().child(trigger).when_some(popup, |el, popup| {
+            el.on_children_prepainted(move |bounds, window, cx| {
+                let Some((trigger, popup)) = bounds.first().zip(popup.borrow_mut().take()) else {
+                    return;
+                };
+                let viewport = window.viewport_size();
+                let margin = px(8.0);
+                let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
+                let width = (viewport.width - margin * 2.0).clamp(px(1.0), px(420.0));
+                let mut popup = popup
+                    .min_w(width.min(px(180.0)))
+                    .max_w(width)
+                    .max_h(cap)
+                    .into_any_element();
+                let measured = popup.layout_as_root(
+                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                    window,
+                    cx,
+                );
+                let gap = px(3.0);
+                let max_x = (viewport.width - measured.width - margin).max(margin);
+                let max_y = (viewport.height - measured.height - margin).max(margin);
+                let below = trigger.bottom() + gap;
+                let above = trigger.top() - gap - measured.height;
+                let left = trigger.left();
+                let right = trigger.right() - measured.width;
+                let x = if left <= max_x { left } else { right }.clamp(margin, max_x);
+                let y = if below <= max_y || above < margin {
+                    below
+                } else {
+                    above
+                }
+                .clamp(margin, max_y);
+                // Draw across the setup page's scroll clip while keeping the trigger's position.
+                window.defer_draw(popup, point(x, y), 1, None);
+            })
+        })
     }
 
     fn setup_footer(
@@ -1239,6 +1367,8 @@ impl RoomiaApp {
         ui.open_menu = if ui.open_menu == Some((seat, kind)) {
             None
         } else {
+            ui.menu_cursor = None;
+            ui.menu_scroll = ScrollHandle::new();
             Some((seat, kind))
         };
         cx.notify();
@@ -1756,15 +1886,87 @@ fn seat_pick(
         })
 }
 
-/// The popover under a picker.
-fn seat_menu(theme: &Theme, id: SharedString) -> MenuCard {
-    menu_card(theme, id)
-        .right_auto()
-        .min_w(px(180.0))
-        .max_h(px(340.0))
-        .mt(px(3.0))
-        .rounded(px(CARD_RADIUS))
-        .whitespace_nowrap()
+type SeatPick = Rc<dyn Fn(&mut RoomiaApp, &mut Context<RoomiaApp>)>;
+
+struct SeatChoice {
+    row: usize,
+    selected: bool,
+    pick: SeatPick,
+}
+
+struct SeatMenu {
+    id: SharedString,
+    rows: Vec<AnyElement>,
+    choices: Vec<SeatChoice>,
+    cursor: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+impl SeatMenu {
+    fn new(ui: &SetupUiState, id: SharedString) -> Self {
+        Self {
+            id,
+            rows: Vec::new(),
+            choices: Vec::new(),
+            cursor: ui.menu_cursor,
+            scroll: ui.menu_scroll.clone(),
+        }
+    }
+
+    fn row(&mut self, row: impl IntoElement) {
+        self.rows.push(row.into_any_element());
+    }
+
+    fn choice(
+        &mut self,
+        row: Stateful<Div>,
+        selected: bool,
+        theme: &Theme,
+        cx: &mut Context<RoomiaApp>,
+        pick: impl Fn(&mut RoomiaApp, &mut Context<RoomiaApp>) + 'static,
+    ) {
+        let pick: SeatPick = Rc::new(pick);
+        let click = pick.clone();
+        let active = self.cursor == Some(self.choices.len());
+        self.choices.push(SeatChoice {
+            row: self.rows.len(),
+            selected,
+            pick,
+        });
+        self.row(
+            row.when(active, |el| el.bg(hsla(theme.colors.hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| click(this, cx))),
+        );
+    }
+
+    fn popup(&mut self, theme: &Theme) -> RefCell<Option<Stateful<Div>>> {
+        if self.scroll.bounds().size.height == px(0.0)
+            && let Some(choice) = self.choices.iter().find(|choice| choice.selected)
+        {
+            self.scroll.scroll_to_item(choice.row);
+        }
+        let c = &theme.colors;
+        let card = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_col()
+            .p(px(5.0))
+            .text_size(px(13.0))
+            .text_color(hsla(c.text))
+            .rounded(px(CARD_RADIUS))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .map(|el| card_shadow(el, theme))
+            .whitespace_nowrap()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(std::mem::take(&mut self.rows));
+        RefCell::new(Some(card))
+    }
 }
 
 /// A selectable row of a [`seat_menu`].
@@ -1791,7 +1993,25 @@ fn menu_row(theme: &Theme, id: ElementId, label: &str, selected: bool) -> Statef
 }
 
 fn provider_of(entry: &ParticipantOption) -> Option<&str> {
-    entry.opencode_provider.as_ref()?.name.as_deref()
+    let provider = entry.opencode_provider.as_ref()?;
+    Some(
+        provider
+            .name
+            .as_deref()
+            .unwrap_or_else(|| words::provider_zen()),
+    )
+}
+
+fn provider_group_title(provider: &str, entries: &[&ParticipantOption]) -> String {
+    entries
+        .iter()
+        .filter(|entry| provider_of(entry) == Some(provider))
+        .find_map(|entry| match entry.availability {
+            Availability::CooldownUntil { .. } => Some(words::provider_resting(provider)),
+            Availability::ProviderUnavailable { .. } => Some(words::provider_unavailable(provider)),
+            _ => None,
+        })
+        .unwrap_or_else(|| provider.to_owned())
 }
 
 /// The CLI behind `account`, or the account name when the catalog does not know it.
@@ -2111,6 +2331,22 @@ mod words {
     pub fn no_effort() -> &'static str {
         t("meeting.setup_no_effort", "—")
     }
+    pub fn provider_resting(provider: &str) -> String {
+        t("meeting.setup_provider_resting", "{provider} · resting").replace("{provider}", provider)
+    }
+
+    pub fn provider_unavailable(provider: &str) -> String {
+        t(
+            "meeting.setup_provider_unavailable",
+            "{provider} · unavailable",
+        )
+        .replace("{provider}", provider)
+    }
+
+    pub fn provider_zen() -> &'static str {
+        t("meeting.setup_provider_zen", "Zen")
+    }
+
     pub fn reason_blocked() -> &'static str {
         t("meeting.setup_reason_blocked", "Blocked in Settings")
     }
