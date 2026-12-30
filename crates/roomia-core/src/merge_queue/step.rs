@@ -421,7 +421,7 @@ impl Step<'_> {
                 self.raw(first);
             }
             self.line(format!(
-                "$ {} (in {}): {}{}{}",
+                "$ {} (in {}): {}{}{}{}",
                 command.command,
                 display_folder(&command.folder),
                 state_name(command.state),
@@ -429,12 +429,21 @@ impl Step<'_> {
                     .status
                     .map(|code| format!(", exit {code}"))
                     .unwrap_or_default(),
-                if command.retried { ", retried" } else { "" }
+                if command.retried { ", retried" } else { "" },
+                command
+                    .skip_reason
+                    .as_deref()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default(),
             ));
             self.raw(&command.excerpt);
         }
         Ok(Tested::Ran {
-            sandboxed: sandbox.is_some() && !run.commands.is_empty(),
+            sandboxed: sandbox.is_some()
+                && run
+                    .commands
+                    .iter()
+                    .any(|command| command.state != TestState::Skipped),
             run,
         })
     }
@@ -497,19 +506,20 @@ impl Step<'_> {
                     exit: command.status,
                     retried: command.retried,
                     counts: command.counts.map(|counts| counts.to_string()),
+                    reason: command.skip_reason.clone(),
                 })
                 .collect();
             outcome.counts = run.counts.map(|counts| counts.to_string());
-            outcome.passed_on_retry = run
-                .commands
-                .iter()
-                .any(|command| command.state == TestState::PassedOnRetry);
+            outcome.passed_on_retry = run.is_passed() && run.state == TestState::PassedOnRetry;
             if !run.is_passed() {
                 let failing = run
                     .commands
                     .iter()
                     .filter(|command| {
-                        !matches!(command.state, TestState::Passed | TestState::PassedOnRetry)
+                        !matches!(
+                            command.state,
+                            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+                        )
                     })
                     .map(|command| command.excerpt.trim_end())
                     .filter(|text| !text.is_empty())
@@ -522,6 +532,7 @@ impl Step<'_> {
             outcome.tests_run = run
                 .commands
                 .iter()
+                .filter(|command| command.state != TestState::Skipped)
                 .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
                 .sum();
         } else if matches!(
@@ -581,14 +592,20 @@ pub(super) fn landing_after(tested: &Tested) -> (MergeState, String) {
         Tested::Unverified(reason) | Tested::SandboxUnavailable(reason) => {
             (MergeState::AcceptedUnverified, reason.clone())
         }
-        Tested::Ran { run, .. } => (
-            MergeState::Accepted,
-            if run.state == TestState::PassedOnRetry {
-                "tests passed on retry; landed".to_owned()
-            } else {
-                "tests passed; landed".to_owned()
-            },
-        ),
+        Tested::Ran { run, .. } => {
+            debug_assert!(
+                run.is_passed(),
+                "a non-passing or skipped test run must never land: {run:?}"
+            );
+            (
+                MergeState::Accepted,
+                if run.state == TestState::PassedOnRetry {
+                    "tests passed on retry; landed".to_owned()
+                } else {
+                    "tests passed; landed".to_owned()
+                },
+            )
+        }
     }
 }
 

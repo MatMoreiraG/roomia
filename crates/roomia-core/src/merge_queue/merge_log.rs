@@ -25,6 +25,7 @@ pub(super) fn state_name(state: TestState) -> &'static str {
         TestState::PassedOnRetry => "passed_on_retry",
         TestState::Failed => "failed",
         TestState::TimedOut => "timed_out",
+        TestState::Skipped => "skipped",
         TestState::Unverified => "unverified",
     }
 }
