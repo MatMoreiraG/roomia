@@ -33,7 +33,9 @@ use roomia_core::{
 use super::{
     super::{
         Details, RoomiaApp, hsla,
-        widgets::{MenuCard, agent_icon, button, disabled, menu_card, note, pressable, wrapped_tip},
+        widgets::{
+            MenuCard, agent_icon, button, disabled, menu_card, note, pressable, wrapped_tip,
+        },
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
@@ -495,7 +497,10 @@ impl RoomiaApp {
                 .map_or_else(|| model.clone(), |entry| entry.label.clone())
         });
         let mut details: Vec<String> = model.into_iter().collect();
-        details.extend(seat.effort.map(|effort| effort.name().to_owned()));
+        details.extend(
+            seat.effort
+                .map(|effort| words::effort_value(words::effort_name(effort))),
+        );
         if details.is_empty() && program != seat.account {
             details.push(program.clone());
         }
@@ -700,10 +705,8 @@ impl RoomiaApp {
 
         let room_rm = room.to_owned();
         let slot_rm = slot.to_owned();
-        let remove_id = SharedString::from(format!(
-            "planning-setup-remove-{seat}-{}",
-            room.display()
-        ));
+        let remove_id =
+            SharedString::from(format!("planning-setup-remove-{seat}-{}", room.display()));
         let remove_btn = div()
             .id(remove_id.clone())
             .group(remove_id.clone())
@@ -1043,10 +1046,12 @@ impl RoomiaApp {
             return div().relative().flex_none().child(pill);
         }
 
-        let shown_label = guest
-            .runs_on
-            .effort
-            .map_or(words::default_effort(), Effort::name);
+        let shown_label = words::effort_value(
+            guest
+                .runs_on
+                .effort
+                .map_or(words::default_effort(), words::effort_name),
+        );
         let has_error = current_entry.is_some_and(|entry| {
             guest.runs_on.effort.is_some_and(|effort| {
                 !entry
@@ -1060,7 +1065,7 @@ impl RoomiaApp {
         let trigger = seat_pick(
             theme,
             SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
-            shown_label,
+            &shown_label,
             open,
             has_error,
             true,
@@ -1080,6 +1085,7 @@ impl RoomiaApp {
 
             for (index, option) in efforts.iter().enumerate() {
                 let selected = option.effort.is_some() && option.effort == guest.runs_on.effort;
+                let label = effort_option_label(option);
                 let row_id = ElementId::NamedInteger(
                     SharedString::from(format!("setup-eff-{seat}-{}", room.display())),
                     index as u64,
@@ -1089,7 +1095,7 @@ impl RoomiaApp {
                     let slot_pick = slot.to_owned();
                     let picked_effort = option.effort;
                     card = card.child(
-                        menu_row(theme, row_id, &option.id, selected)
+                        menu_row(theme, row_id, &label, selected)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.setup_pick_effort(
@@ -1103,7 +1109,7 @@ impl RoomiaApp {
                     );
                 } else {
                     let reason = effort_unavailability_reason(option);
-                    card = card.child(disabled_menu_row(theme, row_id, &option.id, &reason));
+                    card = card.child(disabled_menu_row(theme, row_id, &label, &reason));
                 }
             }
             deferred(card).with_priority(1)
@@ -1188,10 +1194,8 @@ impl RoomiaApp {
             }))
             .into_any_element()
         } else {
-            let id = SharedString::from(format!(
-                "planning-setup-start-disabled-{}",
-                room.display()
-            ));
+            let id =
+                SharedString::from(format!("planning-setup-start-disabled-{}", room.display()));
             let start = disabled(button(theme, id, start_label, true), theme, true)
                 .gap(px(8.0))
                 .px(px(13.0))
@@ -1565,9 +1569,8 @@ pub(super) fn glyph(kind: Glyph, size: f32, color: Color) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let o = |x: f32, y: f32| {
-                bounds.origin + point(px(x * size / 24.0), px(y * size / 24.0))
-            };
+            let o =
+                |x: f32, y: f32| bounds.origin + point(px(x * size / 24.0), px(y * size / 24.0));
             let width = 1.7 * size / 24.0;
             let mut path = line_path(width);
             let lines: &[&[(f32, f32)]] = match kind {
@@ -1945,6 +1948,24 @@ fn account_unavailability_reason(catalog: &ParticipantCatalog, account: &str) ->
         .unwrap_or_else(|| words::reason_unavailable().to_owned())
 }
 
+fn effort_option_label(option: &EffortOption) -> String {
+    match option.effort {
+        Some(effort) => words::effort_name(effort).to_owned(),
+        None => title_case(&option.id),
+    }
+}
+
+fn title_case(text: &str) -> String {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(text.len());
+    out.extend(first.to_uppercase());
+    out.push_str(chars.as_str());
+    out
+}
+
 fn effort_unavailability_reason(option: &EffortOption) -> String {
     if option.permission == ModelPermission::Blocked {
         words::reason_blocked().to_owned()
@@ -1967,6 +1988,7 @@ fn seat_rejection_reason(rejection: &SeatRejection) -> String {
 }
 
 mod words {
+    use roomia_core::adapter::Effort;
     use roomia_i18n::t;
 
     pub fn add_guest() -> &'static str {
@@ -2018,11 +2040,24 @@ mod words {
     pub fn default_model() -> &'static str {
         t("meeting.setup_default_model", "Default")
     }
+    pub fn effort_name(effort: Effort) -> &'static str {
+        match effort {
+            Effort::Low => t("meeting.setup_effort_low", "Low"),
+            Effort::Medium => t("meeting.setup_effort_medium", "Medium"),
+            Effort::High => t("meeting.setup_effort_high", "High"),
+            Effort::Xhigh => t("meeting.setup_effort_xhigh", "Xhigh"),
+            Effort::Max => t("meeting.setup_effort_max", "Max"),
+            Effort::Ultra => t("meeting.setup_effort_ultra", "Ultra"),
+        }
+    }
     pub fn effort_not_supported() -> &'static str {
         t(
             "meeting.setup_effort_not_supported",
             "This model does not take an effort setting.",
         )
+    }
+    pub fn effort_value(effort: &str) -> String {
+        t("meeting.setup_effort_value", "{effort} effort").replace("{effort}", effort)
     }
     pub fn guest_default_role(n: u8) -> String {
         t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &n.to_string())
@@ -2286,5 +2321,41 @@ mod tests {
         assert_eq!(first.account, "claude");
         let second = pick_default_participant(&catalog, &["claude".to_owned()]).unwrap();
         assert_eq!(second.account, "codex");
+    }
+
+    #[test]
+    fn effort_labels_use_title_case_and_effort_suffix() {
+        assert_eq!(words::effort_name(Effort::Low), "Low");
+        assert_eq!(words::effort_name(Effort::Medium), "Medium");
+        assert_eq!(words::effort_name(Effort::High), "High");
+        assert_eq!(words::effort_name(Effort::Xhigh), "Xhigh");
+        assert_eq!(words::effort_name(Effort::Max), "Max");
+        assert_eq!(words::effort_name(Effort::Ultra), "Ultra");
+        assert_eq!(
+            words::effort_value(words::effort_name(Effort::High)),
+            "High effort"
+        );
+        assert_eq!(
+            words::effort_value(words::default_effort()),
+            "Default effort"
+        );
+        assert_eq!(
+            effort_option_label(&EffortOption {
+                id: "high".into(),
+                effort: Some(Effort::High),
+                permission: ModelPermission::Direct,
+                unavailable: false,
+            }),
+            "High"
+        );
+        assert_eq!(
+            effort_option_label(&EffortOption {
+                id: "turbo".into(),
+                effort: None,
+                permission: ModelPermission::Direct,
+                unavailable: true,
+            }),
+            "Turbo"
+        );
     }
 }

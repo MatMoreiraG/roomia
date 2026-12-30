@@ -231,18 +231,18 @@ impl RoomiaApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_instructions(&room_close, false, cx);
             }));
-        let header = div()
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(words::title(&guest.runs_on.account));
+        let header = modal_title(theme, title)
             .flex()
             .items_center()
             .justify_between()
             .gap(px(s.pad_small))
-            .child(
-                modal_title(theme, words::title(&guest.runs_on.account))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis(),
-            )
             .child(close);
 
         let role_box = input_box(
