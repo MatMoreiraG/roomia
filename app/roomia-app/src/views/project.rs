@@ -183,6 +183,8 @@ pub(super) struct ProjectView {
     goto: Option<GoTo>,
     /// The line the file being read opens on (see [`ProjectView::open_at`]).
     open_line: Option<u32>,
+    /// A link followed while its room was still loading: room, path and line.
+    pending_at: Option<(PathBuf, String, u32)>,
     frames: Option<Rc<RefCell<FrameLog>>>,
 }
 
@@ -230,6 +232,7 @@ impl ProjectView {
             notice: None,
             goto: None,
             open_line: None,
+            pending_at: None,
             frames: std::env::var_os("ROOMIA_FRAME_STATS")
                 .is_some()
                 .then(Default::default),
@@ -298,6 +301,12 @@ impl ProjectView {
             if self.listing.blame_on() {
                 self.start_blame(cx);
             }
+        }
+        if self.source != ProjectSource::Loading
+            && let Some((room, path, line)) = self.pending_at.take()
+            && self.room.as_ref() == Some(&room)
+        {
+            self.open_at(Some(room), path, line, cx);
         }
         let root = match &self.source {
             ProjectSource::Workspace(root) => Some(root.as_path()),
@@ -433,8 +442,19 @@ impl ProjectView {
     }
 
     /// Opens `path` (from the workspace's root) on `line`, for another tab's link into the code.
-    pub(super) fn open_at(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+    pub(super) fn open_at(
+        &mut self,
+        room: Option<PathBuf>,
+        path: String,
+        line: u32,
+        cx: &mut Context<Self>,
+    ) {
         self.switch_sub(ProjectSub::Files, cx);
+        self.pending_at = None;
+        if self.source == ProjectSource::Loading {
+            self.pending_at = room.map(|room| (room, path, line));
+            return;
+        }
         self.open_file(path, cx);
         self.open_line = Some(line);
         cx.notify();

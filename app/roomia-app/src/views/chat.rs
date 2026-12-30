@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString, Styled, Task, Window,
-    div, ease_in_out, prelude::FluentBuilder, px,
+    div, ease_in_out, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
@@ -27,10 +27,14 @@ use roomia_core::{
 use super::{
     RoomiaApp, Tab, hsla, motion,
     terminal::Closing,
-    widgets::chat::{ChatCtx, ChatEvent, Emit, HeaderInfo, chat_body, chat_header, report_scroll},
+    widgets::{
+        chat::{ChatCtx, ChatEvent, Emit, HeaderInfo, chat_body, chat_header, report_scroll},
+        chat_links::LinkTarget,
+    },
 };
 use crate::state::{
     Details,
+    chair_dock::KeptView,
     chat::{ChatState, Who},
     job_read::{ChatTail, ReadOutcome},
 };
@@ -98,6 +102,8 @@ pub(super) struct ChatController {
     /// The final reply (`.md`), shown when the log has none.
     reply: Option<String>,
     scroll: ScrollHandle,
+    /// The view this conversation was left with, until the log is read and it can be scrolled.
+    restore: Option<KeptView>,
     focus: FocusHandle,
     focus_pending: bool,
     opened_at: Instant,
@@ -114,6 +120,30 @@ impl ChatController {
         self.info = meta.info.clone();
         self.started = Some(meta.started);
         self.finished = meta.finished;
+    }
+
+    /// Scrolls to where the conversation was left, once its rows are there.
+    fn restore_scroll(&mut self) {
+        let Some(view) = self.restore.take() else {
+            return;
+        };
+        if view.follow {
+            return;
+        }
+        self.state.scroll = view.scroll;
+        self.state.new_messages = view.new_messages || self.state.last_row() != view.last_row;
+        self.scroll.set_offset(point(px(0.0), px(-view.scroll)));
+    }
+
+    /// How the conversation is left now.
+    fn kept_view(&self) -> KeptView {
+        KeptView {
+            expanded: self.state.expanded().clone(),
+            scroll: -f32::from(self.scroll.offset().y),
+            follow: self.state.follow_tail,
+            new_messages: self.state.new_messages,
+            last_row: self.state.last_row(),
+        }
     }
 
     /// Seconds since the job started, until it finished. Returns whether the shown value changed.
@@ -575,11 +605,23 @@ impl RoomiaApp {
             cx.notify();
             return;
         }
+        self.drop_chat();
+        // The dock raises on the conversation shown last, however it was opened.
+        if origin == Tab::Leader {
+            self.center.dock.remember(&room, &job_id);
+        }
         self.chat_generation += 1;
         let generation = self.chat_generation;
         let task = self.spawn_chat_task(generation, room.clone(), job_id.clone(), cx);
+        let mut state = self.previews.new_state(&room, &job_id, origin.name());
+        let restore = self.center.dock.kept(&room, &job_id).cloned();
+        if let Some(view) = &restore {
+            state.set_expanded(view.expanded.clone());
+            state.follow_tail = view.follow;
+        }
         self.chat = Some(ChatController {
-            state: self.previews.new_state(&room, &job_id, origin.name()),
+            state,
+            restore,
             generation,
             info: Info::default(),
             started: None,
@@ -601,7 +643,7 @@ impl RoomiaApp {
 
     /// Back and Esc: closes the chat and returns to the tab it was opened from.
     pub(super) fn close_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat.take() else {
+        let Some(chat) = self.chat.as_ref() else {
             return;
         };
         let tab = Tab::from_setting(&chat.state.origin_tab);
@@ -609,6 +651,37 @@ impl RoomiaApp {
         self.show_tab(tab, cx);
         self.focus_pending = true;
         cx.notify();
+    }
+
+    /// Ends the open chat, keeping its view for the next time it opens.
+    pub(super) fn drop_chat(&mut self) {
+        let Some(chat) = self.chat.take() else {
+            return;
+        };
+        // A view not restored yet is still the kept one.
+        if chat.restore.is_none() {
+            let (room, job_id) = chat.state.key();
+            self.center.dock.keep(room, job_id, chat.kept_view());
+        }
+    }
+
+    /// A tag of a message in a chat of `room`: the task opens in the Jobs tab, the file in the
+    /// Project tab on its line.
+    pub(super) fn open_tag(&mut self, room: &Path, target: LinkTarget, cx: &mut Context<Self>) {
+        if self.shell.selected() != Some(room) {
+            let tab = match target {
+                LinkTarget::Task { .. } => Tab::Jobs,
+                LinkTarget::File { .. } => Tab::Project,
+            };
+            self.select_pane_room(room.to_owned(), tab, cx);
+            if self.shell.selected() != Some(room) {
+                return;
+            }
+        }
+        match target {
+            LinkTarget::Task { id } => self.open_queued_job(&id, cx),
+            LinkTarget::File { path, line, .. } => self.open_code(path, line.unwrap_or(1), cx),
+        }
     }
 
     fn spawn_chat_task(
@@ -693,7 +766,10 @@ impl RoomiaApp {
                         Arc::new(Mutex::new(ChatTail::new(&meta.info.agent, job_id))),
                         log,
                     )),
-                    None => None,
+                    None => {
+                        chat.restore_scroll();
+                        None
+                    }
                 }
             }
             Err(error) => {
@@ -750,6 +826,10 @@ impl RoomiaApp {
                 });
                 changed = true;
             }
+        }
+        if chat.restore.is_some() {
+            chat.restore_scroll();
+            changed = true;
         }
         if changed {
             cx.notify();
@@ -824,6 +904,10 @@ impl RoomiaApp {
                 // and leave Cancel on the Jobs tab as the way.
                 let text = text::cancel_in_jobs_tab(&chat.state.job_id);
                 self.chat_toast(text, cx);
+            }
+            ChatEvent::Open(target) => {
+                let room = chat.state.room.clone();
+                self.open_tag(&room, target, cx);
             }
             ChatEvent::ToggleHideContent => {}
         }
