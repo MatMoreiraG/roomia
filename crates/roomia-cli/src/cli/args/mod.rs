@@ -455,7 +455,7 @@ pub(crate) enum Action {
         #[command(subcommand)]
         command: MailAction,
     },
-    /// List occupied chairs, finished markers, and queued jobs.
+    /// List occupied chairs, finished markers, and queued jobs; or manage job threads.
     Jobs {
         /// Print the jobs as JSON.
         #[arg(long)]
@@ -477,6 +477,8 @@ pub(crate) enum Action {
         timeout: Option<Duration>,
         #[command(flatten)]
         history: jobs_history::Filters,
+        #[command(subcommand)]
+        action: Option<JobsAction>,
     },
     /// Show who wrote each line of a file: git blame with the agent, model and job, as the app's
     /// Project tab does. Lines without a Roomia mark show the git author.

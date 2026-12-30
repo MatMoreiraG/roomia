@@ -10,10 +10,11 @@ use chrono::Utc;
 use roomia_core::{
     jobs::{Dismissal, Jobs, Status as JobStatus},
     room::Room,
+    thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId, TurnId},
 };
 
 use super::{
-    args::{PlanAction, WaitUntil},
+    args::{JobsAction, PlanAction, WaitUntil},
     common::{can_delegate, human_command},
 };
 use crate::{calls, cost, plan, providers};
@@ -134,6 +135,129 @@ pub(crate) fn jobs_command(
         }
         if let Some(owed) = jobs.owed() {
             println!("owed: {owed}");
+        }
+    }
+    Ok(())
+}
+
+/// Parse an author string into an Author enum.
+fn parse_author(author: &str) -> Result<Author> {
+    match author.to_lowercase().as_str() {
+        "person" => Ok(Author::Person),
+        "leader" => Ok(Author::Leader),
+        "agent" => Ok(Author::Agent),
+        "roomia" => Ok(Author::Roomia),
+        other => anyhow::bail!("invalid author {other}: must be person, leader, agent, or roomia"),
+    }
+}
+
+/// Handle `roomia jobs <action>` subcommands.
+pub(crate) fn jobs_action_command(
+    action: JobsAction,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    match action {
+        JobsAction::Reply {
+            thread,
+            message,
+            operation,
+            author,
+            strict,
+        } => {
+            let op = operation
+                .map(OperationId::new)
+                .transpose()?
+                .unwrap_or_else(|| OperationId::new(&message).unwrap());
+            let author_enum = parse_author(&author)?;
+            // Try to use Jobs::send_conversation_turn for conversation threads (jobs with a conversation).
+            // This will enqueue the turn and launch it immediately if the chair is free.
+            // If the job doesn't have a conversation, fall back to Thread::append.
+            let result = jobs.send_conversation_turn(
+                &room,
+                &thread,
+                op.clone(),
+                author_enum.clone(),
+                &message,
+                strict,
+            );
+            let receipt = match result {
+                Ok(value) => value,
+                Err(_) => {
+                    // Fall back to direct thread append for non-conversation threads.
+                    let thread_id = ThreadId::new(thread.clone())?;
+                    let new_turn = NewTurn {
+                        operation: op,
+                        author: author_enum,
+                        text: message,
+                        state: DeliveryState::Queued,
+                        strict,
+                        job: Some(thread.clone()),
+                    };
+                    let appended = Thread::append(room.path(), &thread_id, new_turn, Utc::now())?;
+                    let turn = appended.turn();
+                    serde_json::json!({
+                        "thread": thread_id.as_str(),
+                        "turn": turn.id.0,
+                        "operation": turn.operation.as_str(),
+                        "state": turn.state,
+                        "started": false,
+                    })
+                }
+            };
+            println!("{}", serde_json::to_string(&receipt)?);
+        }
+        JobsAction::Status { thread, json } => {
+            let thread_id = ThreadId::new(thread.clone())?;
+            let thread_opt = Thread::load(room.path(), &thread_id)?;
+            if json {
+                let value = thread_opt.map_or(serde_json::json!({"thread": thread, "turns": []}), |t| {
+                    serde_json::json!({
+                        "thread": t.id.as_str(),
+                        "created": t.created.to_rfc3339(),
+                        "turns": t.turns.iter().map(|turn| serde_json::json!({
+                            "id": turn.id.0,
+                            "operation": turn.operation.as_str(),
+                            "author": turn.author,
+                            "text": turn.text,
+                            "state": turn.state,
+                            "strict": turn.strict,
+                            "created": turn.created.to_rfc3339(),
+                            "job": turn.job,
+                            "error": turn.error,
+                        })).collect::<Vec<_>>(),
+                    })
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                if let Some(thread) = thread_opt {
+                    println!("Thread: {} (created: {})", thread.id, thread.created.to_rfc3339());
+                    for turn in &thread.turns {
+                        let author_str: String = turn.author.clone().into();
+                        let state_str: String = turn.state.clone().into();
+                        println!(
+                            "  Turn {} [{}] {}: {}",
+                            turn.id.0,
+                            state_str,
+                            author_str,
+                            turn.text.chars().take(80).collect::<String>()
+                        );
+                        if let Some(error) = &turn.error {
+                            println!("    error: {error}");
+                        }
+                    }
+                } else {
+                    println!("Thread {} not found.", thread);
+                }
+            }
+        }
+        JobsAction::Cancel { thread, turn } => {
+            let thread_id = ThreadId::new(thread.clone())?;
+            let turn_id = TurnId(turn);
+            // Use Jobs::cancel_turn which handles both queued and running turns for conversation threads.
+            let result = jobs.cancel_turn(&thread, turn_id)?;
+            println!("{}", result);
         }
     }
     Ok(())

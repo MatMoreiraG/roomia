@@ -10,6 +10,43 @@ pub(crate) enum WaitUntil {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum JobsAction {
+    /// Reply to a job thread by adding a turn. Returns immediately with a receipt; the turn is
+    /// submitted in the background.
+    Reply {
+        /// Thread id (job id) to reply to.
+        thread: String,
+        /// Message text to send.
+        #[arg(allow_hyphen_values = true)]
+        message: String,
+        /// Operation id for idempotent retries. Generated from the message when omitted.
+        #[arg(long, value_name = "ID")]
+        operation: Option<String>,
+        /// Author of the turn: person, leader, agent, or roomia.
+        #[arg(long, default_value = "person")]
+        author: String,
+        /// Use the strict quota check (also refuses a window that reads 100%).
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Show the status of a job thread: its turns and their delivery states.
+    Status {
+        /// Thread id (job id) to show.
+        thread: String,
+        /// Print the thread as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a pending or running turn in a job thread.
+    Cancel {
+        /// Thread id (job id) containing the turn.
+        thread: String,
+        /// Turn id to cancel.
+        turn: u64,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum PlanAction {
     /// Split GOAL over PATHS (files or folders): tasks with disjoint paths run together,
     /// overlapping ones in order. No model call and nothing is dispatched.
