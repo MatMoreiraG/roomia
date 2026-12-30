@@ -1,16 +1,20 @@
 //! Account quotas in the sidebar.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
-use gpui::{Context, Div, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px, size};
+use gpui::{
+    Context, Div, FontFeatures, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px,
+    size,
+};
 
 use super::{
     RoomiaApp,
-    widgets::{card, hsla, pill, tip},
+    sidebar::{Glyph, glyph},
+    widgets::{agent_icon, disabled, hsla, pressable, tip},
 };
 use crate::{
     state::{
-        plan_label, quota_refresh,
+        icon_style, plan_label, quota_refresh,
         room::{
             QuotaBlock, QuotaLevel, QuotaProgram, QuotaStatus, QuotaWindow, capitalize, clock,
             group_quotas,
@@ -21,37 +25,52 @@ use crate::{
 };
 
 impl RoomiaApp {
-    pub(super) fn quota_card(&self, cx: &mut Context<Self>) -> Div {
+    /// The flat Quota section of the sidebar: its head and one row per account.
+    pub(super) fn quota_section(&self, tall: bool, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
-        let s = &theme.sizes;
+        let c = &theme.colors;
         let quotas = self.shell.quotas();
+        let mut rows = Vec::new();
+        for program in group_quotas(quotas) {
+            if program.name == "opencode" {
+                rows.push(self.opencode_row(&program).into_any_element());
+                continue;
+            }
+            for block in &program.blocks {
+                rows.push(
+                    self.quota_block(rows.len(), &program.name, block, tall)
+                        .into_any_element(),
+                );
+            }
+        }
         let body = div()
             .id("quota-body")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .text_size(px(s.quota_text))
-            .line_height(px(s.quota_line_height))
-            .child(
+            // The rows reach 5px into the section's padding.
+            .px(px(9.))
+            .text_size(px(13.))
+            .line_height(px(18.2))
+            .when(quotas.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(5.))
+                        .text_color(hsla(c.faint))
+                        .child(text::empty()),
+                )
+            })
+            .children(rows.into_iter().enumerate().map(|(i, row)| {
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(s.quota_account_gap))
-                    .when(quotas.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .py(px(s.tiny))
-                                .text_color(hsla(theme.colors.faint))
-                                .child(text::empty()),
-                        )
-                    })
-                    .children(
-                        group_quotas(quotas)
-                            .iter()
-                            .enumerate()
-                            .map(|(i, program)| self.quota_program(i, program)),
-                    ),
-            );
-        card(theme, theme.colors.neutral, self.quota_head(cx), body)
+                    .flex_none()
+                    .when(i > 0, |el| el.border_t_1().border_color(hsla(c.line_soft)))
+                    .child(row)
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .child(self.quota_head(cx))
+            .child(body)
     }
 
     fn quota_head(&self, cx: &mut Context<Self>) -> Div {
@@ -60,47 +79,52 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let running = self.quota_refresh.is_running();
         let enabled = !running && self.shell.selected().is_some();
-        let refresh = pill(
-            theme,
-            if running {
-                text::refreshing()
-            } else {
-                text::refresh()
-            },
-            if enabled { c.text } else { c.muted },
-            c.line_soft,
-        )
-        .id("refresh-quota")
-        .tooltip(tip(
-            text::refresh_tooltip().into(),
-            theme.clone(),
-            self.fonts.ui.clone(),
-        ))
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|style| style.bg(hsla(c.hover)))
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
-        });
-        let test = pill(theme, text::test_model(), c.text, c.line_soft)
+        let tooltip = if running {
+            text::refreshing().to_owned()
+        } else {
+            format!("{}. {}", text::refresh(), text::refresh_tooltip())
+        };
+        let refresh = div()
+            .id("refresh-quota")
+            .flex_none()
+            .p(px(4.))
+            .rounded(px(6.5))
+            .tooltip(tip(tooltip.into(), theme.clone(), self.fonts.ui.clone()))
+            .when(!enabled, |el| disabled(el, theme, false))
+            .when(enabled, |el| {
+                pressable(el, theme, 6.5)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
+            })
+            .child(glyph(Glyph::Refresh, 16., 1.7, c.muted));
+        let test = div()
             .id("open-model-test")
+            .flex_none()
+            .p(px(4.))
+            .rounded(px(6.5))
+            .text_size(px(12.))
+            .text_color(hsla(c.muted))
+            .map(|el| pressable(el, theme, 6.5))
             .tooltip(tip(
                 text::test_model_tooltip().into(),
                 theme.clone(),
                 self.fonts.ui.clone(),
             ))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .child(text::test_model())
             .on_click(cx.listener(|this, _, _, cx| this.open_scores(cx)));
         div()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.small))
+            .gap(px(8.))
+            .min_h(px(39.))
+            .px(px(14.))
+            .text_size(px(13.))
+            .child(glyph(Glyph::Gauge, 16., 1.7, c.muted))
             .child(
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
                     .child(text::title()),
             )
             .child(div().flex_1().min_w_0().when_some(
@@ -112,7 +136,7 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(s.quota_text))
+                            .text_size(px(12.))
                             .text_color(hsla(c.warn.alpha(theme.opacity.stopped)))
                             .tooltip(tip(
                                 error.to_owned().into(),
@@ -127,9 +151,11 @@ impl RoomiaApp {
                 el.child(
                     div()
                         .id("quota-age")
-                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(s.quota_text))
+                        .text_ellipsis()
+                        .text_size(px(s.quota_text.min(11.5)))
                         .text_color(hsla(c.faint))
                         .tooltip(tip(
                             text::age_tooltip().into(),
@@ -170,63 +196,36 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    fn quota_program(&self, index: usize, program: &QuotaProgram) -> impl IntoElement {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let blocks = program
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, block)| self.quota_block(i, block));
-        if !program.boxed {
-            return div()
-                .id(("quota-program", index))
-                .flex()
-                .flex_col()
-                .flex_none()
-                .children(blocks);
-        }
-        div()
-            .id(("quota-program", index))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(px(s.quota_name_gap))
-            .child(
-                div()
-                    .id("quota-program-name")
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .tooltip(tip(
-                        capitalize(&program.name).into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
-                    .child(capitalize(&program.name)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(s.quota_account_gap))
-                    .pl(px(s.quota_window_indent))
-                    .children(blocks),
-            )
+    /// A provider's mark, in the colour of its role.
+    fn quota_mark(&self, account: &str, program: &str) -> impl IntoElement {
+        let drawn = icon_style::icon(&self.theme, account, program);
+        agent_icon(drawn, 16., role_color(&self.theme, program))
     }
 
-    fn quota_block(&self, index: usize, block: &QuotaBlock) -> impl IntoElement {
+    /// The UI font with figures of one width.
+    fn tabular(&self) -> gpui::Font {
+        let mut font = self.fonts.ui.clone();
+        font.features = FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+        font
+    }
+
+    fn quota_block(
+        &self,
+        index: usize,
+        program: &str,
+        block: &QuotaBlock,
+        tall: bool,
+    ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
-        let (body, credits) = match &block.status {
+        let (body, credits, reset) = match &block.status {
             QuotaStatus::Error(error) => (
                 div()
                     .id("quota-error")
                     .text_color(hsla(c.warn))
                     .child(error.clone())
                     .into_any_element(),
+                None,
                 None,
             ),
             QuotaStatus::Availability(status) => (
@@ -235,6 +234,7 @@ impl RoomiaApp {
                     .text_color(hsla(if status.available { c.good } else { c.warn }))
                     .child(status.text.clone())
                     .into_any_element(),
+                None,
                 None,
             ),
             QuotaStatus::Windows(windows) => (
@@ -245,47 +245,50 @@ impl RoomiaApp {
                         windows
                             .iter()
                             .enumerate()
-                            .map(|(i, window)| self.quota_window(i, window)),
+                            .map(|(i, window)| self.quota_window(i, program, window)),
                     )
                     .into_any_element(),
                 windows.iter().find_map(|window| window.credits.as_ref()),
+                windows.iter().find_map(|window| window.reset.as_deref()),
             ),
         };
+        let title = capitalize(&block.title);
         div()
             .id(("quota-account", index))
             .flex()
             .flex_col()
-            .flex_none()
-            .gap(px(s.quota_name_gap))
+            .px(px(7.))
+            .py(px(if tall { 7. } else { 5. }))
             .child(
                 div()
                     .flex()
-                    .gap(px(s.tiny))
+                    .items_center()
+                    .gap(px(8.))
                     .whitespace_nowrap()
+                    .child(self.quota_mark(&block.title, program))
                     .child(
                         div()
                             .id("quota-name")
-                            .flex_1()
-                            .flex()
-                            .min_w(px(s.quota_account_width))
+                            .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
                             .tooltip(tip(
-                                capitalize(&block.title).into(),
+                                title.clone().into(),
                                 theme.clone(),
                                 self.fonts.ui.clone(),
                             ))
-                            .child(capitalize(&block.title))
-                            .when_some(plan_label::plan_label(&block.title, None), |el, plan| {
-                                el.child(
-                                    div()
-                                        .ml(px(s.tiny))
-                                        .flex_none()
-                                        .text_color(hsla(c.faint))
-                                        .child(format!("· {plan}")),
-                                )
-                            }),
+                            .child(title),
                     )
+                    .when_some(plan_label::plan_label(&block.title, None), |el, plan| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(c.faint))
+                                .child(format!("· {plan}")),
+                        )
+                    })
                     .when_some(credits, |el, credits| {
                         el.child(
                             div()
@@ -295,20 +298,31 @@ impl RoomiaApp {
                                 .text_color(hsla(c.muted))
                                 .child(credits.clone()),
                         )
+                    })
+                    .child(div().flex_1())
+                    .when_some(reset, |el, reset| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .font(self.tabular())
+                                .text_size(px(11.5))
+                                .text_color(hsla(c.faint))
+                                .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
+                        )
                     }),
             )
-            .child(div().pl(px(s.quota_window_indent)).child(body))
+            .child(body)
     }
 
-    fn quota_window(&self, index: usize, reading: &QuotaWindow) -> impl IntoElement {
+    /// One `5h` or `Week` line: name, bar and reading in the mockup's three columns.
+    fn quota_window(&self, index: usize, program: &str, reading: &QuotaWindow) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
-        let color = match reading.level {
-            QuotaLevel::Good => c.good,
-            QuotaLevel::Yellow => c.quota_yellow,
-            QuotaLevel::Orange => c.quota_orange,
-            QuotaLevel::AtCap => c.quota_red,
+        let over = reading.used_percent.is_some_and(|used| used > 65.0);
+        let color = if reading.level == QuotaLevel::AtCap || over {
+            c.warn
+        } else {
+            role_color(theme, program)
         };
         let age = reading.age.as_ref().map(|age| text::read_age(age));
         let levels = match (reading.ask, reading.cap) {
@@ -328,54 +342,188 @@ impl RoomiaApp {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
+        let name = match reading.name.as_str() {
+            "5 h" => text::five_hours().to_owned(),
+            "Weekly" => text::week().to_owned(),
+            name => capitalize(name),
+        };
         div()
             .id(("quota-window", index))
             .flex()
             .items_center()
-            .min_h(px(s.quota_line_height + s.tiny))
-            .gap(px(s.small))
+            .mt(px(4.))
             .whitespace_nowrap()
+            .font(self.tabular())
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(hsla(c.muted))
             .tooltip(tip(tooltip.into(), theme.clone(), self.fonts.ui.clone()))
             .child(
                 div()
-                    .min_w_0()
+                    .flex_none()
+                    .w(px(38.))
                     .overflow_hidden()
                     .text_ellipsis()
-                    .child(capitalize(&reading.name)),
+                    .child(name),
             )
             .child(quota_bar(theme, reading, color))
             .child(
                 div()
                     .flex_none()
-                    .text_color(hsla(if reading.level == QuotaLevel::AtCap {
-                        c.bad
-                    } else {
-                        c.text
-                    }))
+                    .flex()
+                    .justify_end()
+                    .min_w(px(34.))
+                    .when(reading.level == QuotaLevel::AtCap, |el| {
+                        el.text_color(hsla(c.bad))
+                    })
                     .child(reading.label.clone()),
             )
-            .when_some(reading.reset.as_deref(), |el, reset| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(hsla(c.muted))
-                        .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
-                )
-            })
+    }
+
+    /// OpenCode's one row: how many providers answer, and a tinted flag for each, two a line.
+    fn opencode_row(&self, program: &QuotaProgram) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let available = program
+            .blocks
+            .iter()
+            .filter(|block| is_available(&block.status))
+            .count();
+        let flags: Vec<_> = program
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, block)| self.provider_flag(i, block))
+            .collect();
+        let mut lines = Vec::new();
+        let mut flags = flags.into_iter();
+        while let Some(first) = flags.next() {
+            let line = div().flex().gap(px(4.)).child(first);
+            lines.push(match flags.next() {
+                Some(second) => line.child(second),
+                None => line.child(div().flex_1()),
+            });
+        }
+        div()
+            .id("quota-opencode")
+            .flex()
+            .flex_col()
+            .px(px(7.))
+            .py(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .whitespace_nowrap()
+                    .child(self.quota_mark(&program.name, &program.name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
+                            .child("OpenCode"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(hsla(c.muted))
+                            .child(text::available_of(available, program.blocks.len())),
+                    )
+                    .child(glyph(Glyph::Right, 12., 1.7, c.muted)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .mt(px(5.))
+                    .children(lines),
+            )
+    }
+
+    fn provider_flag(&self, index: usize, block: &QuotaBlock) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let (mark, detail) = match &block.status {
+            QuotaStatus::Availability(status) if status.available => {
+                (Glyph::Check, status.text.clone())
+            }
+            // An unavailable provider with a time to come back has more to say than this.
+            QuotaStatus::Availability(status) if status.text != text::not_available() => {
+                (Glyph::Clock, status.text.clone())
+            }
+            QuotaStatus::Availability(status) => (Glyph::Cross, status.text.clone()),
+            QuotaStatus::Error(error) => (Glyph::Cross, error.clone()),
+            QuotaStatus::Windows(_) => (Glyph::Check, String::new()),
+        };
+        let status = if is_available(&block.status) {
+            c.good
+        } else {
+            c.warn
+        };
+        let name = capitalize(&block.title);
+        div()
+            .id(("provider-flag", index))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .bg(hsla(status.alpha(0.09)))
+            .text_size(px(11.5))
+            .text_color(hsla(c.text))
+            .tooltip(tip(
+                format!("{name} · {detail}").into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .child(glyph(mark, 13., 2.5, status))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(name),
+            )
+    }
+}
+
+fn is_available(status: &QuotaStatus) -> bool {
+    match status {
+        QuotaStatus::Availability(status) => status.available,
+        QuotaStatus::Windows(_) => true,
+        QuotaStatus::Error(_) => false,
+    }
+}
+
+/// The mockup's colour for a provider's role; a program it does not show keeps the theme's tint.
+fn role_color(theme: &Theme, program: &str) -> Color {
+    match program {
+        "claude" => Color::rgb(0xff9e64),
+        "codex" => Color::rgb(0x73daca),
+        "agy" | "gemini" => Color::rgb(0x7aa2f7),
+        "opencode" => Color::rgb(0xbb9af7),
+        _ => theme.tint(program),
     }
 }
 
 fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl IntoElement {
     let c = &theme.colors;
     let s = &theme.sizes;
-    let bar_height = px(s.quota_bar_height);
+    let bar_height = px(4.);
     let mark_width = px(s.quota_mark_width);
     let used = reading
         .used_percent
         .map(|percent| (percent / 100.0).clamp(0.0, 1.0));
-    let track_color = hsla(c.line_soft);
+    let track_color = hsla(c.line);
     let used_color = hsla(used_color);
     let cap = reading.cap;
     let cap_color = hsla(c.bad);
@@ -388,21 +536,21 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
             let width = bounds.size.width;
             let height = bounds.size.height;
             let origin = bounds.origin + point(px(0.0), (height - bar_height) / 2.0);
-            window.paint_quad(fill(
-                gpui::Bounds {
-                    origin,
-                    size: size(width, bar_height),
-                },
-                track_color,
-            ));
+            let mut bar = |length, color| {
+                window.paint_quad(
+                    fill(
+                        gpui::Bounds {
+                            origin,
+                            size: size(length, bar_height),
+                        },
+                        color,
+                    )
+                    .corner_radii(px(2.)),
+                );
+            };
+            bar(width, track_color);
             if let Some(used) = used {
-                window.paint_quad(fill(
-                    gpui::Bounds {
-                        origin,
-                        size: size(width * used, bar_height),
-                    },
-                    used_color,
-                ));
+                bar(width * used, used_color);
             }
             let mark_width = mark_width.min(width);
             for (level, color) in [(ask, ask_color), (cap, cap_color)] {
@@ -457,6 +605,24 @@ mod text {
             "quota.test_model_tooltip",
             "Test a model on this computer and see the results. Shows the cost before anything runs.",
         )
+    }
+
+    pub fn five_hours() -> &'static str {
+        t("quota.five_hours", "5h")
+    }
+
+    pub fn week() -> &'static str {
+        t("quota.week", "Week")
+    }
+
+    pub fn available_of(available: usize, total: usize) -> String {
+        t("quota.available_of", "{available} of {total} available")
+            .replace("{available}", &available.to_string())
+            .replace("{total}", &total.to_string())
+    }
+
+    pub fn not_available() -> &'static str {
+        t("room_state.not_available", "Not available")
     }
 
     pub fn title() -> &'static str {
