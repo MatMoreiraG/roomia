@@ -51,11 +51,17 @@ mod labels {
     pub fn dismiss() -> &'static str {
         t("ci.rerun_dismiss", "Dismiss")
     }
+    pub fn rerun_unavailable() -> &'static str {
+        t(
+            "ci.rerun_unavailable",
+            "Re-run unavailable until the run finishes.",
+        )
+    }
     pub fn running() -> &'static str {
         t("ci.rerun_running", "Re-running…")
     }
     pub fn succeeded() -> &'static str {
-        t("ci.rerun_succeeded", "Re-run requested. Refreshing…")
+        t("ci.rerun_succeeded", "Re-run requested.")
     }
     pub fn confirm_failed(number: u64) -> String {
         t(
@@ -195,7 +201,6 @@ impl ProjectCi {
                 .background_spawn(async move { request.run(|gh| gh.rerun(run_id, scope)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.ci.rerun_task = None;
                 let Some(current_repo) = view.ci.repository.as_deref() else {
                     return;
                 };
@@ -204,13 +209,9 @@ impl ProjectCi {
                 };
                 let succeeded = result.is_ok();
                 if view.ci.state.apply_rerun(generation, run_id, scope, result) {
+                    view.ci.rerun_task = None;
                     if succeeded {
-                        view.ci.log_task = None;
-                        view.ci.refresh_runs(&view.repo, cx);
-                        if let Some((selected_id, jobs_gen)) = view.ci.state.reload_selected_jobs()
-                        {
-                            view.ci.load_jobs(&view.repo, selected_id, jobs_gen, cx);
-                        }
+                        view.ci.refresh(cx);
                     }
                     cx.notify();
                 }
@@ -300,6 +301,7 @@ impl ProjectCi {
     ) -> Option<Div> {
         let s = &theme.sizes;
         let c = &theme.colors;
+        let revision = self.state.action_revision();
         let card = || {
             div()
                 .flex_none()
@@ -505,9 +507,12 @@ impl ProjectCi {
                                 )
                                 .child(
                                     button(theme, "ci-fix-confirm", labels::fix_confirm(), true)
-                                        .on_click(cx.listener(|view, _, window, cx| {
+                                        .on_click(cx.listener(move |view, _, window, cx| {
                                             view.focus(window, cx);
                                             let room = view.room.clone();
+                                            if view.ci.state.action_revision() != revision {
+                                                return;
+                                            }
                                             view.ci.confirm_fix(room, cx);
                                         })),
                                 ),
@@ -574,9 +579,12 @@ impl ProjectCi {
                             )
                             .child(
                                 button(theme, "ci-fix-retry", labels::fix_try_again(), false)
-                                    .on_click(cx.listener(|view, _, window, cx| {
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.focus(window, cx);
                                         let room = view.room.clone();
+                                        if view.ci.state.action_revision() != revision {
+                                            return;
+                                        }
                                         view.ci.confirm_fix(room, cx);
                                     })),
                             ),
@@ -624,6 +632,7 @@ impl ProjectCi {
     ) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
+        let revision = self.state.action_revision();
         let has_failure = run.result == CiResult::Failure || self.state.has_failed_jobs();
 
         let bar = div()
@@ -669,8 +678,11 @@ impl ProjectCi {
                         )
                         .child(
                             button(theme, "ci-rerun-confirm", labels::confirm(), true).on_click(
-                                cx.listener(|view, _, window, cx| {
+                                cx.listener(move |view, _, window, cx| {
                                     view.focus(window, cx);
+                                    if view.ci.state.action_revision() != revision {
+                                        return;
+                                    }
                                     view.ci.confirm_rerun(&view.repo, cx);
                                 }),
                             ),
@@ -736,37 +748,58 @@ impl ProjectCi {
         cx: &mut Context<ProjectView>,
     ) -> Div {
         let s = &theme.sizes;
+        let revision = self.state.action_revision();
         let fix_sending = matches!(self.state.fix_status(), FixStatus::Sending { .. });
+        let can_rerun = self.state.rerun_eligible(Rerun::All);
         div()
             .flex_none()
             .flex()
             .items_center()
             .gap(px(s.icon_gap))
-            .when(has_failure, |el| {
+            .when(!can_rerun && !fix_sending, |el| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(theme.colors.muted))
+                        .child(labels::rerun_unavailable()),
+                )
+            })
+            .when(self.state.rerun_eligible(Rerun::Failed), |el| {
                 el.child(
                     button(theme, "ci-rerun-failed", labels::rerun_failed(), false).on_click(
-                        cx.listener(|view, _, window, cx| {
+                        cx.listener(move |view, _, window, cx| {
                             view.focus(window, cx);
+                            if view.ci.state.action_revision() != revision {
+                                return;
+                            }
                             view.ci.request_rerun(Rerun::Failed, cx);
                         }),
                     ),
                 )
             })
-            .child(
-                button(theme, "ci-rerun-all", labels::rerun_all(), false).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.ci.request_rerun(Rerun::All, cx);
-                    },
-                )),
-            )
+            .when(can_rerun, |el| {
+                el.child(
+                    button(theme, "ci-rerun-all", labels::rerun_all(), false).on_click(
+                        cx.listener(move |view, _, window, cx| {
+                            view.focus(window, cx);
+                            if view.ci.state.action_revision() != revision {
+                                return;
+                            }
+                            view.ci.request_rerun(Rerun::All, cx);
+                        }),
+                    ),
+                )
+            })
             .when(has_failure, |el| {
                 let ask = button(theme, "ci-fix-ask", labels::fix_ask(), !fix_sending);
                 el.child(if fix_sending {
                     ask.text_color(hsla(theme.colors.faint))
                 } else {
-                    ask.on_click(cx.listener(|view, _, window, cx| {
+                    ask.on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
+                        if view.ci.state.action_revision() != revision {
+                            return;
+                        }
                         view.ci.request_fix(&view.repo, cx);
                     }))
                 })

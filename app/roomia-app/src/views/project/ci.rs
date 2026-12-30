@@ -35,6 +35,18 @@ mod labels {
     pub fn empty() -> &'static str {
         t("ci.empty", "This repository has no CI runs yet.")
     }
+    pub fn authentication_failed() -> &'static str {
+        t(
+            "ci.authentication_failed",
+            "GitHub authentication failed. Run gh auth login, then refresh.",
+        )
+    }
+    pub fn stale_selection() -> &'static str {
+        t(
+            "ci.stale_selection",
+            "The run or pending action changed during refresh. Review the current details.",
+        )
+    }
     pub fn no_github_remote() -> &'static str {
         t("ci.no_github_remote", "This project has no GitHub remote.")
     }
@@ -190,7 +202,6 @@ impl ProjectCi {
             self.runs_task = None;
             self.jobs_task = None;
             self.log_task = None;
-            self.rerun_task = None;
             return;
         }
         if opened {
@@ -213,11 +224,15 @@ impl ProjectCi {
         self.log_search_input = LineInput::default();
     }
 
-    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
+    pub(super) fn refresh(&mut self, cx: &mut Context<ProjectView>) {
         let Some(resolver) = self.resolver.clone() else {
             return;
         };
         self.remote_error = None;
+        self.runs_task = None;
+        self.jobs_task = None;
+        self.log_task = None;
+        let generation = self.state.begin_runs_load();
         self.remote_task = Some(cx.spawn(async move |this, cx| {
             let request = resolver.clone();
             let resolved = cx
@@ -240,14 +255,14 @@ impl ProjectCi {
                         return;
                     }
                 };
-                if ci.repository.as_ref() != Some(&repository) {
+                let generation = if ci.repository.as_ref() != Some(&repository) {
                     ci.reset_repository();
                     ci.repository = Some(repository);
-                }
-                ci.refresh_runs(&view.repo, cx);
-                if let Some((run_id, generation)) = ci.state.reload_selected_jobs() {
-                    ci.load_jobs(&view.repo, run_id, generation, cx);
-                }
+                    ci.state.begin_runs_load()
+                } else {
+                    generation
+                };
+                ci.load_runs(&view.repo, generation, cx);
                 cx.notify();
             })
             .ok();
@@ -255,11 +270,15 @@ impl ProjectCi {
         cx.notify();
     }
 
-    pub(super) fn refresh_runs(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
+    fn load_runs(
+        &mut self,
+        repo: &ProjectRepoState,
+        generation: u64,
+        cx: &mut Context<ProjectView>,
+    ) {
         let Some(repository) = self.repository.clone() else {
             return;
         };
-        let generation = self.state.begin_runs_load();
         let request = match RemoteRequest::new(repo, &repository) {
             Ok(request) => request,
             Err(error) => {
@@ -273,14 +292,18 @@ impl ProjectCi {
                 .background_spawn(async move { request.run(|gh| gh.list_runs()) })
                 .await;
             this.update(cx, |view, cx| {
-                view.ci.runs_task = None;
                 let Some(current_repo) = view.ci.repository.as_deref() else {
                     return;
                 };
                 if let Some(result) = remote_result.into_current(&view.repo, current_repo)
                     && view.ci.state.apply_runs(generation, result)
                 {
-                    if let Some((run_id, jobs_gen)) = view.ci.state.ensure_selection() {
+                    view.ci.runs_task = None;
+                    let state = &mut view.ci.state;
+                    if let Some((run_id, jobs_gen)) = state
+                        .reload_selected_jobs()
+                        .or_else(|| state.ensure_selection())
+                    {
                         view.ci.load_jobs(&view.repo, run_id, jobs_gen, cx);
                     }
                     cx.notify();
@@ -316,12 +339,13 @@ impl ProjectCi {
                 .background_spawn(async move { request.run(|gh| gh.run_jobs(run_id)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.ci.jobs_task = None;
                 let Some(current_repo) = view.ci.repository.as_deref() else {
                     return;
                 };
-                if let Some(result) = remote_result.into_current(&view.repo, current_repo) {
-                    view.ci.state.apply_jobs(generation, run_id, result);
+                if let Some(result) = remote_result.into_current(&view.repo, current_repo)
+                    && view.ci.state.apply_jobs(generation, run_id, result)
+                {
+                    view.ci.jobs_task = None;
                     cx.notify();
                 }
             })
@@ -330,8 +354,8 @@ impl ProjectCi {
         cx.notify();
     }
 
-    fn select_row(&mut self, index: usize, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
-        if let Some((run_id, generation)) = self.state.select_index(index) {
+    fn select_row(&mut self, run_id: u64, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
+        if let Some(generation) = self.state.select_run(run_id) {
             self.log_task = None;
             self.rerun_task = None;
             self.log_search_input = LineInput::default();
@@ -478,21 +502,23 @@ impl ProjectCi {
             return pane.child(warning(error.clone()));
         }
 
+        match self.state.runs_status() {
+            RunsStatus::Idle | RunsStatus::Loading => {
+                return pane.child(message(labels::loading().into()));
+            }
+            RunsStatus::AuthenticationFailed => {
+                return pane.child(warning(labels::authentication_failed().to_owned()));
+            }
+            RunsStatus::Failed(error) => return pane.child(warning(error.clone())),
+            RunsStatus::Ready => {}
+        }
         let runs = self.state.runs();
         if runs.is_empty() {
-            return match self.state.runs_status() {
-                RunsStatus::Idle | RunsStatus::Loading => {
-                    pane.child(message(labels::loading().into()))
-                }
-                RunsStatus::Failed(error) => pane.child(warning(error.clone())),
-                RunsStatus::Ready => pane.child(message(labels::empty().into())),
-            };
+            return pane.child(message(labels::empty().into()));
         }
-
-        let inline_error = match self.state.runs_status() {
-            RunsStatus::Failed(error) => Some(warning(error.clone())),
-            _ => None,
-        };
+        let pane = pane.when(self.state.stale_selection(), |el| {
+            el.child(warning(labels::stale_selection().to_owned()))
+        });
 
         let theme_for_rows = theme.clone();
         let list = uniform_list(
@@ -517,7 +543,6 @@ impl ProjectCi {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .children(inline_error)
             .child(list);
 
         let detail_pane = match self.state.selected_run() {
@@ -557,7 +582,8 @@ impl ProjectCi {
         range
             .filter_map(|ix| runs.get(ix).map(|run| (ix, run)))
             .map(|(ix, run)| {
-                let is_selected = selected_id == Some(run.id);
+                let run_id = run.id;
+                let is_selected = selected_id == Some(run_id);
                 let age = run
                     .timestamp()
                     .map(|ts| relative_age((now - ts).max(0)))
@@ -614,7 +640,7 @@ impl ProjectCi {
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.focus(window, cx);
-                    view.ci.select_row(ix, &view.repo, cx);
+                    view.ci.select_row(run_id, &view.repo, cx);
                 }))
                 .into_any_element()
             })
@@ -676,7 +702,9 @@ impl ProjectCi {
                                     .child(run.git_ref.clone()),
                             )
                             .child("·")
-                            .child(labels::run_number(run.number)),
+                            .child(labels::run_number(run.number))
+                            .child("·")
+                            .child(div().truncate().child(run.workflow_name.clone())),
                     )
                     .child(
                         div()
@@ -692,6 +720,7 @@ impl ProjectCi {
                     ),
             );
 
+        let run_id = run.id;
         let subheader = div()
             .flex_none()
             .px(px(s.pad))
@@ -708,10 +737,11 @@ impl ProjectCi {
                 |el| {
                     el.child(
                         button(theme, "ci-retry-jobs", labels::retry(), false).on_click(
-                            cx.listener(|view, _, window, cx| {
+                            cx.listener(move |view, _, window, cx| {
                                 view.focus(window, cx);
-                                if let Some((run_id, generation)) =
-                                    view.ci.state.reload_selected_jobs()
+                                if view.ci.state.selected_run_id() == Some(run_id)
+                                    && let Some((run_id, generation)) =
+                                        view.ci.state.reload_selected_jobs()
                                 {
                                     view.ci.load_jobs(&view.repo, run_id, generation, cx);
                                 }
