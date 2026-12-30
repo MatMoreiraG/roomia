@@ -750,7 +750,9 @@ impl RoomiaApp {
                     .ml_auto()
                     .text_color(hsla(c.faint))
                     .child(words::visible_count(&visible_total, &vault_total)),
-            );
+            )
+            // Find a note (3D graph only: the flat map has no point to aim the camera at).
+            .when(!flat, |bar| bar.child(self.graph_find_box(cx)));
         // In an open region the legend starts with where the reader is: `vault / region` or
         // `vault / region / sub-region`, with clickable parent segments.
         let path = open.map(|(name, sub_name, ..)| {
@@ -956,6 +958,7 @@ impl RoomiaApp {
                     .children(dock)
                     .children(hint)
                     .children(card)
+                    .children((!flat).then(|| self.graph_find_list(cx)).flatten())
                     .on_hover(cx.listener(|this, over: &bool, _, cx| {
                         if !*over && this.graph_scene.nav.pointer.take().is_some() {
                             this.memory.graph.hover = None;
@@ -1012,7 +1015,10 @@ impl RoomiaApp {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             // The keys leave the search box, so it stops looking active.
                             this.graph_focus.focus(window, cx);
-                            if this.memory_input == super::MemoryInput::Search {
+                            if matches!(
+                                this.memory_input,
+                                super::MemoryInput::Search | super::MemoryInput::GraphFinder
+                            ) {
                                 this.memory_input = super::MemoryInput::None;
                             }
                             this.graph_mouse_down(event, cx);
