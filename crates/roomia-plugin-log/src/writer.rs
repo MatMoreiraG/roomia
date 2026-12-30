@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::anchors::{Anchor, Anchors};
+use crate::clock;
 use crate::files::{
     DEFAULT_MAX_SEGMENT_BYTES, Head, HeadState, LogError, check_id, current_path, io_err,
     open_append, open_marker_path, read_head, rotated_numbers, segment_path, split_lines, sync_dir,
@@ -244,7 +245,7 @@ impl Writer {
             },
             pending: Vec::new(),
             last_flush: Instant::now(),
-            opened_at: Utc::now(),
+            opened_at: clock::now(),
             recovery: None,
             closed: false,
         };
@@ -302,7 +303,7 @@ impl Writer {
         let seq = self.last_seq + 1;
         let mut record = Record {
             seq,
-            at: format_time(entry.at.unwrap_or_else(Utc::now)),
+            at: format_time(entry.at.unwrap_or_else(clock::now)),
             plugin: self.plugin.id.clone(),
             version: self.plugin.version.clone(),
             module: self.plugin.module.clone(),

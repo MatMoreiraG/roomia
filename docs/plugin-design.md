@@ -1060,7 +1060,13 @@ The security review gate, before each next step opens:
   CPU hours per target, with no open crash.
 - A source review of the step's code by someone who did not write it (a different agent account
   at minimum, a person for steps that add a dangerous capability).
-- `roomia plugin log verify --all` clean after a week of real use by the owner.
+- `roomia plugin log verify --all` clean after a week of real use by the owner. For step 0 a
+  simulated week stands in for it (`crates/roomia-plugin-log/src/week.rs`): a real process writes
+  a plugin's log at the times of seven days of jobs and restarts, is killed in the middle of
+  writes, comes back and changes version. The log must verify, and one changed record must be
+  named. The repository holds an invented week, which describes the format. The owner runs it on
+  the times of the real room, in a file that stays on the owner's machine:
+  `ROOMIA_PLUGIN_TIMELINE=FILE cargo test -p roomia-plugin-log --lib week -- --nocapture`.
 - Every finding fixed or accepted by the owner in writing.
 - The record goes in `docs/plugins/reviews/step-N.md`. There is no step switch in the code yet. It
   arrives with the first held capability (`notes`, `jobs` or `files`), which the runtime does not

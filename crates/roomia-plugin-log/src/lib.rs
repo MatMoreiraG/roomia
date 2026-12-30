@@ -6,11 +6,14 @@
 //! [`verify`], [`verify_all`] and [`export`]; this crate prints nothing.
 
 mod anchors;
+mod clock;
 mod files;
 mod frames;
 mod query;
 mod record;
 mod verify;
+#[cfg(test)]
+mod week;
 mod writer;
 
 pub use anchors::{Anchor, Anchors, anchors_genesis};
