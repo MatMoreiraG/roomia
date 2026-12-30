@@ -5,8 +5,10 @@
 mod conversation;
 mod instructions;
 mod proposal;
+mod records;
 mod rooms;
 mod setup;
+mod spending;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -45,6 +47,10 @@ pub(super) struct MeetingViews {
     refresh_tasks: HashMap<PathBuf, Task<()>>,
     /// In-flight background meeting start tasks per workspace room.
     start_tasks: HashMap<PathBuf, Task<()>>,
+    /// In-flight meeting resume tasks per (workspace room, meeting).
+    resume_tasks: HashMap<(PathBuf, String), Task<()>>,
+    /// The last resume failure per (workspace room, meeting).
+    resume_errors: HashMap<(PathBuf, String), String>,
     /// "Let leader choose" requests per workspace room and slot. They outlive the view.
     proposals: HashMap<(PathBuf, String), proposal::Run>,
 }
@@ -75,6 +81,10 @@ impl MeetingViews {
         self.close_role(room);
         self.refresh_tasks.remove(room);
         self.start_tasks.remove(room);
+        self.resume_tasks
+            .retain(|(path, _), _| path.as_path() != room);
+        self.resume_errors
+            .retain(|(path, _), _| path.as_path() != room);
         if let Some(ui) = self.setup.get_mut(room) {
             ui.clear_transient();
         }

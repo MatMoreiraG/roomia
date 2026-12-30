@@ -206,9 +206,10 @@ impl RoomiaApp {
             ActiveView::Setup { slot, draft, .. } => {
                 self.planning_setup_view(room, slot, draft, cx)
             }
-            ActiveView::Live { meeting, .. } | ActiveView::Archive { meeting, .. } => {
+            ActiveView::Live { meeting, .. } => {
                 self.planning_conversation(room, meeting, meeting_headline(meeting), cx)
             }
+            ActiveView::Archive { meeting, .. } => self.planning_records_view(room, meeting, cx),
         }
     }
 
