@@ -309,6 +309,43 @@ fn retry_requeues_a_blocked_or_parked_job_and_updates_its_saved_reply() -> Resul
 }
 
 #[test]
+fn a_failed_quick_check_resumes_the_agent_without_queuing_the_broken_job() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config(
+        r#"
+[merge]
+sandbox_tests = false
+batch = true
+[check]
+enabled = true
+[tests]
+quick = ['cat a; grep -qx fixed a']
+command = 'echo normal'
+"#,
+    )?;
+    let queue = Queue::locate(&fx.room)?;
+    let (id, settled) = merge_with_fixes(&fx, "broken\n", None, &|room, id, prompt| {
+        assert!(prompt.contains("broken"), "{prompt}");
+        assert!(prompt.contains("fix round 1 of 2"), "{prompt}");
+        assert!(!queue.dir.exists());
+        assert!(!fx.log(id)?.contains("queued as"));
+        commit(&Worktree::load(room, id)?.path, "a", "fixed\n")?;
+        fix_turn()
+    })?;
+    assert_eq!(
+        settled.outcome.state,
+        MergeState::Accepted,
+        "{:?}",
+        settled.outcome
+    );
+    let check = settled.check.unwrap();
+    assert_eq!((check.runs, check.resumes), (2, 1));
+    assert_eq!(fs::read_to_string(queue.dir.join("seq"))?, "1");
+    assert_eq!(fx.log(&id)?.matches("$ echo normal").count(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_failed_test_run_resumes_the_agent_outside_the_queue_and_lands_the_fix() -> Result<()> {
     let fx = Fixture::new()?;
     let seen = fix_config(&fx, "enabled = true")?;

@@ -364,10 +364,14 @@ fn the_default_row_counts_per_page() -> anyhow::Result<()> {
     // 63 with `merge.unanswered_review`, `merge.unanswered_after` and the three
     // `merge.auto_review` rows (#226), then 65 with the two wiki rows, 66 with
     // `merge.format` (#377), 69 with the wiki model and the note agent and model rows, 80
-    // with the keys that had no row (#388), 81 with `merge.keep_awake` (#339).
-    assert_eq!(room.rows.len(), 81);
+    // with the keys that had no row (#388), 81 with `merge.keep_awake` (#339), 82 with
+    // `tests.quick_timeout` (#339).
+    assert_eq!(room.rows.len(), 82);
+    for key in ["merge.gate_test_threads", "tests.quick_timeout"] {
+        assert!(room.shown_rows().any(|(_, row)| row.key == key), "{key}");
+    }
     // Status line and finish notice settings that General shows are left out: seven of them.
-    assert_eq!(room.shown_rows().count(), 74);
+    assert_eq!(room.shown_rows().count(), 75);
     let common_room = room
         .shown_rows()
         .filter(|(_, row)| !fields::is_advanced(&row.key))

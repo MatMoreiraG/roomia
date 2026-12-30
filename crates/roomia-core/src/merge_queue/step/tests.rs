@@ -3,6 +3,71 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+fn pre_queue_quick_checks_use_their_own_admission_while_the_merge_gate_is_full() -> Result<()> {
+    let fx = Fixture::new()?;
+    let room = fx.room.path();
+    let pid = process::id();
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+max_parallel_gates = 1
+[tests]
+quick = ['''test -f "$QUICK_LEDGER/{pid}.slot" &&
+    test -f "$QUICK_LEDGER/{pid}" &&
+    test -f "$MERGE_LEDGER/$HOLDER_SLOT" &&
+    test ! -e "$MERGE_LEDGER/{pid}.slot" &&
+    test ! -e "$MERGE_LEDGER/{pid}.waiting" &&
+    test ! -e "$MERGE_LEDGER/{pid}.queued" &&
+    test ! -e "$MERGE_LEDGER/{pid}" && echo quick-finished''']
+[tests.env]
+QUICK_LEDGER = {quick:?}
+MERGE_LEDGER = {merge:?}
+"#,
+        quick = room.join("quick-admission"),
+        merge = room.join("admission"),
+    ))?;
+    let mut policy = RoomPolicy::load(room)?;
+    let gate = policy.admission.gate(room).unwrap();
+    assert_eq!(gate.max_parallel, 1);
+    let id = "quick";
+    let pending = fx.pending(id, "change", "job\n")?;
+    let log = MergeLog::new(&fx.room, id);
+    let cancel = Cancel {
+        room,
+        id,
+        own: true,
+    };
+    fs::create_dir_all(&gate.dir)?;
+
+    // The holder exits on its own to bound the wait if the regression returns.
+    let mut holder = Command::new("sleep").arg("15").spawn()?;
+    let holder_slot = format!("{}.slot", holder.id());
+    let result = (|| -> Result<_> {
+        fs::write(gate.dir.join(&holder_slot), "0 0\n")?;
+        policy
+            .tests
+            .env
+            .insert("HOLDER_SLOT".into(), holder_slot.clone());
+        quick_before_queue(&fx.room, &pending, &log, &cancel, &policy)
+    })();
+    let still_holding = holder.try_wait()?.is_none();
+    if still_holding {
+        holder.kill()?;
+    }
+    holder.wait()?;
+
+    let outcome = result?;
+    assert!(still_holding, "the quick check waited for the merge gate");
+    assert!(outcome.is_none(), "{outcome:?}");
+    assert!(fx.log(id)?.lines().any(|line| line == "quick-finished"));
+    let entries = fs::read_dir(&gate.dir)?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path(), gate.dir.join(holder_slot));
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn cargo_workspaces_run_from_their_own_folders_in_both_gates() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
