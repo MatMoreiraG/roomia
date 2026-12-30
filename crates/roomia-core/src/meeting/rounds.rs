@@ -1,5 +1,5 @@
-//! The order of a round: the leader opens it, each guest speaks once in setup order, then the
-//! leader opens the next round or concludes. The person speaks at any time, outside the order.
+//! The order of a round: the leader opens it, each guest speaks once in setup order, the guests
+//! with an admitted hand speak again, then the leader opens the next round or concludes. The person speaks at any time, outside the order.
 //!
 //! The position is read from the events of the current round, so a reloaded or resumed meeting
 //! continues where it stopped. Call the methods inside [`Meeting::update`].
@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use super::{
     Actor, Meeting, NewTurn, Speaker, Status, TurnKind,
     events::{EventKind, FinishAction},
+    hands::HandState,
     priority::NextAction,
 };
 
@@ -22,13 +23,26 @@ pub enum Phase {
     Guest(u8),
     /// The guest in this seat spoke and asked to go on; the leader answers.
     FinishRequested(u8),
-    /// Every guest had their turn.
+    /// Every guest had their turn, admitted hands included.
     Complete,
 }
 
 impl Meeting {
     /// What the round waits for; `None` unless the meeting is running.
     pub fn phase(&self) -> Option<Phase> {
+        match self.turns_phase()? {
+            Phase::Complete => Some(
+                self.hands()
+                    .iter()
+                    .find(|hand| hand.state == HandState::Admitted)
+                    .map_or(Phase::Complete, |hand| Phase::Guest(hand.seat)),
+            ),
+            phase => Some(phase),
+        }
+    }
+
+    /// [`Meeting::phase`] without the extra turns of admitted hands.
+    pub(super) fn turns_phase(&self) -> Option<Phase> {
         if self.status != Status::Running {
             return None;
         }
@@ -208,7 +222,7 @@ impl Meeting {
     }
 
     /// Run `check` and record the event, unless `id` is already recorded.
-    fn record_once(
+    pub(super) fn record_once(
         &mut self,
         id: &str,
         kind: EventKind,

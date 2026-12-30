@@ -15,6 +15,7 @@
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
 pub mod events;
+pub mod hands;
 pub mod permissions;
 pub mod priority;
 pub mod rounds;
