@@ -1,13 +1,19 @@
 //! Motion and effects gates driven by the hardware `Knobs`. System reduce motion always wins.
 //! `apply` runs once per frame in the main render; the draw helpers read the stored result.
 
+use std::f32::consts::{SQRT_2, TAU};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-use gpui::{IntoElement, Styled, canvas, px};
+use gpui::{
+    AnyElement, Bounds, ContentMask, Div, IntoElement, PathBuilder, Pixels, Point, Styled, Window,
+    canvas, div, point, prelude::*, px, relative, size,
+};
 
+use super::widgets::{Effect, effect, hsla};
 use crate::state::hardware::{HardwareLevel, Knobs, ShadowStyle};
-use crate::theme::{Color, Colors};
+use crate::theme::{Color, Colors, Side, Theme};
 
 /// CSS `cubic-bezier` control points of the mockup's transitions.
 pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
@@ -15,6 +21,10 @@ pub const EASE_IN_OUT: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
 pub const EASE_OUT: [f32; 4] = [0.18, 0.84, 0.23, 1.0];
 pub const SPRING: [f32; 4] = [0.19, 0.88, 0.32, 1.2];
 pub const LIFT: [f32; 4] = [0.28, 0.85, 0.27, 1.08];
+/// The dock's lift in the Orbit and Prism styles, and the theme reveals.
+pub const ORBIT_LIFT: [f32; 4] = [0.76, 0.01, 0.17, 1.0];
+pub const PRISM_LIFT: [f32; 4] = [0.67, 0.02, 0.13, 1.0];
+pub const REVEAL: [f32; 4] = [0.58, 0.0, 0.17, 1.0];
 
 /// The value of `cubic-bezier(curve)` at the time `x` of 0..1.
 pub fn bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
@@ -40,10 +50,318 @@ pub fn bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
     at(y1, y2, (low + high) * 0.5)
 }
 
+/// The animation speed, 0 to 2 (`ROOMIA_MOTION_SPEED`); 0 turns motion off.
+pub fn speed() -> f32 {
+    static SPEED: OnceLock<f32> = OnceLock::new();
+    *SPEED.get_or_init(|| parse_speed(std::env::var("ROOMIA_MOTION_SPEED").ok().as_deref()))
+}
+
+fn parse_speed(value: Option<&str>) -> f32 {
+    value
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map_or(1.0, |value| value.clamp(0.0, 2.0))
+}
+
+/// The milliseconds of animation time since `at`, at the chosen speed.
+pub fn since(at: Instant) -> f32 {
+    at.elapsed().as_secs_f32() * 1000.0 * speed()
+}
+
 /// The eased progress of an animation of `ms` that starts `delay_ms` after `at`.
 pub fn eased(at: Instant, delay_ms: f32, ms: f32, curve: [f32; 4]) -> f32 {
-    let elapsed = at.elapsed().as_secs_f32() * 1000.0;
-    bezier(curve, (elapsed - delay_ms) / ms)
+    bezier(curve, (since(at) - delay_ms) / ms)
+}
+
+/// The style of one cue (`lift`, `picker`, `page`, `theme`): the chosen style, unless
+/// `ROOMIA_MOTION_CUES` (`page=Orbit,theme=Calm`) overrides it. Off and Calm override the cues.
+pub(super) fn cue(name: &str) -> Effect {
+    let style = effect();
+    if matches!(style, Effect::Off | Effect::Calm) {
+        return style;
+    }
+    static CUES: OnceLock<String> = OnceLock::new();
+    let cues = CUES.get_or_init(|| std::env::var("ROOMIA_MOTION_CUES").unwrap_or_default());
+    cue_override(cues, name).unwrap_or(style)
+}
+
+fn cue_override(cues: &str, name: &str) -> Option<Effect> {
+    let (_, value) = cues
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| key.trim() == name)?;
+    match value.trim() {
+        "Off" => Some(Effect::Off),
+        "Calm" => Some(Effect::Calm),
+        "Kinetic" => Some(Effect::Kinetic),
+        "Orbit" => Some(Effect::Orbit),
+        "Prism" => Some(Effect::Prism),
+        _ => None,
+    }
+}
+
+/// Where CSS `perspective(distance)` draws a point, both relative to the perspective origin.
+pub fn project(distance: f32, [x, y, z]: [f32; 3]) -> [f32; 2] {
+    let scale = distance / (distance - z).max(distance * 0.1);
+    [x * scale, y * scale]
+}
+
+fn circle([x, y]: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
+    (0..128)
+        .map(|i| {
+            let (sin, cos) = (TAU * i as f32 / 128.0).sin_cos();
+            [x + radius * cos, y + radius * sin]
+        })
+        .collect()
+}
+
+/// A canvas over its whole parent that only paints.
+fn overlay(paint: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| paint(bounds, window),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Paints `color` over the part of `area` outside the closed polygon `hole`.
+fn paint_outside(window: &mut Window, area: Bounds<Pixels>, hole: &[Point<Pixels>], color: Color) {
+    let reach = px(4.0 * f32::from(area.size.width).max(f32::from(area.size.height)));
+    let (left, top) = (area.left() - reach, area.top() - reach);
+    let (right, bottom) = (area.right() + reach, area.bottom() + reach);
+    let mut path = PathBuilder::fill();
+    path.add_polygon(
+        &[
+            point(left, top),
+            point(right, top),
+            point(right, bottom),
+            point(left, bottom),
+        ],
+        true,
+    );
+    // Filled even-odd, so the inner contour is a hole.
+    if hole.len() > 2 {
+        path.add_polygon(hole, true);
+    }
+    if let Ok(path) = path.build() {
+        window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+            window.paint_path(path, hsla(color));
+        });
+    }
+}
+
+fn placed(origin: Point<Pixels>, points: &[[f32; 2]]) -> Vec<Point<Pixels>> {
+    points
+        .iter()
+        .map(|[x, y]| origin + point(px(*x), px(*y)))
+        .collect()
+}
+
+/// Stands in for CSS `clip-path` and subtree transforms, which GPUI lacks: paints `color`
+/// outside the polygon `shape` gives for the parent's width and height. Nothing is resized.
+pub fn cover(
+    color: Color,
+    shape: impl FnOnce(f32, f32) -> Vec<[f32; 2]> + 'static,
+) -> impl IntoElement {
+    overlay(move |area, window| {
+        let points = shape(f32::from(area.size.width), f32::from(area.size.height));
+        paint_outside(window, area, &placed(area.origin, &points), color);
+    })
+}
+
+/// A view switch: when it started and its direction (1 towards a later tab, -1 back).
+#[derive(Clone, Copy)]
+pub struct Turn {
+    pub at: Instant,
+    pub dir: f32,
+}
+
+/// The longest page transition.
+const TURN_MS: f32 = 730.0;
+
+/// Draws `content` as it turns into view (`motion.js` `pageMotion`). The content keeps its size,
+/// so no terminal is resized.
+pub(super) fn page(
+    content: impl IntoElement,
+    turn: Option<Turn>,
+    style: Effect,
+    theme: &Theme,
+) -> Div {
+    let frame = || {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+    };
+    let outer = frame();
+    let inner = frame().child(content);
+    let Some(Turn { at, dir }) = turn else {
+        return outer.child(inner);
+    };
+    let ms = since(at);
+    if ms >= TURN_MS || style == Effect::Off {
+        return outer.child(inner);
+    }
+    let paper = theme.colors.base;
+    let outer = outer.overflow_hidden().child(frames());
+    match style {
+        Effect::Off => outer.child(inner),
+        Effect::Calm => outer.child(inner.opacity(0.66 + 0.34 * bezier(EASE_OUT, ms / 135.0))),
+        Effect::Kinetic => {
+            let t = bezier(SPRING, ms / 470.0);
+            let shift = dir * 0.07 * (1.0 - t);
+            // The 96% scale, as the edges it leaves bare.
+            let inset = 0.02 * (1.0 - t);
+            outer
+                .child(inner.left(relative(shift)).opacity(t.clamp(0.0, 1.0)))
+                .when(inset > 0.0, |el| {
+                    el.child(cover(paper, move |w, h| {
+                        let (left, right) = ((shift + inset) * w, (shift + 1.0 - inset) * w);
+                        let (top, bottom) = (inset * h, (1.0 - inset) * h);
+                        vec![[left, top], [right, top], [right, bottom], [left, bottom]]
+                    }))
+                })
+        }
+        Effect::Orbit => {
+            if ms >= 630.0 {
+                return outer.child(inner);
+            }
+            let t = bezier(EASE_OUT, ms / 630.0);
+            let (z, angle, opacity) = if t < 0.78 {
+                let u = t / 0.78;
+                let angle = -dir * 28.0 + (1.0 + dir * 28.0) * u;
+                (-360.0 + 372.0 * u, angle, 0.1 + 0.9 * u)
+            } else {
+                let u = (t - 0.78) / 0.22;
+                (12.0 * (1.0 - u), 1.0 - u, 1.0)
+            };
+            let (sin, cos) = angle.to_radians().sin_cos();
+            outer
+                .child(inner.opacity(opacity.clamp(0.0, 1.0)))
+                .child(cover(paper, move |w, h| {
+                    [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]
+                        .map(|[x, y]: [f32; 2]| {
+                            let (x, y) = (x * w, y * h);
+                            let [x, y] = project(1100.0, [x * cos, y, z - x * sin]);
+                            [w * 0.5 + x, h * 0.5 + y]
+                        })
+                        .to_vec()
+                }))
+        }
+        Effect::Prism => {
+            let t = bezier(EASE_OUT, ms / 730.0);
+            let x = if dir > 0.0 { 0.15 } else { 0.85 };
+            outer
+                .child(inner)
+                .when(ms < 670.0, |el| {
+                    el.child(super::jobs::sweep(theme, ms / 670.0))
+                })
+                .child(cover(paper, move |w, h| {
+                    circle([x * w, 0.1 * h], 1.47 * t * w.hypot(h) / SQRT_2)
+                }))
+        }
+    }
+}
+
+/// The shape of the new theme at `q` (0 to 1) of a reveal in a `w` by `h` window.
+fn reveal_shape(style: Effect, q: f32, w: f32, h: f32) -> Vec<[f32; 2]> {
+    let blend = |from: [[f32; 2]; 4], to: [[f32; 2]; 4], t: f32| -> Vec<[f32; 2]> {
+        from.iter()
+            .zip(to)
+            .map(|(a, b)| {
+                [
+                    (a[0] + (b[0] - a[0]) * t) * w,
+                    (a[1] + (b[1] - a[1]) * t) * h,
+                ]
+            })
+            .collect()
+    };
+    match style {
+        Effect::Kinetic => circle(
+            [0.87 * w, 0.1 * h],
+            1.45 * bezier(REVEAL, q) * w.hypot(h) / SQRT_2,
+        ),
+        // CSS eases every keyframe segment of an animation on its own.
+        Effect::Orbit => {
+            let diamond = [[0.5, 0.0], [0.87, 0.5], [0.5, 1.0], [0.13, 0.5]];
+            if q < 0.45 {
+                blend([[0.5, 0.5]; 4], diamond, bezier(REVEAL, q / 0.45))
+            } else {
+                let end = [[1.3, -0.65], [1.55, 1.25], [-0.35, 1.65], [-0.5, -0.25]];
+                blend(diamond, end, bezier(REVEAL, (q - 0.45) / 0.55))
+            }
+        }
+        Effect::Prism => blend(
+            [[-0.3, 0.0], [-0.04, 0.0], [-0.3, 1.0], [-0.3, 1.0]],
+            [[-0.3, 0.0], [1.3, 0.0], [1.04, 1.0], [-0.3, 1.0]],
+            bezier(REVEAL, q),
+        ),
+        Effect::Off | Effect::Calm => Vec::new(),
+    }
+}
+
+/// The window-wide reveal of a new theme (`motion.css` colour reveals), `None` once it is over.
+/// GPUI keeps no picture of the last frame, so outside the growing shape the old theme's window,
+/// bar and sidebar are painted flat.
+pub(super) fn theme_reveal(
+    at: Instant,
+    old: &Theme,
+    now: &Theme,
+    sidebar_open: bool,
+) -> Option<AnyElement> {
+    let style = cue("theme");
+    let ms = since(at);
+    let total = match style {
+        Effect::Off => return None,
+        Effect::Calm => 140.0,
+        _ => 830.0,
+    };
+    if ms >= total {
+        return None;
+    }
+    let q = ms / total;
+    let alpha = if style == Effect::Calm {
+        1.0 - bezier(REVEAL, q)
+    } else {
+        1.0
+    };
+    let (base, bar, sidebar) = (old.colors.base, old.colors.bar, old.colors.sidebar);
+    let sidebar_width = if sidebar_open {
+        now.sizes.sidebar_width
+    } else {
+        0.0
+    };
+    let bar_height = now.sizes.top_bar_height;
+    let right = now.layout.sidebar_side == Side::Right;
+    let paint = overlay(move |area, window| {
+        let (w, h) = (f32::from(area.size.width), f32::from(area.size.height));
+        let hole = placed(area.origin, &reveal_shape(style, q, w, h));
+        paint_outside(window, area, &hole, base.fade(alpha));
+        let top = Bounds::new(area.origin, size(area.size.width, px(bar_height)));
+        paint_outside(window, top, &hole, bar.fade(alpha));
+        if sidebar_width > 0.0 {
+            let x = if right { w - sidebar_width } else { 0.0 };
+            let side = Bounds::new(
+                area.origin + point(px(x), px(0.0)),
+                size(px(sidebar_width), area.size.height),
+            );
+            paint_outside(window, side, &hole, sidebar.fade(alpha));
+        }
+    });
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(paint)
+            .child(frames())
+            .into_any_element(),
+    )
 }
 
 /// Linear interpolation between keyframes of `(offset, value)`.
@@ -147,7 +465,7 @@ pub fn transparency_allowed(knobs: &Knobs, theme_enabled: bool) -> bool {
 pub fn apply(knobs: &Knobs, reduce_motion: bool, level: HardwareLevel, window_active: bool) {
     // While the window is unfocused only the Max level's animations run (plan row 2); at High
     // only the graph keeps animating (see `graph_unfocused`).
-    let focus = window_active || animate_unfocused(level);
+    let focus = (window_active || animate_unfocused(level)) && speed() > 0.0;
     MOTION.store(
         motion_allowed(knobs, reduce_motion) && focus,
         Ordering::Relaxed,
@@ -239,6 +557,16 @@ mod tests {
         assert!(!animate_unfocused(HardwareLevel::Medium));
         assert!(!animate_unfocused(HardwareLevel::High));
         assert!(animate_unfocused(HardwareLevel::Max));
+    }
+
+    #[test]
+    fn speed_and_cue_overrides_are_read() {
+        assert_eq!(parse_speed(None), 1.0);
+        assert_eq!(parse_speed(Some("5")), 2.0);
+        assert_eq!(parse_speed(Some("0")), 0.0);
+        assert_eq!(parse_speed(Some("fast")), 1.0);
+        assert!(cue_override("page=Orbit, theme=Calm", "theme") == Some(Effect::Calm));
+        assert!(cue_override("page=Orbit", "lift").is_none());
     }
 
     #[test]

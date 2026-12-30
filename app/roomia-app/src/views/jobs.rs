@@ -84,7 +84,7 @@ fn job_feedback(el: Div, changed: Option<&Instant>, theme: &Theme) -> Div {
 }
 
 /// Five adjacent diagonal paths reproduce the six CSS stops on a 390% wide plane.
-fn sweep(theme: &Theme, t: f32) -> Div {
+pub(super) fn sweep(theme: &Theme, t: f32) -> Div {
     use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
     let wash = theme.colors.wash;
     let clear = wash.alpha(0.);
