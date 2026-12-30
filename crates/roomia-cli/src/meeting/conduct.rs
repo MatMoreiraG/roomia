@@ -869,10 +869,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = dir.path();
         let id = started(room, Limits::default())?;
-        let mut called = Vec::new();
+        let called = std::cell::RefCell::new(Vec::new());
         let mut leader_steps = Vec::new();
         let call = |seat| {
-            called.push(seat);
+            called.borrow_mut().push(seat);
             reply(room, &id, seat, &format!("Point of {seat}."))?;
             if seat == 1 {
                 Meeting::update(room, &id, Utc::now(), |meeting| {
@@ -890,7 +890,7 @@ mod tests {
             let request = ask_leader(room, meeting, &leader("s"), Utc::now(), hand_over)?;
             if request.id.starts_with("check.") {
                 // Guest 2 must not be called before the leader reports the check result.
-                assert_eq!(called, [1]);
+                assert_eq!(*called.borrow(), [1]);
                 assert!(request.text.contains("Request ID: chk-1"));
                 assert!(request.text.contains("> git status --short"));
                 leader_steps.push("check");
@@ -908,7 +908,7 @@ mod tests {
             Ok(ControlFlow::Continue(()))
         })?;
         assert_eq!(stopped, None);
-        assert_eq!(called, [1, 2]);
+        assert_eq!(called.into_inner(), [1, 2]);
         assert_eq!(leader_steps, ["decide", "check", "decide"]);
         let meeting = Meeting::load(room, &id)?;
         assert_eq!(meeting.status(), Status::Concluded);
@@ -926,10 +926,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = dir.path();
         let id = started(room, Limits::default())?;
-        let mut called = Vec::new();
+        let called = std::cell::RefCell::new(Vec::new());
         let mut leader_steps = Vec::new();
         let call = |seat| {
-            called.push(seat);
+            called.borrow_mut().push(seat);
             reply(room, &id, seat, &format!("Point of {seat}."))?;
             if seat == 1 {
                 Meeting::update(room, &id, Utc::now(), |meeting| {
@@ -949,7 +949,7 @@ mod tests {
         let stopped = conduct(room, &id, call, |meeting| {
             let request = ask_leader(room, meeting, &leader("s"), Utc::now(), hand_over)?;
             if request.id.starts_with("check.") {
-                assert_eq!(called, [1]);
+                assert_eq!(*called.borrow(), [1]);
                 leader_steps.push("check");
                 let report = checks::CheckReport {
                     request_id: "chk-1".into(),
@@ -965,7 +965,7 @@ mod tests {
             Ok(ControlFlow::Continue(()))
         })?;
         assert_eq!(stopped, None);
-        assert_eq!(called, [1, 2]);
+        assert_eq!(called.into_inner(), [1, 2]);
         assert_eq!(leader_steps, ["decide", "decide", "check", "decide"]);
         let meeting = Meeting::load(room, &id)?;
         let recorded = meeting
