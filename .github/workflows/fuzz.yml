@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [manifest, frame]
+        target: [manifest]
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_EACH: 8100
@@ -40,9 +40,6 @@ jobs:
       - run: fuzz/test_run.sh
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install --locked cargo-fuzz --version 0.13.2
-      - name: Plant a crash
-        if: matrix.target == 'frame'
-        run: sed -i 's/fuzz_target!(|\(.*\)| {/&\n    if std::env::var_os("RUNNER_TEMP").is_some() { panic!("planted"); }/' fuzz/fuzz_targets/frame.rs && grep -n planted fuzz/fuzz_targets/frame.rs
       # The versions roomia ships, not the newest ones.
       - run: cp Cargo.lock fuzz/ && cargo +nightly fuzz build "$TARGET"
       - name: Fuzz
@@ -52,6 +49,15 @@ jobs:
         run: |
           base64 -d <<< "$CERTIFICATE" > certificate.pem
           tar -C "$RUNNER_TEMP" -c fuzz | openssl cms -encrypt -binary -aes256 -outform DER -out crash.cms certificate.pem
+      - name: The encrypted input, small enough for the log
+        if: failure()
+        run: |
+          base64 -d <<< "$CERTIFICATE" > certificate.pem
+          cd "$RUNNER_TEMP/fuzz"
+          grep -a -B5 -A60 'ERROR\|SUMMARY\|panicked' log | head -c 60000 > excerpt || true
+          tail -c 20000 log > end
+          tar -cz excerpt end cpu $(find . -maxdepth 1 -type f -size -64k \( -name 'crash-*' -o -name 'oom-*' -o -name 'timeout-*' -o -name 'leak-*' \)) \
+            | openssl cms -encrypt -binary -aes256 -outform DER "$OLDPWD/certificate.pem" | base64 | sed 's/^/CMS /'
       - uses: actions/upload-artifact@v4
         if: failure() && env.CERTIFICATE != ''
         with:
