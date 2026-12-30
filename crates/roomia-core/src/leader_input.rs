@@ -45,6 +45,30 @@ pub fn dir(room: &Path) -> PathBuf {
     room.join("leader_input")
 }
 
+/// The verified way to hand a running leader a message. It says nothing about reading that
+/// leader's conversation or choosing its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Typed into the leader's own terminal by the program that hosts it.
+    Terminal,
+    /// [`codex::deliver`].
+    CodexQueue,
+    /// [`opencode::deliver`].
+    OpenCodeQueue,
+}
+
+impl Delivery {
+    /// `None` when `program` has no verified way.
+    pub fn of(program: &str) -> Option<Self> {
+        match program {
+            "claude" => Some(Self::Terminal),
+            "codex" => Some(Self::CodexQueue),
+            "opencode" => Some(Self::OpenCodeQueue),
+            _ => None,
+        }
+    }
+}
+
 /// The exact leader session a request is for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
@@ -461,6 +485,14 @@ mod tests {
             Submitted::New(request) => Ok(request),
             Submitted::Duplicate(request) => anyhow::bail!("duplicate of {}", request.id),
         }
+    }
+
+    #[test]
+    fn only_programs_with_a_transport_can_be_sent_to() {
+        assert_eq!(Delivery::of("claude"), Some(Delivery::Terminal));
+        assert_eq!(Delivery::of("codex"), Some(Delivery::CodexQueue));
+        assert_eq!(Delivery::of("opencode"), Some(Delivery::OpenCodeQueue));
+        assert_eq!(Delivery::of("gemini"), None);
     }
 
     #[test]

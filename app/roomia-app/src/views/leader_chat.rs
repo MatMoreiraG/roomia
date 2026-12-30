@@ -19,7 +19,7 @@ use gpui::{
 };
 use roomia_core::{
     chat::transcript::Unsupported,
-    leader_input::{State, Store, Submitted},
+    leader_input::{Delivery, State, Store, Submitted, Target},
     models::display_name,
     settings::LeaderViewMode,
 };
@@ -41,7 +41,7 @@ use crate::state::{
     chat::{ChatRow, ChatState, TranscriptStatus, row_id},
     chat_drafts::{ChatDrafts, DraftKey, SendId},
     leader_chat::{
-        CHAT_PROGRAM, Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, view_mode,
+        Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, capabilities, view_mode,
     },
     leader_status::{LeaderStatus, MessageStage},
 };
@@ -121,9 +121,17 @@ enum Read {
 /// Why the last message of a pane was not confirmed.
 struct SendError {
     reason: String,
-    /// The `leader_input` request that may have reached the session. The same text is not sent
-    /// again until the person dismisses it.
-    ambiguous: Option<String>,
+    /// The `leader_input` request that may have reached the session, and that session. The same
+    /// text is not sent there again until the person dismisses it.
+    ambiguous: Option<(String, Target)>,
+}
+
+impl SendError {
+    /// The request to offer dismissing: only while its own session is the `live` one.
+    fn resendable(&self, live: Option<&Target>) -> Option<&str> {
+        let (id, sent_to) = self.ambiguous.as_ref()?;
+        live?.same_session(sent_to).then_some(id)
+    }
 }
 
 /// The chat views of the leader panes.
@@ -134,6 +142,8 @@ pub(super) struct LeaderChats {
     editors: HashMap<PathBuf, Entity<Composer>>,
     drafts: ChatDrafts,
     errors: HashMap<PathBuf, SendError>,
+    /// The session each pane's latest delivery went to.
+    sent_to: HashMap<PathBuf, Target>,
     /// The header button's choice, by room. It lasts until the app closes.
     chosen: HashMap<PathBuf, LeaderViewMode>,
     /// The transcript each pane's session last reported.
@@ -251,6 +261,16 @@ impl RoomiaApp {
             of_room,
             &self.settings.leader.view,
         ) == LeaderViewMode::Chat
+    }
+
+    /// The exact live session the composer of `room` can send to. Its only way to send is the
+    /// terminal of a leader whose conversation it shows.
+    fn leader_chat_target(&self, room: &Path) -> Option<Target> {
+        let program = &self.leaders.get(room)?.program;
+        match capabilities(program).delivery? {
+            Delivery::Terminal => self.claude_target(room),
+            Delivery::CodexQueue | Delivery::OpenCodeQueue => None,
+        }
     }
 
     /// Matches the readers to the chat views on screen. Returns whether any remains.
@@ -371,6 +391,13 @@ impl RoomiaApp {
     }
 
     fn sync_leader_editors(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let sendable: Vec<PathBuf> = self
+            .leader_chats
+            .panes
+            .keys()
+            .filter(|room| self.leader_chat_target(room).is_some())
+            .cloned()
+            .collect();
         let chats = &mut self.leader_chats;
         chats
             .editors
@@ -383,9 +410,7 @@ impl RoomiaApp {
             let status = pane.status.as_ref();
             let disabled = if !pane.live() {
                 Some(words::stopped().to_owned())
-            } else if pane.wake_generation.is_none()
-                || status.and_then(|s| s.session_id()).is_none()
-            {
+            } else if !sendable.contains(room) {
                 Some(
                     pane.wake_unavailable
                         .clone()
@@ -415,8 +440,11 @@ impl RoomiaApp {
                 .detach();
                 editor
             });
+            let model_note =
+                (!capabilities(&pane.program).selects_model).then(words::model_in_terminal);
             editor.update(cx, |editor, cx| {
                 editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+                editor.set_model_note(model_note, cx);
                 editor.set_status(
                     status.and_then(|s| s.model.as_deref()).map(display_name),
                     status.map(|s| s.context).unwrap_or_default(),
@@ -437,7 +465,7 @@ impl RoomiaApp {
     }
 
     fn send_leader_chat(&mut self, key: DraftKey, text: &str, cx: &mut Context<Self>) {
-        let target = self.claude_target(key.room());
+        let target = self.leader_chat_target(key.room());
         let chats = &mut self.leader_chats;
         let Some(send) = chats.drafts.enqueue(&key, text) else {
             return;
@@ -470,7 +498,7 @@ impl RoomiaApp {
                         State::Ambiguous { reason } => Err((
                             terminal_words::message_stage(&MessageStage::Unconfirmed)
                                 .unwrap_or(reason),
-                            Some(request.id),
+                            Some((request.id, target)),
                         )),
                         _ => Err((terminal_words::message_busy().to_owned(), None)),
                     }
@@ -478,7 +506,8 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let result = result.and_then(|(target, id, is_new)| {
-                    let delivered = if app.claude_target(key.room()).as_ref() == Some(&target) {
+                    let delivered = if app.leader_chat_target(key.room()).as_ref() == Some(&target)
+                    {
                         app.deliver_to_claude(key.room(), &id, cx)
                     } else {
                         Err(terminal_words::message_no_session())
@@ -495,6 +524,9 @@ impl RoomiaApp {
                         }
                         return Err((reason.to_owned(), None));
                     }
+                    app.leader_chats
+                        .sent_to
+                        .insert(key.room().to_owned(), target);
                     let drafts = &mut app.leader_chats.drafts;
                     drafts.set_operation_id(&key, send.id, id);
                     drafts.mark_sending(&key, send.id);
@@ -587,8 +619,12 @@ impl RoomiaApp {
             }
             MessageStage::NotSent(_) | MessageStage::Unconfirmed => {
                 if let Some(reason) = terminal_words::message_stage(stage) {
-                    let ambiguous =
-                        matches!(stage, MessageStage::Unconfirmed).then(|| operation.to_owned());
+                    let ambiguous = self
+                        .leader_chats
+                        .sent_to
+                        .get(room)
+                        .filter(|_| matches!(stage, MessageStage::Unconfirmed))
+                        .map(|sent_to| (operation.to_owned(), sent_to.clone()));
                     let error = SendError { reason, ambiguous };
                     self.restore_leader_message(&key, id, error, cx);
                 }
@@ -781,7 +817,9 @@ impl RoomiaApp {
                         .mt(px(8.))
                         .mb(px(s.pad))
                         .when_some(self.leader_chats.errors.get(room), |el, error| {
-                            let resend = error.ambiguous.clone().map(|id| {
+                            let live = self.leader_chat_target(room);
+                            let resend = error.resendable(live.as_ref()).map(|id| {
+                                let id = id.to_owned();
                                 let room = room.to_owned();
                                 button(theme, "leader-chat-resend", words::allow_resend(), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -889,7 +927,7 @@ impl RoomiaApp {
         program: &str,
         cx: &mut Context<Self>,
     ) -> [AnyElement; 2] {
-        let supported = program == CHAT_PROGRAM;
+        let supported = capabilities(program).reads_transcript;
         // Neither is selected while Planning is on screen.
         let shown = (!self.shows_planning(room)).then(|| {
             if supported && self.shows_leader_chat(room) {
@@ -1143,6 +1181,12 @@ mod words {
     pub fn allow_resend() -> &'static str {
         t("leader_chat.allow_resend", "Allow sending again")
     }
+    pub fn model_in_terminal() -> &'static str {
+        t(
+            "leader_chat.model_in_terminal",
+            "Change the model in the terminal",
+        )
+    }
     pub fn placeholder() -> &'static str {
         t("leader_chat.placeholder", "Message the leader…")
     }
@@ -1220,6 +1264,23 @@ mod tests {
         chats.sync_transcript(room, &pending);
         assert!(!chats.transcripts.contains_key(room));
         assert!(!chats.fallbacks.contains_key(room));
+    }
+
+    #[test]
+    fn an_uncertain_message_is_resendable_only_in_its_own_session() {
+        let target = |session: &str, generation| Target {
+            program: "claude".into(),
+            session_id: session.into(),
+            generation,
+        };
+        let error = SendError {
+            reason: "unconfirmed".into(),
+            ambiguous: Some(("request".into(), target("a", 1))),
+        };
+        // A relaunch that resumes the session is still that session.
+        assert_eq!(error.resendable(Some(&target("a", 2))), Some("request"));
+        assert_eq!(error.resendable(Some(&target("b", 1))), None);
+        assert_eq!(error.resendable(None), None);
     }
 
     #[test]
