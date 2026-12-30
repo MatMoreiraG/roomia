@@ -38,12 +38,17 @@ pub enum ComposerEvent {
     Send(String),
     /// The draft text changed.
     Changed,
+}
+
+/// Context-attachment events emitted by [`Composer`] when attachment is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachEvent {
     /// The user opened the context attachment popover (parent should refresh workspace files).
-    OpenAttach,
+    Open,
     /// The user selected a room-relative file candidate from the context attachment popover.
-    AttachFile(String),
+    SelectFile(String),
     /// The user chose to pick files via the system file chooser.
-    BrowseAttach,
+    Browse,
 }
 
 /// Applies validated room-relative `@path` references at the current selection of `state`.
@@ -224,6 +229,7 @@ pub struct Composer {
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
+impl EventEmitter<AttachEvent> for Composer {}
 
 impl Focusable for Composer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1168,7 +1174,7 @@ impl Composer {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.attach_open = false;
                             window.focus(&this.focus_handle, cx);
-                            cx.emit(ComposerEvent::AttachFile(path_for_click.clone()));
+                            cx.emit(AttachEvent::SelectFile(path_for_click.clone()));
                             cx.notify();
                         }))
                         .child(icon(Icon::File, 13.0, c.muted))
@@ -1246,7 +1252,7 @@ impl Composer {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.attach_open = false;
                         window.focus(&this.focus_handle, cx);
-                        cx.emit(ComposerEvent::BrowseAttach);
+                        cx.emit(AttachEvent::Browse);
                         cx.notify();
                     }))
                     .child(icon(Icon::Folder, 13.0, c.muted))
@@ -1394,7 +1400,7 @@ impl Render for Composer {
                                 this.context_open = false;
                                 this.attach_open = !open;
                                 if this.attach_open {
-                                    cx.emit(ComposerEvent::OpenAttach);
+                                    cx.emit(AttachEvent::Open);
                                 }
                                 cx.stop_propagation();
                                 cx.notify();

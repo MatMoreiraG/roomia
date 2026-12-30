@@ -36,7 +36,7 @@ use super::{
             AttachPathError, list_workspace_files, validate_workspace_file,
             validate_workspace_files,
         },
-        composer::{Composer, ComposerEvent},
+        composer::{AttachEvent, Composer, ComposerEvent},
         wrapped_tip,
     },
 };
@@ -458,18 +458,17 @@ impl RoomiaApp {
                 .then(|| words::queued().to_owned());
             let attach_files = chats.attach_files.get(room).cloned().unwrap_or_default();
             let attach_loading = chats.attach_loading.contains(room);
-            let editor = chats.editors.entry(room.clone()).or_insert_with(|| {
-                let editor = cx.new(|cx| {
-                    let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
-                    editor.set_placeholder(words::placeholder(), cx);
-                    editor.set_attach_enabled(true, cx);
-                    editor
-                });
-                let key = key.clone();
-                cx.subscribe_in(
-                    &editor,
-                    window,
-                    move |app, editor, event, window, cx| match event {
+            let editor =
+                chats.editors.entry(room.clone()).or_insert_with(|| {
+                    let editor = cx.new(|cx| {
+                        let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
+                        editor.set_placeholder(words::placeholder(), cx);
+                        editor.set_attach_enabled(true, cx);
+                        editor
+                    });
+                    let key_for_attach = key.clone();
+                    let key = key.clone();
+                    cx.subscribe(&editor, move |app, editor, event, cx| match event {
                         ComposerEvent::Changed => {
                             let state = editor.read(cx).state().clone();
                             let slot = app.leader_chats.drafts.composer_mut(&key);
@@ -482,20 +481,33 @@ impl RoomiaApp {
                             app.leader_chats.attach_errors.remove(key.room());
                             app.send_leader_chat(key.clone(), text, cx);
                         }
-                        ComposerEvent::OpenAttach => {
-                            app.load_leader_attach_files(key.room().to_owned(), cx);
+                    })
+                    .detach();
+                    cx.subscribe_in(&editor, window, move |app, _editor, event, window, cx| {
+                        match event {
+                            AttachEvent::Open => {
+                                app.load_leader_attach_files(key_for_attach.room().to_owned(), cx);
+                            }
+                            AttachEvent::SelectFile(path) => {
+                                app.attach_leader_file(
+                                    key_for_attach.room().to_owned(),
+                                    path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            AttachEvent::Browse => {
+                                app.browse_leader_attach_files(
+                                    key_for_attach.room().to_owned(),
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
-                        ComposerEvent::AttachFile(path) => {
-                            app.attach_leader_file(key.room().to_owned(), path.clone(), window, cx);
-                        }
-                        ComposerEvent::BrowseAttach => {
-                            app.browse_leader_attach_files(key.room().to_owned(), window, cx);
-                        }
-                    },
-                )
-                .detach();
-                editor
-            });
+                    })
+                    .detach();
+                    editor
+                });
             let model_note =
                 (!capabilities(&pane.program).selects_model).then(words::model_in_terminal);
             editor.update(cx, |editor, cx| {
