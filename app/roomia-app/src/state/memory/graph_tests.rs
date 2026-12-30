@@ -1,5 +1,6 @@
 use super::tests::*;
 use super::*;
+use crate::state::graph_camera::GraphCamera;
 
 #[test]
 fn auto_density_follows_measured_frames_and_a_chosen_level_ignores_them() {
@@ -646,4 +647,84 @@ fn graph_state_keeps_camera_state_per_shape_and_preserves_viewport() {
         [120.0, -45.0]
     );
     assert!(!graph.set_shape(GraphShape::World));
+}
+
+fn shape_frame(
+    graph: &mut GraphState,
+    pose: &mut GraphCamera,
+    at: Instant,
+) -> Option<ShapeEffects> {
+    graph.begin_shape_frame(pose, Some(ShapeStyle::Kinetic), at);
+    graph.end_shape_frame(*pose)
+}
+
+fn shape_graph(count: usize) -> GraphState {
+    let notes: Vec<MemoryNote> = (0..count)
+        .map(|i| note(&format!("modules/n{i}.md"), "", ""))
+        .collect();
+    let mut graph = GraphState::default();
+    graph.camera.viewport = [1000.0, 600.0];
+    graph.set_notes(&notes, &[]);
+    graph
+}
+
+#[test]
+fn a_note_that_missed_a_frame_leaves_no_trail_back_to_its_old_place() {
+    let mut graph = shape_graph(30);
+    let mut pose = GraphCamera::overview(GraphShape::Brain);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+
+    let first = shape_frame(&mut graph, &mut pose, at(0)).expect("entry journey");
+    assert!(first.trails.is_empty());
+    let moving = shape_frame(&mut graph, &mut pose, at(200)).expect("entry journey");
+    assert!(!moving.trails.is_empty());
+
+    graph.set_visible_mask(vec![false; 30]);
+    let hidden = shape_frame(&mut graph, &mut pose, at(400)).expect("entry journey");
+    assert!(hidden.trails.is_empty());
+
+    graph.set_visible_mask(vec![true; 30]);
+    let shown = shape_frame(&mut graph, &mut pose, at(600)).expect("entry journey");
+    assert!(shown.trails.is_empty());
+    let next = shape_frame(&mut graph, &mut pose, at(800)).expect("entry journey");
+    assert!(!next.trails.is_empty());
+}
+
+#[test]
+fn repeated_shape_changes_settle_without_effects_or_transition_geometry() {
+    let mut graph = shape_graph(30);
+    let mut pose = GraphCamera::overview(GraphShape::Brain);
+    let mut now = Instant::now();
+    shape_frame(&mut graph, &mut pose, now);
+
+    // Each pair interrupts the first morph with the second, then lets it settle.
+    for targets in [
+        [GraphShape::Galaxy, GraphShape::Brain],
+        [GraphShape::World, GraphShape::Galaxy],
+        [GraphShape::World, GraphShape::Brain],
+    ] {
+        for target in targets {
+            let job = graph.shape_switch_job(target).expect("switch job");
+            graph.apply_shape_switch(job.run());
+            pose = GraphCamera::overview(target);
+            now += Duration::from_millis(16);
+            let first = shape_frame(&mut graph, &mut pose, now).expect("switch journey");
+            assert!(first.trails.is_empty());
+            now += Duration::from_millis(200);
+            shape_frame(&mut graph, &mut pose, now).expect("switch journey");
+        }
+        for _ in 0..2 {
+            now += Duration::from_secs(3);
+            assert!(shape_frame(&mut graph, &mut pose, now).is_none());
+            // Outside and inside a draw pass the settled shape is the only geometry.
+            let settled = Arc::clone(graph.shape_buffer().expect("settled buffer"));
+            graph.begin_shape_frame(&mut pose, Some(ShapeStyle::Kinetic), now);
+            assert!(Arc::ptr_eq(
+                &settled,
+                graph.shape_buffer().expect("drawn buffer")
+            ));
+            graph.end_shape_frame(pose);
+        }
+    }
 }

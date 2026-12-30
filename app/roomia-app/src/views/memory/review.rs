@@ -167,42 +167,21 @@ impl RoomiaApp {
                         }))
                     }));
                 let leader_panel = self.leader_pick_panel(LeaderPickKind::Review, &leader_pick, cx);
-                let models = (!leader_pick.blocks_start())
-                    .then(|| {
-                        chosen.map(|(agent, model)| {
-                            let mut listed: Vec<Option<String>> = vec![None];
-                            for model in agent.model.iter().chain(&agent.models) {
-                                if !listed.iter().flatten().any(|seen| seen == model) {
-                                    listed.push(Some(model.clone()));
-                                }
-                            }
-                            let current = model.map(str::to_owned);
-                            div().flex().flex_wrap().gap(px(s.tiny)).children(
-                                listed.into_iter().enumerate().map(|(index, choice)| {
-                                    let label = choice
-                                        .clone()
-                                        .unwrap_or_else(|| words::model_default().to_owned());
-                                    let picked = choice == current;
-                                    button(
-                                        &theme,
-                                        ElementId::NamedInteger(
-                                            "memory-review-model".into(),
-                                            index as u64,
-                                        ),
-                                        label,
-                                        picked,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.memory.note_review.set_model(choice.clone());
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
+                let models =
+                    chosen
+                        .filter(|_| !leader_pick.blocks_start())
+                        .map(|(agent, model)| {
+                            self.model_picks(
+                                "memory-review-model",
+                                agent,
+                                model,
+                                |this, model, cx| {
+                                    this.memory.note_review.set_model(model);
+                                    cx.notify();
+                                },
+                                cx,
                             )
-                        })
-                    })
-                    .flatten();
+                        });
                 let tokens = thousands(summary.tokens);
                 let calls = thousands(summary.batches as u64);
                 let checked = thousands(summary.notes as u64);
@@ -238,9 +217,7 @@ impl RoomiaApp {
                         }
                     })
                     .when_some(leader_panel, |el, panel| el.child(panel))
-                    .when_some(models, |el, models| {
-                        el.child(faint(words::model().into())).child(models)
-                    })
+                    .when_some(models, |el, models| el.child(models))
                     .child(
                         self.vault_cost(cost)
                             .when(summary.over_budget, |el| el.text_color(hsla(c.warn))),

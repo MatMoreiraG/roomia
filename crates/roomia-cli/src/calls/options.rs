@@ -58,7 +58,6 @@ pub struct Options<'a> {
     /// so they never hit `caps_reason` (#218).
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
-    pub tier: Option<Tier>,
     /// Kind of work for auto routing; matches `routes` in routing.toml (not the permission `role`).
     pub kind: Option<String>,
     pub mcp: bool,

@@ -276,7 +276,7 @@ pub struct LeaderStatus {
     pub transcript: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub context: Option<Usage>,
+    pub context: ContextReading,
     pub five_hour: Option<Usage>,
 }
 
@@ -287,13 +287,13 @@ impl LeaderStatus {
             transcript: session_transcript(&input),
             model: text(&input["model"]["display_name"]),
             effort: text(&input["effort"]["level"]),
-            context: context_usage(&input["context_window"]),
+            context: ContextReading::parse(&input["context_window"]),
             five_hour: Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
         };
         (status.transcript.is_some()
             || status.model.is_some()
             || status.effort.is_some()
-            || status.context.is_some()
+            || status.context != ContextReading::default()
             || status.five_hour.is_some())
         .then_some(status)
     }
@@ -305,20 +305,33 @@ impl LeaderStatus {
 
     /// The meter's figure: the share of the model's context window in use.
     pub fn context_text(&self) -> Option<String> {
-        Some(format!("{}%", self.context?.percent))
+        Some(format!("{}%", self.context.usage?.percent))
     }
 }
 
-/// The context in use as a share of the model's whole window. Newer Claude Code versions give
-/// `used_percentage` against the auto-compact window, so the token count comes first.
-fn context_usage(context: &Value) -> Option<Usage> {
-    let tokens = context["total_input_tokens"].as_u64();
-    let size = context["context_window_size"]
-        .as_u64()
-        .filter(|size| *size > 0);
-    match (tokens, size) {
-        (Some(tokens), Some(size)) => Some(Usage::rounded(tokens as f64 * 100.0 / size as f64)),
-        _ => Usage::from_json(&context["used_percentage"]),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextReading {
+    pub used: Option<u64>,
+    pub window: Option<u64>,
+    pub usage: Option<Usage>,
+}
+
+impl ContextReading {
+    fn parse(context: &Value) -> Self {
+        let used = context["total_input_tokens"].as_u64();
+        let window = context["context_window_size"]
+            .as_u64()
+            .filter(|size| *size > 0);
+        // Claude may report a percentage of the auto-compact window. Prefer the full window.
+        let usage = match (used, window) {
+            (Some(used), Some(window)) => Some(Usage::rounded(used as f64 * 100.0 / window as f64)),
+            _ => Usage::from_json(&context["used_percentage"]),
+        };
+        Self {
+            used,
+            window,
+            usage,
+        }
     }
 }
 
@@ -387,7 +400,7 @@ mod tests {
         .unwrap();
         assert_eq!(status.model.as_deref(), Some("Opus"));
         assert_eq!(status.effort.as_deref(), Some("high"));
-        assert_eq!(status.context, Some(Usage { percent: 48 }));
+        assert_eq!(status.context.usage, Some(Usage { percent: 48 }));
         assert_eq!(status.five_hour, Some(Usage { percent: 74 }));
     }
 
@@ -404,7 +417,7 @@ mod tests {
         .unwrap();
         assert_eq!(status.model, None);
         assert_eq!(status.effort, None);
-        assert_eq!(status.context, Some(Usage { percent: 0 }));
+        assert_eq!(status.context.usage, Some(Usage { percent: 0 }));
         assert_eq!(status.five_hour, None);
         for input in ["", "{}", "{", "null", r#"{"model":{"display_name":123}}"#] {
             assert_eq!(LeaderStatus::parse(input.as_bytes()), None);
@@ -420,6 +433,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.context_text().as_deref(), Some("15%"));
+        assert_eq!(status.context.used, Some(150000));
+        assert_eq!(status.context.window, Some(1000000));
+    }
+
+    #[test]
+    fn context_keeps_partial_readings_without_inventing_counts() {
+        let status = LeaderStatus::parse(
+            br#"{"context_window":{"context_window_size":200000,"used_percentage":42}}"#,
+        )
+        .unwrap();
+        assert_eq!(status.context.used, None);
+        assert_eq!(status.context.window, Some(200000));
+        assert_eq!(status.context_text().as_deref(), Some("42%"));
+
+        let status = LeaderStatus::parse(
+            br#"{"context_window":{"total_input_tokens":0,"context_window_size":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(status.context.used, Some(0));
+        assert_eq!(status.context.window, None);
+        assert_eq!(status.context_text(), None);
+        assert_eq!(
+            ContextReading::parse(&Value::Null),
+            ContextReading::default()
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Pure state of the Project tab's CI sub-tab: workflow runs, selected run's checks (jobs),
-//! normalized result states, duration formatting, GitHub remote parsing and stale-result
-//! rejection. No GPUI types and no I/O.
+//! normalized result states, duration formatting, and stale-result rejection.
+//! No GPUI types and no I/O.
 
 use chrono::DateTime;
-use roomia_core::github::{Github, Job, JobLog, Rerun, WorkflowRun};
+use roomia_core::github::{Job, JobLog, Rerun, WorkflowRun};
 
 /// Maximum bytes requested for a failing job log (well within `JobLog`'s 1 MiB cap).
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -59,6 +59,8 @@ pub struct CiRun {
     pub subject: String,
     pub workflow_name: String,
     pub number: u64,
+    pub attempt: u64,
+    pub completed: bool,
     pub git_ref: String,
     pub head_sha: String,
     pub result: CiResult,
@@ -89,6 +91,8 @@ impl From<WorkflowRun> for CiRun {
             subject,
             workflow_name: run.workflow_name,
             number: run.number,
+            attempt: run.attempt,
+            completed: run.status.trim().eq_ignore_ascii_case("completed"),
             git_ref,
             head_sha: run.head_sha,
             result,
@@ -176,58 +180,6 @@ fn parse_timestamp(text: &str) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-/// Extracts a `github.com` `owner/repository` from `git remote -v` output.
-/// Prefers `origin` when it points to `github.com`; otherwise returns the first valid
-/// `github.com` remote. Never returns credentials or non-GitHub hosts.
-pub fn parse_github_repository(remotes: &str) -> Option<String> {
-    let mut fallback = None;
-    for line in remotes.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Some(repo) = github_owner_repo(url) else {
-            continue;
-        };
-        if name == "origin" {
-            return Some(repo);
-        }
-        if fallback.is_none() {
-            fallback = Some(repo);
-        }
-    }
-    fallback
-}
-
-fn github_owner_repo(url: &str) -> Option<String> {
-    let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
-            return None;
-        }
-        let (authority, path) = rest.split_once('/')?;
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = host_port.split(':').next().unwrap_or(host_port);
-        (host, path)
-    } else {
-        let (left, path) = url.split_once(':')?;
-        if left.contains(['/', '\\']) {
-            return None;
-        }
-        let host = left.rsplit('@').next().unwrap_or(left);
-        (host, path)
-    };
-    if !matches!(
-        host.to_ascii_lowercase().as_str(),
-        "github.com" | "ssh.github.com"
-    ) {
-        return None;
-    }
-    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    Github::new(trimmed).ok()?;
-    Some(trimmed.to_owned())
-}
-
 /// Load status of the workflow runs list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RunsStatus {
@@ -235,6 +187,7 @@ pub enum RunsStatus {
     Idle,
     Loading,
     Ready,
+    AuthenticationFailed,
     Failed(String),
 }
 
@@ -547,6 +500,7 @@ pub fn sanitize_log_text(raw: &str, already_truncated: bool) -> (Vec<String>, bo
                         current_chars += 1;
                     } else if !line_truncated {
                         current.push('…');
+                        truncated = true;
                         line_truncated = true;
                         break;
                     }
@@ -559,6 +513,7 @@ pub fn sanitize_log_text(raw: &str, already_truncated: bool) -> (Vec<String>, bo
                     current_chars += 1;
                 } else if !line_truncated {
                     current.push('…');
+                    truncated = true;
                     line_truncated = true;
                 }
             }
@@ -593,6 +548,7 @@ pub struct ProjectCiState {
     runs: Vec<CiRun>,
     runs_status: RunsStatus,
     runs_gen: u64,
+    stale_selection: bool,
     selected_run_id: Option<u64>,
     jobs: Vec<CiCheck>,
     jobs_status: JobsStatus,
@@ -617,6 +573,7 @@ impl ProjectCiState {
     /// Clears runs, selection, jobs, log and rerun state, invalidating every in-flight request.
     pub fn reset(&mut self) {
         self.runs.clear();
+        self.stale_selection = false;
         self.runs_status = RunsStatus::Idle;
         self.runs_gen = self.runs_gen.wrapping_add(1);
         self.clear_selection();
@@ -626,6 +583,19 @@ impl ProjectCiState {
     pub fn begin_runs_load(&mut self) -> u64 {
         self.runs_gen = self.runs_gen.wrapping_add(1);
         self.runs_status = RunsStatus::Loading;
+        let rerun_pending = matches!(self.rerun_status, RerunStatus::Confirming { .. });
+        let fix_pending = matches!(self.fix_status, FixStatus::Confirming { .. });
+        self.stale_selection = rerun_pending || fix_pending;
+        if rerun_pending {
+            self.cancel_rerun();
+        }
+        if fix_pending {
+            self.cancel_fix();
+        }
+        self.jobs.clear();
+        self.jobs_gen = self.jobs_gen.wrapping_add(1);
+        self.jobs_status = JobsStatus::Loading;
+        self.clear_log();
         self.runs_gen
     }
 
@@ -640,25 +610,46 @@ impl ProjectCiState {
         }
         match result {
             Ok(runs) => {
+                let previous = self
+                    .selected_run()
+                    .map(|run| (run.attempt, run.head_sha.clone()));
                 self.runs = runs.into_iter().map(CiRun::from).collect();
                 self.runs_status = RunsStatus::Ready;
-                if let Some(selected) = self.selected_run_id
-                    && !self.runs.iter().any(|run| run.id == selected)
-                {
-                    self.clear_selection();
+                if let Some((attempt, sha)) = previous {
+                    match self.selected_run() {
+                        None => {
+                            self.clear_selection();
+                            self.stale_selection = true;
+                        }
+                        Some(run) if run.attempt != attempt || run.head_sha != sha => {
+                            self.clear_rerun();
+                            self.clear_fix();
+                            self.stale_selection = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Err(error) => {
-                self.runs_status = RunsStatus::Failed(error);
+                // The GitHub client emits this diagnosis only for failed authentication.
+                self.runs_status = if error.contains("Run gh auth login") {
+                    RunsStatus::AuthenticationFailed
+                } else {
+                    RunsStatus::Failed(error)
+                };
             }
         }
         true
     }
 
+    pub fn stale_selection(&self) -> bool {
+        self.stale_selection
+    }
+
     /// Selects the first run when none is currently selected and runs are available.
     /// Returns `Some((run_id, jobs_gen))` when jobs should be fetched.
     pub fn ensure_selection(&mut self) -> Option<(u64, u64)> {
-        if self.selected_run_id.is_some() || self.runs.is_empty() {
+        if self.selected_run_id.is_some() || self.runs.is_empty() || self.stale_selection {
             return None;
         }
         self.select_index(0)
@@ -666,7 +657,7 @@ impl ProjectCiState {
 
     /// Selects a run by its `database_id`. Returns `Some(jobs_gen)` when jobs should be fetched.
     pub fn select_run(&mut self, run_id: u64) -> Option<u64> {
-        if !self.runs.iter().any(|run| run.id == run_id) {
+        if self.runs_status != RunsStatus::Ready || !self.runs.iter().any(|run| run.id == run_id) {
             return None;
         }
         if self.selected_run_id == Some(run_id)
@@ -674,6 +665,7 @@ impl ProjectCiState {
         {
             return None;
         }
+        self.stale_selection = false;
         let changed = self.selected_run_id != Some(run_id);
         self.selected_run_id = Some(run_id);
         self.jobs.clear();
@@ -722,6 +714,9 @@ impl ProjectCiState {
     /// Forces a fresh jobs fetch for the currently selected run (e.g. on Refresh or Retry).
     pub fn reload_selected_jobs(&mut self) -> Option<(u64, u64)> {
         let run_id = self.selected_run_id?;
+        if self.runs_status != RunsStatus::Ready {
+            return None;
+        }
         self.jobs_gen = self.jobs_gen.wrapping_add(1);
         self.jobs_status = JobsStatus::Loading;
         Some((run_id, self.jobs_gen))
@@ -804,7 +799,12 @@ impl ProjectCiState {
     /// Returns `Some((run_id, log_gen))` when the job exists in the current run.
     pub fn begin_log_load(&mut self, job_id: u64) -> Option<(u64, u64)> {
         let run_id = self.selected_run_id?;
-        if !self.jobs.iter().any(|job| job.id == job_id) {
+        if self.jobs_status != JobsStatus::Ready
+            || !self
+                .jobs
+                .iter()
+                .any(|job| job.id == job_id && job.result == CiResult::Failure)
+        {
             return None;
         }
         self.log_job_id = Some(job_id);
@@ -937,14 +937,34 @@ impl ProjectCiState {
         self.log_match_cursor
     }
 
+    /// A rendered action belongs to this selection and refresh, even if the same ID reappears.
+    pub fn action_revision(&self) -> u64 {
+        self.jobs_gen
+    }
+
+    pub fn rerun_eligible(&self, scope: Rerun) -> bool {
+        self.runs_status == RunsStatus::Ready
+            && self.selected_run().is_some_and(|run| {
+                run.completed
+                    && run.result != CiResult::Unknown
+                    && (scope == Rerun::All
+                        || run.result == CiResult::Failure
+                        || self.has_failed_jobs())
+            })
+            && !matches!(self.rerun_status, RerunStatus::Running { .. })
+            && !matches!(self.fix_status, FixStatus::Sending { .. })
+    }
+
     /// Opens an inline confirmation for re-running the selected run.
     pub fn request_rerun(&mut self, scope: Rerun) -> bool {
         let Some(run_id) = self.selected_run_id else {
             return false;
         };
-        if matches!(self.rerun_status, RerunStatus::Running { .. }) {
+        if !self.rerun_eligible(scope) {
             return false;
         }
+        self.cancel_fix();
+        self.stale_selection = false;
         self.rerun_status = RerunStatus::Confirming { run_id, scope };
         true
     }
@@ -961,7 +981,7 @@ impl ProjectCiState {
         let RerunStatus::Confirming { run_id, scope } = self.rerun_status else {
             return None;
         };
-        if self.selected_run_id != Some(run_id) {
+        if self.selected_run_id != Some(run_id) || !self.rerun_eligible(scope) {
             self.rerun_status = RerunStatus::Idle;
             return None;
         }
@@ -978,7 +998,10 @@ impl ProjectCiState {
         scope: Rerun,
         result: Result<(), String>,
     ) -> bool {
-        if generation != self.rerun_gen || self.selected_run_id != Some(run_id) {
+        if generation != self.rerun_gen
+            || self.selected_run_id != Some(run_id)
+            || self.rerun_status != (RerunStatus::Running { run_id, scope })
+        {
             return false;
         }
         match result {
@@ -1020,10 +1043,15 @@ impl ProjectCiState {
         let run = self.selected_run()?;
         let run_id = run.id;
         let has_failure = run.result == CiResult::Failure || self.has_failed_jobs();
-        if !has_failure || matches!(self.fix_status, FixStatus::Sending { .. }) {
+        if self.runs_status != RunsStatus::Ready
+            || !has_failure
+            || matches!(self.fix_status, FixStatus::Sending { .. })
+            || matches!(self.rerun_status, RerunStatus::Running { .. })
+        {
             return None;
         }
         self.cancel_rerun();
+        self.stale_selection = false;
         self.fix_status = FixStatus::Confirming { run_id };
         Some(run_id)
     }
@@ -1042,7 +1070,7 @@ impl ProjectCiState {
             FixStatus::Confirming { run_id } | FixStatus::Unavailable { run_id, .. } => run_id,
             _ => return None,
         };
-        if self.selected_run_id != Some(run_id) {
+        if self.runs_status != RunsStatus::Ready || self.selected_run_id != Some(run_id) {
             self.fix_status = FixStatus::Idle;
             return None;
         }
@@ -1205,18 +1233,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_remotes_with_origin_priority() {
-        let remotes = "\
-upstream\thttps://github.com/org/upstream.git (fetch)\n\
-origin\tgit@github.com:me/fork.git (fetch)\n\
-origin\tgit@github.com:me/fork.git (push)\n";
-        assert_eq!(parse_github_repository(remotes).as_deref(), Some("me/fork"));
+    fn changing_repository_clears_selection_and_rejects_old_replies() {
+        let mut state = ProjectCiState::new();
+        let runs = state.begin_runs_load();
+        state.apply_runs(
+            runs,
+            Ok(vec![sample_run(1, "Old", Some("main"), Some("success"))]),
+        );
+        let jobs = state.select_run(1).unwrap();
+        let refresh = state.begin_runs_load();
 
-        let ssh = "upstream\tssh://git@ssh.github.com:443/org/repo.git (fetch)\n";
-        assert_eq!(parse_github_repository(ssh).as_deref(), Some("org/repo"));
-
-        let other = "origin\thttps://gitlab.com/org/repo.git (fetch)\n";
-        assert_eq!(parse_github_repository(other), None);
+        state.reset();
+        assert!(state.runs().is_empty());
+        assert_eq!(state.selected_run_id(), None);
+        assert!(!state.apply_runs(refresh, Ok(Vec::new())));
+        assert!(!state.apply_jobs(jobs, 1, Ok(Vec::new())));
     }
 
     #[test]
@@ -1275,6 +1306,128 @@ origin\tgit@github.com:me/fork.git (push)\n";
         let (lines, truncated) = sanitize_log_text(raw, false);
         assert!(!truncated);
         assert_eq!(lines, vec!["FAIL    lineone", "secondline", "third"]);
+    }
+
+    #[test]
+    fn clipping_reports_each_display_limit() {
+        let exact = "é".repeat(MAX_LOG_LINE_CHARS);
+        assert!(!sanitize_log_text(&exact, false).1);
+        for suffix in ["x", "\t"] {
+            let (lines, clipped) = sanitize_log_text(&format!("{exact}{suffix}"), false);
+            assert!(clipped);
+            assert_eq!(lines, vec![format!("{exact}…")]);
+        }
+        let full = "x\n".repeat(MAX_LOG_LINES);
+        assert!(!sanitize_log_text(&full, false).1);
+        let (lines, clipped) = sanitize_log_text(&format!("{full}extra"), false);
+        assert!(clipped);
+        assert_eq!(lines.len(), MAX_LOG_LINES);
+        assert!(sanitize_log_text("short", true).1);
+    }
+
+    #[test]
+    fn authentication_failure_is_distinct_from_empty_and_other_errors() {
+        let mut state = ProjectCiState::new();
+        let old = state.begin_runs_load();
+        let current = state.begin_runs_load();
+        assert!(state.apply_runs(current, Err("list workflow runs in example/project: gh is not logged in or authentication expired. Run gh auth login".into())));
+        assert!(!state.apply_runs(old, Ok(Vec::new())));
+        assert_eq!(*state.runs_status(), RunsStatus::AuthenticationFailed);
+        let retry = state.begin_runs_load();
+        state.apply_runs(
+            retry,
+            Err("Check gh auth status and repository access.".into()),
+        );
+        assert!(matches!(state.runs_status(), RunsStatus::Failed(_)));
+        let retry = state.begin_runs_load();
+        state.apply_runs(retry, Ok(Vec::new()));
+        assert_eq!(*state.runs_status(), RunsStatus::Ready);
+        assert!(state.runs().is_empty());
+        assert_eq!(state.ensure_selection(), None);
+    }
+
+    #[test]
+    fn rerun_requires_a_completed_run_and_failed_scope_requires_failure() {
+        let mut state = ProjectCiState::new();
+        let generation = state.begin_runs_load();
+        let mut queued = sample_run(2, "Queued", None, None);
+        queued.status = "queued".into();
+        state.apply_runs(
+            generation,
+            Ok(vec![
+                sample_run(1, "Active", None, None),
+                queued,
+                sample_run(3, "Passed", None, Some("success")),
+                sample_run(4, "Failed", None, Some("failure")),
+            ]),
+        );
+        for id in [1, 2] {
+            state.select_run(id);
+            assert!(!state.request_rerun(Rerun::All));
+            assert!(!state.request_rerun(Rerun::Failed));
+        }
+        state.select_run(3);
+        assert!(!state.request_rerun(Rerun::Failed));
+        assert!(state.request_rerun(Rerun::All));
+        state.select_run(4);
+        assert!(state.request_rerun(Rerun::Failed));
+        let (id, scope, generation) = state.confirm_rerun().unwrap();
+        assert!(!state.apply_rerun(generation, id, Rerun::All, Ok(())));
+        assert!(state.apply_rerun(generation, id, scope, Ok(())));
+    }
+
+    #[test]
+    fn refresh_preserves_run_identity_and_invalidates_old_actions_and_details() {
+        let mut state = ProjectCiState::new();
+        let generation = state.begin_runs_load();
+        state.apply_runs(
+            generation,
+            Ok(vec![
+                sample_run(1, "First", None, Some("success")),
+                sample_run(2, "Broken", None, Some("failure")),
+            ]),
+        );
+        let jobs = state.select_run(2).unwrap();
+        state.apply_jobs(
+            jobs,
+            2,
+            Ok(vec![sample_job(20, "build", "completed", Some("failure"))]),
+        );
+        let (_, log) = state.begin_log_load(20).unwrap();
+        assert!(state.request_rerun(Rerun::Failed));
+        let revision = state.action_revision();
+        let refresh = state.begin_runs_load();
+        assert_ne!(revision, state.action_revision());
+        assert!(state.confirm_rerun().is_none());
+        assert!(!state.apply_jobs(jobs, 2, Ok(Vec::new())));
+        assert!(!state.apply_log(log, 2, 20, Err("old log".into())));
+        state.apply_runs(
+            refresh,
+            Ok(vec![
+                sample_run(2, "Broken", None, Some("failure")),
+                sample_run(1, "First", None, Some("success")),
+            ]),
+        );
+        assert_eq!(state.selected_index(), Some(0));
+        assert!(state.stale_selection());
+        assert_eq!(state.request_fix(), Some(2));
+        let refresh = state.begin_runs_load();
+        let mut next = sample_run(2, "New attempt", None, None);
+        next.attempt = 2;
+        state.apply_runs(refresh, Ok(vec![next]));
+        assert_eq!(state.selected_run().unwrap().attempt, 2);
+        assert!(state.begin_fix_send().is_none());
+        assert!(!state.request_rerun(Rerun::All));
+        assert!(state.jobs().is_empty());
+        assert_eq!(*state.log_status(), LogStatus::Idle);
+        let refresh = state.begin_runs_load();
+        state.apply_runs(
+            refresh,
+            Ok(vec![sample_run(1, "First", None, Some("success"))]),
+        );
+        assert!(state.stale_selection());
+        assert_eq!(state.ensure_selection(), None);
+        assert_eq!(state.selected_run_id(), None);
     }
 
     #[test]

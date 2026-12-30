@@ -171,6 +171,7 @@ impl ProjectView {
                     .child(StyledText::new(row.text).with_highlights(highlights))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
+                        view.listing.set_tree_keys(false);
                         view.remember_file_scroll();
                         view.listing.set_cursor(number);
                         if view.listing.blame_on() {
@@ -284,6 +285,20 @@ impl ProjectView {
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .when(self.narrow, |el| {
+                        el.child(
+                            button(theme, "project-back", words::back_to_files(), false)
+                                .flex_none()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.focus(window, cx);
+                                    view.loading = None;
+                                    view.notice = None;
+                                    view.listing.close_file();
+                                    view.drop_file();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(icon(Icon::File, s.icon, c.muted))
                     .child(
                         div()

@@ -392,7 +392,7 @@ fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\ntiers = ['light']\n",
+        "[opencode]\nsandbox = 'off'\n",
     )?;
     for (name, script) in [
         (
@@ -414,19 +414,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let response = transcript(
         &room,
         dir.path(),
-        &[
-            tool(1, "route", json!({"task":"Format files"})),
-            tool(2, "route", json!({"task":"Format files","tier":"heavy"})),
-            tool(3, "route", json!({"task":"Format files","tier":"medium"})),
-        ],
+        &[tool(1, "route", json!({"task":"Format files"}))],
         false,
     )?;
     let route = data(&response[0]);
     assert_eq!(route["agent"], "opencode");
     assert!(route["model"].is_null(), "{route}");
     assert_eq!(route["ranked"][1]["agent"], "codex");
-    assert_eq!(data(&response[1])["agent"], "codex");
-    assert_eq!(data(&response[2])["agent"], "codex");
     assert!(room.recent_minutes(20)?.is_empty());
     let response = transcript(
         &room,
@@ -441,7 +435,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","agent":"auto","tier":"light","task":"Design a cache","model":"opencode/iceman-free",
+                json!({"plan":"none","agent":"auto","task":"Design a cache","model":"opencode/iceman-free",
                        "model_reason": "Exercise the same explicit model on both attempts.",
                        "reason":"standalone: Exercise the same explicit model on both attempts.",
                        "full_estimate": true}),
@@ -486,10 +480,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             .args(args)
             .output()
     };
-    let preview = cli(&["route", "Format files", "--tier", "heavy"])?;
+    let preview = cli(&["route", "Format files"])?;
     assert!(preview.status.success());
     let preview = String::from_utf8(preview.stdout)?;
-    assert!(preview.starts_with("codex: heavy task"));
+    assert!(preview.starts_with("opencode: "), "{preview}");
     assert!(preview.contains("codex (weight "), "{preview}");
     let turn = cli(&[
         "call",
@@ -499,7 +493,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         "--read=.",
         "--model=example/codex",
         "--model-reason=Fixture.",
-        "auto",
+        "codex",
         "Design a cache",
     ])?;
     assert!(

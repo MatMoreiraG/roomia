@@ -178,6 +178,24 @@ impl Meeting {
         })
     }
 
+    /// A guest may ask to go on without sending any speech. Consume the current turn
+    /// before asking, so a refusal passes the floor to the next guest.
+    pub fn request_finish_without_message(
+        &mut self,
+        id: &str,
+        seat: u8,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let kind = EventKind::Finish {
+            seat,
+            action: FinishAction::Request,
+        };
+        self.record_once(id, kind, now, |meeting| {
+            meeting.skip_guest(&format!("{id}.skip"), seat, "Guest asked to go on.", now)?;
+            Ok(())
+        })
+    }
+
     /// The leader lets the guest go on, or passes the floor to the next one.
     pub fn answer_finish(
         &mut self,

@@ -40,7 +40,7 @@ mod labels {
         t("ci.log_empty", "The failing log is empty.")
     }
     pub fn truncated() -> &'static str {
-        t("ci.log_truncated", "Truncated at 256 KB")
+        t("ci.log_truncated", "Log clipped")
     }
     pub fn search_placeholder() -> &'static str {
         t("ci.log_search_placeholder", "Search log…")
@@ -96,13 +96,13 @@ impl ProjectCi {
                 })
                 .await;
             this.update(cx, |view, cx| {
-                view.ci.log_task = None;
                 let Some(current_repo) = view.ci.repository.as_deref() else {
                     return;
                 };
                 if let Some(result) = remote_result.into_current(&view.repo, current_repo)
                     && view.ci.state.apply_log(generation, run_id, job_id, result)
                 {
+                    view.ci.log_task = None;
                     if let Some(line) = view.ci.state.current_log_match_line() {
                         view.ci
                             .log_scroll

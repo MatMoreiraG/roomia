@@ -1,5 +1,5 @@
 use super::*;
-use roomia_core::attribution::{self, Ancestry, CommitFacts};
+use roomia_core::attribution::{self, Ancestry, CommitFacts, FactsSource};
 use std::{
     io::{BufRead, BufReader},
     process::Stdio,
@@ -354,6 +354,7 @@ type FolderHistory = HashMap<String, Arc<LastCommit>>;
 
 pub(super) struct LastCommit {
     pub subject: String,
+    pub original_subject: String,
     pub author: String,
     pub agent: Option<String>,
     pub time: DateTime<Utc>,
@@ -553,10 +554,24 @@ fn read_history(
                     ..Default::default()
                 };
                 // Only direct evidence here. Building merge ancestry would issue additional git logs.
-                let agent =
-                    blame::origin_agent(&attribution::resolve(&facts, &ancestry), &mut jobs);
+                let origin = attribution::resolve(&facts, &ancestry);
+                let job_facts = origin.job_id().map(|id| jobs.get(id));
+                let agent = match &origin {
+                    Origin::Job { agent, .. } => job_facts
+                        .as_ref()
+                        .filter(|job| job.source != FactsSource::Missing)
+                        .and_then(|job| job.agent.clone().or_else(|| job.account.clone()))
+                        .or_else(|| agent.clone()),
+                    Origin::Leader { account } => Some(account.clone()),
+                    Origin::OutsideAi { tool } => Some(tool.clone()),
+                    Origin::Unmarked { .. } | Origin::NotCommitted => None,
+                };
+                let display_subject =
+                    attribution::resolved_task_title(&facts.subject, &origin, job_facts.as_ref())
+                        .unwrap_or_else(|| facts.subject.clone());
                 Arc::new(LastCommit {
-                    subject: facts.subject,
+                    subject: display_subject,
+                    original_subject: facts.subject,
                     author: facts.author,
                     agent,
                     time,
@@ -593,6 +608,82 @@ mod tests {
         assert_eq!(commits["a b"].agent.as_deref(), Some("codex2"));
         assert_eq!(commits["new\nline"].author, "Claude Martin");
         assert!(commits["new\nline"].agent.is_none());
+    }
+
+    #[test]
+    fn chair_and_merge_queue_subjects_resolve_to_recorded_task_titles_in_folder_history() {
+        let room = tempfile::tempdir().unwrap();
+        fs::create_dir_all(room.path().join("jobs")).unwrap();
+        fs::write(
+            room.path().join("jobs/ab12c.json"),
+            r#"{"agent":"claude2","task":"Fix the parser.\nDetails on line two."}"#,
+        )
+        .unwrap();
+        let sessions = room.path().join("vault/sessions/2026-12");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("Job cd34e (2026-12-30).md"),
+            "---\ntype: session\njob: cd34e\nagent: codex1\nsummary: \"Asked: Add retry backoff.\"\n---\n",
+        )
+        .unwrap();
+
+        let log = b"\x00105\0a b\0Roomia\0Merge roomia chair job cd34e\0\0\0src/merged.rs\0\
+                    \x00104\0a\0Roomia\0Roomia chair job ab12c\0\0\nsrc/chair.rs\0\
+                    \x00103\0a\0Roomia\0Roomia chair job ab12c (staged changes)\0\0\nsrc/staged.rs\0\
+                    \x00102\0a\0Owner\0Genuine subject\0Roomia-Job: ab12c\n\0\nsrc/genuine.rs\0\
+                    \x00101\0a\0Roomia\0Roomia chair job xy98z\0\0\nsrc/missing.rs\0\
+                    \x00100\0a\0Roomia\0Roomia chair job ab12c\0Roomia-Job: cd34e\n\0\nsrc/mismatch.rs\0";
+        let mut names = [
+            "merged.rs",
+            "chair.rs",
+            "staged.rs",
+            "genuine.rs",
+            "missing.rs",
+            "mismatch.rs",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+        let commits = read_history(&log[..], room.path(), "src", &mut names);
+        assert!(names.is_empty());
+
+        assert_eq!(commits["merged.rs"].subject, "Add retry backoff.");
+        assert_eq!(
+            commits["merged.rs"].original_subject,
+            "Merge roomia chair job cd34e"
+        );
+        assert_eq!(commits["merged.rs"].agent.as_deref(), Some("codex1"));
+
+        assert_eq!(commits["chair.rs"].subject, "Fix the parser.");
+        assert_eq!(
+            commits["chair.rs"].original_subject,
+            "Roomia chair job ab12c"
+        );
+        assert_eq!(commits["chair.rs"].agent.as_deref(), Some("claude2"));
+
+        assert_eq!(commits["staged.rs"].subject, "Fix the parser.");
+        assert_eq!(
+            commits["staged.rs"].original_subject,
+            "Roomia chair job ab12c (staged changes)"
+        );
+
+        assert_eq!(commits["genuine.rs"].subject, "Genuine subject");
+        assert_eq!(commits["genuine.rs"].original_subject, "Genuine subject");
+        assert_eq!(commits["genuine.rs"].agent.as_deref(), Some("claude2"));
+
+        assert_eq!(commits["missing.rs"].subject, "Roomia chair job xy98z");
+        assert_eq!(
+            commits["missing.rs"].original_subject,
+            "Roomia chair job xy98z"
+        );
+        assert!(commits["missing.rs"].agent.is_none());
+
+        assert_eq!(commits["mismatch.rs"].subject, "Roomia chair job ab12c");
+        assert_eq!(
+            commits["mismatch.rs"].original_subject,
+            "Roomia chair job ab12c"
+        );
+        assert_eq!(commits["mismatch.rs"].agent.as_deref(), Some("codex1"));
     }
 
     #[test]

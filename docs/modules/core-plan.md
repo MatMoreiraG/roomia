@@ -37,7 +37,7 @@ The *planner* splits a high‑level goal into a set of independent **tasks** tha
 - `struct Estimate` – size and timing estimate for a task.
 - `struct Ranked` – a candidate agent from routing (fields `agent`, `model`, `chairs`, `quota_note`, `intern_only`).
 - `struct Task` – the persisted unit of work (fields `n`, `paths`, `stage`, `after`, `agent`, `model`, `reason`, `estimate`, `read_only`, `prompt`, `job`, `dispatched_agent`, `error`).
-- `struct Plan` – the full plan (fields `id`, `created`, `goal`, `tier`, `kind`, `warnings`, `tasks`).
+- `struct Plan` – the full plan (fields `id`, `created`, `goal`, `kind`, `warnings`, `tasks`).
 - `impl Plan`
   - `fn path(room: &Path, id: &str) -> Result<PathBuf>`
   - `fn save(&self, room: &Path) -> Result<PathBuf>`
@@ -69,7 +69,6 @@ fn plan_logging(room: &Path, workspace: &Path, ranked: Vec<Ranked>) -> Result<()
         paths: &paths,
         workspace,
         max_tasks: 2,
-        tier: None,
         kind: None,
         ranked,
         route_error: None,

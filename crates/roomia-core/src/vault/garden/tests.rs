@@ -1231,30 +1231,29 @@ fn review_summary_counts_one_call_per_note_and_the_budget() {
 }
 
 #[test]
-fn the_default_reviewer_is_the_strongest_with_quota_left() {
-    let agent = |name: &str, heavy: bool, weight: i64, quota_left: bool| ReviewAgent {
+fn the_default_reviewer_is_the_heaviest_weight_with_quota_left() {
+    let agent = |name: &str, weight: i64, quota_left: bool| ReviewAgent {
         agent: name.into(),
-        heavy,
         weight,
         quota_left,
         ..ReviewAgent::default()
     };
     let mut agents = vec![
-        agent("cheap", false, 9, true),
-        agent("spent", true, 5, false),
-        agent("strong", true, 3, true),
-        agent("strong2", true, 3, true),
+        agent("low", 1, true),
+        agent("spent", 5, false),
+        agent("mid", 3, true),
+        agent("mid2", 3, true),
     ];
     rank_reviewers(&mut agents);
     let names: Vec<&str> = agents.iter().map(|a| a.agent.as_str()).collect();
-    assert_eq!(names, ["spent", "strong", "strong2", "cheap"]);
+    assert_eq!(names, ["spent", "mid", "mid2", "low"]);
     assert_eq!(default_reviewer(&agents), Some(1));
-    assert_eq!(default_reviewer(&[agent("x", true, 1, false)]), None);
+    assert_eq!(default_reviewer(&[agent("x", 1, false)]), None);
     let mut agents = vec![
-        agent("strong", true, 9, true),
-        agent("mine", false, 8, true),
-        agent("cheap", false, 3, true),
-        agent("spent", false, 5, false),
+        agent("low", 2, true),
+        agent("mine", 8, true),
+        agent("mid", 3, true),
+        agent("spent", 5, false),
     ];
     agents[1].leader = true;
     assert_eq!(cheap_reviewer(&agents), Some(2));

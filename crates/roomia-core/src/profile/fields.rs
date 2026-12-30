@@ -337,7 +337,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Text,
         applies: Applies::Live,
         default: DefaultValue::Text(""),
-        help: "Who reads for the automatic reviewer; empty picks a light agent of another provider.",
+        help: "Who reads for the automatic reviewer; empty picks the highest-weight agent of another provider.",
     },
     RoomField {
         key: "merge.auto_review_model",

@@ -20,6 +20,7 @@ use gpui::{
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
+    jobs::Status,
     registry::RoomPaths,
     view::{self, HistoryEntry},
 };
@@ -70,7 +71,7 @@ struct Meta {
     info: Info,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
-    done: bool,
+    status: Status,
 }
 
 /// Everything read when the chat opens.
@@ -99,6 +100,8 @@ pub(super) struct ChatController {
     started: Option<DateTime<Utc>>,
     finished: Option<DateTime<Utc>>,
     elapsed_secs: u64,
+    /// The job's status at the last read of its record.
+    status: Option<Status>,
     /// The final reply (`.md`), shown when the log has none.
     reply: Option<String>,
     scroll: ScrollHandle,
@@ -116,10 +119,13 @@ pub(super) struct ChatController {
 }
 
 impl ChatController {
-    fn set_meta(&mut self, meta: &Meta) {
+    /// Takes a read of the job record. Returns the job's status when it differs from the last
+    /// read's.
+    fn set_meta(&mut self, meta: &Meta) -> Option<Status> {
         self.info = meta.info.clone();
         self.started = Some(meta.started);
         self.finished = meta.finished;
+        (self.status.replace(meta.status) != Some(meta.status)).then_some(meta.status)
     }
 
     /// Scrolls to where the conversation was left, once its rows are there.
@@ -193,7 +199,7 @@ fn merge(into: &mut ReadOutcome, next: ReadOutcome) {
     into.items.extend(next.items);
 }
 
-fn finished_status(status: roomia_core::jobs::Status) -> bool {
+fn finished_status(status: Status) -> bool {
     !status.pending()
 }
 
@@ -216,7 +222,7 @@ fn read_meta(room: &roomia_core::room::Room, job_id: &str) -> Result<Meta, Strin
         },
         started: job.started,
         finished: job.finished,
-        done: finished_status(job.status),
+        status: job.status,
     })
 }
 
@@ -255,7 +261,9 @@ fn beat(tail: &Mutex<ChatTail>, log: &Path, room_path: &Path, job_id: &str, chec
             read_meta(&room, job_id).ok()
         })
         .flatten();
-    let done = meta.as_ref().is_some_and(|meta| meta.done);
+    let done = meta
+        .as_ref()
+        .is_some_and(|meta| finished_status(meta.status));
     let mut tail = tail.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut outcome = ReadOutcome::default();
     // A finished job is read to the end; a running one gets a bounded number of reads.
@@ -627,6 +635,7 @@ impl RoomiaApp {
             started: None,
             finished: None,
             elapsed_secs: 0,
+            status: None,
             reply: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -759,9 +768,9 @@ impl RoomiaApp {
         chat.reply = loaded.reply;
         let result = match loaded.meta {
             Ok(meta) => {
-                chat.set_meta(&meta);
+                let status = chat.set_meta(&meta);
                 chat.tick_elapsed(Utc::now());
-                match loaded.log {
+                let tail = match loaded.log {
                     Some(log) => Some((
                         Arc::new(Mutex::new(ChatTail::new(&meta.info.agent, job_id))),
                         log,
@@ -770,7 +779,11 @@ impl RoomiaApp {
                         chat.restore_scroll();
                         None
                     }
+                };
+                if let Some(status) = status {
+                    self.catch_up_room(room, job_id, status, cx);
                 }
+                tail
             }
             Err(error) => {
                 self.chat_toast(text::could_not_read_job(job_id, &error), cx);
@@ -803,9 +816,7 @@ impl RoomiaApp {
                 ..ReadOutcome::default()
             });
         }
-        if let Some(meta) = &beat.meta {
-            chat.set_meta(meta);
-        }
+        let status = beat.meta.as_ref().and_then(|meta| chat.set_meta(meta));
         changed |= chat.tick_elapsed(Utc::now());
         if beat.done {
             // The reply file says what the log may not: show it unless the log has a final one.
@@ -834,7 +845,21 @@ impl RoomiaApp {
         if changed {
             cx.notify();
         }
+        if let Some(status) = status {
+            self.catch_up_room(room, job_id, status, cx);
+        }
         beat.done
+    }
+
+    /// Reads the room again when the chat's job record is ahead of what the chair cards and the
+    /// rail show, so both change with the chat. An older read still running is dropped.
+    fn catch_up_room(&mut self, room: &Path, job_id: &str, status: Status, cx: &mut Context<Self>) {
+        if self.shell.selected() == Some(room)
+            && let Some(Details::Ready(details)) = self.shell.details()
+            && details.shows_other_state(job_id, status)
+        {
+            self.read_selected_room(cx);
+        }
     }
 
     fn chat_toast(&mut self, text: String, cx: &mut Context<Self>) {

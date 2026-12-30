@@ -133,18 +133,18 @@ fn advanced_rows_are_listed_apart_whether_or_not_their_key_is_set() -> anyhow::R
     .run(&page, false)?;
     let page = read_routing_with(Some(dir.path()), None, &[])?;
     MiscAction {
-        key: "routing.codex.tiers".into(),
-        value: Some(vec!["heavy".to_owned()].into()),
+        key: "routing.codex.routes".into(),
+        value: Some(vec!["review".to_owned()].into()),
     }
     .run(&page, false)?;
     let page = read_routing_with(Some(dir.path()), None, &[])?;
     let row = routing_row(&page, "routing.codex.weight").unwrap();
     assert!(row.field.advanced && row.editable && row.resettable);
     assert_eq!(row.value, "13");
-    let tiers = routing_row(&page, "routing.codex.tiers").unwrap();
-    assert!(tiers.field.advanced && tiers.editable);
-    assert_eq!(tiers.value, "heavy");
-    assert_eq!(tiers.marker, Some("(custom)"));
+    let routes = routing_row(&page, "routing.codex.routes").unwrap();
+    assert!(!routes.field.advanced && routes.editable);
+    assert_eq!(routes.value, "review");
+    assert_eq!(routes.marker, Some("(custom)"));
     Ok(())
 }
 
@@ -373,13 +373,13 @@ fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         .filter(|(_, row)| !fields::is_advanced(&row.key))
         .count();
     assert_eq!(common_room, 16);
-    // 236 = 8 accounts * (2 above_default rows + routing rows); each also has 6 rows of
+    // 228 = 8 accounts * (2 above_default rows + routing rows); each also has 6 rows of
     // settings.json.
-    assert_eq!((before, after), (236, 284));
+    assert_eq!((before, after), (228, 276));
     for name in ["claude", "codex"] {
         let group = page.groups.iter().find(|group| group.name == name).unwrap();
-        assert_eq!(routing_fields(name).count(), 28);
-        assert_eq!(group.rows.len(), 36, "{name}");
+        assert_eq!(routing_fields(name).count(), 27);
+        assert_eq!(group.rows.len(), 35, "{name}");
         let common = group.rows.iter().filter(|row| !row.field.advanced).count();
         assert_eq!(common, 14, "{name}");
     }

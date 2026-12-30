@@ -105,7 +105,7 @@ roomia job log ID</code></pre></div>
         <li>The leader reads the room: <code>room_status</code>, the board, the minutes and a handoff file if the previous leader left one.</li>
         <li>For a goal with several parts it can propose a plan: tasks with separate file paths that can run at the same time. From the shell this is <code>roomia plan propose "GOAL" PATH...</code> and <code>roomia plan dispatch ID</code>.</li>
         <li>For each task it calls an agent with a model, an effort and the files the job may touch.</li>
-        <li><code>roomia call auto</code> routes to an installed agent and <code>roomia route "TASK"</code> shows the choice. The <code>light</code>, <code>medium</code> and <code>heavy</code> tiers in <code>routing.toml</code> describe task difficulty. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.</li>
+        <li><code>roomia call auto</code> routes to an installed agent and <code>roomia route "TASK"</code> shows the choice. A call describes its task by <code>category</code> and <code>level</code>, which choose the rows of the model menu. Weights in <code>routing.toml</code> set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.</li>
         <li>The job runs in a free chair. If the room is full or the agent is busy, it waits in the queue. When it ends, the leader reads the result and checks it.</li>
       </ol>
     </section>
@@ -222,7 +222,7 @@ roomia note edit NAME --file new.md</code></pre></div>
         <tbody>
           <tr><td><code>minutes.md</code>, <code>board.md</code></td><td>Decisions in order; the current goal and who does what</td></tr>
           <tr><td><code>deliverables/</code>, <code>backlog/</code>, <code>vault/</code></td><td>Agent output, queued tasks, shared notes</td></tr>
-          <tr><td><code>room.toml</code>, <code>routing.toml</code></td><td>Workspace, roles, protected paths, calls and sandbox; tiers, weights and agents</td></tr>
+          <tr><td><code>room.toml</code>, <code>routing.toml</code></td><td>Workspace, roles, protected paths, calls and sandbox; weights and agents</td></tr>
           <tr><td><code>costs.log</code>, <code>sessions.json</code></td><td>Tokens and time per call; session ids</td></tr>
         </tbody>
       </table>

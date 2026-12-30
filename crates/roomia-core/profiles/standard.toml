@@ -10,7 +10,7 @@
 #   [posture], [sandbox], [protect], [vault] and [roles] (only `senior`: whether called agents
 #   may get the senior role). room.toml in a new room lists the defaults.
 # - [routing.AGENT] tables take the routing.toml keys of that agent (effort, weight,
-#   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
+#   routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
 # - Not allowed: `profile` / `[profile]` and `[languages]` (local to the room), an agent's `config_dir`
 #   (accounts come from `roomia account`), and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
 

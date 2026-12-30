@@ -224,7 +224,6 @@ impl RoutingSummary {
             } else {
                 match row.field.key {
                     "weight" if !value.is_empty() => details.push(format!("weight: {value}")),
-                    "tiers" if !value.is_empty() => details.push(format!("tiers: {value}")),
                     "chairs_total" if !value.is_empty() => {
                         details.push(format!("all-room chairs: {value}"));
                     }

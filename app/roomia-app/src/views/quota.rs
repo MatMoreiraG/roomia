@@ -1,6 +1,6 @@
 //! Account quotas in the sidebar.
 
-use std::{sync::Arc, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use gpui::{
     Context, Div, FontFeatures, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px,
@@ -97,6 +97,54 @@ impl QuotaDensity {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct Detail {
+    room: Option<PathBuf>,
+    account_id: String,
+    pool: Option<String>,
+}
+
+impl Detail {
+    fn new(room: Option<PathBuf>, block: &QuotaBlock) -> Self {
+        Self {
+            room,
+            account_id: block.account_id.clone(),
+            pool: block.pool.clone(),
+        }
+    }
+}
+
+fn window_detail(window: &QuotaWindow) -> String {
+    let mut lines = vec![if window.used_percent.is_some() {
+        text::used(&window.label)
+    } else {
+        text::unavailable().to_owned()
+    }];
+    if let Some(credits) = &window.credits {
+        lines.push(credits.clone());
+    }
+    if let Some(reset) = window.resets_at {
+        let local = reset.with_timezone(&chrono::Local);
+        lines.push(text::reset(
+            &local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+        ));
+    } else {
+        lines.push(text::reset_unknown().to_owned());
+    }
+    if let Some(age) = &window.age {
+        lines.push(text::read_age(age));
+    }
+    if window.stale {
+        lines.push(text::stale().to_owned());
+    }
+    match (window.ask, window.cap) {
+        (Some(ask), Some(cap)) => lines.push(text::asks_and_cap(ask, cap)),
+        (None, Some(cap)) => lines.push(text::cap(cap)),
+        _ => {}
+    }
+    lines.join(" · ")
+}
+
 impl RoomiaApp {
     /// The flat Quota section of the sidebar: its head and one row per account.
     pub(super) fn quota_section(&self, viewport_height: f32, cx: &mut Context<Self>) -> Div {
@@ -107,12 +155,12 @@ impl RoomiaApp {
         let mut rows = Vec::new();
         for program in group_quotas(quotas) {
             if program.name == "opencode" {
-                rows.push(self.opencode_row(&program, density).into_any_element());
+                rows.push(self.opencode_row(&program, density, cx).into_any_element());
                 continue;
             }
             for block in &program.blocks {
                 rows.push(
-                    self.quota_block(rows.len(), &program.name, block, density)
+                    self.quota_block(rows.len(), block, density, cx)
                         .into_any_element(),
                 );
             }
@@ -201,26 +249,29 @@ impl RoomiaApp {
                     .text_color(hsla(c.ink))
                     .child(text::title()),
             )
-            .child(div().flex_1().min_w_0().when_some(
-                self.quota_refresh.error(Instant::now()),
-                |el, error| {
-                    el.child(
-                        div()
-                            .id("quota-refresh-error")
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.))
-                            .text_color(hsla(c.warn.alpha(theme.opacity.stopped)))
-                            .tooltip(tip(
-                                error.to_owned().into(),
-                                theme.clone(),
-                                self.fonts.ui.clone(),
-                            ))
-                            .child(error.lines().next().unwrap_or(error).to_owned()),
-                    )
-                },
-            ))
+            .child(
+                div().flex_1().min_w_0().when_some(
+                    self.quota_refresh
+                        .error(self.shell.selected(), Instant::now()),
+                    |el, error| {
+                        el.child(
+                            div()
+                                .id("quota-refresh-error")
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .text_color(hsla(c.warn.alpha(theme.opacity.stopped)))
+                                .tooltip(tip(
+                                    error.to_owned().into(),
+                                    theme.clone(),
+                                    self.fonts.ui.clone(),
+                                ))
+                                .child(error.lines().next().unwrap_or(error).to_owned()),
+                        )
+                    },
+                ),
+            )
             .when_some(self.shell.quota_age_seconds(), |el, age| {
                 el.child(
                     div()
@@ -283,15 +334,81 @@ impl RoomiaApp {
         font
     }
 
+    fn toggle_quota_detail(&mut self, detail: Detail, cx: &mut Context<Self>) {
+        self.quota_detail = (self.quota_detail.as_ref() != Some(&detail)).then_some(detail);
+        cx.notify();
+    }
+
+    fn quota_details(&self, block: &QuotaBlock) -> Div {
+        let c = &self.theme.colors;
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mt(px(5.))
+            .pt(px(5.))
+            .border_t_1()
+            .border_color(hsla(c.line_soft))
+            .whitespace_normal()
+            .text_size(px(12.))
+            .line_height(relative(1.4))
+            .text_color(hsla(c.muted));
+        match &block.status {
+            QuotaStatus::Windows(windows) => {
+                for window in windows {
+                    details = details.child(
+                        div()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(window_name(window)),
+                            )
+                            .child(window_detail(window)),
+                    );
+                }
+                if windows.is_empty() {
+                    details = details.child(text::unavailable());
+                }
+            }
+            QuotaStatus::Availability(status) => {
+                details = details.child(status.text.clone());
+            }
+            QuotaStatus::Error(error) => {
+                details = details
+                    .child(text::unavailable())
+                    .child(block.detail.as_ref().unwrap_or(error).clone());
+            }
+        }
+        if let Some(detail) = &block.detail
+            && !matches!(&block.status, QuotaStatus::Error(_))
+        {
+            details = details.child(detail.clone());
+        }
+        details
+    }
+
+    fn refresh_failure(&self, account_id: &str) -> Option<Div> {
+        self.quota_refresh
+            .detail(self.shell.selected(), account_id)
+            .map(|reason| {
+                div()
+                    .text_size(px(12.))
+                    .whitespace_normal()
+                    .text_color(hsla(self.theme.colors.warn))
+                    .child(text::refresh_failed(reason))
+            })
+    }
+
     fn quota_block(
         &self,
         index: usize,
-        program: &str,
         block: &QuotaBlock,
         density: QuotaDensity,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
+        let provider = block.provider.as_str();
         let (body, credits, reset) =
             match &block.status {
                 QuotaStatus::Error(error) => (
@@ -319,7 +436,7 @@ impl RoomiaApp {
                             let mut items = windows
                                 .iter()
                                 .enumerate()
-                                .map(|(i, window)| self.quota_window(i, program, window, density));
+                                .map(|(i, window)| self.quota_window(i, provider, window, density));
                             while let Some(first) = items.next() {
                                 let pair = div().flex().gap(px(9.)).child(first);
                                 pairs.push(match items.next() {
@@ -338,7 +455,7 @@ impl RoomiaApp {
                                 .flex()
                                 .flex_col()
                                 .children(windows.iter().enumerate().map(|(i, window)| {
-                                    self.quota_window(i, program, window, density)
+                                    self.quota_window(i, provider, window, density)
                                 }))
                                 .into_any_element()
                         };
@@ -350,8 +467,64 @@ impl RoomiaApp {
                 }
             };
         let title = capitalize(&block.title);
-        div()
-            .id(("quota-account", index))
+        let header = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .whitespace_normal()
+            .child(
+                div()
+                    .id("quota-name")
+                    .max_w_full()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .tooltip(tip(
+                        title.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(title),
+            )
+            .when_some(plan_label::plan_label(&block.account, None), |el, plan| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .text_color(hsla(c.faint))
+                        .child(format!("· {plan}")),
+                )
+            })
+            .when_some(credits, |el, credits| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .text_color(hsla(c.muted))
+                        .child(credits.clone()),
+                )
+            })
+            .when_some(reset, |el, reset| {
+                el.child(
+                    div()
+                        .ml_auto()
+                        .max_w_full()
+                        .min_w_0()
+                        .font(self.tabular())
+                        .text_size(px(11.5))
+                        .text_color(hsla(c.faint))
+                        .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
+                )
+            });
+        let detail = Detail::new(self.shell.selected().map(PathBuf::from), block);
+        let expanded = self.quota_detail.as_ref() == Some(&detail);
+        pressable(div().id(("quota-account", index)), theme, 5.)
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)),
+            )
             .flex()
             .flex_col()
             .when(density.two_column, |el| el.gap(px(1.)))
@@ -361,56 +534,16 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
-                    .whitespace_nowrap()
-                    .child(self.quota_mark(&block.title, program))
-                    .child(
-                        div()
-                            .id("quota-name")
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(c.ink))
-                            .tooltip(tip(
-                                title.clone().into(),
-                                theme.clone(),
-                                self.fonts.ui.clone(),
-                            ))
-                            .child(title),
-                    )
-                    .when_some(plan_label::plan_label(&block.title, None), |el, plan| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_color(hsla(c.faint))
-                                .child(format!("· {plan}")),
-                        )
-                    })
-                    .when_some(credits, |el, credits| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(hsla(c.muted))
-                                .child(credits.clone()),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when_some(reset, |el, reset| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .font(self.tabular())
-                                .text_size(px(11.5))
-                                .text_color(hsla(c.faint))
-                                .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
-                        )
-                    }),
+                    .child(self.quota_mark(&block.account, provider))
+                    .child(header),
             )
             .child(body)
+            .when(expanded, |el| {
+                el.child(self.quota_details(block))
+                    .children(self.refresh_failure(&block.account_id))
+            })
     }
 
     /// One `5h` or `Week` line: name, bar and reading in the mockup's three columns.
@@ -447,11 +580,7 @@ impl RoomiaApp {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-        let name = match reading.name.as_str() {
-            "5 h" => text::five_hours().to_owned(),
-            "Weekly" => text::week().to_owned(),
-            name => capitalize(name),
-        };
+        let name = window_name(reading);
         div()
             .id(("quota-window", index))
             .flex()
@@ -487,7 +616,23 @@ impl RoomiaApp {
     }
 
     /// OpenCode's one row: how many providers answer, and a tinted flag for each, two a line.
-    fn opencode_row(&self, program: &QuotaProgram, density: QuotaDensity) -> impl IntoElement {
+    fn opencode_row(
+        &self,
+        program: &QuotaProgram,
+        density: QuotaDensity,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let detail = Detail::new(self.shell.selected().map(PathBuf::from), &program.blocks[0]);
+        let selected = self
+            .quota_detail
+            .as_ref()
+            .filter(|key| key.room == detail.room && key.account_id == detail.account_id);
+        let account = &program.blocks[0].account_id;
+        let title = if account == "opencode" {
+            "OpenCode".to_owned()
+        } else {
+            format!("OpenCode · {account}")
+        };
         let theme = &self.theme;
         let c = &theme.colors;
         let available = program
@@ -499,7 +644,7 @@ impl RoomiaApp {
             .blocks
             .iter()
             .enumerate()
-            .map(|(i, block)| self.provider_flag(i, block, density))
+            .map(|(i, block)| self.provider_flag(i, block, density, cx))
             .collect();
         let mut lines = Vec::new();
         let mut flags = flags.into_iter();
@@ -510,45 +655,68 @@ impl RoomiaApp {
                 None => line.child(div().flex_1()),
             });
         }
-        div()
-            .id("quota-opencode")
-            .flex()
-            .flex_col()
-            .px(px(7.))
-            .py(px(density.opencode_py))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .whitespace_nowrap()
-                    .child(self.quota_mark(&program.name, &program.name))
-                    .child(
+        pressable(
+            div().id(format!("quota-opencode-{}", detail.account_id)),
+            theme,
+            5.,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)))
+        .flex()
+        .flex_col()
+        .px(px(7.))
+        .py(px(density.opencode_py))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .whitespace_normal()
+                .child(self.quota_mark(&program.name, &program.name))
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(c.ink))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .min_w_0()
+                        .text_right()
+                        .text_size(px(11.))
+                        .text_color(hsla(c.muted))
+                        .child(text::available_of(available, program.blocks.len())),
+                )
+                .child(glyph(Glyph::Right, 12., 1.7, c.muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(density.flags_gap))
+                .mt(px(density.flags_mt))
+                .children(lines),
+        )
+        .when_some(selected, |el, key| {
+            el.children(
+                program
+                    .blocks
+                    .iter()
+                    .filter(|block| key.pool.as_ref().is_none_or(|pool| pool == &block.title))
+                    .map(|block| {
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(c.ink))
-                            .child("OpenCode"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(hsla(c.muted))
-                            .child(text::available_of(available, program.blocks.len())),
-                    )
-                    .child(glyph(Glyph::Right, 12., 1.7, c.muted)),
+                            .child(
+                                div()
+                                    .mt(px(5.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(block.title.clone()),
+                            )
+                            .child(self.quota_details(block))
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(density.flags_gap))
-                    .mt(px(density.flags_mt))
-                    .children(lines),
-            )
+            .children(self.refresh_failure(account))
+        })
     }
 
     fn provider_flag(
@@ -556,7 +724,8 @@ impl RoomiaApp {
         index: usize,
         block: &QuotaBlock,
         density: QuotaDensity,
-    ) -> impl IntoElement {
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
         let theme = &self.theme;
         let c = &theme.colors;
         let (mark, detail) = match &block.status {
@@ -577,8 +746,13 @@ impl RoomiaApp {
             c.warn
         };
         let name = capitalize(&block.title);
-        div()
-            .id(("provider-flag", index))
+        let mut key = Detail::new(self.shell.selected().map(PathBuf::from), block);
+        key.pool = Some(block.title.clone());
+        pressable(div().id(("provider-flag", index)), theme, 5.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_quota_detail(key.clone(), cx);
+            }))
             .flex_1()
             .min_w_0()
             .flex()
@@ -597,14 +771,15 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
             ))
             .child(glyph(mark, 13., 2.5, status))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(name),
-            )
+            .child(div().flex_1().min_w_0().whitespace_normal().child(name))
+    }
+}
+
+fn window_name(reading: &QuotaWindow) -> String {
+    match reading.name.as_str() {
+        "5 h" => text::five_hours().to_owned(),
+        "Weekly" => text::week().to_owned(),
+        name => capitalize(name),
     }
 }
 
@@ -689,6 +864,30 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
 mod text {
     use roomia_i18n::t;
 
+    pub fn used(usage: &str) -> String {
+        t("quota.used", "{usage} used").replace("{usage}", usage)
+    }
+
+    pub fn unavailable() -> &'static str {
+        t("quota.unavailable", "Usage unavailable")
+    }
+
+    pub fn reset(time: &str) -> String {
+        t("quota.reset_at", "Resets {time}").replace("{time}", time)
+    }
+
+    pub fn reset_unknown() -> &'static str {
+        t("quota.reset_unknown", "Reset time unavailable")
+    }
+
+    pub fn stale() -> &'static str {
+        t("quota.stale", "Stale reading")
+    }
+
+    pub fn refresh_failed(reason: &str) -> String {
+        t("quota.refresh_failed", "Refresh failed: {reason}").replace("{reason}", reason)
+    }
+
     pub fn refresh_tooltip() -> &'static str {
         t(
             "quota.refresh_tooltip",
@@ -767,6 +966,58 @@ mod text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_distinguish_missing_usage_from_zero_and_show_the_actual_reset() {
+        let mut reading = QuotaWindow {
+            name: "Weekly".into(),
+            used_percent: None,
+            label: "—".into(),
+            reset: None,
+            resets_at: None,
+            stale: false,
+            credits: None,
+            age: None,
+            ask: None,
+            cap: None,
+            level: QuotaLevel::Good,
+        };
+        assert_eq!(
+            window_detail(&reading),
+            "Usage unavailable · Reset time unavailable"
+        );
+        reading.used_percent = Some(0.);
+        reading.label = "0%".into();
+        reading.resets_at = Some("2026-12-30T11:12:13Z".parse().unwrap());
+        reading.stale = true;
+        reading.age = Some("2m ago".into());
+        let detail = window_detail(&reading);
+        assert!(detail.contains("0% used"));
+        assert!(detail.contains("Resets "));
+        assert!(detail.contains(":12:13"));
+        assert!(detail.contains("Read 2m ago · Stale reading"));
+    }
+
+    #[test]
+    fn selection_follows_account_and_pool_even_when_labels_match() {
+        let block = QuotaBlock {
+            account_id: "agy".into(),
+            detail: None,
+            provider: "agy".into(),
+            account: "work".into(),
+            pool: Some("Claude".into()),
+            title: "work · Claude".into(),
+            status: QuotaStatus::Windows(Vec::new()),
+        };
+        let key = Detail::new(None, &block);
+        let mut other = block.clone();
+        other.account_id = "agy2".into();
+        assert!(key != Detail::new(None, &other));
+        other = block.clone();
+        other.pool = Some("Gemini".into());
+        assert!(key != Detail::new(None, &other));
+        assert!(key != Detail::new(Some("/other".into()), &block));
+    }
 
     #[test]
     fn quota_density_matches_the_mockups_height_breakpoints() {
