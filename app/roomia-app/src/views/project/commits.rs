@@ -12,7 +12,11 @@ use roomia_core::{
     project_git::{self, CommitDetail, CommitPage, DiffText, RepoState},
 };
 
-use super::{commit_detail::CommitDetailPane, *};
+use super::{
+    commit_detail::CommitDetailPane,
+    revert::{RevertDialog, revert_button},
+    *,
+};
 use crate::{
     state::{
         icon_style,
@@ -62,20 +66,22 @@ mod labels {
 /// The Commits sub-tab: the history state, its scroll position, and the reads in flight.
 pub(super) struct ProjectCommits {
     /// The room's workspace the history is read from.
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     /// The sub-tab is on screen, so the next sync is not an opening.
-    shown: bool,
-    state: ProjectCommitsState,
+    pub(super) shown: bool,
+    pub(super) state: ProjectCommitsState,
     /// Why the repository could not be read.
     error: Option<String>,
     scroll: UniformListScrollHandle,
     /// A read is running. Dropping the task keeps its result from being applied.
-    list_task: Option<Task<()>>,
+    pub(super) list_task: Option<Task<()>>,
     /// Attribution for the loaded commits. A newer run replaces an older one, and it covers
     /// every loaded commit, so nothing is lost by the replacement.
     attribution_task: Option<Task<()>>,
     /// The selected commit's changed files and bounded diff pane.
     detail: CommitDetailPane,
+    /// The revert confirmation, while one is open.
+    pub(super) revert: Option<RevertDialog>,
 }
 
 impl Default for ProjectCommits {
@@ -89,6 +95,7 @@ impl Default for ProjectCommits {
             list_task: None,
             attribution_task: None,
             detail: CommitDetailPane::default(),
+            revert: None,
         }
     }
 }
@@ -105,6 +112,7 @@ impl ProjectCommits {
             self.list_task = None;
             self.attribution_task = None;
             self.detail.reset();
+            self.revert = None;
         }
         let on_screen = shown && root.is_some();
         let opened = on_screen && (changed || !self.shown);
@@ -114,13 +122,15 @@ impl ProjectCommits {
             self.list_task = None;
             self.attribution_task = None;
             self.detail.cancel_tasks();
+            // A running revert stays, to report what it did.
+            self.close_revert(cx);
         } else if opened {
             self.refresh(cx);
         }
     }
 
     /// Reads the repository state and the first page off-thread. Skipped while a read runs.
-    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
+    pub(super) fn refresh(&mut self, cx: &mut Context<ProjectView>) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -315,6 +325,13 @@ impl ProjectCommits {
         if stroke.modifiers.modified() {
             return false;
         }
+        // The confirmation holds the keys; the list behind it does not move.
+        if self.revert.is_some() {
+            if stroke.key == "escape" {
+                self.close_revert(cx);
+            }
+            return true;
+        }
         let changed = match stroke.key.as_str() {
             "up" => self.state.select_prev(),
             "down" => self.state.select_next(),
@@ -464,6 +481,7 @@ impl ProjectCommits {
                 .child(list_pane)
                 .children(detail_pane),
         )
+        .children(self.render_revert(theme, cx))
     }
 
     /// The rows in `range`, one per commit, for the uniform list.
@@ -554,6 +572,11 @@ impl ProjectCommits {
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
                             .child(age.clone()),
+                    )
+                    .child(
+                        revert_button(theme, ("project-commit-revert", ix), row.sha(), cx)
+                            .h(px(s.project_row_height - s.tiny))
+                            .text_size(px(s.text_small)),
                     )
                     .tooltip(wrapped_tip(
                         commit_tooltip(row, &age).into(),
