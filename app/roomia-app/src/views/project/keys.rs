@@ -87,7 +87,13 @@ impl ProjectView {
                 }
                 return;
             }
-            ProjectSub::Prs => return,
+            ProjectSub::Prs => {
+                let theme = self.theme.clone();
+                if self.prs.key(&event.keystroke, &theme, &self.repo, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {

@@ -72,9 +72,6 @@ pub fn sub_ci() -> &'static str {
 pub fn sub_commits() -> &'static str {
     t("project.sub_commits", "Commits")
 }
-pub fn prs_empty() -> &'static str {
-    t("project.prs_empty", "Pull requests are not shown here yet.")
-}
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
 }
