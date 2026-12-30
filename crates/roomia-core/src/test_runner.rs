@@ -26,6 +26,7 @@ use crate::{
 mod closure;
 mod detect;
 mod exec;
+mod nextest;
 mod plan;
 mod run;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use closure::*;
 use detect::*;
 pub use detect::*;
 pub(crate) use exec::*;
+pub(crate) use nextest::{CASE_TIMED_OUT, CUT_OUTPUT};
 pub use plan::*;
 pub use run::*;
 
@@ -68,8 +70,9 @@ pub struct RunOpts {
     /// Wait for memory and CPU before each command starts. `None` skips the check.
     pub admission: Option<admission::Gate>,
     /// Optional thread limit (`[merge] gate_test_threads`): adds `RUST_TEST_THREADS` and
-    /// `CARGO_BUILD_JOBS` to each command unless already set. When `None` and other gates run
-    /// under `admission`, the limit is this gate's share of the cores.
+    /// `CARGO_BUILD_JOBS` to each command unless already set, and is how many tests
+    /// cargo-nextest runs at a time. When `None` and other gates run under `admission`, the
+    /// limit is this gate's share of the cores.
     pub gate_test_threads: Option<usize>,
 }
 
