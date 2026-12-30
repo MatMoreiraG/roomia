@@ -368,7 +368,7 @@ pub struct RoomiaApp {
     meetings: meeting::MeetingViews,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
-    jobs_read_revision: u64,
+    jobs_history: job_read::HistoryReads,
     /// Takes Escape while a job's diff covers the Jobs list.
     jobs_diff_focus: gpui::FocusHandle,
     /// Takes the keys of the Jobs panel's reason or note.
@@ -652,7 +652,7 @@ impl RoomiaApp {
             meetings: meeting::MeetingViews::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
-            jobs_read_revision: 0,
+            jobs_history: job_read::HistoryReads::default(),
             jobs_diff_focus: cx.focus_handle(),
             jobs_note_focus: cx.focus_handle(),
             jobs_line_focus: cx.focus_handle(),
@@ -1256,15 +1256,15 @@ impl RoomiaApp {
                     break;
                 };
                 cx.background_executor().timer(every).await;
-                let Ok(selected) = this.read_with(cx, |app, _| {
+                let Ok(read) = this.update(cx, |app, _| {
                     (app.shown_tab() == Tab::Jobs)
-                        .then(|| app.shell.selected().map(Path::to_owned))
+                        .then(|| app.start_job_history())
                         .flatten()
                 }) else {
                     break;
                 };
-                if let Some(path) = selected {
-                    Self::read_job_history(this.clone(), path, cx).await;
+                if let Some(read) = read {
+                    Self::read_job_history(this.clone(), read, cx).await;
                 }
             }
         })
@@ -1537,34 +1537,35 @@ impl RoomiaApp {
 
     /// Reads the selected room's job history now (the Jobs tab opened, a cancel finished).
     fn read_jobs(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.shell.selected().map(Path::to_owned) else {
+        let Some(read) = self.start_job_history() else {
             return;
         };
-        self.jobs_read_revision += 1;
         self.jobs_read =
-            Some(cx.spawn(async move |this, cx| Self::read_job_history(this, path, cx).await));
+            Some(cx.spawn(async move |this, cx| Self::read_job_history(this, read, cx).await));
+    }
+
+    fn start_job_history(&mut self) -> Option<job_read::HistoryRead> {
+        let path = self.shell.selected()?.to_owned();
+        self.jobs.show_room(&path);
+        Some(self.jobs_history.start(path))
     }
 
     async fn read_job_history(
         this: gpui::WeakEntity<Self>,
-        path: PathBuf,
+        read: job_read::HistoryRead,
         cx: &mut gpui::AsyncApp,
     ) {
-        let Ok(revision) = this.update(cx, |app, _| {
-            app.jobs.show_room(&path);
-            app.jobs_read_revision
-        }) else {
-            return;
-        };
-        let read_path = path.clone();
-        let rows = cx
+        let response = cx
             .background_executor()
-            .spawn(async move { job_read::history(&read_path) })
+            .spawn(async move { read.run() })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if app.jobs_read_revision != revision || app.shell.selected() != Some(path.as_path()) {
+            let Some(path) = app.shell.selected() else {
                 return;
-            }
+            };
+            let Some(rows) = app.jobs_history.accept(response, path) else {
+                return;
+            };
             if app.jobs.rows() != Some(&rows) && motion::moving() {
                 let previous: HashMap<_, _> = app
                     .jobs
@@ -1587,7 +1588,7 @@ impl RoomiaApp {
                     }
                 }
             }
-            if app.jobs.set_rows(&path, rows) {
+            if app.jobs.set_rows(path, rows) {
                 app.refresh_open_job(cx);
                 cx.notify();
             }
@@ -1964,6 +1965,7 @@ impl RoomiaApp {
         if !self.shell.select(&path) {
             return;
         }
+        self.jobs_history.invalidate();
         self.selected_at = Some(Instant::now());
         let remembered = path.clone();
         cx.background_executor()

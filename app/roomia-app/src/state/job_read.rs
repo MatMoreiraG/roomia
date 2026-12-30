@@ -5,18 +5,19 @@
 //! screen, and core records the receipt and the decision.
 
 use std::{
-    collections::HashSet,
-    fs::File,
+    collections::{HashMap, HashSet},
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Jobs, NextStep, Reviewer},
+    jobs::{self, Jobs, NextStep, ReviewState, Reviewer, Status},
     registry::RoomPaths,
     room::Room,
     view,
@@ -50,21 +51,169 @@ pub fn chat_history(room: &Room, job_id: &str) -> anyhow::Result<Vec<ChatTurn>> 
 
 /// Every job of the room, newest first.
 pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
+    read_history(path, None).map(|(rows, _)| rows)
+}
+
+/// Each refresh takes a snapshot of its room's cache. Only the latest response for the
+/// selected room can replace it or publish rows.
+#[derive(Default)]
+pub struct HistoryReads {
+    revision: u64,
+    rooms: HashMap<PathBuf, Arc<HistoryCache>>,
+}
+
+impl HistoryReads {
+    pub fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    pub fn start(&mut self, path: PathBuf) -> HistoryRead {
+        self.invalidate();
+        HistoryRead {
+            revision: self.revision,
+            previous: self.rooms.get(&path).cloned(),
+            path,
+        }
+    }
+
+    pub fn accept(
+        &mut self,
+        response: HistoryResponse,
+        selected: &Path,
+    ) -> Option<Result<Vec<JobRow>, String>> {
+        if self.revision != response.revision || selected != response.path {
+            return None;
+        }
+        Some(match response.result {
+            Ok((rows, cache)) => {
+                self.rooms.insert(response.path, Arc::new(cache));
+                Ok(rows)
+            }
+            Err(error) => Err(error),
+        })
+    }
+}
+
+pub struct HistoryRead {
+    revision: u64,
+    path: PathBuf,
+    previous: Option<Arc<HistoryCache>>,
+}
+
+impl HistoryRead {
+    pub fn run(self) -> HistoryResponse {
+        let result = read_history(&self.path, self.previous.as_deref());
+        HistoryResponse {
+            revision: self.revision,
+            path: self.path,
+            result,
+        }
+    }
+}
+
+pub struct HistoryResponse {
+    revision: u64,
+    path: PathBuf,
+    result: Result<(Vec<JobRow>, HistoryCache), String>,
+}
+
+/// Core caches the parsed history. Keep the extra facts used by the Jobs tab alongside
+/// it, so stage, review and gardener tags do not require opening a finished record again.
+struct HistoryCache {
+    room: PathBuf,
+    records: HashMap<String, (RecordRevision, HistoryFacts)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RecordRevision {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    status: Status,
+}
+
+impl RecordRevision {
+    fn read(path: &Path, job: &view::JobView) -> Option<Self> {
+        if job.status.pending() {
+            return None;
+        }
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: meta.ino(),
+            status: job.status,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct HistoryFacts {
+    stage: Option<Stage>,
+    review: Option<ReviewState>,
+    gardener: bool,
+    reverts: Option<String>,
+}
+
+fn read_history(
+    path: &Path,
+    previous: Option<&HistoryCache>,
+) -> Result<(Vec<JobRow>, HistoryCache), String> {
     let room = open(path)?;
-    let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    history_rows(&room, previous, |path| fs::read(path).ok())
+}
+
+fn history_rows(
+    room: &Room,
+    previous: Option<&HistoryCache>,
+    mut read_record: impl FnMut(&Path) -> Option<Vec<u8>>,
+) -> Result<(Vec<JobRow>, HistoryCache), String> {
+    let jobs = view::job_history(room, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    let previous = previous.filter(|cache| cache.room == room.path());
+    let mut cache = HistoryCache {
+        room: room.path().to_owned(),
+        records: HashMap::with_capacity(jobs.len()),
+    };
     let mut reverted = HashSet::new();
     let mut rows: Vec<JobRow> = jobs
         .iter()
         .map(|job| {
-            let record = view::job_file(&room, &job.id, "json")
+            let facts = view::job_file(room, &job.id, "json")
                 .ok()
-                .and_then(|path| std::fs::read(path).ok());
-            let record = record.as_deref();
-            reverted.extend(record.and_then(|record| jobs::standing_revert(record, job.status)));
+                .and_then(|path| {
+                    // Take the stamp before reading so a concurrent replacement is checked again.
+                    let revision = RecordRevision::read(&path, job);
+                    let facts = match previous.and_then(|cache| cache.records.get(&job.id)) {
+                        Some((seen, facts)) if Some(seen) == revision.as_ref() => facts.clone(),
+                        _ => {
+                            let record = read_record(&path)?;
+                            HistoryFacts {
+                                stage: Stage::of(job.status, &record),
+                                review: jobs::review_state(&record, job.status),
+                                gardener: is_gardener(&record),
+                                reverts: jobs::standing_revert(&record, job.status),
+                            }
+                        }
+                    };
+                    if let Some(revision) = revision {
+                        cache
+                            .records
+                            .insert(job.id.clone(), (revision, facts.clone()));
+                    }
+                    Some(facts)
+                })
+                .unwrap_or_default();
+            reverted.extend(facts.reverts);
             JobRow {
-                stage: record.and_then(|record| Stage::of(job.status, record)),
-                review: record.and_then(|record| jobs::review_state(record, job.status)),
-                gardener: record.is_some_and(is_gardener),
+                stage: facts.stage,
+                review: facts.review,
+                gardener: facts.gardener,
                 ..JobRow::from_view(job)
             }
         })
@@ -76,7 +225,7 @@ pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
             review.revertible = false;
         }
     }
-    Ok(rows)
+    Ok((rows, cache))
 }
 
 /// Applies `[merge] unanswered_review` to the room at `path` as the app sees time pass. A landing
@@ -338,22 +487,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reads_history_and_a_detail_with_its_reply_and_log() {
-        let dir = tempfile::tempdir().unwrap();
+    fn history_room(root: &Path) -> PathBuf {
         // The room is read by its real path (`/private/var` on macOS).
-        let project = roomia_platform::fs::canonicalize(dir.path())
+        let project = roomia_platform::fs::canonicalize(root)
             .unwrap()
             .join("project");
         let room = project.join(".roomia");
-        let jobs = room.join("jobs");
-        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(room.join("jobs")).unwrap();
         fs::write(room.join("sessions.json"), "{}").unwrap();
         fs::write(
             room.join("room.toml"),
             format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
         )
         .unwrap();
+        room
+    }
+
+    #[test]
+    fn history_refresh_reads_only_changed_and_pending_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = history_room(dir.path());
+        let room = open(&path).unwrap();
+        let write = |id: &str, status: &str, merge: &str| {
+            fs::write(
+                path.join("jobs").join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"{status}","agent":"codex","task":"Task {id}",
+                       "started":"2026-12-01T10:00:00Z","pid":0,"merge":{merge}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("a", "done", "null");
+        write("b", "done", "null");
+        write("live", "review", "null");
+
+        let refresh = |previous| {
+            let mut reads = Vec::new();
+            let (rows, cache) = history_rows(&room, previous, |path| {
+                reads.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+                fs::read(path).ok()
+            })
+            .unwrap();
+            (rows, cache, reads)
+        };
+        let (initial, cache, reads) = refresh(None);
+        assert_eq!(reads, ["a", "b", "live"]);
+        let (idle, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["live"]);
+        assert_eq!(idle, initial);
+
+        fs::remove_file(path.join("jobs/a.json")).unwrap();
+        write(
+            "b",
+            "done",
+            r#"{"state":"accepted","from":"base","to":"landed","head":"job-head"}"#,
+        );
+        write("live", "done", "null");
+        let (changed, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["b", "live"]);
+        assert_eq!(changed[0].stage, Some(Stage::Landed));
+        assert!(changed[0].review.as_ref().unwrap().revertible);
+        assert_eq!(changed[1].status, Status::Done);
+        assert!(!cache.records.contains_key("a"));
+        assert!(refresh(Some(&cache)).2.is_empty());
+
+        let revert = path.join("jobs/revert.json");
+        fs::write(
+            &revert,
+            r#"{"id":"revert","status":"done","agent":"codex","task":"Revert b",
+                "started":"2026-12-01T10:00:00Z","pid":0,"reverts":"b"}"#,
+        )
+        .unwrap();
+        let (reverted, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["revert"]);
+        assert!(!reverted[0].review.as_ref().unwrap().revertible);
+
+        fs::remove_file(revert).unwrap();
+        let (restored, _, reads) = refresh(Some(&cache));
+        assert!(reads.is_empty());
+        assert!(restored[0].review.as_ref().unwrap().revertible);
+    }
+
+    #[test]
+    fn newer_history_reads_win_and_room_caches_are_reused_on_return() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a = history_room(a.path());
+        let b = history_room(b.path());
+        let mut reads = HistoryReads::default();
+        let old = reads.start(a.clone()).run();
+        let new = reads.start(a.clone()).run();
+        assert!(reads.accept(new, &a).unwrap().unwrap().is_empty());
+        let first_cache = Arc::clone(&reads.rooms[&a]);
+        assert!(reads.accept(old, &a).is_none());
+        assert!(Arc::ptr_eq(&reads.rooms[&a], &first_cache));
+
+        let wrong_room = reads.start(b.clone()).run();
+        assert!(reads.accept(wrong_room, &a).is_none());
+        assert!(!reads.rooms.contains_key(&b));
+        let pending = reads.start(a.clone()).run();
+        reads.invalidate();
+        assert!(reads.accept(pending, &a).is_none());
+
+        let other = reads.start(b.clone());
+        assert!(other.previous.is_none());
+        assert!(reads.accept(other.run(), &b).is_some());
+        let back = reads.start(a);
+        assert!(Arc::ptr_eq(back.previous.as_ref().unwrap(), &first_cache));
+    }
+
+    #[test]
+    fn reads_history_and_a_detail_with_its_reply_and_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
         for (id, started) in [
             ("old", "2026-12-01T10:00:00Z"),
             ("new", "2026-12-02T10:00:00Z"),
