@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    SharedString, Styled, StyledText, TextLayout, Window, div, px,
+    App, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, RenderOnce, SharedString, Styled, StyledText, TextLayout, Window, div,
+    px,
 };
 
 use super::{Fonts, hsla};
@@ -17,6 +18,37 @@ use crate::{
     state::chat_format::{SpanKind, parse},
     theme::Theme,
 };
+
+/// One block of prose. `key` must be unique on screen: the selection lives under it for as long
+/// as the block is drawn.
+#[derive(IntoElement)]
+pub struct Prose {
+    pub key: SharedString,
+    pub text: String,
+    pub theme: Arc<Theme>,
+    pub fonts: Fonts,
+}
+
+impl RenderOnce for Prose {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            key,
+            text,
+            theme,
+            fonts,
+        } = self;
+        let prose = window.use_keyed_state(key, cx, |_, cx| {
+            ChatProse::new(&text, theme.clone(), fonts.clone(), cx)
+        });
+        prose.update(cx, |prose, cx| {
+            // The block outlives a change of theme or font.
+            prose.theme = theme;
+            prose.fonts = fonts;
+            prose.set_text(&text, cx);
+        });
+        prose
+    }
+}
 
 /// One parsed span as drawn: where its shown text sits in the display string, and where that
 /// text starts in the original input. Shown text is a contiguous slice of the input, so the
@@ -168,11 +200,24 @@ fn build(text: &str) -> (SharedString, Vec<Run>) {
         };
         let start = display.len();
         display.push_str(span.display_text());
+        // The closing fence line takes its line break with it; keep the text after it apart.
+        let breaks = matches!(span.kind, SpanKind::FencedCode { closed: true, .. })
+            && span.raw.ends_with('\n')
+            && span.range.end < text.len();
         runs.push(Run {
             display: start..display.len(),
             raw_start: span.range.start + inner.start,
             kind: span.kind,
         });
+        if breaks {
+            let start = display.len();
+            display.push('\n');
+            runs.push(Run {
+                display: start..display.len(),
+                raw_start: span.range.end - 1,
+                kind: SpanKind::Prose,
+            });
+        }
     }
     (SharedString::from(display), runs)
 }
@@ -263,5 +308,16 @@ impl Render for ChatProse {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build;
+
+    #[test]
+    fn text_after_a_fenced_block_starts_on_its_own_line() {
+        assert_eq!(build("```\na\n```\nb").0.as_ref(), "a\nb");
+        assert_eq!(build("```\na\n```\n").0.as_ref(), "a");
     }
 }
