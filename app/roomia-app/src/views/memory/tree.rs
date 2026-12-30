@@ -61,7 +61,7 @@ impl RoomiaApp {
                 div()
                     .flex_none()
                     .px(px(s.pad_small))
-                    .text_size(px(s.text_small))
+                    .text_size(px(14.))
                     .text_color(hsla(self.theme.colors.faint))
                     .child(words::searching_bodies()),
             )
@@ -71,7 +71,6 @@ impl RoomiaApp {
 
     fn memory_tree_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme.clone();
-        let s = &theme.sizes;
         let c = &theme.colors;
         let rows = self.memory.tree_rows();
         rows.iter()
@@ -79,7 +78,7 @@ impl RoomiaApp {
             .skip(range.start)
             .take(range.len())
             .map(|(position, row)| {
-                let indent = px(s.pad_small + row.depth as f32 * s.pad_small);
+                let indent = px(8. + row.depth as f32 * 21.);
                 let path = row.path.clone();
                 if row.is_folder {
                     return div()
@@ -87,20 +86,21 @@ impl RoomiaApp {
                             "memory-folder".into(),
                             position as u64,
                         ))
-                        .h(px(s.row_height))
+                        .h(px(36.))
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(s.pad_small))
-                        .pl(indent)
-                        .pr(px(s.pad_small))
+                        .gap(px(9.))
+                        .pl(indent + px(2.))
+                        .pr(px(8.))
                         .rounded(px(theme.radii.row))
                         .cursor_pointer()
-                        .text_size(px(s.text_small))
+                        .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla(c.muted))
-                        .hover(|style| style.bg(hsla(c.hover)))
-                        .child(if row.open { "▾" } else { "▸" })
+                        .text_color(hsla(c.text))
+                        .hover(|style| style.bg(hsla(c.quiet)))
+                        .child(crate::views::widgets::disclosure(&theme, row.open))
+                        .child(icon(Icon::Folder, 15., c.blue))
                         .child(
                             div()
                                 .flex_1()
@@ -137,18 +137,22 @@ impl RoomiaApp {
                         "memory-note".into(),
                         position as u64,
                     ))
-                    .h(px(s.row_height))
+                    .h(px(36.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .pl(indent)
-                    .pr(px(s.pad_small))
+                    .pr(px(8.))
                     .rounded(px(theme.radii.row))
                     .cursor_pointer()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(if selected { c.text } else { c.faint }))
-                    .when(selected, |el| el.bg(hsla(c.raised)))
-                    .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .text_size(px(14.))
+                    .text_color(hsla(if selected { c.ink } else { c.muted }))
+                    .when(selected, |el| el.bg(hsla(c.hover)))
+                    .when(!selected, |el| pressable(el, &theme, theme.radii.row))
+                    .gap(px(8.))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(hsla(
+                        c.folder_color(path.split('/').next().unwrap_or_default()),
+                    )))
                     .child(
                         div()
                             .flex_1()

@@ -28,7 +28,7 @@ impl RoomiaApp {
             .border_1()
             .border_color(hsla(if about_focused { c.accent } else { c.line }))
             .rounded(px(theme.radii.button))
-            .text_size(px(s.text_small))
+            .text_size(px(13.))
             .text_color(hsla(if about.is_empty() { c.faint } else { c.text }))
             .child(if about.is_empty() {
                 words::filter_about_placeholder().to_owned()
@@ -56,7 +56,7 @@ impl RoomiaApp {
             .gap(px(s.tiny))
             .child(
                 div()
-                    .text_size(px(s.text_small))
+                    .text_size(px(13.))
                     .text_color(hsla(c.muted))
                     .pr(px(s.tiny))
                     .child(words::agent_label()),
@@ -102,7 +102,7 @@ impl RoomiaApp {
             .gap(px(s.tiny))
             .child(
                 div()
-                    .text_size(px(s.text_small))
+                    .text_size(px(13.))
                     .text_color(hsla(c.muted))
                     .pr(px(s.tiny))
                     .child(words::outcome_label()),
@@ -146,8 +146,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .gap(px(s.small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
+            .pb(px(11.))
             .border_b_1()
             .border_color(hsla(c.line))
             .child(
@@ -223,18 +222,18 @@ impl RoomiaApp {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(s.pad_small))
-                        .px(px(s.pad))
-                        .py(px(s.pad_small))
+                        .gap(px(8.))
+                        .py(px(11.))
+                        .text_size(px(13.))
                         .border_b_1()
-                        .border_color(hsla(c.line_soft))
+                        .border_color(hsla(c.line))
                         .cursor_pointer()
                         .hover(|style| style.bg(hsla(c.hover)))
                         .child(
                             div()
                                 .flex_none()
                                 .w(px(86.0))
-                                .text_size(px(s.text_small))
+                                .text_size(px(13.))
                                 .text_color(hsla(c.faint))
                                 .child(entry.date),
                         )
@@ -245,7 +244,7 @@ impl RoomiaApp {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(s.text_small))
+                                .text_size(px(13.))
                                 .text_color(hsla(c.muted))
                                 .child(if entry.agent.is_empty() {
                                     "—".to_owned()
@@ -263,7 +262,7 @@ impl RoomiaApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(s.text_small))
+                                .text_size(px(13.))
                                 .text_color(hsla(c.text))
                                 .child(summary_el),
                         )
@@ -282,6 +281,15 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
+            .p(px(21.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::BOLD)
+                    .mb(px(14.))
+                    .child(words::view_bulletin()),
+            )
             .child(filters_bar)
             .child(content)
             .into_any_element()

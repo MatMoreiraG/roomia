@@ -796,6 +796,7 @@
 "memory.select_category" = "Select at least one category."
 "memory.select_or_create" = "Select a note or create a new one."
 "memory.select_room_before_creating" = "Select a room before creating a note."
+"memory.show_graph" = "Show in graph"
 "memory.stale_anchor_lost" = "anchor lost: the code it points to is gone"
 "memory.stale_unknown" = "unknown: nothing to compare its code with"
 "memory.start_checking" = "Start checking"

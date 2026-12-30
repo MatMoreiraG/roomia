@@ -1,4 +1,6 @@
 use super::*;
+use crate::state::graph_camera::{CameraFlight, GraphCamera, ease_smoothstep};
+use std::f32::consts::{PI, TAU};
 
 /// All 3D memory graph shapes in selector display order.
 pub const GRAPH_SHAPES: [GraphShape; 3] =
@@ -114,6 +116,8 @@ impl PartialEq for SceneBaseStamp {
 /// The graph's physics, camera and pointer state.
 #[derive(Debug, Default)]
 pub struct GraphState {
+    pub focus_on_entry: Option<String>,
+    pub(super) motion: ShapeMotion,
     pub(super) runner: Option<SimRunner>,
     pub(super) input: Arc<GraphInput>,
     pub(super) frame: Frame,
@@ -480,6 +484,7 @@ impl GraphState {
     /// The graph left the screen (another tab, another view, no notes): the physics stops
     /// stepping and keeps its positions. Calling it again while hidden does nothing.
     pub fn hide(&mut self) {
+        self.motion = ShapeMotion::default();
         if self.shown
             && let Some(runner) = &self.runner
         {
@@ -545,6 +550,11 @@ impl GraphState {
 
     /// Immutable 3D shape and note buffers prepared off the UI thread for the whole vault.
     pub fn shape_buffer(&self) -> Option<&Arc<ShapeBuffer>> {
+        if self.motion.drawing
+            && let Some(frame) = self.motion.frame.as_ref()
+        {
+            return Some(frame);
+        }
         self.region
             .as_ref()
             .and_then(|open| open.whole.shape_buffer.as_ref())
@@ -727,6 +737,10 @@ impl GraphState {
         let dt = self
             .last_tick
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        if self.motion.journey.is_some() {
+            self.last_tick = Some(now);
+            return true;
+        }
         let fit = self.camera.follow.then_some(([0.0, 0.0], 1.0));
         let wanted = self.camera.tick(dt, fit) || resized;
         self.last_tick = wanted.then_some(now);
@@ -933,5 +947,322 @@ impl GraphState {
                         .get(hover)
                         .is_some_and(|list| list.binary_search(&note).is_ok())
             })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeStyle {
+    Kinetic,
+    Orbit,
+    Prism,
+}
+
+#[derive(Debug)]
+struct Journey {
+    started: Instant,
+    camera: CameraFlight,
+    // None on entry. Interrupted morphs start at the last rendered coordinates.
+    from: Option<Arc<ShapeBuffer>>,
+    flight: bool,
+    focus: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ShapeMotion {
+    target: Option<Arc<ShapeBuffer>>,
+    last: Option<(Camera, GraphCamera)>,
+    journey: Option<Journey>,
+    drawing: bool,
+    frame: Option<Arc<ShapeBuffer>>,
+    spare: Option<Arc<ShapeBuffer>>,
+    traces: HashMap<usize, Vec2>,
+}
+
+pub struct ShapeEffects {
+    pub progress: f32,
+    pub center: Vec2,
+    pub flight: bool,
+    pub trails: Vec<(usize, Vec2, Vec2, f32)>,
+}
+
+pub fn shape_random(seed: usize) -> f32 {
+    let n = ((seed as f64 + 4.) * 43.12).sin() * 15236.24;
+    (n - n.floor()) as f32
+}
+
+fn layout_point(
+    style: ShapeStyle,
+    t: f32,
+    id: usize,
+    region: u8,
+    from: Option<[f32; 3]>,
+    b: [f32; 3],
+) -> [f32; 3] {
+    let [u, v, w, k] = [0, 3200, 6400, 9600].map(|offset| shape_random(id + offset));
+    let g = f32::from(region % 8);
+    let intro = from.is_none();
+    let a = from.unwrap_or_else(|| {
+        let (sin, cos) = (v * TAU).sin_cos();
+        match style {
+            ShapeStyle::Kinetic => [0.03 * cos, 0.03 * sin, u * 0.25],
+            ShapeStyle::Orbit => [1.78 * cos, w * 1.4 - 0.7, 1.78 * sin],
+            ShapeStyle::Prism => [b[0] * 2.3, (g / 7. - 0.5) * 1.6, u * 0.15],
+        }
+    });
+    let lag = if style == ShapeStyle::Prism {
+        0.23 * g / 7.
+    } else {
+        0.18 * w
+    };
+    let local = ((t - lag) / (1. - lag)).clamp(0., 1.);
+    let q = ease_smoothstep(local);
+    let arc = (q * PI).sin();
+    let mut p = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * q);
+    let strand = match style {
+        ShapeStyle::Kinetic => {
+            let impulse = if intro {
+                (q * 1.25 * PI).sin().powi(2) * (1. - q) * 1.6
+            } else {
+                arc * if k > 0.55 { 0.75 } else { -0.75 }
+            };
+            for i in 0..3 {
+                p[i] += b[i] * impulse;
+            }
+            p[0] += arc * (u - 0.5) * 0.5;
+            p[1] += arc * (v - 0.5) * 0.42;
+            return p;
+        }
+        ShapeStyle::Orbit => {
+            let r = if intro { 1.4 } else { 0.94 } + 0.26 * (v - 0.5);
+            let angle = (g / 8. + local * (0.85 + u * 0.23)) * TAU + w * 0.3;
+            [
+                r * angle.cos(),
+                0.22 * (angle * 3. + t * TAU).sin() + (k - 0.5) * 0.21,
+                r * angle.sin(),
+            ]
+        }
+        ShapeStyle::Prism => {
+            let phase = g * TAU / 8. + u * 4. + q * TAU;
+            [
+                2.35 * (u - 0.5),
+                0.53 * phase.sin() + 0.1 * (k - 0.5),
+                0.53 * phase.cos() + 0.08 * (v - 0.5),
+            ]
+        }
+    };
+    std::array::from_fn(|i| p[i] + (strand[i] - p[i]) * arc)
+}
+
+impl GraphState {
+    /// Feed the scene a transient buffer only during drawing. Background jobs and
+    /// pointer actions outside this pass always see the immutable destination.
+    pub fn begin_shape_frame(
+        &mut self,
+        pose: &mut GraphCamera,
+        style: Option<ShapeStyle>,
+        now: Instant,
+    ) {
+        let Some(target) = self.shape_buffer().cloned() else {
+            return;
+        };
+        let viewport = self.camera.viewport;
+        if viewport[0] <= 1. || viewport[1] <= 1. {
+            return;
+        }
+        let focus = self
+            .focus_on_entry
+            .take()
+            .and_then(|path| self.index_of(&path))
+            .and_then(|n| target.note(n));
+        if let Some(note) = focus {
+            *pose = pose.focus_point_pose(target.shape, viewport, note.position);
+            self.camera
+                .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
+        }
+        let Some(style) = style else {
+            self.motion = ShapeMotion::default();
+            return;
+        };
+        let m = &mut self.motion;
+        let entry = m.target.is_none();
+        let switch = m
+            .target
+            .as_ref()
+            .is_some_and(|old| old.shape != target.shape);
+        let (previous, orientation) = m
+            .last
+            .unwrap_or((self.camera, GraphCamera::overview(target.shape)));
+        let old = GraphCamera {
+            x: -previous.center[0] * previous.zoom,
+            y: -previous.center[1] * previous.zoom,
+            zoom: previous.zoom,
+            ..orientation
+        };
+        // The navigation controls put their destination in pose and request
+        // the corresponding glide. A wheel zoom or orbit drag cancels it.
+        let mut glide = self.camera;
+        glide.glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
+        let flight = glide == self.camera
+            && (focus.is_some() || *pose != orientation || previous != self.camera);
+        if entry || switch || flight {
+            let duration = if flight {
+                if style == ShapeStyle::Orbit {
+                    1440.
+                } else {
+                    1130.
+                }
+            } else if entry {
+                1580.
+            } else {
+                1740.
+            };
+            let to = if flight {
+                *pose
+            } else {
+                GraphCamera::overview(target.shape)
+            };
+            let from = if switch {
+                m.frame.take().or_else(|| m.target.clone())
+            } else {
+                None
+            };
+            // Match a navigation flight to its note once. Section and overview
+            // flights use the projected centre of the shape instead.
+            let focus = focus.map(|n| n.position).or_else(|| {
+                if !flight || to.zoom < crate::state::graph_camera::FOCUS_MIN_ZOOM {
+                    return None;
+                }
+                let [w, h] = viewport;
+                let end = to.projection(target.shape, viewport);
+                let x = w * 0.5 - (w * 0.16).min(166.);
+                target
+                    .visible_notes(&self.visible_mask)
+                    .find(|n| {
+                        let p = end.project(n.position);
+                        (p.x - x).abs() < 0.1 && (p.y - h * 0.5).abs() < 0.1
+                    })
+                    .map(|n| n.position)
+            });
+            m.journey = Some(Journey {
+                focus,
+                started: now,
+                camera: CameraFlight::new(old, to, duration),
+                from,
+                flight,
+            });
+            m.traces.clear();
+            m.frame = None;
+            m.spare = None;
+        } else if previous != self.camera
+            || *pose != orientation
+            || self.drag != Drag::None
+            || m.target.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &target))
+        {
+            *m = ShapeMotion::default();
+        }
+        m.target = Some(target.clone());
+        let Some(j) = m.journey.as_mut() else { return };
+        let elapsed = now.saturating_duration_since(j.started).as_secs_f32() * 1000.;
+        let mut view = j.camera.advance(elapsed - j.camera.age_ms);
+        let t = j.camera.progress();
+        let e = ease_smoothstep(t);
+        let arc = (e * PI).sin();
+        if !j.camera.is_finished() {
+            if j.flight {
+                match style {
+                    ShapeStyle::Orbit => {
+                        view.yaw += arc * 0.68;
+                        view.pitch += (e * TAU).sin() * 0.23;
+                        view.zoom *= 1. - 0.28 * arc;
+                        view.x -= arc * viewport[0] * 0.065;
+                    }
+                    ShapeStyle::Kinetic => view.zoom *= 1. + 0.12 * arc,
+                    ShapeStyle::Prism => {}
+                }
+            } else {
+                let (yaw, pitch, zoom) = match style {
+                    ShapeStyle::Orbit => (1.28, 0.42, 0.23),
+                    ShapeStyle::Kinetic => (0.23, 0., 0.08),
+                    ShapeStyle::Prism => (-0.18, -0.14, 0.08),
+                };
+                view.yaw += yaw * arc;
+                view.pitch += pitch * arc;
+                view.zoom *= 1. - zoom * arc;
+                // Two working buffers let the scene retain the preceding frame.
+                std::mem::swap(&mut m.frame, &mut m.spare);
+                let frame = Arc::make_mut(m.frame.get_or_insert_with(|| target.clone()));
+                for (i, note) in frame.notes.iter_mut().enumerate() {
+                    let from = j.from.as_ref().and_then(|b| b.note(i)).map(|n| n.position);
+                    note.position =
+                        layout_point(style, t, i, note.region, from, target.notes[i].position);
+                }
+                for (i, dot) in frame.decorative.iter_mut().enumerate() {
+                    let from = j
+                        .from
+                        .as_ref()
+                        .and_then(|b| b.decorative.get(i))
+                        .map(|n| n.position);
+                    dot.position = layout_point(
+                        style,
+                        t,
+                        i + frame.notes.len(),
+                        dot.region,
+                        from,
+                        target.decorative[i].position,
+                    );
+                }
+                m.drawing = true;
+            }
+        } else {
+            m.journey = None;
+            m.frame = None;
+            m.spare = None;
+            m.traces.clear();
+        }
+        *pose = view;
+        self.camera.pan_by([0., 0.]);
+        self.camera.center = [-view.x / view.zoom, -view.y / view.zoom];
+        self.camera.zoom = view.zoom;
+        self.camera.limit_zoom(view.zoom, view.zoom);
+    }
+
+    pub fn end_shape_frame(&mut self, pose: GraphCamera) -> Option<ShapeEffects> {
+        let limit = self.budget().point_limit;
+        let m = &mut self.motion;
+        m.drawing = false;
+        m.last = Some((self.camera, pose));
+        let j = m.journey.as_ref()?;
+        let buffer = m.frame.as_ref().or(m.target.as_ref())?;
+        let [w, h] = self.camera.viewport;
+        let camera = GraphCamera {
+            zoom: self.camera.zoom,
+            x: -self.camera.center[0] * self.camera.zoom,
+            y: -self.camera.center[1] * self.camera.zoom,
+            ..pose
+        }
+        .projection(buffer.shape, [w, h]);
+        let mut trails = Vec::new();
+        for note in buffer
+            .visible_notes(&self.visible_mask)
+            .take(limit)
+            .step_by(5)
+        {
+            let point = camera.project(note.position);
+            let p = point.screen();
+            if let Some(prev) = m.traces.insert(note.node, p)
+                && camera.is_visible(point)
+            {
+                trails.push((note.node, p, prev, shape_random(note.node + 9600) + 0.32));
+            }
+        }
+        let center = j
+            .focus
+            .map_or(camera.center, |position| camera.project(position).screen());
+        Some(ShapeEffects {
+            progress: j.camera.progress(),
+            flight: j.flight,
+            center,
+            trails,
+        })
     }
 }
