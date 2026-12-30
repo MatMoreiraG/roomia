@@ -37,6 +37,8 @@ use super::{
 mod blame;
 mod changes;
 mod ci;
+mod ci_actions;
+mod ci_log;
 mod claims;
 mod commit_detail;
 mod commits;
@@ -209,7 +211,7 @@ impl ProjectView {
             sub: ProjectSub::default(),
             changes: Default::default(),
             prs: Default::default(),
-            ci: Default::default(),
+            ci: ci::ProjectCi::new(cx),
             commits: Default::default(),
             issues: ProjectIssues::new(cx),
             theme,
@@ -504,7 +506,7 @@ impl Render for ProjectView {
                     .into_any_element(),
             ),
             ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
-            ProjectSub::Ci => Some(self.ci.render(self, cx).into_any_element()),
+            ProjectSub::Ci => Some(self.ci.render(self, window, cx).into_any_element()),
             ProjectSub::Commits => Some(
                 self.commits
                     .render_list(&theme, &self.code, &self.source, cx)
