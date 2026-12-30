@@ -5,7 +5,6 @@
 //! [`RemoteRequest`] and [`roomia_core::github::Github`]; stale replies are dropped.
 
 use std::{
-    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,13 +31,13 @@ use super::{
 use crate::{
     state::{
         project_file,
-        project_issues::{ProjectSub, RemoteTarget, remote_name, remote_target},
+        project_issues::ProjectSub,
         project_pulls::{
             CheckOutcome, CheckSummary, DEFAULT_PAGE_SIZE, DetailState, DiffState, ListStatus,
             ProjectPullsState, PullDetailData, PullFile, PullFilterState, PullState, PullSummary,
         },
-        project_remote::RemoteRequest,
-        project_repo::{ProjectRepoState, RepoBinding, RepoStatus},
+        project_remote::{RemoteRequest, RemoteResolver},
+        project_repo::{ProjectRepoState, RepoStatus},
     },
     theme::{Color, Theme},
     views::widgets::{Icon, button, hsla, icon, no_ligatures, pill, tint_dot},
@@ -236,48 +235,11 @@ fn pr_dot_color(theme: &Theme, pull: &PullSummary) -> Color {
     state_color(theme, pull.state)
 }
 
-fn resolve_with_gh(root: &Path) -> Result<Option<String>, String> {
-    Github::resolve_repository(root).map(Some).map_err(|error| {
-        if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return "Install GitHub CLI (gh) on PATH and run gh auth login.".to_owned();
-        }
-        format!("{error}. Check gh auth status and repository access.")
-    })
-}
-
-fn read_github_repository(
-    root: &Path,
-    preferred_remote: Option<&str>,
-) -> Result<Option<String>, String> {
-    let Ok(remotes) = git(root, &["remote", "-v"]) else {
-        return resolve_with_gh(root);
-    };
-    match remote_target(&String::from_utf8_lossy(&remotes), preferred_remote) {
-        RemoteTarget::Repository(repo) => Ok(Some(repo)),
-        RemoteTarget::SshAlias => resolve_with_gh(root),
-        RemoteTarget::CheckHosts(candidates) => {
-            let mut checked = HashSet::new();
-            for candidate in candidates {
-                if checked.insert(candidate.host.clone())
-                    && Github::auth_status_host(&candidate.host)
-                {
-                    return Ok(Some(candidate.repository));
-                }
-            }
-            Ok(None)
-        }
-        RemoteTarget::NotOnGithub => Ok(None),
-    }
-}
-
 /// Controller for the PRs sub-tab: repository binding, resolved GitHub target, pure PR state,
 /// cached parsed diff, mounted [`PullThreads`] entity, scroll handles, and background tasks.
 pub(super) struct ProjectPrs {
     root: Option<PathBuf>,
-    binding: Option<RepoBinding>,
+    binding: Option<RemoteResolver>,
     shown: bool,
     repository: Option<String>,
     remote_error: Option<String>,
@@ -342,7 +304,7 @@ impl ProjectPrs {
         shown: bool,
         cx: &mut Context<ProjectView>,
     ) {
-        let current_binding = repo.binding();
+        let current_binding = RemoteResolver::new(repo);
         let binding_changed = self.binding != current_binding || self.root.as_deref() != root;
         if binding_changed {
             self.root = root.map(Path::to_owned);
@@ -384,24 +346,17 @@ impl ProjectPrs {
     }
 
     fn resolve_remote(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
-        let Some(binding) = self.binding.clone() else {
+        let Some(resolver) = RemoteResolver::new(repo) else {
             return;
         };
-        let root = binding.root().to_path_buf();
-        let preferred_remote = repo
-            .state()
-            .and_then(|state| state.upstream.as_ref())
-            .and_then(|upstream| remote_name(&upstream.name))
-            .map(str::to_owned);
         self.remote_error = None;
         self.remote_task = Some(cx.spawn(async move |this, cx| {
+            let request = resolver.clone();
             let resolved = cx
-                .background_spawn(async move {
-                    read_github_repository(&root, preferred_remote.as_deref())
-                })
+                .background_spawn(async move { request.resolve(git) })
                 .await;
             this.update(cx, |view, cx| {
-                if !view.repo.is_current_binding(&binding) {
+                if !resolver.is_current(&view.repo) {
                     return;
                 }
                 view.prs.remote_task = None;

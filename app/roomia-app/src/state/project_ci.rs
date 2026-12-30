@@ -1,9 +1,9 @@
 //! Pure state of the Project tab's CI sub-tab: workflow runs, selected run's checks (jobs),
-//! normalized result states, duration formatting, GitHub remote parsing and stale-result
-//! rejection. No GPUI types and no I/O.
+//! normalized result states, duration formatting, and stale-result rejection.
+//! No GPUI types and no I/O.
 
 use chrono::DateTime;
-use roomia_core::github::{Github, Job, JobLog, Rerun, WorkflowRun};
+use roomia_core::github::{Job, JobLog, Rerun, WorkflowRun};
 
 /// Maximum bytes requested for a failing job log (well within `JobLog`'s 1 MiB cap).
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -174,58 +174,6 @@ fn parse_timestamp(text: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(text.trim())
         .ok()
         .map(|dt| dt.timestamp())
-}
-
-/// Extracts a `github.com` `owner/repository` from `git remote -v` output.
-/// Prefers `origin` when it points to `github.com`; otherwise returns the first valid
-/// `github.com` remote. Never returns credentials or non-GitHub hosts.
-pub fn parse_github_repository(remotes: &str) -> Option<String> {
-    let mut fallback = None;
-    for line in remotes.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Some(repo) = github_owner_repo(url) else {
-            continue;
-        };
-        if name == "origin" {
-            return Some(repo);
-        }
-        if fallback.is_none() {
-            fallback = Some(repo);
-        }
-    }
-    fallback
-}
-
-fn github_owner_repo(url: &str) -> Option<String> {
-    let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
-            return None;
-        }
-        let (authority, path) = rest.split_once('/')?;
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = host_port.split(':').next().unwrap_or(host_port);
-        (host, path)
-    } else {
-        let (left, path) = url.split_once(':')?;
-        if left.contains(['/', '\\']) {
-            return None;
-        }
-        let host = left.rsplit('@').next().unwrap_or(left);
-        (host, path)
-    };
-    if !matches!(
-        host.to_ascii_lowercase().as_str(),
-        "github.com" | "ssh.github.com"
-    ) {
-        return None;
-    }
-    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    Github::new(trimmed).ok()?;
-    Some(trimmed.to_owned())
 }
 
 /// Load status of the workflow runs list.
@@ -1205,18 +1153,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_remotes_with_origin_priority() {
-        let remotes = "\
-upstream\thttps://github.com/org/upstream.git (fetch)\n\
-origin\tgit@github.com:me/fork.git (fetch)\n\
-origin\tgit@github.com:me/fork.git (push)\n";
-        assert_eq!(parse_github_repository(remotes).as_deref(), Some("me/fork"));
+    fn changing_repository_clears_selection_and_rejects_old_replies() {
+        let mut state = ProjectCiState::new();
+        let runs = state.begin_runs_load();
+        state.apply_runs(
+            runs,
+            Ok(vec![sample_run(1, "Old", Some("main"), Some("success"))]),
+        );
+        let jobs = state.select_run(1).unwrap();
+        let refresh = state.begin_runs_load();
 
-        let ssh = "upstream\tssh://git@ssh.github.com:443/org/repo.git (fetch)\n";
-        assert_eq!(parse_github_repository(ssh).as_deref(), Some("org/repo"));
-
-        let other = "origin\thttps://gitlab.com/org/repo.git (fetch)\n";
-        assert_eq!(parse_github_repository(other), None);
+        state.reset();
+        assert!(state.runs().is_empty());
+        assert_eq!(state.selected_run_id(), None);
+        assert!(!state.apply_runs(refresh, Ok(Vec::new())));
+        assert!(!state.apply_jobs(jobs, 1, Ok(Vec::new())));
     }
 
     #[test]

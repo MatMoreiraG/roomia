@@ -359,7 +359,7 @@
 "ci.log_search_clear" = "Limpar"
 "ci.log_search_placeholder" = "Buscar no log…"
 "ci.log_truncated" = "Truncado em 256 KB"
-"ci.no_github_remote" = "Este projeto não tem um remoto no github.com."
+"ci.no_github_remote" = "Este projeto não tem um remoto do GitHub."
 "ci.refresh" = "Atualizar"
 "ci.refreshing" = "Atualizando…"
 "ci.rerun_all" = "Reexecutar tudo"
