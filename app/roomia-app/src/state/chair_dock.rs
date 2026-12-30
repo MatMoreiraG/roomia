@@ -3,7 +3,25 @@
 //! to the chat controller; a conversation is named by room and job id, never by chair number,
 //! because another job can take the chair.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
+};
+
+/// Conversations whose view is remembered after they close; the oldest goes first.
+const VIEWS_KEPT: usize = 16;
+
+/// How a conversation was left, so that opening it again shows the same place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeptView {
+    pub expanded: HashSet<String>,
+    /// Pixels from the top; used only when `follow` is false.
+    pub scroll: f32,
+    pub follow: bool,
+    pub new_messages: bool,
+    /// The newest row then, to tell whether something arrived since.
+    pub last_row: Option<String>,
+}
 
 /// The smallest share of the area below the top cards a resized dock may have.
 pub const MIN_SHARE: f32 = 0.46;
@@ -29,6 +47,8 @@ pub struct ChairDock {
     share: Option<f32>,
     /// The conversation shown last, which raising without a choice opens again.
     last: Option<Seat>,
+    /// The views of closed conversations, oldest first.
+    views: VecDeque<(Seat, KeptView)>,
 }
 
 impl ChairDock {
@@ -51,6 +71,26 @@ impl ChairDock {
             room: room.to_owned(),
             job_id: job_id.to_owned(),
         });
+    }
+
+    /// Keeps the view of a conversation that is closing.
+    pub fn keep(&mut self, room: &Path, job_id: &str, view: KeptView) {
+        self.views.retain(|(seat, _)| !seat.is((room, job_id)));
+        if self.views.len() == VIEWS_KEPT {
+            self.views.pop_front();
+        }
+        let seat = Seat {
+            room: room.to_owned(),
+            job_id: job_id.to_owned(),
+        };
+        self.views.push_back((seat, view));
+    }
+
+    pub fn kept(&self, room: &Path, job_id: &str) -> Option<&KeptView> {
+        self.views
+            .iter()
+            .find(|(seat, _)| seat.is((room, job_id)))
+            .map(|(_, view)| view)
     }
 
     /// The seat to open when the dock is raised without choosing one: the last one shown while

@@ -373,6 +373,10 @@ impl RoomiaApp {
             cx.notify();
             return;
         }
+        if let ChatEvent::Open(target) = event {
+            self.open_tag(room, target, cx);
+            return;
+        }
         let Some(follow) = self.leader_chats.panes.get_mut(room) else {
             return;
         };

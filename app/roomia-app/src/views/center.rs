@@ -76,7 +76,7 @@ pub(super) struct Center {
     busy_elsewhere: Vec<BusyChair>,
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
-    dock: ChairDock,
+    pub(super) dock: ChairDock,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
     close_prompt: Option<PaneClosePrompt>,
 }
