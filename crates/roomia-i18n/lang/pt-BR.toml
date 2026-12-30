@@ -316,7 +316,6 @@
 "project.changes_empty" = "A lista de alterações ainda não aparece aqui."
 "project.prs_empty" = "Os pull requests ainda não aparecem aqui."
 "project.ci_empty" = "As execuções de CI ainda não aparecem aqui."
-"project.commits_empty" = "O histórico de commits ainda não aparece aqui."
 "project.open_file" = "Abrir arquivo"
 "project.open_in_editor" = "Abrir no editor"
 "project.mode_code" = "Código"
@@ -1446,3 +1445,19 @@
 "merge.state.testing" = "testando"
 "merge.state.waiting" = "esperando"
 "merge.why.batch" = "lote de {count} · {why}"
+
+# Commits view
+"commits.badge_job" = "tarefa {id}"
+"commits.badge_leader" = "líder ({account})"
+"commits.badge_local" = "local"
+"commits.badge_unpushed" = "não enviado"
+"commits.empty" = "Este repositório ainda não tem commits."
+"commits.loading" = "Carregando commits..."
+"commits.loading_more" = "Carregando mais commits..."
+
+# Planning view in the leader pane
+"meeting.all_rooms" = "Todas as salas"
+"meeting.back_to_leader" = "Voltar ao líder"
+"meeting.open_planning" = "Abrir Planejamento"
+"meeting.planning" = "Planejamento"
+"meeting.room_list_placeholder" = "A lista de salas de Planejamento aparecerá aqui."
