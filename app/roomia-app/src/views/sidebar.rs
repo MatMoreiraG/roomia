@@ -459,7 +459,7 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let width = s.sidebar_width;
+        let width = s.sidebar_width_at(f32::from(window.viewport_size().width));
 
         let picking = self.sidebar_state.picking.is_some();
         let rooms_open = self.dropdown.open() == Some(TopCard::Rooms);
@@ -891,7 +891,7 @@ impl RoomiaApp {
                                         .id("new-room-error")
                                         .flex_1()
                                         .min_w_0()
-                                        .max_h(px(s.sidebar_width))
+                                        .max_h(px(width))
                                         .overflow_y_scroll()
                                         .text_color(hsla(c.bad))
                                         .child(error),

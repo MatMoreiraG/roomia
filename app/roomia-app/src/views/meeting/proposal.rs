@@ -12,9 +12,8 @@ use std::{
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Task, div,
-    prelude::FluentBuilder, px,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Task, div, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     adapter::capture,
@@ -22,9 +21,12 @@ use roomia_core::{
     meeting::{Meeting, Status, slots::Rooms},
 };
 
-use super::super::{
-    RoomiaApp, hsla,
-    widgets::{button, wrapped_tip},
+use super::{
+    super::{
+        RoomiaApp, hsla,
+        widgets::{button, wrapped_tip},
+    },
+    setup::{Glyph, glyph, spinner},
 };
 use crate::state::{leader_chat::CHAT_PROGRAM, meeting::SetupDraft};
 
@@ -440,17 +442,19 @@ impl RoomiaApp {
             .flex_none()
             .flex()
             .items_center()
-            .h(px(s.button + s.tiny))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.button))
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
             .border_1()
-            .border_color(hsla(if enabled { c.line } else { c.line_soft }))
-            .text_size(px(s.text_small))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if enabled { c.text } else { c.faint }))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.raised))
+            .text_size(px(13.0))
+            .text_color(hsla(c.muted))
+            .when(!enabled, |el| el.opacity(theme.opacity.disabled))
             .when(enabled, |el| {
                 el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
+                    .hover(|style| style.bg(hsla(c.quiet)).text_color(hsla(c.ink)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.request_proposal(&room_ask, &slot_ask, cx);
@@ -463,6 +467,13 @@ impl RoomiaApp {
                     self.fonts.ui.clone(),
                     s.chair_tooltip_width,
                 ))
+            })
+            .map(|el| {
+                if pending {
+                    el.child(spinner(theme))
+                } else {
+                    el.child(glyph(Glyph::Spark, 15.0, c.highlight))
+                }
             })
             .child(if pending {
                 words::choosing()
@@ -493,7 +504,7 @@ impl RoomiaApp {
                 if !ready {
                     return None;
                 }
-                (words::ready().to_owned(), c.accent_2)
+                (words::ready().to_owned(), c.teal)
             }
             Some(ProposalState::Sending) => (words::sending().to_owned(), c.faint),
             Some(ProposalState::Waiting) => (words::waiting().to_owned(), c.faint),
@@ -520,10 +531,13 @@ impl RoomiaApp {
         Some(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap(px(s.pad_small))
-                .text_size(px(s.text_small))
+                .text_size(px(12.0))
+                .when(run.is_none(), |el| {
+                    el.child(glyph(Glyph::Check, 14.0, c.teal))
+                })
                 .child(div().min_w_0().text_color(hsla(color)).child(text))
                 .children(cancel),
         )

@@ -11,9 +11,15 @@ use gpui::{
 };
 use roomia_core::meeting::Guest;
 
-use super::super::{
-    RoomiaApp, hsla,
-    widgets::{Icon, button, icon, modal_backdrop, modal_buttons, modal_card, modal_title, toggle},
+use super::{
+    super::{
+        RoomiaApp, hsla,
+        widgets::{
+            Icon, button, icon, modal_backdrop, modal_buttons, modal_card, modal_title, pressable,
+            toggle, wrapped_tip,
+        },
+    },
+    setup::{Glyph, glyph},
 };
 use crate::{
     state::{
@@ -26,7 +32,6 @@ use crate::{
 
 const DIALOG_WIDTH: f32 = 460.0;
 const ROLE_MAX_CHARS: usize = 30;
-const ROLE_BUTTON_MAX_WIDTH: f32 = 160.0;
 const BRIEF_MIN_HEIGHT: f32 = 140.0;
 const BRIEF_MAX_HEIGHT: f32 = 240.0;
 const SELECTION_ALPHA: f32 = 0.35;
@@ -132,34 +137,42 @@ impl RoomiaApp {
                 "planning-setup-instructions-{seat}-{}",
                 room.display()
             )))
-            .flex_none()
-            .max_w(px(ROLE_BUTTON_MAX_WIDTH))
+            .max_w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.button))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .items_start()
+            .gap(px(4.0))
+            .px(px(9.0))
+            .py(px(3.0))
+            .rounded(px(6.5))
+            .map(|el| pressable(el, theme, 6.5))
+            .tooltip(wrapped_tip(
+                format!("{} · {}", words::instructions(), guest.role).into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                s.chair_tooltip_width,
+            ))
             .child(
                 div()
-                    .min_w_0()
+                    .max_w_full()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(s.text_label))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(c.text))
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight(550.0))
+                    .text_color(hsla(c.ink))
                     .child(guest.role.clone()),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(s.tiny))
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.accent_2))
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(13.0))
+                    .text_color(hsla(c.highlight))
                     .child(words::instructions())
-                    .child("›"),
+                    .child(glyph(Glyph::Right, 13.0, c.highlight)),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {

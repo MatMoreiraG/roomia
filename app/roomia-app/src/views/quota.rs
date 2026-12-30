@@ -569,7 +569,7 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
             }
         },
     )
-    .h(px(s.quota_mark_height))
+    .h(px(s.quota_bar_height))
     .min_w(px(s.quota_bar_min_width))
     .flex_1()
 }

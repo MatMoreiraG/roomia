@@ -481,7 +481,7 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let sidebar = if self.sidebar_open {
-            s.sidebar_width
+            s.sidebar_width_at(self.leader_chats.window_width)
         } else {
             0.0
         };
