@@ -354,36 +354,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Returns the default [`Strength`] for a built-in adapter by looking it up in `Settings::default()`.
-    fn default_strength(adapter: &str) -> Option<&Strength> {
-        Self::default().0.get(adapter)
-    }
-
-    /// Returns the default routing tiers for a built-in adapter.
-    pub fn default_tiers(adapter: &str) -> Option<Vec<Tier>> {
-        Self::default_strength(adapter).map(|s| s.tiers.clone())
-    }
-
-    /// Returns the default enabled state for a built-in adapter.
-    pub fn default_enabled(adapter: &str) -> Option<bool> {
-        Self::default_strength(adapter).map(|s| s.enabled)
-    }
-
-    /// Returns the default weight for a built-in adapter.
-    pub fn default_weight(adapter: &str) -> Option<i64> {
-        Self::default_strength(adapter).map(|s| s.weight)
-    }
-
-    /// Returns the default role name for a built-in adapter.
-    pub fn default_role_name(adapter: &str) -> Option<String> {
-        Self::default_strength(adapter).map(|s| s.role.ceiling(adapter).name().to_owned())
-    }
-
-    /// Returns the default sandbox mode string for a built-in adapter.
-    pub fn default_sandbox_str(adapter: &str) -> Option<String> {
-        Self::default_strength(adapter).and_then(|s| s.sandbox.map(|mode| mode.as_str().to_owned()))
-    }
-
     pub fn load(room: &Path) -> Result<Self> {
         let path = room.join("routing.toml");
         match fs::read_to_string(&path) {

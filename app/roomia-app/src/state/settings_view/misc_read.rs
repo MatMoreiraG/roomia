@@ -513,6 +513,7 @@ pub(super) fn read_routing_with(
     };
     let trusted = role_policy.as_ref().is_some_and(|policy| policy.trusted);
     let pin_state = settings_models::load_pin_state(room);
+    let defaults = route::Settings::default();
     let groups = accounts
         .into_iter()
         .map(|name| {
@@ -534,14 +535,16 @@ pub(super) fn read_routing_with(
             if let Some(settings) = &routing_settings {
                 let adapter = settings.adapter(&name);
                 // For extra accounts not in routing.toml, use the registered account's adapter
-                let effective_adapter = adapter
-                    .map(str::to_owned)
-                    .or_else(|| registered_adapters.get(&name).cloned());
+                let effective_adapter =
+                    adapter.or_else(|| registered_adapters.get(&name).map(String::as_str));
+                let ranking = settings
+                    .ranking(&name)
+                    .or_else(|| defaults.ranking(effective_adapter?));
                 let fields = table
                     .as_ref()
                     .and_then(|table| table.get(&name))
                     .and_then(toml::Value::as_table);
-                let adapter_for_fields = effective_adapter.as_deref().unwrap_or(&name);
+                let adapter_for_fields = effective_adapter.unwrap_or(&name);
                 rows.extend(
                     routing_fields(adapter_for_fields)
                         .map(|field| {
@@ -552,7 +555,7 @@ pub(super) fn read_routing_with(
                                 None => fields.get(field.key),
                             });
                             let value = match (field.key, raw) {
-                                ("adapter", _) => effective_adapter.unwrap_or_default(),
+                                ("adapter", _) => effective_adapter.unwrap_or_default().to_owned(),
                                 ("config_dir", _) => settings
                                     .config_dir(&name)
                                     .map_or_else(String::new, |dir| dir.display().to_string()),
@@ -560,60 +563,19 @@ pub(super) fn read_routing_with(
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
                                 ("tiers", None) => {
-                                    if let Some((tiers, _, _)) = settings.ranking(&name) {
+                                    ranking.map_or_else(String::new, |(tiers, _, _)| {
                                         tiers
                                             .iter()
                                             .map(|tier| tier.name())
                                             .collect::<Vec<_>>()
                                             .join(", ")
-                                    } else if let Some(adapter) = effective_adapter.as_deref() {
-                                        route::Settings::default_tiers(adapter)
-                                            .map_or_else(String::new, |tiers| {
-                                                tiers
-                                                    .iter()
-                                                    .map(|tier| tier.name())
-                                                    .collect::<Vec<_>>()
-                                                    .join(", ")
-                                            })
-                                    } else {
-                                        String::new()
-                                    }
+                                    })
                                 }
                                 ("enabled", None) => {
-                                    if let Some((_, enabled, _)) = settings.ranking(&name) {
-                                        enabled.to_string()
-                                    } else if let Some(adapter) = effective_adapter.as_deref() {
-                                        route::Settings::default_enabled(adapter)
-                                            .unwrap_or(true)
-                                            .to_string()
-                                    } else {
-                                        "true".to_string()
-                                    }
+                                    ranking.is_some_and(|(_, enabled, _)| enabled).to_string()
                                 }
-                                ("weight", None) => {
-                                    if let Some((_, _, weight)) = settings.ranking(&name) {
-                                        weight.to_string()
-                                    } else if let Some(adapter) = effective_adapter.as_deref() {
-                                        route::Settings::default_weight(adapter)
-                                            .map_or_else(String::new, |w| w.to_string())
-                                    } else {
-                                        String::new()
-                                    }
-                                }
-                                ("role", None) => {
-                                    if let Some(adapter) = effective_adapter.as_deref() {
-                                        route::Settings::default_role_name(adapter).unwrap_or_default()
-                                    } else {
-                                        String::new()
-                                    }
-                                }
-                                ("sandbox", None) => {
-                                    if let Some(adapter) = effective_adapter.as_deref() {
-                                        route::Settings::default_sandbox_str(adapter).unwrap_or_default()
-                                    } else {
-                                        String::new()
-                                    }
-                                }
+                                ("weight", None) => ranking
+                                    .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
                                 _ => String::new(),
                             };
                             let (field, role_menu) = if field.key == "role" {
