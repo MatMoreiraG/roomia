@@ -1065,7 +1065,8 @@ The security review gate, before each next step opens:
   a plugin's log at the times of seven days of jobs and restarts, is killed in the middle of
   writes, comes back and changes version. The log must verify, and one changed record must be
   named. The repository holds an invented week, which describes the format. The owner runs it on
-  the times of the real room, in a file that stays on the owner's machine:
+  the times of the real room, in a file that stays on the owner's machine and is named by its full
+  path. A test that is interrupted leaves those times in the system's temporary folder.
   `ROOMIA_PLUGIN_TIMELINE=FILE cargo test -p roomia-plugin-log --lib week -- --nocapture`.
 - Every finding fixed or accepted by the owner in writing.
 - The record goes in `docs/plugins/reviews/step-N.md`. There is no step switch in the code yet. It

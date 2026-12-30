@@ -10,7 +10,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Write as _},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -92,19 +92,37 @@ fn with_trouble(events: Vec<(DateTime<Utc>, Event)>) -> Vec<(DateTime<Utc>, Even
     all
 }
 
-/// One run of the plugin in a process of its own. Kills it in the middle of its last write when
-/// `crash` is set.
+/// Ends the plugin's process with the test, also when the test fails.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Bytes in every segment of the log.
+fn length(dir: &Path) -> u64 {
+    let paths = segments(dir, ID).unwrap();
+    let size = |path| fs::metadata(path).map_or(0, |file| file.len());
+    paths.iter().map(size).sum()
+}
+
+/// One run of the plugin in a process of its own. A crash is its last event and kills it in the
+/// middle of a write.
 fn session(dir: &Path, version: &str, events: &[(DateTime<Utc>, Event)]) {
-    let cutting = dir.join("cutting");
-    let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "week::plugin_process", "--ignored"])
-        .env(DIR, dir)
-        .env(VERSION, version)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
+    let mut child = Process(
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "week::plugin_process", "--ignored"])
+            .env(DIR, dir)
+            .env(VERSION, version)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
     for (at, event) in events {
         let word = if *event == Event::Crash {
             "crash"
@@ -115,34 +133,37 @@ fn session(dir: &Path, version: &str, events: &[(DateTime<Utc>, Event)]) {
     }
     drop(input);
     if !events.iter().any(|(_, event)| *event == Event::Crash) {
-        assert!(child.wait().unwrap().success(), "the plugin process failed");
-        return;
-    }
-    // Wait until the write starts, then until part of it reached the files. How much differs, so
-    // the crashes of a week also fall around a rotation.
-    let limit = Instant::now() + Duration::from_secs(60);
-    while !cutting.exists() {
         assert!(
-            child.try_wait().unwrap().is_none(),
+            child.0.wait().unwrap().success(),
             "the plugin process failed"
         );
-        assert!(Instant::now() < limit, "the plugin process is stuck");
-        thread::yield_now();
+        return;
     }
-    let length = || -> u64 {
-        let paths = segments(dir, ID).unwrap();
-        paths
-            .iter()
-            .map(|path| fs::metadata(path).map_or(0, |file| file.len()))
-            .sum()
+    let cutting = dir.join("cutting");
+    let limit = Instant::now() + Duration::from_secs(120);
+    let mut wait = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "the plugin process failed"
+            );
+            assert!(Instant::now() < limit, "the plugin process is stuck");
+        }
     };
-    let before = length();
+    // Wait until the write starts, then until part of it reached the files. How much differs, so
+    // the crashes of a week also fall around a rotation.
+    let before = || -> Option<u64> {
+        fs::read_to_string(&cutting)
+            .ok()?
+            .strip_suffix('.')?
+            .parse()
+            .ok()
+    };
+    wait(&|| before().is_some());
+    let before = before().unwrap();
     let part = before * 7 % (2 * SEGMENT_BYTES);
-    while length() <= before + part {
-        assert!(Instant::now() < limit, "the plugin process is stuck");
-    }
-    let _ = child.kill();
-    child.wait().unwrap();
+    wait(&|| length(dir) > before + part);
+    drop(child);
     fs::remove_file(cutting).unwrap();
 }
 
@@ -170,6 +191,8 @@ fn plugin_process() {
     };
     let options = Options {
         max_segment_bytes: SEGMENT_BYTES,
+        // Only the flushes below: a slow machine must not write the cut records early.
+        flush_interval: Duration::MAX,
         ..Options::default()
     };
     let mut writer = Writer::open(dir, plugin, start, options).unwrap();
@@ -184,7 +207,7 @@ fn plugin_process() {
                 let entry = Entry::new(Kind::Call, "storage.set");
                 writer.append(entry.args("", &n.to_le_bytes())).unwrap();
             }
-            fs::write(dir.join("cutting"), "").unwrap();
+            fs::write(dir.join("cutting"), format!("{}.", length(dir))).unwrap();
             writer.flush().unwrap();
             // Without close: whatever the kill misses here, it is still a crash.
             loop {
@@ -210,6 +233,7 @@ fn plugin_process() {
 #[test]
 fn a_week_of_use_verifies_and_one_changed_record_shows() {
     let events = with_trouble(timeline());
+    assert!(!events.is_empty(), "the timeline is empty");
     let count = |wanted: Event| events.iter().filter(|(_, e)| *e == wanted).count();
     let (jobs, crashes) = (count(Event::Job), count(Event::Crash));
     let days = (events.last().unwrap().0 - events[0].0).num_hours() as f64 / 24.0;
@@ -220,25 +244,30 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let mut versions = vec!["1.0.0".to_owned()];
+    let mut version = "1.0.0";
     let mut run = Vec::new();
-    for (at, event) in &events {
-        let version = versions.last().unwrap().clone();
+    // The version and time of every job that was sent.
+    let mut sent = Vec::new();
+    // The last job comes again at the end, so that every crash has a session after it.
+    let last = [(events.last().unwrap().0, Event::Job)];
+    for (at, event) in events.iter().chain(&last) {
         match event {
-            Event::Job => run.push((*at, Event::Job)),
+            Event::Job => {
+                sent.push((version, crate::format_time(*at)));
+                run.push((*at, Event::Job));
+            }
             Event::Crash => {
                 run.push((*at, Event::Crash));
-                session(dir, &version, &std::mem::take(&mut run));
+                session(dir, version, &std::mem::take(&mut run));
             }
-            Event::Restart | Event::Update(_) => session(dir, &version, &std::mem::take(&mut run)),
-        }
-        if let Event::Update(version) = event {
-            versions.push(version.clone());
+            Event::Restart => session(dir, version, &std::mem::take(&mut run)),
+            Event::Update(next) => {
+                session(dir, version, &std::mem::take(&mut run));
+                version = next;
+            }
         }
     }
-    // The last session ends well, so that every crash has a session after it.
-    run.push(events.last().unwrap().clone());
-    session(dir, versions.last().unwrap(), &run);
+    session(dir, version, &run);
 
     let report = verify(dir, ID).unwrap();
     assert!(report.is_intact(), "{}", report.summary());
@@ -250,21 +279,24 @@ fn a_week_of_use_verifies_and_one_changed_record_shows() {
     assert!(report.anchors > 0);
     assert!(report.segments.len() > 1, "the log never rotated");
     let records = show(dir, ID, &Filter::default()).unwrap().records;
-    let of = |call: &str| records.iter().filter(|record| record.call == call).count();
-    assert!(of("room-status.jobs") >= jobs, "a crash lost a job");
+    let jobs: Vec<_> = records
+        .iter()
+        .filter(|record| record.call == "room-status.jobs")
+        .map(|record| (record.version.as_str(), record.at.clone()))
+        .collect();
+    assert!(
+        jobs == sent,
+        "a job is missing, or not at its time or version"
+    );
     let cut = records
         .iter()
         .filter(|record| record.call == crate::RECOVER_CALL)
         .filter(|record| !record.args.starts_with("torn_bytes=0 "))
         .count();
-    assert!(
-        versions
-            .iter()
-            .all(|v| records.iter().any(|r| r.version == *v))
-    );
     eprintln!(
-        "{days:.1} days, {jobs} jobs, {crashes} crashes ({cut} cut a record in half), {} records in \
+        "{days:.1} days, {} jobs, {crashes} crashes ({cut} cut a record in half), {} records in \
          {} segments, {} anchors: ok",
+        jobs.len(),
         report.records,
         report.segments.len(),
         report.anchors
