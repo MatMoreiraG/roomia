@@ -62,6 +62,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # format = "cargo fmt --all"  # or a list run in order; formats a job's own files before they are committed
 # skip_docs_tests = false  # true: a change of only Markdown and docs/ pages lands without tests
 # batch = false  # true: test up to four queued jobs in one run and land them as one merge commit
+# keep_awake = true  # no idle sleep while a job is tested or landed (Linux, macOS); you can still suspend
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified
 # always = []  # folders always tested, e.g. ["."]

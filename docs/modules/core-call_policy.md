@@ -79,7 +79,13 @@ Temporary values parsed from `[calls]` in `room.toml`.
 `None`, `Leader` (default), `Always`: whether the leader reviews before landing. `Leader` holds a job only when it left the files or shell commands it declared, `Always` holds every job that changed something.
 
 ### `MergePolicy`
-Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `skip_docs_tests` (default false: a change of only Markdown and `docs/` pages is tested; true lands it without tests), `batch` (default false: every job merges alone), `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default). `take(table)` parses and validates.
+Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `skip_docs_tests` (default false: a change of only Markdown and `docs/` pages is tested; true lands it without tests), `batch` (default false: every job merges alone), `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default), `keep_awake` (default true, see below). `take(table)` parses and validates.
+
+`keep_awake`: the process that holds the merge queue's turn (testing or landing) holds off idle sleep and releases it when the turn ends, also on an error or if the process dies (`power.rs`). An idle room holds nothing. A suspend you ask for, a closed lid, low battery and shutdown are never blocked. A missing program or service is noted once in the job's merge log and the merge goes on.
+
+- Linux: `systemd-inhibit --what=idle --mode=block`. It stops logind's `IdleAction` and idle daemons that read logind's idle inhibitors, such as hypridle unless its `ignore_systemd_inhibit` is true. swayidle does not read them, and a desktop that suspends through its own idle timer may not either.
+- macOS: `caffeinate -i -w PID`.
+- Windows and other systems: not supported.
 
 ### `TestPolicy`
 Settings from `[tests]`: `command`, `always` folders, `env`, `folders` map.
