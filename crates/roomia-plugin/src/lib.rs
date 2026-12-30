@@ -11,6 +11,8 @@ mod list_file;
 pub mod manifest;
 pub mod market;
 mod net;
+#[cfg(fuzzing)]
+pub use net::fuzz_response;
 pub mod revocation;
 pub mod room_status;
 pub mod settings;

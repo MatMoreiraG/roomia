@@ -1,0 +1,49 @@
+# The fuzz run of the plugin security review (docs/plugin-design.md section 10). Started by hand.
+# This repository is public, so a crash is never printed or uploaded in the clear: the log says
+# only that there was one, and its input is encrypted for whoever holds the certificate's key.
+name: fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target, on 4 cores each
+        default: "8100"
+      certificate:
+        description: PEM certificate in base64, to encrypt a crash for its key's holder
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [manifest, frame, archive, response, log]
+    env:
+      TARGET: ${{ matrix.target }}
+      SECONDS_EACH: ${{ inputs.seconds }}
+      CERTIFICATE: ${{ inputs.certificate }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      # The versions roomia ships, not the newest ones.
+      - run: cp Cargo.lock fuzz/ && cargo +nightly fuzz build "$TARGET"
+      - name: Fuzz
+        run: fuzz/run.sh "$TARGET" "$SECONDS_EACH" | tee "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt the crash
+        if: failure() && env.CERTIFICATE != ''
+        run: |
+          base64 -d <<< "$CERTIFICATE" > certificate.pem
+          tar -C "$RUNNER_TEMP" -c fuzz | openssl cms -encrypt -binary -aes256 -outform DER -out crash.cms certificate.pem
+      - uses: actions/upload-artifact@v4
+        if: failure() && env.CERTIFICATE != ''
+        with:
+          name: crash-${{ matrix.target }}
+          path: crash.cms
