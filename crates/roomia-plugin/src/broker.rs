@@ -1688,7 +1688,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let body = format!("cp after.toml {}\nexit 3", grants::FILE_NAME);
+        // The first request comes once the broker has read the grants.
+        let body = format!(
+            "head -c 1 > /dev/null\ncp after.toml {}\nexit 3",
+            grants::FILE_NAME
+        );
         let (result, starts) = supervised(&mut broker, dir.path(), &body);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("was not restarted"), "{error}");
