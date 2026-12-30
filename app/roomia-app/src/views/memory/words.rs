@@ -92,6 +92,12 @@ pub fn day_pages() -> &'static str {
 pub fn agent_pages() -> &'static str {
     t("memory.agent_pages", "Agent pages")
 }
+pub fn page_count(count: usize) -> String {
+    match count {
+        1 => t("memory.page_count_one", "1 page").to_owned(),
+        _ => t("memory.page_count", "{count} pages").replace("{count}", &thousands(count as u64)),
+    }
+}
 pub fn empty_notes() -> &'static str {
     t("memory.empty_notes", "Empty notes")
 }
@@ -157,6 +163,12 @@ pub fn free() -> &'static str {
 }
 pub fn start_rebuild() -> &'static str {
     t("memory.start_rebuild", "Rebuild")
+}
+pub fn rebuilding_summaries() -> &'static str {
+    t("memory.rebuilding_summaries", "Rebuilding summary pages…")
+}
+pub fn nothing_to_rebuild() -> &'static str {
+    t("memory.nothing_to_rebuild", "Nothing to rebuild")
 }
 pub fn start_writing() -> &'static str {
     t("memory.start_writing", "Start writing")
