@@ -449,10 +449,8 @@ impl RoomiaApp {
                 }
                 if let Some(tab) = this.meetings.tab_mut(&room_path) {
                     tab.finish_room_save(result);
-                    if let Some(warning) = warning
-                        && let Some(token) = tab.begin_refresh()
-                    {
-                        tab.apply_refresh(token, Err(warning));
+                    if let Some(warning) = warning {
+                        tab.set_room_warning(warning);
                     }
                 }
                 this.sync_planning_leader(&room_path);
@@ -516,6 +514,16 @@ impl RoomiaApp {
                     .text_color(hsla(c.faint))
                     .child(words::slots_available(available, total)),
             );
+
+        // Nothing is known about the rooms before the first read.
+        let loaded = tab.is_loaded();
+        if !loaded {
+            header = div()
+                .text_size(px(s.text_title))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.text))
+                .child(words::rooms_title());
+        }
 
         if available > 0 {
             let room_path = room.to_owned();
@@ -673,7 +681,7 @@ impl RoomiaApp {
             .flex_col()
             .child(header);
 
-        if let Some(error) = tab.load_error() {
+        for error in [tab.load_error(), tab.room_warning()].into_iter().flatten() {
             content = content.child(
                 div()
                     .pt(px(s.pad_small))
@@ -683,7 +691,53 @@ impl RoomiaApp {
             );
         }
 
-        content = content.child(in_progress).child(recent_section);
+        if loaded {
+            content = content.child(in_progress).child(recent_section);
+        } else if tab.is_first_load() {
+            content = content.child(note(theme, words::loading()));
+        }
+
+        let damaged = tab.damaged_records();
+        if !damaged.is_empty() {
+            let mut section = div().flex().flex_col().child(
+                div()
+                    .mt(px(26.))
+                    .mb(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(14.))
+                    .text_color(hsla(c.text))
+                    .child(words::damaged_records(damaged.len())),
+            );
+            for record in damaged {
+                let problems = if record.problems.is_empty() {
+                    words::unreadable().to_owned()
+                } else {
+                    record.problems.join("\n")
+                };
+                section = section.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(16.))
+                        .mb(px(7.))
+                        .rounded(px(6.48))
+                        .bg(hsla(c.quiet))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(hsla(c.text))
+                                .child(record.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(hsla(c.warn))
+                                .child(problems),
+                        ),
+                );
+            }
+            content = content.child(section);
+        }
 
         div()
             .id(SharedString::from(format!(
@@ -1000,6 +1054,16 @@ mod words {
 
     use crate::state::meeting::RoomNameError;
 
+    pub fn loading() -> &'static str {
+        t("meeting.rooms_loading", "Loading meeting rooms…")
+    }
+    pub fn damaged_records(count: usize) -> String {
+        t("meeting.damaged_records", "Damaged records ({count})")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn unreadable() -> &'static str {
+        t("meeting.damaged_unreadable", "This file cannot be read.")
+    }
     pub fn add_room() -> &'static str {
         t("meeting.room_add", "Add room")
     }

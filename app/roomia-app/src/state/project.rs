@@ -149,6 +149,10 @@ pub struct ProjectTab {
     removed: bool,
     /// 1-based line cursor, and the first visible line.
     cursor: u32,
+    /// The other end of the line selection, which runs to the cursor; `None` selects nothing.
+    anchor: Option<u32>,
+    /// The left button went down on a line and is still held.
+    dragging: bool,
     file_scroll: u32,
 
     blame_on: bool,
@@ -173,6 +177,8 @@ impl ProjectTab {
             tree_keys: false,
             removed: false,
             cursor: 1,
+            anchor: None,
+            dragging: false,
             file_scroll: 0,
             blame_on,
             blame: BlameState::Off,
@@ -380,6 +386,7 @@ impl ProjectTab {
         self.bump_blame();
         self.removed = false;
         self.cursor = 1;
+        self.clear_selection();
         self.file_scroll = 0;
         self.card = None;
         self.file = Some(file);
@@ -388,6 +395,7 @@ impl ProjectTab {
     fn close_file_state(&mut self) {
         self.bump_blame();
         self.file = None;
+        self.clear_selection();
         self.removed = false;
         self.card = None;
     }
@@ -416,13 +424,63 @@ impl ProjectTab {
         self.bump_blame();
         self.removed = false;
         let lines = file.line_count();
+        // The same line numbers may hold other text now.
+        self.clear_selection();
         self.cursor = self.cursor.clamp(1, lines.max(1));
         self.file_scroll = self.file_scroll.min(lines.saturating_sub(1));
         self.card = self.card.filter(|line| *line <= lines);
         self.file = Some(file);
     }
 
+    /// Moves the cursor and drops the line selection.
     pub fn set_cursor(&mut self, line: u32) {
+        self.anchor = None;
+        self.move_cursor(line);
+    }
+
+    /// Selects from where the selection began (else the cursor) to `line`.
+    pub fn extend_selection(&mut self, line: u32) {
+        self.anchor.get_or_insert(self.cursor);
+        self.move_cursor(line);
+    }
+
+    /// The first and last selected line (1-based).
+    pub fn selection(&self) -> Option<(u32, u32)> {
+        let anchor = self.anchor?;
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    /// `false` when nothing was selected.
+    pub fn clear_selection(&mut self) -> bool {
+        self.dragging = false;
+        self.anchor.take().is_some()
+    }
+
+    /// The left button went down on `line`; with `extend` (Shift) the selection grows to it.
+    pub fn press_line(&mut self, line: u32, extend: bool) {
+        if extend {
+            self.extend_selection(line);
+        } else {
+            self.set_cursor(line);
+        }
+        self.dragging = true;
+    }
+
+    /// The pointer is over `line`, the left button held or not.
+    pub fn drag_to(&mut self, line: u32, held: bool) -> bool {
+        self.dragging &= held;
+        if !self.dragging || line == self.cursor {
+            return false;
+        }
+        self.extend_selection(line);
+        true
+    }
+
+    pub fn release_line(&mut self) {
+        self.dragging = false;
+    }
+
+    fn move_cursor(&mut self, line: u32) {
         let lines = self.file.as_ref().map_or(0, OpenFile::line_count);
         self.cursor = line.clamp(1, lines.max(1));
         self.keep_cursor_visible();
@@ -896,6 +954,32 @@ mod tests {
         assert!(tab.file().is_none());
         tab.key(Key::Backspace, &idx);
         assert_eq!(tab.selected(), 0);
+    }
+
+    #[test]
+    fn drag_and_shift_select_a_line_range_until_the_cursor_moves() {
+        let mut tab = ProjectTab::new(false);
+        tab.show_file(text("z.txt", 10));
+        assert_eq!(tab.selection(), None);
+        tab.press_line(5, false);
+        assert_eq!(tab.selection(), None);
+        assert!(tab.drag_to(2, true));
+        assert_eq!(tab.selection(), Some((2, 5)));
+        assert!(!tab.drag_to(8, false));
+        assert!(!tab.drag_to(8, true));
+        assert_eq!(tab.selection(), Some((2, 5)));
+        tab.press_line(9, true);
+        assert_eq!(tab.selection(), Some((5, 9)));
+        tab.extend_selection(99);
+        assert_eq!(tab.selection(), Some((5, 10)));
+        tab.set_cursor(3);
+        assert_eq!(tab.selection(), None);
+        tab.extend_selection(4);
+        tab.file_changed(text("z.txt", 10));
+        assert_eq!(tab.selection(), None);
+        tab.extend_selection(6);
+        tab.close_file();
+        assert_eq!(tab.selection(), None);
     }
 
     #[test]

@@ -13,11 +13,12 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Font,
-    FontWeight, HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem, IntoElement,
-    ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, RenderImage, Resource,
-    ScrollStrategy, SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle,
-    Window, canvas, div, img, point, prelude::*, px, relative, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    Font, FontWeight, HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem,
+    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, ParentElement, Render, RenderImage, Resource, ScrollStrategy, SharedString, Styled,
+    StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas, div, img, point,
+    prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -237,6 +238,8 @@ pub(super) struct ProjectView {
     tokens: TokenWindow,
     /// A file is being read off-thread. Dropping the task cancels it.
     loading: Option<Task<()>>,
+    /// A whole file is being read for the clipboard.
+    copying: Option<Task<()>>,
     blame_work: Option<BlameWork>,
     attribution: BlameAttribution,
     blame_save: Option<Task<()>>,
@@ -292,6 +295,7 @@ impl ProjectView {
             file_scroll: UniformListScrollHandle::new(),
             tokens: TokenWindow::default(),
             loading: None,
+            copying: None,
             blame_work: None,
             attribution: HashMap::new(),
             blame_save: None,
@@ -379,6 +383,7 @@ impl ProjectView {
             self.drop_file();
             self.preview = ProjectPreview::default();
             self.loading = None;
+            self.copying = None;
             self.notice = None;
         } else if room_changed {
             self.claims.clear();

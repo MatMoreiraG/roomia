@@ -23,7 +23,7 @@ use gpui::{
 };
 use roomia_core::meeting::{Seat, slots::Rooms};
 
-use super::{Details, RoomiaApp, widgets::wrapped_tip};
+use super::{Details, RoomiaApp, Tab, widgets::wrapped_tip};
 use crate::state::{
     meeting::{Operation, Operations, PlanningTab, RefreshOutcome},
     meeting_catalog::{self, ParticipantCatalog},
@@ -43,8 +43,10 @@ pub(super) struct MeetingViews {
     catalogs: HashMap<PathBuf, ParticipantCatalog>,
     /// Transient UI state for the meeting setup form per workspace room.
     setup: HashMap<PathBuf, setup::SetupUiState>,
-    /// In-flight background [`Rooms::load`] + catalog load tasks per workspace room.
+    /// In-flight background [`Rooms::load`] tasks per workspace room, with the catalog on entry.
     refresh_tasks: HashMap<PathBuf, Task<()>>,
+    /// Whether the loop that refreshes the visible Planning views runs.
+    watching: bool,
     /// Starts and Resumes in flight and their failures.
     operations: Operations,
     /// The task of each operation in `operations`. It outlives the view.
@@ -81,7 +83,11 @@ impl MeetingViews {
 
     pub(super) fn leave(&mut self, room: &Path) -> bool {
         self.close_role(room);
-        self.refresh_tasks.remove(room);
+        if self.refresh_tasks.remove(room).is_some()
+            && let Some(tab) = self.tabs.get_mut(room)
+        {
+            tab.invalidate_refresh();
+        }
         if let Some(ui) = self.setup.get_mut(room) {
             ui.clear_transient();
         }
@@ -202,6 +208,7 @@ impl RoomiaApp {
             self.meetings.ensure_setup_ui(room, cx);
             self.sync_planning_leader(room);
             self.refresh_planning(room, cx);
+            self.watch_planning(cx);
         }
         if self.shell.selected() == Some(room) {
             self.focus_leader_pane(window, cx);
@@ -266,6 +273,72 @@ impl RoomiaApp {
                     && outcome != RefreshOutcome::Stale
                 {
                     this.meetings.set_catalog(&room_path, catalog);
+                    this.sync_planning_leader(&room_path);
+                    cx.notify();
+                }
+            });
+        });
+        self.meetings.refresh_tasks.insert(room.to_owned(), task);
+    }
+
+    /// Reads the visible Planning views again while any is open, so that what other programs do
+    /// to their meetings shows.
+    fn watch_planning(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.meetings.watching, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.room_ms))
+                else {
+                    return;
+                };
+                cx.background_executor().timer(every).await;
+                let watching = this.update(cx, |this, cx| {
+                    this.meetings.watching = !this.meetings.open.is_empty();
+                    // The chair chat covers the panes unless it is docked beside them.
+                    if this.shown_tab() == Tab::Leader
+                        && (this.chat.is_none() || this.docked_chat().is_some())
+                    {
+                        for room in this.visible_pane_rooms() {
+                            if this.meetings.is_open(&room) {
+                                this.poll_planning(&room, cx);
+                            }
+                        }
+                    }
+                    this.meetings.watching
+                });
+                if !matches!(watching, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the rooms of `room` again, repainting only when they changed.
+    fn poll_planning(&mut self, room: &Path, cx: &mut Context<Self>) {
+        let Some(tab) = self.meetings.tab_mut(room) else {
+            return;
+        };
+        let revision = tab.revision();
+        let Some(token) = tab.begin_poll() else {
+            return;
+        };
+        let room_path = room.to_owned();
+        let load_path = room_path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Rooms::load(&load_path).map_err(|error| format!("{error:#}")) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(tab) = this.meetings.tab_mut(&room_path) else {
+                    return;
+                };
+                tab.apply_refresh(token, result);
+                if tab.revision() != revision {
                     this.sync_planning_leader(&room_path);
                     cx.notify();
                 }

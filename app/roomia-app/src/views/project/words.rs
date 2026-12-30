@@ -75,6 +75,34 @@ pub fn sub_commits() -> &'static str {
 pub fn back_to_files() -> &'static str {
     t("project.back_to_files", "Back to files")
 }
+pub fn copy_file() -> &'static str {
+    t("project.copy_file", "Copy file")
+}
+pub fn copy_selection() -> &'static str {
+    t("project.copy_selection", "Copy selection")
+}
+pub fn copied_file(size: &str) -> String {
+    t("project.copied_file", "Copied the whole file ({size})").replace("{size}", size)
+}
+pub fn copied_lines(first: u32, last: u32) -> String {
+    t("project.copied_lines", "Copied lines {first}–{last}")
+        .replace("{first}", &first.to_string())
+        .replace("{last}", &last.to_string())
+}
+pub fn copy_binary() -> &'static str {
+    t("project.copy_binary", "Binary file: nothing was copied")
+}
+pub fn copy_not_utf8() -> &'static str {
+    t("project.copy_not_utf8", "Not UTF-8: nothing was copied")
+}
+pub fn copy_too_large(size: &str, limit: &str) -> String {
+    t(
+        "project.copy_too_large",
+        "File is {size}, over the {limit} copy limit: nothing was copied",
+    )
+    .replace("{size}", size)
+    .replace("{limit}", limit)
+}
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
 }

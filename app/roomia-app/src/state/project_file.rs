@@ -219,6 +219,13 @@ impl FileData {
         Some(without_cr(line))
     }
 
+    /// Lines `first..=last` (from 0) as they are in the file, without the last line's ending.
+    pub fn lines_text(&self, first: usize, last: usize) -> Option<&str> {
+        let start = *self.starts.get(first)? as usize;
+        let end = *self.starts.get(last)? as usize + self.line(last)?.len();
+        self.text.get(start..end)
+    }
+
     /// The tokens of lines `first..first + count`, from the nearest checkpoint. Lines are cut
     /// before they are lexed, so a minified line costs no more than [`MAX_LINE_CHARS`] characters
     /// per visit.
@@ -354,6 +361,48 @@ pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
         }
     }
     Row { text, spans }
+}
+
+/// Why a whole file was not copied.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// A sentence for the UI.
+    Read(String),
+    Binary,
+    NotUtf8,
+    TooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+}
+
+/// The complete text of `relative` under `root`, byte for byte, read again from disk. A file that
+/// cannot be copied whole and unchanged is an error: never a prefix or a lossy decoding.
+pub fn read_for_copy(root: &Path, relative: &str, max_bytes: u64) -> Result<String, CopyError> {
+    let path = open_external::resolve_in(root, relative).map_err(CopyError::Read)?;
+    let failed = |error| CopyError::Read(read_error(relative, error));
+    let file = File::open(&path).map_err(failed)?;
+    let bytes = file.metadata().map_err(failed)?.len();
+    let too_large = |bytes| CopyError::TooLarge {
+        bytes,
+        limit: max_bytes,
+    };
+    if bytes > max_bytes {
+        return Err(too_large(bytes));
+    }
+    let mut raw = Vec::new();
+    // One byte past the limit shows a file that grew after the size was read.
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(failed)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(too_large(raw.len() as u64));
+    }
+    // A clipboard string ends at a NUL, so one anywhere counts, not only in the first bytes.
+    if raw.contains(&0) {
+        return Err(CopyError::Binary);
+    }
+    String::from_utf8(raw).map_err(|_| CopyError::NotUtf8)
 }
 
 const PREVIEW_BYTES: usize = 200 * 1024;
@@ -677,6 +726,46 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn lines_text_keeps_the_files_bytes_between_lines() {
+        let data = FileData::new("a.txt", "a\r\n\tb\r\nc\n".to_owned(), 9, false, 100);
+        assert_eq!(data.lines_text(0, 0), Some("a"));
+        assert_eq!(data.lines_text(0, 1), Some("a\r\n\tb"));
+        assert_eq!(data.lines_text(1, 2), Some("\tb\r\nc"));
+        assert_eq!(data.lines_text(0, 3), None);
+        assert_eq!(data.lines_text(2, 0), None);
+    }
+
+    #[test]
+    fn copy_gives_the_exact_whole_file_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long = format!("\u{feff}{}\r\nend\n", "x".repeat(PREVIEW_BYTES));
+        fs::write(root.join("long.txt"), &long).unwrap();
+        let limit = long.len() as u64;
+        assert_eq!(read_for_copy(root, "long.txt", limit), Ok(long));
+        assert_eq!(
+            read_for_copy(root, "long.txt", limit - 1),
+            Err(CopyError::TooLarge {
+                bytes: limit,
+                limit: limit - 1
+            })
+        );
+        let mut late_nul = vec![b'a'; BINARY_PROBE];
+        late_nul.push(0);
+        fs::write(root.join("a.bin"), late_nul).unwrap();
+        assert_eq!(read_for_copy(root, "a.bin", limit), Err(CopyError::Binary));
+        fs::write(root.join("latin1.txt"), b"caf\xe9").unwrap();
+        assert_eq!(
+            read_for_copy(root, "latin1.txt", limit),
+            Err(CopyError::NotUtf8)
+        );
+        assert!(matches!(
+            read_for_copy(root, "gone.txt", limit),
+            Err(CopyError::Read(_))
+        ));
+    }
 
     fn tok(range: Range<usize>, class: TokenClass) -> Token {
         Token { range, class }
