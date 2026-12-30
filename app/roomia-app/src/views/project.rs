@@ -35,6 +35,7 @@ use super::{
 };
 
 mod blame;
+mod change_diff;
 mod changes;
 mod ci;
 mod ci_actions;
@@ -524,7 +525,7 @@ impl Render for ProjectView {
             ProjectSub::Files => None,
             ProjectSub::Changes => Some(
                 self.changes
-                    .render(&theme, &self.source, cx)
+                    .render(&theme, &self.code, &self.source, cx)
                     .into_any_element(),
             ),
             ProjectSub::Issues => Some(
