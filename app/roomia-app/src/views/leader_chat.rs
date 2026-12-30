@@ -11,9 +11,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, LineCap, LineJoin,
-    ParentElement, PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement, StrokeOptions,
-    Styled, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, LineCap,
+    LineJoin, ParentElement, PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement,
+    StrokeOptions, Styled, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::transcript::Unsupported,
@@ -26,6 +26,7 @@ use super::{
     RoomiaApp, Tab, hsla,
     terminal::words as terminal_words,
     widgets::{
+        button,
         chat::{ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, report_scroll},
         composer::{Composer, ComposerEvent},
         wrapped_tip,
@@ -57,6 +58,14 @@ struct Follow {
     truncated: bool,
 }
 
+/// Why the last message of a pane was not confirmed.
+struct SendError {
+    reason: String,
+    /// The `leader_input` request that may have reached the session. The same text is not sent
+    /// again until the person dismisses it.
+    ambiguous: Option<String>,
+}
+
 /// The chat views of the leader panes.
 #[derive(Default)]
 pub(super) struct LeaderChats {
@@ -64,7 +73,7 @@ pub(super) struct LeaderChats {
     panes: HashMap<PathBuf, Follow>,
     editors: HashMap<PathBuf, Entity<Composer>>,
     drafts: ChatDrafts,
-    errors: HashMap<PathBuf, String>,
+    errors: HashMap<PathBuf, SendError>,
     /// The header button's choice, by room. It lasts until the app closes.
     chosen: HashMap<PathBuf, LeaderViewMode>,
     /// The transcript each pane's session last reported.
@@ -352,37 +361,44 @@ impl RoomiaApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let target =
-                        target.ok_or_else(|| terminal_words::message_no_session().to_owned())?;
+                    let target = target
+                        .ok_or_else(|| (terminal_words::message_no_session().to_owned(), None))?;
                     let now = chrono::Utc::now();
+                    // A send cut short by an app exit is ambiguous, not busy for ever.
+                    store.expire(now).map_err(|e| (e.to_string(), None))?;
                     let id = format!("chat-{}-{}", now.timestamp_micros(), send.id.get());
                     let request = match store
                         .submit(&id, target.clone(), &send.text, now)
-                        .map_err(|e| e.to_string())?
+                        .map_err(|e| (e.to_string(), None))?
                     {
                         Submitted::New(request) | Submitted::Duplicate(request) => request,
                     };
                     match request.state {
                         State::Queued | State::Unavailable { .. } => Ok((target, request.id)),
-                        State::Ambiguous { reason } => Err(reason),
-                        _ => Err(terminal_words::message_busy().to_owned()),
+                        State::Ambiguous { reason } => Err((
+                            terminal_words::message_stage(&MessageStage::Unconfirmed)
+                                .unwrap_or(reason),
+                            Some(request.id),
+                        )),
+                        _ => Err((terminal_words::message_busy().to_owned(), None)),
                     }
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let result = result.and_then(|(target, id)| {
                     if app.claude_target(key.room()).as_ref() != Some(&target) {
-                        return Err(terminal_words::message_no_session().to_owned());
+                        return Err((terminal_words::message_no_session().to_owned(), None));
                     }
                     app.deliver_to_claude(key.room(), &id, cx)
-                        .map_err(str::to_owned)?;
+                        .map_err(|e| (e.to_owned(), None))?;
                     let drafts = &mut app.leader_chats.drafts;
                     drafts.set_operation_id(&key, send.id, id);
                     drafts.mark_sending(&key, send.id);
                     Ok(())
                 });
-                if let Err(reason) = result {
-                    app.restore_leader_message(&key, send.id, reason, cx);
+                if let Err((reason, ambiguous)) = result {
+                    let error = SendError { reason, ambiguous };
+                    app.restore_leader_message(&key, send.id, error, cx);
                 }
             });
         })
@@ -393,14 +409,54 @@ impl RoomiaApp {
         &mut self,
         key: &DraftKey,
         id: SendId,
-        reason: String,
+        error: SendError,
         cx: &mut Context<Self>,
     ) {
         let chats = &mut self.leader_chats;
-        chats.drafts.mark_failed(key, id, &reason);
+        chats.drafts.mark_failed(key, id, &error.reason);
         chats.drafts.restore_to_composer(key, id);
-        chats.errors.insert(key.room.clone(), reason);
+        chats.errors.insert(key.room.clone(), error);
         cx.notify();
+    }
+
+    /// Gives up on the ambiguous request of `room`, so its restored draft can be sent again.
+    fn dismiss_leader_message(&mut self, room: PathBuf, id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let store = Store::new(&room);
+            let dismissed = cx
+                .background_executor()
+                .spawn(async move { store.dismiss(&id, chrono::Utc::now()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match dismissed {
+                    Ok(_) => {
+                        app.leader_chats.errors.remove(&room);
+                    }
+                    Err(error) => {
+                        if let Some(shown) = app.leader_chats.errors.get_mut(&room) {
+                            shown.reason = error.to_string();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Gives the keyboard to the composer of the chat of `room`. Returns whether there is one.
+    pub(super) fn focus_leader_composer(
+        &self,
+        room: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.leader_chats.editors.get(room) else {
+            return false;
+        };
+        let handle = editor.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        true
     }
 
     pub(super) fn leader_chat_delivery(
@@ -427,7 +483,10 @@ impl RoomiaApp {
             }
             MessageStage::NotSent(_) | MessageStage::Unconfirmed => {
                 if let Some(reason) = terminal_words::message_stage(stage) {
-                    self.restore_leader_message(&key, id, reason, cx);
+                    let ambiguous =
+                        matches!(stage, MessageStage::Unconfirmed).then(|| operation.to_owned());
+                    let error = SendError { reason, ambiguous };
+                    self.restore_leader_message(&key, id, error, cx);
                 }
             }
         }
@@ -560,12 +619,29 @@ impl RoomiaApp {
                         .max_w(px((self.leader_chats.window_width * 0.62).clamp(660., 960.)))
                         .mt(px(8.))
                         .mb(px(s.pad))
-                        .when_some(self.leader_chats.errors.get(room), |el, reason| {
+                        .when_some(self.leader_chats.errors.get(room), |el, error| {
+                            let resend = error.ambiguous.clone().map(|id| {
+                                let room = room.to_owned();
+                                button(theme, "leader-chat-resend", words::allow_resend(), false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_leader_composer(&room, window, cx);
+                                        this.dismiss_leader_message(room.clone(), id.clone(), cx);
+                                    }))
+                            });
                             el.child(
                                 div()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(c.warn))
-                                    .child(reason.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(s.pad_small))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(s.text_small))
+                                            .text_color(hsla(c.warn))
+                                            .child(error.reason.clone()),
+                                    )
+                                    .children(resend),
                             )
                         })
                         .child(self.leader_chats.editors.get(room)?.clone()),
@@ -868,6 +944,9 @@ mod words {
         t("leader_chat.fallback", "Showing the terminal. {reason}.").replace("{reason}", reason)
     }
 
+    pub fn allow_resend() -> &'static str {
+        t("leader_chat.allow_resend", "Allow sending again")
+    }
     pub fn placeholder() -> &'static str {
         t("leader_chat.placeholder", "Message the leader…")
     }
