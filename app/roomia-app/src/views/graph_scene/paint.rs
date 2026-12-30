@@ -1,3 +1,4 @@
+use super::shape_labels::Callouts;
 use super::*;
 
 pub(in crate::views) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -> Bounds<Pixels> {
@@ -10,7 +11,9 @@ pub(in crate::views) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -
 /// Paints a scene with GPUI's GPU primitives: shadows for halos, glows and depth, analytic
 /// anti-aliased fill paths for the links, rounded quads for the nodes, shaped text for labels.
 pub(in crate::views) fn paint_scene(
-    scene: &Scene,
+    scene: &Rc<Scene>,
+    callouts: Option<&Callouts>,
+    frost: &Frost,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut gpui::App,
@@ -105,8 +108,71 @@ pub(in crate::views) fn paint_scene(
                     .border_color(hsla(node.ring)),
             );
         }
-        for label in scene.labels.iter().chain(&scene.region_labels) {
-            paint_label(label, origin, window, cx);
+        if let Some(calls) = callouts {
+            let card = frost.card.get().map(|b| {
+                [
+                    f32::from(b.origin.x - origin.x),
+                    f32::from(b.bottom() - origin.y),
+                ]
+            });
+            let mut hits = calls.hits.borrow_mut();
+            hits.clear();
+            for (label, &(target, tint)) in scene.labels.iter().zip(&calls.targets) {
+                let line = label_line(label, true, window);
+                let width = f32::from(line.width()) + 16.;
+                let Some(rect @ [left, top, right, _]) =
+                    calls.place(label.at, label.bold, width, &hits, card)
+                else {
+                    continue;
+                };
+                hits.push((rect, target));
+                let (glow, radius) = if label.bold { (25., 4.2) } else { (16., 3.) };
+                paint_radial(
+                    Radial::glow(tint.alpha(0.6)),
+                    disc(origin, label.at, glow),
+                    window,
+                    cx,
+                );
+                window.paint_quad(
+                    fill(disc(origin, label.at, radius), hsla(tint)).corner_radii(px(radius)),
+                );
+                let dir = calls.direction(label.at[0]);
+                let end = if dir > 0. { left } else { right };
+                let pos = |x, y| origin + point(px(x), px(y));
+                let mut leader = PathBuilder::stroke(px(1.));
+                leader.move_to(pos(label.at[0], label.at[1]));
+                leader.line_to(pos(end - dir * 9., top + 12.));
+                leader.line_to(pos(end, top + 12.));
+                if let Ok(path) = leader.build() {
+                    window.paint_path(path, hsla(tint.alpha(0.79)));
+                }
+                if let Some(bg) = label.backing {
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(pos(left, top), size(px(width), px(24.))),
+                            hsla(bg),
+                        )
+                        .corner_radii(px(5.))
+                        .border_widths(px(1.))
+                        .border_color(hsla(tint.alpha(0.52))),
+                    );
+                }
+                let _ = line.paint(
+                    pos(left + 8., top),
+                    px(24.),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            for (slot, area) in [frost.card.get(), frost.hint.get()].into_iter().enumerate() {
+                frost.paint(slot, scene, bounds, area, window, cx);
+            }
+        } else {
+            for label in scene.labels.iter().chain(&scene.region_labels) {
+                paint_label(label, origin, window, cx);
+            }
         }
     });
     LABEL_LINES.with_borrow_mut(LabelLines::end_frame);
@@ -412,11 +478,13 @@ pub(in crate::views) fn label_cache_sizes() -> (usize, usize) {
     })
 }
 
-fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx: &mut gpui::App) {
+fn label_line(label: &LabelDraw, callout: bool, window: &mut Window) -> gpui::ShapedLine {
     let style = window.text_style();
     let mut font = style.font();
     if label.bold {
         font.weight = FontWeight::SEMIBOLD;
+    } else if callout {
+        font.weight = FontWeight::MEDIUM;
     }
     let key = LabelKey {
         text: label.text.clone(),
@@ -424,7 +492,7 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
         size: label.size.to_bits(),
         color: (label.color.rgb_u32(), label.color.a.to_bits()),
     };
-    let line = LABEL_LINES.with_borrow_mut(|lines| {
+    LABEL_LINES.with_borrow_mut(|lines| {
         lines.line(key, |key| {
             let mut run = style.to_run(key.text.len());
             run.font = key.font.clone();
@@ -433,7 +501,11 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
                 .text_system()
                 .shape_line(key.text.clone(), px(label.size), &[run], None)
         })
-    });
+    })
+}
+
+fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx: &mut gpui::App) {
+    let line = label_line(label, false, window);
     let width = f32::from(line.width());
     let height = label.size * LABEL_LINE_HEIGHT;
     let left = label.at[0] - width * 0.5;
@@ -458,4 +530,183 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
         window,
         cx,
     );
+}
+
+/// GPUI cannot read back the compositor. Rasterize only the glass footprint and
+/// a three-sigma apron at 6px per sample, then convolve at sigma 12px. The
+/// translucent panel above this sprite supplies the tint and border.
+#[derive(Default)]
+pub(in crate::views) struct FrostCache(RefCell<[Option<FrostImage>; 2]>);
+struct FrostImage {
+    scene: std::rc::Weak<Scene>,
+    area: Bounds<Pixels>,
+    image: Arc<RenderImage>,
+}
+pub(in crate::views) struct Frost {
+    pub cache: Rc<FrostCache>,
+    pub card: std::cell::Cell<Option<Bounds<Pixels>>>,
+    pub hint: std::cell::Cell<Option<Bounds<Pixels>>>,
+    pub base: Color,
+}
+
+impl Frost {
+    fn paint(
+        &self,
+        slot: usize,
+        scene: &Rc<Scene>,
+        view: Bounds<Pixels>,
+        area: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let entry = &mut self.cache.0.borrow_mut()[slot];
+        let local = area.map(|a| Bounds::new(a.origin - view.origin, a.size));
+        if let (Some(cached), Some(bounds)) = (&entry, area)
+            && Some(cached.area) == local
+            && std::ptr::eq(cached.scene.as_ptr(), Rc::as_ptr(scene))
+        {
+            let _ = window.paint_image(
+                bounds,
+                bounds,
+                Corners::all(px(9.)),
+                cached.image.clone(),
+                0,
+                false,
+            );
+            return;
+        }
+        if let Some(old) = entry.take() {
+            cx.drop_image(old.image, Some(window));
+        }
+        let (Some(area), Some(local)) = (area, local) else {
+            return;
+        };
+        const STEP: f32 = 6.;
+        const PAD: usize = 6;
+        let w = (f32::from(area.size.width) / STEP).ceil() as usize + 2 * PAD;
+        let h = (f32::from(area.size.height) / STEP).ceil() as usize + 2 * PAD;
+        if w <= 2 * PAD || h <= 2 * PAD {
+            return;
+        }
+        let x0 = f32::from(area.origin.x - view.origin.x) - STEP * PAD as f32;
+        let y0 = f32::from(area.origin.y - view.origin.y) - STEP * PAD as f32;
+        let mut grid = vec![self.base; w * h];
+        let vw = f32::from(view.size.width);
+        let vh = f32::from(view.size.height);
+        if let Some(sky) = &scene.sky {
+            for (i, cell) in grid.iter_mut().enumerate() {
+                let x = x0 + (i % w) as f32 * STEP;
+                let y = y0 + (i / w) as f32 * STEP;
+                *cell = sky.edge.alpha(1.).mix(
+                    self.base,
+                    sky.edge.a
+                        * ((x / vw - 0.5).hypot(y / vh - 0.5) * std::f32::consts::SQRT_2).min(1.),
+                );
+            }
+        }
+        for halo in scene.core_glows.iter().chain(&scene.arm_glows) {
+            let [x, y] = halo.at;
+            let r = halo.radius;
+            let cols = (((x - r - x0) / STEP) as usize)..w.min(((x + r - x0) / STEP) as usize + 1);
+            for row in ((y - r - y0) / STEP) as usize..h.min(((y + r - y0) / STEP) as usize + 1) {
+                for col in cols.clone() {
+                    let d = (x0 + col as f32 * STEP - x).hypot(y0 + row as f32 * STEP - y);
+                    let cell = &mut grid[row * w + col];
+                    *cell = halo
+                        .color
+                        .alpha(1.)
+                        .mix(*cell, halo.color.a * (1. - d / r).max(0.));
+                }
+            }
+        }
+        let mut splat = |[x, y]: Vec2, color: Color, coverage: f32| {
+            let col = ((x - x0) / STEP).floor() as isize;
+            let row = ((y - y0) / STEP).floor() as isize;
+            if col >= 0 && row >= 0 && col < w as isize && row < h as isize {
+                let cell = &mut grid[row as usize * w + col as usize];
+                *cell = color.alpha(1.).mix(*cell, (coverage * color.a).min(1.));
+            }
+        };
+        if let Some(sky) = &scene.sky {
+            for star in stars() {
+                splat(
+                    [star.at[0] * vw, star.at[1] * vh],
+                    sky.star.alpha(star.alpha),
+                    (star.side / STEP).powi(2),
+                );
+            }
+        }
+        for batch in &scene.edges {
+            for edge in &batch.edges {
+                let [x, y] = edge.from;
+                let [u, v] = edge.to;
+                if x.max(u) < x0
+                    || y.max(v) < y0
+                    || x.min(u) > x0 + w as f32 * STEP
+                    || y.min(v) > y0 + h as f32 * STEP
+                {
+                    continue;
+                }
+                let n = ((u - x).hypot(v - y) / STEP).ceil().max(1.) as usize;
+                for i in 0..n {
+                    let t = i as f32 / n as f32;
+                    splat(
+                        [x + (u - x) * t, y + (v - y) * t],
+                        batch.color,
+                        edge.start_width / STEP,
+                    );
+                }
+            }
+        }
+        for node in &scene.nodes {
+            splat(
+                node.at,
+                node.fill,
+                std::f32::consts::PI * (node.radius / STEP).powi(2),
+            );
+        }
+        // Normalized 13-tap Gaussian, separable in x and y.
+        let weights = [
+            0.199676, 0.176213, 0.121109, 0.064825, 0.027023, 0.008773, 0.002218,
+        ];
+        let blur = |src: &[Color], i: usize, stride: usize| {
+            let mut rgb = [0f32; 3];
+            for j in 0..=2 * PAD {
+                let c = src[i + j * stride - PAD * stride];
+                let a = weights[j.abs_diff(PAD)];
+                rgb[0] += a * c.r as f32;
+                rgb[1] += a * c.g as f32;
+                rgb[2] += a * c.b as f32;
+            }
+            Color {
+                r: rgb[0].round() as u8,
+                g: rgb[1].round() as u8,
+                b: rgb[2].round() as u8,
+                a: 1.,
+            }
+        };
+        let mut rows = grid.clone();
+        for y in 0..h {
+            for x in PAD..w - PAD {
+                rows[y * w + x] = blur(&grid, y * w + x, 1);
+            }
+        }
+        let mut bytes = format!("P6\n{} {}\n255\n", w - 2 * PAD, h - 2 * PAD).into_bytes();
+        for y in PAD..h - PAD {
+            for x in PAD..w - PAD {
+                let c = blur(&rows, y * w + x, w);
+                bytes.extend([c.r, c.g, c.b]);
+            }
+        }
+        if let Ok(image) =
+            Image::from_bytes(ImageFormat::Pnm, bytes).to_image_data(cx.svg_renderer())
+        {
+            let _ = window.paint_image(area, area, Corners::all(px(9.)), image.clone(), 0, false);
+            *entry = Some(FrostImage {
+                scene: Rc::downgrade(scene),
+                area: local,
+                image,
+            });
+        }
+    }
 }

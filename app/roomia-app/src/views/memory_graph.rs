@@ -12,19 +12,19 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, ContentMask, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PathBuilder, PathStyle, Pixels, Point, ScrollEvent, StrokeOptions, Styled, canvas, div, point,
-    prelude::*, px,
+    AnyElement, BoxShadow, ContentMask, Context, ElementId, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, ScrollEvent, StrokeOptions,
+    Styled, canvas, div, point, prelude::*, px, relative,
 };
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
-    widgets::{button, hsla, note as note_message},
+    graph_scene::{Frost, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
+    widgets::{button, hsla, note as note_message, tip},
 };
 use crate::state::frame_stats::Drawn;
-use crate::state::graph_camera::{ZOOM_MAX, ZOOM_MIN};
+use crate::state::graph_camera::{BUTTON_ZOOM_STEP, GraphCamera, ZOOM_MAX, ZOOM_MIN};
 use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
@@ -143,6 +143,50 @@ pub(super) const CARD_LIMITS: CardLimits = CardLimits {
     point_limit: POINT_LIMIT,
 };
 
+/// State local to this graph. Previewing a note never changes the reader's selection.
+#[derive(Default)]
+pub(super) struct GraphNav {
+    pub(super) pose: GraphCamera,
+    pub(super) hide_labels: bool,
+    pub(super) hide_links: bool,
+    shape: Option<GraphShape>,
+    paused: bool,
+    rock: f32,
+    tick: Option<Instant>,
+    preview: Option<(String, Instant)>,
+    pub(super) section: Option<usize>,
+    agents: bool,
+    pub(super) agent_colors: Option<Rc<Vec<Color>>>,
+    colors_for: Option<(u64, std::sync::Weak<Theme>)>,
+    pointer: Option<Vec2>,
+    frost: Rc<super::graph_scene::FrostCache>,
+}
+
+impl GraphNav {
+    fn advance(&mut self, shape: GraphShape, hovering: bool) -> bool {
+        if self.shape != Some(shape) {
+            self.shape = Some(shape);
+            self.pose = GraphCamera::overview(shape);
+            self.section = None;
+            self.rock = 0.;
+        }
+        if self.paused || hovering || !super::motion::moving() {
+            self.tick = None;
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.tick.replace(now) {
+            self.pose.advance_spin(
+                shape,
+                now.duration_since(prev).as_secs_f32().min(0.1) * 1000.,
+                1.,
+                &mut self.rock,
+            );
+        }
+        true
+    }
+}
+
 impl RoomiaApp {
     pub(super) fn memory_graph_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -187,14 +231,47 @@ impl RoomiaApp {
             if let Some(job) = self.memory.take_shape_switch_job() {
                 self.spawn_shape_switch(job, cx);
             }
-            self.memory.graph.advance_shape(Instant::now())
+            let graph = &self.memory.graph;
+            let nav = &mut self.graph_scene.nav;
+            let spinning = nav.advance(
+                self.memory.graph_shape(),
+                graph.hover.is_some() || graph.hover_region.is_some(),
+            );
+            // Resolve writer metadata only on a graph or theme change, never per orbit frame.
+            if nav.agents
+                && !nav.colors_for.as_ref().is_some_and(|(build, t)| {
+                    *build == graph.build_id() && std::ptr::eq(t.as_ptr(), Arc::as_ptr(&theme))
+                })
+            {
+                nav.agent_colors = Some(Rc::new(
+                    (0..graph.len())
+                        .map(|node| {
+                            self.memory
+                                .graph_note(node)
+                                .and_then(|n| n.note.field("writer"))
+                                .map_or(c.neutral, |writer| agent_color(&theme, writer))
+                        })
+                        .collect(),
+                ));
+                nav.colors_for = Some((graph.build_id(), Arc::downgrade(&theme)));
+            } else if !nav.agents {
+                nav.agent_colors = None;
+                nav.colors_for = None;
+            }
+            self.memory.graph.advance_shape(Instant::now()) || spinning
         };
         let graph_state = &self.memory.graph;
         let nodes_moving = graph_state.awake();
-        let selected = self
-            .memory
-            .selected_path()
-            .and_then(|path| graph_state.index_of(path));
+        let selected = if flat {
+            self.memory.selected_path()
+        } else {
+            self.graph_scene
+                .nav
+                .preview
+                .as_ref()
+                .map(|(path, _)| path.as_str())
+        }
+        .and_then(|path| graph_state.index_of(path));
         let started = Instant::now();
         // A repaint with nothing changed (the globe's ticker, another part of the window)
         // keeps the scene and the paths it tessellated; panning, zooming, a hover or moving
@@ -216,6 +293,18 @@ impl RoomiaApp {
         let frame_ms = graph_state.frame_ms.clone();
         let frame_requested = graph_state.frame_requested.clone();
         let drawn = self.fps.is_some().then(|| graph_state.drawn.clone());
+        let calls = if flat {
+            None
+        } else {
+            self.graph_scene.callouts()
+        };
+        let frost = Rc::new(Frost {
+            card: Default::default(),
+            hint: Default::default(),
+            base: c.base,
+            cache: self.graph_scene.nav.frost.clone(),
+        });
+        let glass = frost.clone();
         let graph = canvas(
             move |bounds, _, _| {
                 let now = Viewport {
@@ -230,7 +319,7 @@ impl RoomiaApp {
                 if let Some(slow) = forced_slow_paint() {
                     std::thread::sleep(slow);
                 }
-                paint_scene(&scene, bounds, window, cx);
+                paint_scene(&scene, calls.as_deref(), &glass, bounds, window, cx);
                 let painted = started.elapsed();
                 frame_ms.set((built + painted).as_secs_f32() * 1000.0);
                 frame_timing(built, painted, &scene);
@@ -257,7 +346,9 @@ impl RoomiaApp {
         let map_level = graph_state.level() == Level::Map;
         let sub_map_level = graph_state.is_subregion_map();
         // At the Map level (or a large region's sub-region map) a land is a button: it drills in.
-        let hovering = if map_level || sub_map_level {
+        let hovering = if !flat {
+            graph_state.hover.is_some() || graph_state.hover_region.is_some()
+        } else if map_level || sub_map_level {
             graph_state.hover_region.is_some()
         } else {
             graph_state.hover.is_some()
@@ -309,13 +400,84 @@ impl RoomiaApp {
         {
             status = words::status_hover(&region.label, &notes.notes, &status);
         }
-        if !flat
-            && let Some((label, notes)) = graph_state
-                .hover_region
-                .and_then(|id| self.graph_scene.shape_region(id))
-        {
-            status = words::status_hover(label, &notes, &status);
-        }
+        let nav = &self.graph_scene.nav;
+        let hint = nav
+            .pointer
+            .filter(|_| !flat && !dragging)
+            .and_then(|[x, y]| {
+                let text = graph_state
+                    .hover
+                    .and_then(|n| graph_state.info.get(n).map(|i| i.stem.to_string()))
+                    .or_else(|| {
+                        let r = graph_state
+                            .shape_buffer()?
+                            .regions()
+                            .get(graph_state.hover_region? as usize)?;
+                        Some(format!("{} · {}", r.label, r.place))
+                    })?;
+                let w = graph_state.camera.viewport[0];
+                Some(
+                    glass_panel(&theme, frost.clone(), false)
+                        .left(px((x + 12.)
+                            .min(w - 5. - (text.chars().count() as f32 * 7. + 18.))
+                            .max(6.)))
+                        .top(px((y - 34.).max(5.)))
+                        .max_w(px((w - 11.).max(1.)))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .text_size(px(12.))
+                        .child(text),
+                )
+            });
+        let card = selected
+            .filter(|_| !flat)
+            .and_then(|node| self.graph_card(node, frost, cx));
+        let dock = (!flat).then(|| self.graph_dock(cx));
+        let section = nav
+            .section
+            .and_then(|i| graph_state.shape_buffer()?.regions().get(i));
+        let gestures = if section.is_some() {
+            "Drag to orbit　·　Scroll to zoom　·　Click a note · Esc for overview　·　Shift + drag to pan"
+        } else {
+            "Drag to orbit　·　Scroll to zoom　·　Click a section to explore　·　Shift + drag to pan"
+        };
+        let lands = graph_state.lands.clone();
+        let land_colors = c.land_colors(lands.keys());
+        let info = div()
+            .absolute()
+            .top(px(s.pad))
+            .left(px(s.pad))
+            .text_size(px(13.))
+            .text_color(hsla(c.muted))
+            .child(if let Some(region) = section {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        button(&theme, "graph-overview", "← Overview", false)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.graph_overview();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(
+                                land_colors
+                                    .get(region.folder_key.as_deref().unwrap_or(&region.label)),
+                            ))
+                            .child(region.label.clone()),
+                    )
+                    .child(format!("/ {}", region.place))
+            } else {
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shape_label(self.memory.graph_shape()))
+            })
+            .child(format!("{visible_total} of {vault_total} notes"));
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),
             _ => words::back_to_map(),
@@ -363,8 +525,6 @@ impl RoomiaApp {
             .text_color(hsla(c.faint))
             .child(status);
         let folders = graph_state.folders.clone();
-        let lands = graph_state.lands.clone();
-        let land_colors = c.land_colors(lands.keys());
         let filter = self.memory.graph_filter.clone();
         let writers = self.memory.graph_writers();
         let chip_style = |active: bool| {
@@ -484,8 +644,27 @@ impl RoomiaApp {
                         cx.notify();
                     }))
             })
-            // Writer filter chips when writers exist.
-            .when(!writers.is_empty(), |bar| {
+            .when(!flat && !writers.is_empty(), |bar| {
+                bar.child(
+                    button(
+                        &theme,
+                        "graph-group",
+                        if nav.agents {
+                            "Agent ▾"
+                        } else {
+                            "Folder ▾"
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.graph_scene.nav.agents = !this.graph_scene.nav.agents;
+                        this.memory.clear_writers();
+                        cx.notify();
+                    })),
+                )
+            })
+            // The flat map keeps its writer chips above the graph.
+            .when(flat && !writers.is_empty(), |bar| {
                 let all_active = filter.writers.is_empty();
                 let (all_bg, all_fg) = chip_style(all_active);
                 bar.child(
@@ -569,21 +748,93 @@ impl RoomiaApp {
             }
         });
         let legend = div()
+            .id("graph-legend")
             .flex_none()
             .flex()
-            .flex_wrap()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .pb(px(s.pad_small))
-            .text_size(px(s.text_small))
+            .items_center()
+            .overflow_x_scroll()
+            .gap(px(4.))
+            .px(px(s.gap))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .id("graph-all")
+                    .cursor_pointer()
+                    .flex_none()
+                    .rounded(px(6.5))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .when(
+                        if nav.agents {
+                            filter.writers.is_empty()
+                        } else {
+                            filter.hidden_folders.is_empty() && section.is_none()
+                        },
+                        |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)),
+                    )
+                    .hover(|el| el.bg(hsla(c.hover)))
+                    .child(words::writer_all())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.graph_scene.nav.agents {
+                            this.memory.clear_writers();
+                        } else {
+                            let hidden = this.memory.graph_filter.hidden_folders.clone();
+                            for folder in hidden {
+                                this.memory.toggle_graph_folder(&folder);
+                            }
+                        }
+                        if !flat_graph() {
+                            this.graph_overview();
+                        }
+                        cx.notify();
+                    })),
+            )
             .text_color(hsla(c.faint))
             .children(path)
+            .when(nav.agents, |bar| {
+                bar.children(writers.iter().enumerate().map(|(i, writer)| {
+                    let name = writer.clone();
+                    let active = filter.writers.contains(writer);
+                    div()
+                        .id(("graph-agent", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(px(6.5))
+                        .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                        .hover(|el| el.bg(hsla(c.hover)))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(hsla(agent_color(&theme, writer))),
+                        )
+                        .child(writer.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.memory.toggle_writer(&name);
+                            cx.notify();
+                        }))
+                }))
+            })
             .children(
                 folders
                     .into_iter()
-                    .filter(|folder| folder != "log")
+                    .filter(|folder| !nav.agents && folder != "log")
                     .map(|folder| {
                         let hidden = filter.hides_land(&folder);
+                        let target = graph_state.shape_buffer().and_then(|b| {
+                            b.regions()
+                                .iter()
+                                .position(|r| r.folder_key.as_deref() == Some(&folder))
+                        });
+                        let active = target.is_some() && target == nav.section;
                         let color = land_colors.get(&folder);
                         let color = if hidden { color.fade(0.25) } else { color };
                         let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
@@ -594,14 +845,28 @@ impl RoomiaApp {
                             ))
                             .flex()
                             .items_center()
-                            .gap(px(s.tiny))
+                            .flex_none()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.5))
+                            .hover(|el| el.bg(hsla(c.hover)))
                             .cursor_pointer()
                             .text_color(hsla(text_color))
                             .when(hidden, |el| el.line_through())
-                            .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
+                            .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                            .child(div().size(px(6.)).rounded_full().bg(hsla(color)))
                             .child(lands.name(&folder))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.memory.toggle_graph_folder(&name);
+                                if flat || hidden || target.is_none() {
+                                    this.memory.toggle_graph_folder(&name);
+                                } else if active {
+                                    this.graph_overview();
+                                } else {
+                                    this.graph_scene.nav.section = target;
+                                    this.graph_scene.nav.preview = None;
+                                    this.graph_fit(None);
+                                }
                                 cx.notify();
                             }))
                     }),
@@ -623,19 +888,48 @@ impl RoomiaApp {
                     .when(hovering && !dragging, |el| el.cursor_pointer())
                     .when(dragging, |el| el.cursor_grabbing())
                     .child(graph)
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(s.pad_small))
-                            .bottom(px(s.pad_small))
-                            .child(globe::globe(c.muted, globe_lands)),
-                    )
-                    .child(status)
-                    .child(tools)
+                    .when(flat, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(s.pad_small))
+                                .bottom(px(s.pad_small))
+                                .child(globe::globe(c.muted, globe_lands)),
+                        )
+                        .child(status)
+                        .child(tools)
+                    })
+                    .when(!flat, |el| {
+                        el.child(info).child(
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .left(px(s.pad))
+                                .text_size(px(12.))
+                                .text_color(hsla(c.muted))
+                                .child(gestures),
+                        )
+                    })
+                    .children(dock)
+                    .children(hint)
+                    .children(card)
+                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                        if !*over && this.graph_scene.nav.pointer.take().is_some() {
+                            this.memory.graph.hover = None;
+                            this.memory.graph.hover_region = None;
+                            cx.notify();
+                        }
+                    }))
                     // A press gives the graph the keys, so Escape leaves an open region.
                     .track_focus(&self.graph_focus)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" && this.memory.graph.leave_region() {
+                        if event.keystroke.key == "escape" && !flat_graph() {
+                            this.graph_overview();
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if event.keystroke.key == "escape"
+                            && this.memory.graph.leave_region()
+                        {
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -802,6 +1096,10 @@ impl RoomiaApp {
     fn graph_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let at = self.graph_point(event.position);
         let flat = flat_graph();
+        if !flat {
+            self.graph_scene.nav.paused = true;
+            self.memory.graph.click += 1;
+        }
         if !flat
             && event.click_count >= 2
             && let Some(point) = self
@@ -910,7 +1208,14 @@ impl RoomiaApp {
                     ],
                     moved: moved + delta[0].abs() + delta[1].abs(),
                 };
-                graph.camera.pan_by(delta);
+                if flat_graph() || event.modifiers.shift {
+                    graph.camera.pan_by(delta);
+                } else {
+                    self.graph_scene.nav.pose.orbit_drag(delta[0], delta[1]);
+                    if let Drag::Pan { velocity, .. } = &mut graph.drag {
+                        *velocity = [0., 0.];
+                    }
+                }
                 cx.notify();
             }
             Drag::None => {
@@ -950,16 +1255,37 @@ impl RoomiaApp {
                     .camera
                     .fling(if recent { velocity } else { [0.0, 0.0] });
                 self.graph_hover(at);
-                if still
-                    && !flat_graph()
-                    && let Some(node) = self.graph_scene.shape_note_at(at)
-                {
-                    self.graph_click(node, cx);
+                if still && !flat_graph() {
+                    if let Some(node) = self.graph_scene.shape_note_at(at) {
+                        self.graph_click(node, cx);
+                    } else if let Some(region) = self.graph_scene.shape_region_at(at) {
+                        self.graph_scene.nav.section = Some(region as usize);
+                        self.graph_scene.nav.preview = None;
+                        self.graph_fit(None);
+                    } else {
+                        self.graph_scene.nav.preview = None;
+                    }
                 }
             }
             Drag::None => return,
         }
         cx.notify();
+    }
+
+    fn graph_overlay_move(
+        &mut self,
+        _: &MouseMoveEvent,
+        _: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.memory.graph.drag, Drag::None) {
+            if self.graph_scene.nav.pointer.take().is_some() {
+                self.memory.graph.hover = None;
+                self.memory.graph.hover_region = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
     }
 
     /// Updates the hover for the pointer at `at`. Returns whether it changed.
@@ -973,7 +1299,10 @@ impl RoomiaApp {
             None => self.graph_scene.shape_region_at(at),
         };
         let graph = &mut self.memory.graph;
-        let changed = node != graph.hover || region != graph.hover_region;
+        let moved = self.graph_scene.nav.pointer.replace(at) != Some(at);
+        let changed = node != graph.hover
+            || region != graph.hover_region
+            || (moved && (node.is_some() || region.is_some()));
         graph.hover = node;
         graph.hover_region = region;
         changed
@@ -992,7 +1321,18 @@ impl RoomiaApp {
                 if app.memory.graph.click != token || app.memory.view != MemoryView::Graph {
                     return;
                 }
-                app.memory.select(&path);
+                if flat_graph() {
+                    app.memory.select(&path);
+                } else {
+                    let node = app.memory.graph.index_of(&path);
+                    app.graph_scene.nav.preview = Some((path, Instant::now()));
+                    app.graph_scene.nav.section = app
+                        .memory
+                        .graph
+                        .shape_buffer()
+                        .and_then(|b| b.note(node?))
+                        .map(|n| n.region as usize);
+                }
                 app.memory_input = super::MemoryInput::None;
                 cx.notify();
             });
@@ -1013,6 +1353,7 @@ impl RoomiaApp {
         let anchor = graph.lens.inverse(graph.camera.viewport, at);
         graph.camera.zoom_at(anchor, (amount * 0.0087).exp());
         if !flat_graph() {
+            self.graph_scene.nav.paused = true;
             graph.camera.limit_zoom(ZOOM_MIN, ZOOM_MAX);
         }
         cx.notify();
@@ -1038,6 +1379,475 @@ impl RoomiaApp {
             }
         })
         .detach();
+    }
+}
+
+fn agent_color(theme: &Theme, writer: &str) -> Color {
+    let color = theme.tint(writer.trim());
+    if color == theme.colors.neutral {
+        theme.colors.folder_color(writer)
+    } else {
+        color
+    }
+}
+
+fn glass_panel(theme: &Theme, frost: Rc<Frost>, card: bool) -> gpui::Div {
+    let c = &theme.colors;
+    div()
+        .absolute()
+        .max_h(relative(0.92))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(hsla(c.strong))
+        .bg(hsla(c.raised.alpha(0.94)))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(12.), hsla(c.scrim)).blur_radius(px(36.)),
+        ])
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    if card {
+                        frost.card.set(Some(bounds));
+                    } else {
+                        frost.hint.set(Some(bounds));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+#[derive(Clone, Copy)]
+enum GraphIcon {
+    Play,
+    Pause,
+    Plus,
+    Minus,
+    Fit,
+    Labels,
+    Links,
+    Close,
+    Arrow,
+}
+
+fn graph_icon(icon: GraphIcon, side: f32, color: Color) -> AnyElement {
+    use GraphIcon::*;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x, y| bounds.origin + point(px(x * side / 24.), px(y * side / 24.));
+            let width = 1.7 * side / 24.;
+            let mut path =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            let mut line = |pts: &[(f32, f32)]| {
+                path.move_to(at(pts[0].0, pts[0].1));
+                for &(x, y) in &pts[1..] {
+                    path.line_to(at(x, y));
+                }
+            };
+            match icon {
+                Play => line(&[(7., 4.), (7., 20.), (19., 12.), (7., 4.)]),
+                Pause => {
+                    line(&[(8., 5.), (8., 19.)]);
+                    line(&[(16., 5.), (16., 19.)]);
+                }
+                Plus | Minus => {
+                    line(&[(5., 12.), (19., 12.)]);
+                    if matches!(icon, Plus) {
+                        line(&[(12., 5.), (12., 19.)]);
+                    }
+                }
+                Fit => {
+                    line(&[(4., 9.), (4., 4.), (9., 4.)]);
+                    line(&[(15., 4.), (20., 4.), (20., 9.)]);
+                    line(&[(20., 15.), (20., 20.), (15., 20.)]);
+                    line(&[(9., 20.), (4., 20.), (4., 15.)]);
+                }
+                Labels => {
+                    line(&[
+                        (13., 5.),
+                        (4., 5.),
+                        (4., 20.),
+                        (8., 18.),
+                        (17., 18.),
+                        (17., 12.),
+                    ]);
+                    line(&[
+                        (10., 13.),
+                        (11., 9.),
+                        (18., 2.),
+                        (21., 5.),
+                        (14., 12.),
+                        (10., 13.),
+                    ]);
+                }
+                Links => {
+                    for (cx, cy) in [(6., 5.), (18., 8.), (11., 18.)] {
+                        let circle: [_; 17] = std::array::from_fn(|i| {
+                            let a = i as f32 * std::f32::consts::TAU / 16.;
+                            (cx + 3. * a.cos(), cy + 3. * a.sin())
+                        });
+                        line(&circle);
+                    }
+                    line(&[(9., 6.), (15., 7.)]);
+                    line(&[(7., 8.), (10., 15.)]);
+                    line(&[(13., 16.), (17., 11.)]);
+                }
+                Close => {
+                    line(&[(6., 6.), (18., 18.)]);
+                    line(&[(6., 18.), (18., 6.)]);
+                }
+                Arrow => {
+                    line(&[(5., 19.), (19., 5.)]);
+                    line(&[(6., 5.), (19., 5.), (19., 18.)]);
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .size(px(side))
+    .flex_none()
+    .into_any_element()
+}
+
+impl RoomiaApp {
+    fn graph_overview(&mut self) {
+        self.memory.graph.click += 1;
+        self.graph_scene.nav.section = None;
+        self.graph_scene.nav.preview = None;
+        self.graph_fit(None);
+    }
+
+    fn graph_fit(&mut self, node: Option<usize>) {
+        let graph = &mut self.memory.graph;
+        let Some(buffer) = graph.shape_buffer() else {
+            return;
+        };
+        let nav = &mut self.graph_scene.nav;
+        nav.paused = true;
+        let viewport = graph.camera.viewport;
+        let pose = if let Some(point) = node.and_then(|n| buffer.note(n)) {
+            nav.section = Some(point.region as usize);
+            nav.pose.zoom = graph.camera.zoom;
+            nav.pose
+                .focus_point_pose(buffer.shape, viewport, point.position)
+        } else if let Some(index) = nav.section.filter(|&i| i < buffer.regions().len()) {
+            let points: Vec<_> = buffer
+                .region_dots(index)
+                .iter()
+                .map(|d| d.position)
+                .chain(
+                    buffer
+                        .region_notes(index)
+                        .iter()
+                        .filter_map(|&i| buffer.note(i).map(|n| n.position)),
+                )
+                .collect();
+            nav.pose.fit_section_pose(buffer.shape, viewport, &points)
+        } else {
+            GraphCamera::overview(buffer.shape)
+        };
+        nav.pose = pose;
+        graph
+            .camera
+            .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
+    }
+
+    fn graph_dock(&self, cx: &mut Context<Self>) -> AnyElement {
+        use GraphIcon::*;
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let nav = &self.graph_scene.nav;
+        let spin = !nav.paused && super::motion::moving();
+        let actions = [
+            (
+                if spin { Pause } else { Play },
+                if super::motion::moving() {
+                    "Toggle rotation"
+                } else {
+                    "Rotation off · Motion settings"
+                },
+                false,
+            ),
+            (Plus, "Zoom in", false),
+            (Minus, "Zoom out", false),
+            (Fit, words::fit_all(), false),
+            (
+                Labels,
+                if nav.hide_labels {
+                    "Show labels"
+                } else {
+                    "Hide labels"
+                },
+                !nav.hide_labels,
+            ),
+            (
+                Links,
+                if nav.hide_links {
+                    "Show links"
+                } else {
+                    "Hide links"
+                },
+                !nav.hide_links,
+            ),
+        ];
+        let mut dock = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.))
+            .p(px(5.))
+            .rounded(px(9.))
+            .bg(hsla(c.raised))
+            .border_1()
+            .border_color(hsla(c.line))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(Self::graph_overlay_move))
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        for (i, (icon, title, selected)) in actions.into_iter().enumerate() {
+            if i == 2 {
+                dock = dock.child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(14.2))
+                        .text_color(hsla(c.muted))
+                        .child(format!("{:.0}%", self.memory.graph.camera.zoom * 100.)),
+                );
+            }
+            dock = dock.child(
+                div()
+                    .id(("graph-action", i))
+                    .cursor_pointer()
+                    .p(px(6.))
+                    .rounded(px(6.5))
+                    .when(selected, |el| el.bg(hsla(c.hover)))
+                    .hover(|el| el.bg(hsla(c.hover)))
+                    .tooltip(tip(title.into(), theme.clone(), self.fonts.ui.clone()))
+                    .child(graph_icon(
+                        icon,
+                        16.,
+                        if selected { c.text } else { c.muted },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let nav = &mut this.graph_scene.nav;
+                        match icon {
+                            Play | Pause => nav.paused = matches!(icon, Pause),
+                            Plus | Minus => {
+                                nav.paused = true;
+                                let cam = &mut this.memory.graph.camera;
+                                cam.zoom_at(
+                                    cam.viewport.map(|v| v * 0.5),
+                                    if matches!(icon, Plus) {
+                                        BUTTON_ZOOM_STEP
+                                    } else {
+                                        BUTTON_ZOOM_STEP.recip()
+                                    },
+                                );
+                                cam.limit_zoom(ZOOM_MIN, ZOOM_MAX);
+                            }
+                            Fit => this.graph_fit(None),
+                            Labels => nav.hide_labels = !nav.hide_labels,
+                            Links => nav.hide_links = !nav.hide_links,
+                            _ => {}
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .absolute()
+            .right(px(15.))
+            .h_full()
+            .flex()
+            .items_center()
+            .child(dock)
+            .into_any_element()
+    }
+
+    fn graph_card(
+        &self,
+        node: usize,
+        frost: Rc<Frost>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let graph = &self.memory.graph;
+        let note = self.memory.graph_note(node)?;
+        let path = note.path.clone();
+        let info = graph.info.get(node)?;
+        let buffer = graph.shape_buffer()?;
+        let region = buffer.regions().get(buffer.note(node)?.region as usize)?;
+        let tint = self
+            .graph_scene
+            .nav
+            .agent_colors
+            .as_ref()
+            .and_then(|colors| colors.get(node))
+            .copied()
+            .unwrap_or_else(|| c.land_colors(graph.lands.keys()).get(&info.folder));
+        let (_, start) = self.graph_scene.nav.preview.as_ref()?;
+        let entering = super::motion::moving() && start.elapsed() < Duration::from_millis(420);
+        let t = if entering {
+            super::motion::eased(*start, 0., 420., super::motion::SPRING)
+        } else {
+            1.
+        };
+        let scale = 0.89 + 0.11 * t;
+        let width = 286f32.min(graph.camera.viewport[0] * 0.44);
+        let summary = info.title.clone();
+        let linked = graph
+            .neighbours
+            .get(node)
+            .into_iter()
+            .flatten()
+            .filter_map(|&n| {
+                let target = self.memory.graph_note(n)?.path.clone();
+                let label = graph.info.get(n)?.stem.clone();
+                Some(
+                    div()
+                        .id(("graph-link", n))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .rounded(px(6.5))
+                        .p(px(4.))
+                        .hover(|el| el.bg(hsla(c.hover)))
+                        .child(graph_icon(GraphIcon::Links, 13., c.muted))
+                        .child(div().min_w_0().truncate().child(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.graph_scene.nav.preview = Some((target.clone(), Instant::now()));
+                            this.graph_fit(Some(n));
+                            cx.notify();
+                        })),
+                )
+            });
+        let panel = glass_panel(theme, frost, true)
+            .right(px(78. - 34. * (1. - t) + width * (1. - scale) * 0.5))
+            .top(relative(0.04))
+            .w(px(width * scale))
+            .opacity(t.clamp(0., 1.))
+            .occlude()
+            .when(entering, |el| el.child(super::motion::frames()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(Self::graph_overlay_move))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(("graph-card", node))
+                    .overflow_y_scroll()
+                    .min_h_0()
+                    .px(px(16. * scale))
+                    .py(px(12. * scale))
+                    .text_size(px(13. * scale))
+                    .text_color(hsla(c.text))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(hsla(tint))
+                            .child(format!("{} / {}", region.label, region.place))
+                            .child(
+                                div()
+                                    .id("graph-clear")
+                                    .cursor_pointer()
+                                    .p(px(6.))
+                                    .rounded(px(6.5))
+                                    .hover(|el| el.bg(hsla(c.hover)))
+                                    .child(graph_icon(GraphIcon::Close, 16., c.muted))
+                                    .tooltip(tip(
+                                        "Clear selection".into(),
+                                        theme.clone(),
+                                        self.fonts.ui.clone(),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.graph_scene.nav.preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15. * scale))
+                            .child(info.stem.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(7.))
+                            .mb(px(14.))
+                            .line_height(px(20.8 * scale))
+                            .text_color(hsla(c.muted))
+                            .child(summary),
+                    )
+                    .when(!graph.is_visible(node), |el| {
+                        el.child(
+                            button(
+                                theme,
+                                "graph-clear-filter",
+                                "Hidden by filters · Clear",
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    // Reveal just this note without changing saved age or status filters.
+                                    if let Some(path) =
+                                        this.memory.graph_note(node).map(|note| note.path.clone())
+                                    {
+                                        this.memory.set_temp_revealed(Some(path));
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_color(hsla(c.muted))
+                            .text_size(px(12.))
+                            .child("Linked notes"),
+                    )
+                    .children(linked)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .mt(px(13.))
+                            .child(
+                                button(theme, "graph-open", "Open note", true)
+                                    .child(graph_icon(GraphIcon::Arrow, 13., c.button_text))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.memory.select(&path);
+                                        this.graph_scene.nav.preview = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(button(theme, "graph-fly", "Fly to note", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.graph_fit(Some(node));
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
+        Some(panel.into_any_element())
     }
 }
 
