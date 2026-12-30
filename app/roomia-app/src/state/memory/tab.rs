@@ -1,5 +1,47 @@
 use super::*;
 
+/// Per-person file in the roomia config folder remembering the chosen 3D graph shape.
+const GRAPH_SHAPE_FILE: &str = "graph-shape.toml";
+
+fn graph_shape_name(shape: GraphShape) -> &'static str {
+    match shape {
+        GraphShape::Brain => "brain",
+        GraphShape::World => "world",
+        GraphShape::Galaxy => "galaxy",
+    }
+}
+
+fn parse_graph_shape(text: &str) -> GraphShape {
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
+        return GraphShape::default();
+    };
+    match table
+        .get("shape")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("brain") => GraphShape::Brain,
+        Some("world") => GraphShape::World,
+        Some("galaxy") => GraphShape::Galaxy,
+        _ => GraphShape::default(),
+    }
+}
+
+fn load_graph_shape(path: &Path) -> GraphShape {
+    std::fs::read_to_string(path)
+        .map(|text| parse_graph_shape(&text))
+        .unwrap_or_default()
+}
+
+fn save_graph_shape(path: &Path, shape: GraphShape) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = format!("shape = \"{}\"\n", graph_shape_name(shape));
+    roomia_core::room::atomic_write(path, content.as_bytes())
+}
+
 /// What the view should do about a pending graph rebuild (see `MemoryTab::next_graph_step`).
 pub enum GraphStep {
     Idle,
@@ -110,6 +152,12 @@ pub struct MemoryTab {
     pub graph_filter: GraphFilter,
     /// Where `graph_filter` is saved when changed (`None` in tests so user config is untouched).
     graph_filter_path: Option<PathBuf>,
+    /// Chosen 3D memory graph shape; app preference kept across room changes and restarts.
+    graph_shape: GraphShape,
+    /// Where `graph_shape` is saved when changed (`None` in tests so user config is untouched).
+    graph_shape_path: Option<PathBuf>,
+    /// In-flight off-thread shape switch `(build_id, target)`, preventing duplicate jobs.
+    shape_switch_in_flight: Option<(u64, GraphShape)>,
     pub bulletin_filter: BulletinFilter,
     /// Whether the Bulletin "about" filter input owns the shared search focus handle.
     pub about_focused: bool,
@@ -229,6 +277,9 @@ impl Default for MemoryTab {
             show_logs: true,
             graph_filter: GraphFilter::default(),
             graph_filter_path: None,
+            graph_shape: GraphShape::default(),
+            graph_shape_path: None,
+            shape_switch_in_flight: None,
             bulletin_filter: BulletinFilter::default(),
             about_focused: false,
             history: Vec::new(),
@@ -267,13 +318,24 @@ impl MemoryTab {
         }
     }
 
-    /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml`.
+    /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml` and
+    /// `graph-shape.toml`.
     pub fn with_persisted_filter() -> Self {
         let path = GraphFilter::default_path();
         let graph_filter = path.as_deref().map(GraphFilter::load).unwrap_or_default();
+        let shape_path = crate::theme::config_file(GRAPH_SHAPE_FILE);
+        let graph_shape = shape_path
+            .as_deref()
+            .map(load_graph_shape)
+            .unwrap_or_default();
+        let mut graph = GraphState::default();
+        graph.set_initial_shape(graph_shape);
         Self {
             graph_filter,
             graph_filter_path: path,
+            graph_shape,
+            graph_shape_path: shape_path,
+            graph,
             ..Self::default()
         }
     }
@@ -284,6 +346,19 @@ impl MemoryTab {
         Self {
             graph_filter,
             graph_filter_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_shape_path(path: PathBuf) -> Self {
+        let graph_shape = load_graph_shape(&path);
+        let mut graph = GraphState::default();
+        graph.set_initial_shape(graph_shape);
+        Self {
+            graph_shape,
+            graph_shape_path: Some(path),
+            graph,
             ..Self::default()
         }
     }
@@ -334,6 +409,8 @@ impl MemoryTab {
         self.wiki.clear();
         self.error = None;
         self.graph = GraphState::default();
+        self.graph.set_initial_shape(self.graph_shape);
+        self.shape_switch_in_flight = None;
         self.bodies.get_mut().clear();
         self.body_search.clear();
         self.staleness_at = None;
@@ -662,6 +739,51 @@ impl MemoryTab {
         self.set_temp_revealed(hidden.then(|| path.to_owned()));
     }
 
+    /// Active 3D memory graph shape (`Brain`, `World`, or `Galaxy`).
+    pub fn graph_shape(&self) -> GraphShape {
+        self.graph_shape
+    }
+
+    /// Selects a 3D memory graph shape, keeping per-shape camera state and saving the choice.
+    /// Returns a background [`ShapeSwitchJob`] when the loaded shape buffer needs re-projection.
+    pub fn set_graph_shape(&mut self, shape: GraphShape) -> Option<ShapeSwitchJob> {
+        let changed = self.graph_shape != shape;
+        self.graph_shape = shape;
+        self.graph.set_shape(shape);
+        if changed
+            && let Some(path) = &self.graph_shape_path
+            && let Err(error) = save_graph_shape(path, shape)
+        {
+            eprintln!("graph shape: could not save {}: {error:#}", path.display());
+        }
+        self.take_shape_switch_job()
+    }
+
+    /// Returns a [`ShapeSwitchJob`] when the loaded shape buffer does not match the chosen shape
+    /// and no matching switch job is already running.
+    pub fn take_shape_switch_job(&mut self) -> Option<ShapeSwitchJob> {
+        let target = self.graph_shape;
+        let build = self.graph.build_id();
+        if self.shape_switch_in_flight == Some((build, target)) {
+            return None;
+        }
+        let job = self.graph.shape_switch_job(target)?;
+        self.shape_switch_in_flight = Some((build, target));
+        Some(job)
+    }
+
+    /// Applies a finished off-thread shape re-projection if it still matches the chosen shape and
+    /// current graph build. Returns any retired buffer to drop off the UI thread.
+    pub fn apply_shape_switch(&mut self, built: BuiltShape) -> Option<Arc<ShapeBuffer>> {
+        if self.shape_switch_in_flight == Some((built.build, built.buffer.shape)) {
+            self.shape_switch_in_flight = None;
+        }
+        if built.buffer.shape != self.graph_shape {
+            return None;
+        }
+        self.graph.apply_shape_switch(built)
+    }
+
     /// What to do about a pending graph rebuild: start a job now, wait (once) and ask again,
     /// or nothing. Rebuilds start at most ten a second, one at a time.
     pub fn next_graph_step(&mut self, now: Instant) -> GraphStep {
@@ -674,13 +796,16 @@ impl MemoryTab {
                     .clone()
                     .or_else(|| self.snapshot.clone())
                     .unwrap_or_else(|| Arc::new(Ok(self.empty_snapshot())));
-                GraphStep::Start(GraphJob::new(
-                    self.epoch,
-                    snapshot,
-                    self.selected.clone(),
-                    self.graph_filter.clone(),
-                    std::mem::take(&mut self.displaced),
-                ))
+                GraphStep::Start(
+                    GraphJob::new(
+                        self.epoch,
+                        snapshot,
+                        self.selected.clone(),
+                        self.graph_filter.clone(),
+                        std::mem::take(&mut self.displaced),
+                    )
+                    .with_shape(self.graph_shape),
+                )
             }
         }
     }
@@ -733,6 +858,10 @@ impl MemoryTab {
         }
         self.graph_indices = std::mem::take(&mut graph.indices);
         let old_graph = self.graph.apply(graph);
+        self.shape_switch_in_flight = None;
+        if self.graph.shape() != self.graph_shape {
+            self.graph.set_initial_shape(self.graph_shape);
+        }
         let old_snapshot = self.snapshot.replace(snapshot);
         self.generation += 1;
         self.check_bodies();
