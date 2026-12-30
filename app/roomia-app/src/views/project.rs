@@ -312,6 +312,11 @@ impl ProjectView {
         self.snapshot_offline = offline;
     }
 
+    /// The sub-tab shown; a switch plays the page transition.
+    pub(super) fn sub(&self) -> ProjectSub {
+        self.sub
+    }
+
     #[cfg(feature = "snapshots")]
     pub(super) fn snapshot_ready(&self, sub: ProjectSub) -> bool {
         if self.repo.is_loading() {

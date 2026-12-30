@@ -179,8 +179,16 @@ pub struct Turn {
     pub dir: f32,
 }
 
-/// The longest page transition.
-const TURN_MS: f32 = 730.0;
+/// How long each style's page transition lasts (`motion.js` `pageMotion`).
+fn turn_ms(style: Effect) -> f32 {
+    match style {
+        Effect::Off => 0.0,
+        Effect::Calm => 135.0,
+        Effect::Kinetic => 470.0,
+        Effect::Orbit => 630.0,
+        Effect::Prism => 730.0,
+    }
+}
 
 /// Draws `content` as it turns into view (`motion.js` `pageMotion`). The content keeps its size,
 /// so no terminal is resized.
@@ -205,16 +213,17 @@ pub(super) fn page(
         return outer.child(inner);
     };
     let ms = since(at);
-    if ms >= TURN_MS || style == Effect::Off {
+    let total = turn_ms(style);
+    if ms >= total {
         return outer.child(inner);
     }
     let paper = theme.colors.base;
     let outer = outer.overflow_hidden().child(frames());
     match style {
         Effect::Off => outer.child(inner),
-        Effect::Calm => outer.child(inner.opacity(0.66 + 0.34 * bezier(EASE_OUT, ms / 135.0))),
+        Effect::Calm => outer.child(inner.opacity(0.66 + 0.34 * bezier(EASE_OUT, ms / total))),
         Effect::Kinetic => {
-            let t = bezier(SPRING, ms / 470.0);
+            let t = bezier(SPRING, ms / total);
             let shift = dir * 0.07 * (1.0 - t);
             // The 96% scale, as the edges it leaves bare.
             let inset = 0.02 * (1.0 - t);
@@ -229,10 +238,7 @@ pub(super) fn page(
                 })
         }
         Effect::Orbit => {
-            if ms >= 630.0 {
-                return outer.child(inner);
-            }
-            let t = bezier(EASE_OUT, ms / 630.0);
+            let t = bezier(EASE_OUT, ms / total);
             let (z, angle, opacity) = if t < 0.78 {
                 let u = t / 0.78;
                 let angle = -dir * 28.0 + (1.0 + dir * 28.0) * u;
@@ -255,7 +261,7 @@ pub(super) fn page(
                 }))
         }
         Effect::Prism => {
-            let t = bezier(EASE_OUT, ms / 730.0);
+            let t = bezier(EASE_OUT, ms / total);
             let x = if dir > 0.0 { 0.15 } else { 0.85 };
             outer
                 .child(inner)

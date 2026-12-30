@@ -69,6 +69,7 @@ use crate::{
         line_input::LineInput,
         memory::{GraphStep, MemoryTab, MemoryView, VaultPreview},
         merge::MergeDiffs,
+        project_issues::ProjectSub,
         quota_refresh::Refresh,
         read,
         reload::LastRead,
@@ -472,6 +473,7 @@ struct Shown {
     memory: Option<MemoryView>,
     diff: bool,
     live: bool,
+    project: Option<ProjectSub>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2192,7 +2194,7 @@ impl RoomiaApp {
     }
 
     /// Starts the page transition when the center area shows something else.
-    fn follow_view(&mut self) {
+    fn follow_view(&mut self, cx: &gpui::App) {
         let tab = self.shown_tab();
         let room = self.shell.selected().map(Path::to_owned);
         let shown = Shown {
@@ -2204,6 +2206,7 @@ impl RoomiaApp {
             room,
             memory: (tab == Tab::Memory).then_some(self.memory.view),
             diff: tab == Tab::Jobs && self.jobs.diff().is_some(),
+            project: (tab == Tab::Project).then(|| self.project.read(cx).sub()),
         };
         if self.shown.as_ref() == Some(&shown) {
             return;
@@ -2228,12 +2231,18 @@ impl RoomiaApp {
             ),
             _ => (None, String::new()),
         };
-        // The slide of the tab a switch just activated, while it is young (motion.js).
+        // The slide of the tab a switch just activated, while it is young (motion.js): only the
+        // page styles above Calm slide, at the chosen speed.
+        let slide_ms = (theme.motion.tab_slide_ms as f32 / motion::speed()) as u64;
+        let slides = !matches!(
+            motion::cue("page"),
+            widgets::Effect::Off | widgets::Effect::Calm
+        );
         let slide_from = self.tab_slide_from.filter(|_| {
             sidebar::slide_plays(
                 self.tab_slid_at.map(|at| at.elapsed().as_millis() as u64),
-                theme.motion.tab_slide_ms,
-                motion::moving(),
+                slide_ms,
+                slides && motion::moving(),
             )
         });
         // `translateX(old.x - r.x)`: the new tab starts where the old one was.
@@ -2303,7 +2312,7 @@ impl RoomiaApp {
                     inner
                         .with_animation(
                             gpui::ElementId::NamedInteger("tab-slide".into(), self.tab_moves),
-                            Animation::new(Duration::from_millis(theme.motion.tab_slide_ms))
+                            Animation::new(Duration::from_millis(slide_ms))
                                 .with_easing(|t| motion::bezier(motion::EASE_OUT, t)),
                             move |el, t| {
                                 el.relative()
@@ -2520,7 +2529,7 @@ impl Render for RoomiaApp {
         if shown != Tab::Memory || self.memory.view != MemoryView::Graph {
             self.memory.graph.hide();
         }
-        self.follow_view();
+        self.follow_view(cx);
         // The graph has its own entrance.
         let graph = shown == Tab::Memory && self.memory.view == MemoryView::Graph;
         let turn = self.page_turn.filter(|_| !graph);
