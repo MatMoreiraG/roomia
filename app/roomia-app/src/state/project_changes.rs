@@ -12,7 +12,7 @@ pub enum ChangeSection {
     Conflicted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChangeKind {
     Staged,
     Unstaged,
@@ -36,16 +36,11 @@ impl ChangeKind {
         }
     }
 
-    fn tag(self) -> u8 {
-        match self {
-            Self::Staged => 0,
-            Self::Unstaged => 1,
-            Self::Renamed(DiffScope::Staged) => 2,
-            Self::Renamed(DiffScope::Unstaged) => 3,
-            Self::Deleted(DiffScope::Staged) => 4,
-            Self::Deleted(DiffScope::Unstaged) => 5,
-            Self::Conflicted => 6,
-            Self::Untracked => 7,
+    pub fn diff_scope(self) -> Option<DiffScope> {
+        match self.section() {
+            ChangeSection::Staged => Some(DiffScope::Staged),
+            ChangeSection::Unstaged => Some(DiffScope::Unstaged),
+            ChangeSection::Conflicted => None,
         }
     }
 }
@@ -54,6 +49,14 @@ impl ChangeKind {
 pub struct ChangeRow {
     pub kind: ChangeKind,
     pub change: WorkingChange,
+}
+
+/// The same identity follows a row through refresh, checkbox updates and diff reads.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChangeKey {
+    kind: ChangeKind,
+    path: PathBuf,
+    old_path: Option<PathBuf>,
 }
 
 impl ChangeRow {
@@ -69,12 +72,12 @@ impl ChangeRow {
         Self { kind, change }
     }
 
-    fn key(&self) -> (u8, PathBuf, Option<PathBuf>) {
-        (
-            self.kind.tag(),
-            self.change.path.clone(),
-            self.change.old_path.clone(),
-        )
+    pub fn key(&self) -> ChangeKey {
+        ChangeKey {
+            kind: self.kind,
+            path: self.change.path.clone(),
+            old_path: self.change.old_path.clone(),
+        }
     }
 }
 
@@ -321,7 +324,7 @@ impl ProjectChanges {
     /// updates. Clear an entry's selection if it disappears, even when another scope still has
     /// that path.
     pub fn refresh(&mut self, changes: WorkingTreeChanges) {
-        let previously_checked: HashSet<(u8, PathBuf, Option<PathBuf>)> = self
+        let previously_checked: HashSet<ChangeKey> = self
             .rows
             .iter()
             .zip(self.checked.iter().copied())
@@ -346,13 +349,10 @@ impl ProjectChanges {
             kind: ChangeKind::Conflicted,
             change,
         }));
-        self.selected = self.selected().and_then(|old| {
-            rows.iter().position(|row| {
-                row.kind == old.kind
-                    && row.change.path == old.change.path
-                    && row.change.old_path == old.change.old_path
-            })
-        });
+        self.selected = self
+            .selected()
+            .map(ChangeRow::key)
+            .and_then(|key| rows.iter().position(|row| row.key() == key));
         self.checked = rows
             .iter()
             .map(|row| previously_checked.contains(&row.key()))
@@ -426,6 +426,37 @@ mod tests {
         changes.unstaged.pop();
         state.refresh(changes);
         assert!(state.selected().is_none());
+    }
+
+    #[test]
+    fn refresh_keeps_staged_rename_apart_from_working_copy_and_clears_stale_source() {
+        let mut rename = entry("new", FileStatus::Renamed);
+        rename.old_path = Some("old".into());
+        let mut changes = WorkingTreeChanges {
+            staged: vec![rename],
+            unstaged: vec![entry("new", FileStatus::Modified)],
+            ..Default::default()
+        };
+        let mut state = ProjectChanges::default();
+        state.refresh(changes.clone());
+        state.select(0);
+        state.toggle_checked(0);
+        changes
+            .staged
+            .insert(0, entry("another", FileStatus::Added));
+        state.refresh(changes.clone());
+        assert_eq!(state.selected_index(), Some(1));
+        assert!(state.is_checked(1));
+        assert!(!state.is_checked(2));
+
+        changes.staged[1].old_path = Some("different".into());
+        state.refresh(changes);
+        assert!(state.selected().is_none());
+        assert_eq!(state.checked_count(), 0);
+        state.select(2);
+        state.refresh(WorkingTreeChanges::default());
+        assert!(state.selected().is_none());
+        assert!(state.list_items().is_empty());
     }
 
     #[test]

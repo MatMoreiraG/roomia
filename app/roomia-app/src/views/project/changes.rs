@@ -10,13 +10,11 @@ use std::{
 use gpui::Keystroke;
 use roomia_core::project_git::{self, DiffText, FileStatus};
 
-use super::{
-    change_diff::{ChangeDiffPane, ChangeKey},
-    commit_form::CommitForm,
-    *,
-};
+use super::{change_diff::ChangeDiffPane, commit_form::CommitForm, *};
 use crate::{
-    state::project_changes::{self as state, ChangeKind, ChangeListItem, ChangeRow, ChangeSection},
+    state::project_changes::{
+        self as state, ChangeKey, ChangeKind, ChangeListItem, ChangeRow, ChangeSection,
+    },
     theme::{Color, Theme},
     views::room_menu::check_box,
 };
@@ -178,6 +176,7 @@ impl ProjectChanges {
                         view.changes.error = None;
                         if view.changes.state.apply_refresh(generation, changes) {
                             view.changes.items = view.changes.state.list_items();
+                            view.changes.reveal_selection();
                             view.changes.reload_selected_diff(cx);
                         }
                     }
@@ -193,9 +192,8 @@ impl ProjectChanges {
     }
 
     fn reload_selected_diff(&mut self, cx: &mut Context<ProjectView>) {
-        let selected = self.state.selected().cloned();
         self.diff
-            .load_selected(self.root.as_deref(), selected.as_ref(), cx);
+            .load_selected(self.root.as_deref(), self.state.selected(), cx);
     }
 
     pub(super) fn diff_loaded(
@@ -219,9 +217,9 @@ impl ProjectChanges {
     }
 
     fn select_row(&mut self, row_ix: usize, cx: &mut Context<ProjectView>) {
-        let before = self.state.selected().map(ChangeKey::from_row);
+        let before = self.state.selected().map(ChangeRow::key);
         self.state.select(row_ix);
-        let after = self.state.selected().map(ChangeKey::from_row);
+        let after = self.state.selected().map(ChangeRow::key);
         if before != after {
             self.reload_selected_diff(cx);
         }
@@ -268,7 +266,7 @@ impl ProjectChanges {
         if stroke.modifiers.modified() {
             return false;
         }
-        let before = self.state.selected().map(ChangeKey::from_row);
+        let before = self.state.selected().map(ChangeRow::key);
         match stroke.key.as_str() {
             "up" => self.state.select_prev(),
             "down" => self.state.select_next(),
@@ -284,7 +282,7 @@ impl ProjectChanges {
             "escape" => self.state.clear_selection(),
             _ => return false,
         }
-        let after = self.state.selected().map(ChangeKey::from_row);
+        let after = self.state.selected().map(ChangeRow::key);
         if before != after {
             self.reload_selected_diff(cx);
         }

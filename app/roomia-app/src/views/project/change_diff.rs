@@ -2,11 +2,7 @@
 //! of the selected change. Git reads run off-thread with bounded output, stale results are dropped
 //! when the selection changes, and diff parsing/rendering is shared with `commit_detail`.
 
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, ListHorizontalSizingBehavior, ParentElement,
@@ -23,7 +19,7 @@ use super::{
 };
 use crate::{
     state::{
-        project_changes::{ChangeKind, ChangeRow},
+        project_changes::{ChangeKey, ChangeRow},
         project_file,
     },
     theme::{Color, Theme},
@@ -39,6 +35,12 @@ mod labels {
     pub fn close() -> &'static str {
         t("changes.diff_close", "Close")
     }
+    pub fn conflict() -> &'static str {
+        t(
+            "changes.diff_conflict",
+            "Resolve the conflict before viewing a staged or working-copy diff.",
+        )
+    }
     pub fn empty_diff() -> &'static str {
         t("changes.diff_empty", "No text diff to display.")
     }
@@ -50,44 +52,14 @@ mod labels {
     }
 }
 
-/// Identity of a selected working-tree change, distinguishing staged vs unstaged entries of the
-/// same path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ChangeKey {
-    kind: ChangeKind,
-    path: PathBuf,
-    old_path: Option<PathBuf>,
-}
-
-impl ChangeKey {
-    pub(super) fn from_row(row: &ChangeRow) -> Self {
-        Self {
-            kind: row.kind,
-            path: row.change.path.clone(),
-            old_path: row.change.old_path.clone(),
-        }
-    }
-}
-
-/// Maps a change row's kind to the exact git diff scope (staged index vs working copy).
-fn diff_scope(kind: ChangeKind) -> DiffScope {
-    match kind {
-        ChangeKind::Staged
-        | ChangeKind::Renamed(DiffScope::Staged)
-        | ChangeKind::Deleted(DiffScope::Staged) => DiffScope::Staged,
-        ChangeKind::Unstaged
-        | ChangeKind::Renamed(DiffScope::Unstaged)
-        | ChangeKind::Deleted(DiffScope::Unstaged)
-        | ChangeKind::Untracked
-        | ChangeKind::Conflicted => DiffScope::Unstaged,
-    }
-}
-
 #[derive(Default)]
 enum ChangeDiffState {
     #[default]
     Idle,
     Loading {
+        key: ChangeKey,
+    },
+    Conflicted {
         key: ChangeKey,
     },
     Binary {
@@ -105,7 +77,7 @@ enum ChangeDiffState {
 
 /// Controller and cached render state for the selected change's diff pane.
 pub(super) struct ChangeDiffPane {
-    /// In-flight off-thread `project_git::working_diff` read. Dropping cancels it.
+    /// In-flight off-thread `project_git::working_change_diff` read. Dropping cancels it.
     task: Option<Task<()>>,
     generation: u64,
     max_diff_bytes: usize,
@@ -159,14 +131,13 @@ impl ChangeDiffPane {
             self.reset();
             return;
         };
-        let key = ChangeKey::from_row(row);
-        let scope = diff_scope(row.kind);
-        let path = row.change.path.clone();
+        let Some(scope) = self.begin_load(row) else {
+            return;
+        };
+        let key = row.key();
+        let change = row.change.clone();
         let max_bytes = self.max_diff_bytes;
-        self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.state = ChangeDiffState::Loading { key: key.clone() };
-        self.scroll = UniformListScrollHandle::new();
 
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -174,7 +145,7 @@ impl ChangeDiffPane {
                     if !root.is_dir() {
                         return Err(words::workspace_unavailable().to_owned());
                     }
-                    project_git::working_diff(&root, scope, Some(&path), max_bytes)
+                    project_git::working_change_diff(&root, scope, &change, max_bytes)
                         .map_err(|error| format!("{error:#}"))
                 })
                 .await;
@@ -186,7 +157,18 @@ impl ChangeDiffPane {
         }));
     }
 
-    /// Applies an off-thread `working_diff` result only if its generation and selection still
+    fn begin_load(&mut self, row: &ChangeRow) -> Option<DiffScope> {
+        self.reset();
+        let key = row.key();
+        let scope = row.kind.diff_scope();
+        self.state = match scope {
+            Some(_) => ChangeDiffState::Loading { key },
+            None => ChangeDiffState::Conflicted { key },
+        };
+        scope
+    }
+
+    /// Applies an off-thread `working_change_diff` result only if its generation and selection still
     /// match; stale results are dropped.
     pub(super) fn apply_loaded(
         &mut self,
@@ -195,7 +177,7 @@ impl ChangeDiffPane {
         current: Option<&ChangeRow>,
         result: Result<DiffText, String>,
     ) -> bool {
-        if generation != self.generation || current.map(ChangeKey::from_row).as_ref() != Some(key) {
+        if generation != self.generation || current.map(ChangeRow::key).as_ref() != Some(key) {
             return false;
         }
         self.task = None;
@@ -221,7 +203,7 @@ impl ChangeDiffPane {
     }
 
     fn active_diff(&self, row: &ChangeRow) -> Option<&ParsedDiff> {
-        let current = ChangeKey::from_row(row);
+        let current = row.key();
         match &self.state {
             ChangeDiffState::Ready { key, diff } if *key == current => Some(diff),
             _ => None,
@@ -356,11 +338,14 @@ impl ChangeDiffPane {
                 .child(text)
         };
         let container = div().flex_1().min_w_0().min_h_0().flex().flex_col();
-        let current = ChangeKey::from_row(row);
+        let current = row.key();
 
         let parsed = match &self.state {
             ChangeDiffState::Loading { key } if *key == current => {
                 return container.child(notice(labels::loading().into(), c.faint));
+            }
+            ChangeDiffState::Conflicted { key } if *key == current => {
+                return container.child(notice(labels::conflict().into(), c.warn));
             }
             ChangeDiffState::Binary { key } if *key == current => {
                 return container.child(notice(labels::binary_notice().into(), c.warn));
@@ -413,6 +398,7 @@ mod tests {
     use roomia_core::project_git::{FileStatus, WorkingChange};
 
     use super::*;
+    use crate::state::project_changes::ChangeKind;
 
     fn row(kind: ChangeKind, path: &str, status: FileStatus) -> ChangeRow {
         ChangeRow {
@@ -429,34 +415,67 @@ mod tests {
 
     #[test]
     fn maps_each_change_kind_to_exact_diff_scope() {
-        assert_eq!(diff_scope(ChangeKind::Staged), DiffScope::Staged);
+        for scope in [DiffScope::Staged, DiffScope::Unstaged] {
+            assert_eq!(ChangeKind::Renamed(scope).diff_scope(), Some(scope));
+            assert_eq!(ChangeKind::Deleted(scope).diff_scope(), Some(scope));
+        }
+        assert_eq!(ChangeKind::Staged.diff_scope(), Some(DiffScope::Staged));
+        assert_eq!(ChangeKind::Unstaged.diff_scope(), Some(DiffScope::Unstaged));
         assert_eq!(
-            diff_scope(ChangeKind::Renamed(DiffScope::Staged)),
-            DiffScope::Staged
+            ChangeKind::Untracked.diff_scope(),
+            Some(DiffScope::Unstaged)
         );
-        assert_eq!(
-            diff_scope(ChangeKind::Deleted(DiffScope::Staged)),
-            DiffScope::Staged
-        );
-        assert_eq!(diff_scope(ChangeKind::Unstaged), DiffScope::Unstaged);
-        assert_eq!(
-            diff_scope(ChangeKind::Renamed(DiffScope::Unstaged)),
-            DiffScope::Unstaged
-        );
-        assert_eq!(
-            diff_scope(ChangeKind::Deleted(DiffScope::Unstaged)),
-            DiffScope::Unstaged
-        );
-        assert_eq!(diff_scope(ChangeKind::Untracked), DiffScope::Unstaged);
-        assert_eq!(diff_scope(ChangeKind::Conflicted), DiffScope::Unstaged);
+        assert_eq!(ChangeKind::Conflicted.diff_scope(), None);
+    }
+
+    #[test]
+    fn conflict_cancels_previous_read_without_requesting_a_diff() {
+        let mut pane = ChangeDiffPane::default();
+        let staged = row(ChangeKind::Staged, "a", FileStatus::Modified);
+        pane.begin_load(&staged);
+        let generation = pane.generation;
+        let conflict = row(ChangeKind::Conflicted, "a", FileStatus::Unmerged);
+        assert_eq!(pane.begin_load(&conflict), None);
+        assert!(!pane.apply_loaded(
+            generation,
+            &staged.key(),
+            Some(&conflict),
+            Err("late".into())
+        ));
+        assert!(matches!(pane.state, ChangeDiffState::Conflicted { key } if key == conflict.key()));
+    }
+
+    #[test]
+    fn binary_and_empty_diffs_have_distinct_outcomes() {
+        let mut pane = ChangeDiffPane::default();
+        let selected = row(ChangeKind::Unstaged, "a", FileStatus::Modified);
+        for text in ["Binary files a/a and b/a differ", ""] {
+            pane.begin_load(&selected);
+            assert!(pane.apply_loaded(
+                pane.generation,
+                &selected.key(),
+                Some(&selected),
+                Ok(DiffText {
+                    text: text.into(),
+                    truncated: false
+                }),
+            ));
+            if text.is_empty() {
+                assert!(pane.active_diff(&selected).unwrap().is_empty());
+            } else {
+                assert!(matches!(pane.state, ChangeDiffState::Binary { .. }));
+            }
+        }
+        pane.reset();
+        assert!(matches!(pane.state, ChangeDiffState::Idle));
     }
 
     #[test]
     fn drops_stale_results_when_selection_or_generation_changes() {
         let staged = row(ChangeKind::Staged, "a.rs", FileStatus::Modified);
         let unstaged = row(ChangeKind::Unstaged, "a.rs", FileStatus::Modified);
-        let staged_key = ChangeKey::from_row(&staged);
-        let unstaged_key = ChangeKey::from_row(&unstaged);
+        let staged_key = staged.key();
+        let unstaged_key = unstaged.key();
 
         let mut pane = ChangeDiffPane {
             generation: 2,
