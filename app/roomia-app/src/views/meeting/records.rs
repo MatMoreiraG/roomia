@@ -7,7 +7,8 @@ use std::path::Path;
 use chrono::Utc;
 use gpui::{
     AnyElement, Context, Div, Font, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, relative,
 };
 use roomia_core::meeting::{
     Actor, Approval, Meeting, Speaker, Status, events::EventKind, plan, slots::Rooms,
@@ -18,6 +19,7 @@ use super::{
         RoomiaApp, hsla,
         widgets::{button, disabled},
     },
+    rooms::{PlanningIcon, planning_icon},
     spending,
 };
 use crate::{
@@ -56,7 +58,6 @@ impl RoomiaApp {
             .border_color(hsla(c.line))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
@@ -72,7 +73,8 @@ impl RoomiaApp {
                     .text_size(px(12.))
                     .text_color(hsla(c.faint))
                     .child(words::status(status, meeting.round())),
-            );
+            )
+            .child(div().flex_1());
         let proposal = meeting.plan();
         let on_plan = proposal.is_some()
             && self
@@ -93,6 +95,13 @@ impl RoomiaApp {
                     label,
                     !on_plan,
                 )
+                .px(px(7.))
+                .py(px(5.))
+                .gap(px(5.))
+                .text_size(px(12.))
+                .when(!on_plan, |el| {
+                    el.child(planning_icon(PlanningIcon::Right, 14., c.button_text))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(tab) = this.meetings.tab_mut(&room_section) {
                         tab.set_archive_section(target);
@@ -110,20 +119,21 @@ impl RoomiaApp {
             .py(px(20.))
             .flex()
             .flex_col()
-            .gap(px(14.));
+            .gap(px(12.));
+        let title = match proposal.filter(|_| on_plan).map(|plan| plan.approval) {
+            None => words::meeting_minutes(),
+            Some(Approval::Pending) => words::draft_plan(),
+            Some(Approval::Approved) => words::approved_plan(),
+            Some(Approval::Rejected) => words::rejected_plan(),
+        };
+        column = column.child(
+            div()
+                .text_size(px(s.h2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.text))
+                .child(title),
+        );
         if on_plan && let Some(proposal) = proposal {
-            let title = match proposal.approval {
-                Approval::Pending => words::draft_plan(),
-                Approval::Approved => words::approved_plan(),
-                Approval::Rejected => words::rejected_plan(),
-            };
-            column = column.child(
-                div()
-                    .text_size(px(s.h2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(title),
-            );
             column = column.child(
                 div()
                     .text_size(px(s.text_small))
@@ -194,30 +204,48 @@ impl RoomiaApp {
                             words::no_check()
                         }),
                 )
+                .child(spending::block(theme, meeting))
                 .child(minutes_body(
                     theme,
                     &self.fonts.mono,
-                    &meeting.generate_minutes(),
-                ))
-                .child(spending::block(theme, meeting));
+                    without_title(&meeting.generate_minutes()),
+                ));
         }
 
+        // The actions stay under the scrolled document, so a long plan does not hide them.
+        let mut actions: Option<Div> = None;
+        let bar = || {
+            div()
+                .flex_none()
+                .w(relative(0.96))
+                .max_w(px(800.))
+                .mx_auto()
+                .py(px(7.))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .border_t_1()
+                .border_color(hsla(c.line))
+        };
         if on_plan && let Some(proposal) = proposal {
             match proposal.approval {
                 Approval::Approved => {
-                    column = column.child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(c.good))
-                            .child(words::approved_no_jobs()),
+                    actions = Some(
+                        bar().child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(c.good))
+                                .child(words::approved_no_jobs()),
+                        ),
                     );
                 }
                 Approval::Pending
                     if meeting.status() == Status::Concluded && !meeting.incomplete() =>
                 {
-                    column = self.answer_control(column, room, meeting, proposal.version, cx);
+                    actions = Some(self.answer_control(bar(), room, meeting, proposal.version, cx));
                 }
                 Approval::Pending | Approval::Rejected => {}
             }
@@ -244,21 +272,16 @@ impl RoomiaApp {
                     this.resume_meeting(&room_resume, &meeting_resume, cx);
                 }))
             };
-            column = column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1())
-                    .child(resume),
-            );
+            let mut resume_bar = bar().child(div().flex().justify_end().child(resume));
             if let Some(error) = self.meetings.operations.error(&operation) {
-                column = column.child(
+                resume_bar = resume_bar.child(
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.bad))
                         .child(error.to_owned()),
                 );
             }
+            actions = Some(resume_bar);
         }
 
         div()
@@ -285,6 +308,7 @@ impl RoomiaApp {
                     .overflow_y_scroll()
                     .child(column),
             )
+            .children(actions)
             .into_any_element()
     }
 
@@ -519,6 +543,14 @@ fn owner_name(meeting: &Meeting, owner: Speaker) -> String {
     }
 }
 
+/// The generated minutes without their first heading: the page has its own title.
+fn without_title(minutes: &str) -> &str {
+    match minutes.split_once('\n') {
+        Some((title, rest)) if title.starts_with("# ") => rest,
+        _ => minutes,
+    }
+}
+
 /// One rendered piece of the minutes document.
 enum Block {
     Heading(u8, String),
@@ -721,6 +753,9 @@ mod words {
     }
     pub fn minutes() -> &'static str {
         t("meeting.minutes", "Minutes")
+    }
+    pub fn meeting_minutes() -> &'static str {
+        t("meeting.records_title", "Meeting minutes")
     }
     pub fn review_plan() -> &'static str {
         t("meeting.records_review_plan", "Review plan")
