@@ -1,5 +1,65 @@
 use super::*;
+use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
+
+#[test]
+fn a_single_landing_survives_a_git_error_after_the_branch_moved() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = count_runs(&fx)?;
+    let jobs = Jobs::new(&fx.room);
+    let id = parked_job(&fx, &jobs, true)?;
+    let (id, mut pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+    // Make the tested merge commit distinct from the sealed job head.
+    let parent = commit(&fx.project, "other", "room work\n")?;
+    let queue = fx.queue()?;
+    let mut entry = fx.dead_entry(&id, EntryState::Queued, &pending.head, 0);
+    entry.pid = process::id();
+    entry.birth = jobs::process_birth(entry.pid);
+    entry.source = Some(pending.worktree.merge_source());
+    let path = queue.append(&fx.room, &entry)?;
+    let turn = queue.try_turn()?.context("the turn is taken")?;
+    let log = MergeLog::new(&fx.room, &id);
+    let cancel = Cancel {
+        room: fx.room.path(),
+        id: &id,
+        own: true,
+    };
+    let step = Step {
+        room: &fx.room,
+        pending: &mut pending,
+        log: &log,
+        cancel: &cancel,
+        turn: &turn,
+        path: &path,
+        entry,
+        partners: Vec::new(),
+        resolve: &adapter::resolve_merge_conflict,
+    };
+    let result = run_entry_with(step, |step, candidate, parent, deliverables| {
+        land_candidate(step, candidate, parent, deliverables)?;
+        // Another commit can follow before the queue checks what Git did.
+        commit(&fx.project, "later", "later work\n")?;
+        Err(LandError::Failed(anyhow::anyhow!("late Git failure")))
+    });
+    let outcome = finish(&jobs, &log, &pending, &cancel, result, false);
+    queue.remove(&path)?;
+    drop(turn);
+    jobs.finish_merge(&id, outcome.state.landed(), outcome.reason)?;
+
+    let job = jobs.status(Some(&format!("id {id}")))?;
+    let landed = git(&fx.project, &["rev-parse", "main^"])?;
+    assert_ne!(landed, pending.head);
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["merge"]["state"], "accepted", "{job}");
+    assert_eq!(job["merge"]["from"], parent);
+    assert_eq!(job["merge"]["to"], landed);
+    assert_eq!(job["merge"]["tested"], landed);
+    assert_eq!(job["merge"]["tests"][0]["state"], "passed");
+    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
+    assert_eq!(fs::read_to_string(runs)?, "run\n");
+    assert!(fx.log(&id)?.contains("late Git failure"));
+    Ok(())
+}
 
 #[test]
 fn a_gate_is_held_only_for_low_memory_beside_another_gate() {

@@ -17,7 +17,29 @@ pub(super) fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String
     })
 }
 
-pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+pub(super) fn run_entry(step: Step<'_>) -> Result<MergeOutcome> {
+    run_entry_with(step, land_candidate)
+}
+
+fn land_candidate(
+    step: &Step<'_>,
+    candidate: &Candidate,
+    parent: &str,
+    deliverables: &[PathBuf],
+) -> Result<workspace::Landed, LandError> {
+    step.pending.worktree.land_with_deliverables(
+        step.room,
+        candidate,
+        Some(parent),
+        deliverables,
+        Some(&step.turn.lock.0),
+    )
+}
+
+fn run_entry_with(
+    mut step: Step<'_>,
+    land: impl Fn(&Step<'_>, &Candidate, &str, &[PathBuf]) -> Result<workspace::Landed, LandError>,
+) -> Result<MergeOutcome> {
     step.phase("merging");
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
@@ -344,14 +366,21 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             outcome
         };
-        let turn = Some(&step.turn.lock.0);
-        match worktree.land_with_deliverables(
-            step.room,
-            &candidate,
-            Some(&parent),
-            &deliverables,
-            turn,
-        ) {
+        let mut result = land(&step, &candidate, &parent, &deliverables);
+        // Git can fail after moving the branch. As for a batch, check the exact candidate
+        // on the target ref before losing the queue entry and its test results (#413).
+        if let Err(LandError::Failed(error)) = &result
+            && let Some(sha) = candidate.commit()
+            && on_branch(step.room, step.entry.target(), sha)?
+        {
+            step.log
+                .line(format!("the job landed, but Git reported: {error:#}"));
+            result = Ok(workspace::Landed {
+                from: parent,
+                to: sha.to_owned(),
+            });
+        }
+        match result {
             Ok(landed) => {
                 let (state, reason) = landing_after(&tested);
                 step.log
