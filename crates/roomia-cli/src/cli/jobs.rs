@@ -10,15 +10,17 @@ use chrono::Utc;
 use roomia_core::{
     jobs::{Dismissal, Jobs, Status as JobStatus},
     leaders::new_run_id,
+    registry::RoomPaths,
     room::Room,
     thread::{Author, OperationId, Thread, ThreadId, TurnId},
     trust,
+    view::RoomsIndex,
 };
 
 use super::{
     args::{JobsAction, PlanAction, WaitUntil},
     common::{can_delegate, human_command},
-    rooms::cli_trust_notice,
+    rooms::{cli_trust_notice, room_name},
 };
 use crate::{calls, cost, plan, providers};
 
@@ -81,9 +83,40 @@ pub(crate) fn estimates_backtest(room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cost_command(since: Option<Duration>, by: cost::By, room_path: &Path) -> Result<()> {
-    print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
+pub(crate) fn cost_command(
+    since: Option<Duration>,
+    by: Option<cost::CostBy>,
+    all_rooms: bool,
+    room_path: &Path,
+) -> Result<()> {
+    if all_rooms {
+        let by = cost::CostBy::across_rooms(by)?;
+        print!("{}", cost::all_rooms_table(&registered_rooms()?, by));
+    } else {
+        let by = cost::CostBy::in_room(by)?;
+        print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
+    }
     Ok(())
+}
+
+/// The name and folder of every room `roomia rooms` lists; rooms of one name add their folder.
+fn registered_rooms() -> Result<Vec<(String, PathBuf)>> {
+    let index = RoomsIndex::read_located(false, &RoomPaths::read())?;
+    let names: Vec<_> = index.rooms.iter().map(room_name).collect();
+    Ok(index
+        .rooms
+        .into_iter()
+        .zip(&names)
+        .map(|(entry, name)| {
+            let shared = names.iter().filter(|other| *other == name).count() > 1;
+            let name = if shared {
+                format!("{name} · {}", entry.room.display())
+            } else {
+                name.clone()
+            };
+            (name, entry.room)
+        })
+        .collect())
 }
 
 pub(crate) fn jobs_command(

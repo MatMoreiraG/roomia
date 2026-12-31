@@ -281,7 +281,11 @@ pub(crate) fn run(
         Action::Estimates {
             action: Some(EstimatesAction::Backtest),
         } => estimates_backtest(room_path)?,
-        Action::Cost { since, by } => cost_command(since, by, room_path)?,
+        Action::Cost {
+            since,
+            by,
+            all_rooms,
+        } => cost_command(since, by, all_rooms, room_path)?,
         Action::Jobs { json, history, .. } if history.history => {
             jobs_history::run(&history, json, room_path)?
         }

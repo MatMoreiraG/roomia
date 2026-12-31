@@ -16,7 +16,7 @@ use super::{
 use crate::{
     state::{
         room::{QuotaBlock, QuotaStatus, capitalize, group_quotas},
-        usage_screen::{self, Report, Spans, Split, Standing, reset_text, standing},
+        usage_screen::{self, Report, Spans, Split, Standing, TallyText, reset_text, standing},
     },
     theme::Theme,
 };

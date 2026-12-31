@@ -380,14 +380,18 @@ pub(crate) enum Action {
         #[command(subcommand)]
         action: Option<EstimatesAction>,
     },
-    /// Show recorded model usage in this room.
+    /// Show recorded model usage in this room, or in all rooms.
     Cost {
         /// Only include entries from this long ago, such as 24h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         since: Option<Duration>,
-        /// Group the table by job or by agent.
-        #[arg(long, value_enum, default_value = "job")]
-        by: cost::By,
+        /// Group the table by job (default) or agent; with --all-rooms, by room (default) or
+        /// account.
+        #[arg(long, value_enum)]
+        by: Option<cost::CostBy>,
+        /// Total every registered room's jobs and ended leader sessions, 24h and all time.
+        #[arg(long, conflicts_with = "since")]
+        all_rooms: bool,
     },
     /// Show which agent routing would pick for a task.
     Route {
