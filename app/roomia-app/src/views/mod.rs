@@ -74,7 +74,7 @@ use crate::{
         quota_refresh::Refresh,
         read,
         reload::LastRead,
-        settings::{self as app_settings, RoomRead, SettingsSource},
+        settings::{self as app_settings, HIDDEN_FACTOR, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
         wake::WakeHostHandle,
     },
@@ -242,8 +242,79 @@ impl FilePollWake {
     }
 }
 
+/// Whether the main window is visible, shared with the loops that poll for it. While it is not,
+/// their waits are longer, and end as soon as it returns, so nothing on it stays stale.
+#[derive(Default)]
+struct Presence {
+    hidden: Cell<bool>,
+    /// How many times the window came back.
+    returns: Cell<u64>,
+    /// The waits begun while hidden.
+    waiters: RefCell<Vec<Waker>>,
+}
+
+impl Presence {
+    fn visible(&self) -> bool {
+        !self.hidden.get()
+    }
+
+    /// Takes the window's visibility; true when it changed.
+    fn set_visible(&self, visible: bool) -> bool {
+        if self.hidden.replace(!visible) != visible {
+            return false;
+        }
+        if visible {
+            self.returns.set(self.returns.get() + 1);
+            for waker in self.waiters.take() {
+                waker.wake();
+            }
+        }
+        true
+    }
+
+    /// Ready once the window came back after `returns` read `seen`.
+    fn poll_returned(&self, seen: u64, cx: &std::task::Context<'_>) -> Poll<()> {
+        if self.returns.get() != seen {
+            return Poll::Ready(());
+        }
+        let mut waiters = self.waiters.borrow_mut();
+        if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
+            waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Waits `every`, which the caller has already stretched for a hidden window (`poll_every`).
+    /// A wait begun while hidden ends early when the window returns.
+    async fn pause(&self, every: Duration, executor: &gpui::BackgroundExecutor) {
+        if self.visible() {
+            executor.timer(every).await;
+        } else {
+            let seen = self.returns.get();
+            let _ = poll_fn(|cx| self.poll_returned(seen, cx))
+                .with_timeout(every, executor)
+                .await;
+        }
+    }
+
+    /// [`Self::pause`] for a fixed beat, which this stretches itself while the window is hidden.
+    async fn beat(&self, every: Duration, executor: &gpui::BackgroundExecutor) {
+        let every = if self.visible() {
+            every
+        } else {
+            every * HIDDEN_FACTOR
+        };
+        self.pause(every, executor).await;
+    }
+}
+
 const MOTION_FRAME: Duration = Duration::from_millis(50);
-const GLOBE_FRAME: Duration = Duration::from_millis(33);
+/// Ten frames a second: the globe turns so slowly that a dot moves a fraction of a pixel per
+/// frame, and each frame repaints the whole window.
+const GLOBE_FRAME: Duration = Duration::from_millis(100);
+/// The longest a hidden window waits between two `crash::tick`s: the heartbeat takes a UI thread
+/// quiet for 30 s for hung.
+const HIDDEN_TICK_MAX: Duration = Duration::from_secs(20);
 
 /// The earliest repaint needed by any marquee or merge pulse painted in the current frame.
 #[derive(Default)]
@@ -305,6 +376,9 @@ pub struct RoomiaApp {
     theme_path: Option<PathBuf>,
     theme_overridden: bool,
     file_poll_wake: Rc<FilePollWake>,
+    /// Whether the window is visible; the polls and tickers follow it.
+    presence: Rc<Presence>,
+    _visibility: Subscription,
     /// The hardware file's config, reloaded live.
     hardware: HardwareConfig,
     /// Auto mode: the controller, the knobs in effect (they follow `hardware` unless the level is
@@ -600,6 +674,15 @@ impl RoomiaApp {
         let auto_status = Arc::new(Mutex::new(auto.status_line()));
         let theme = Arc::new(theme);
         let project = cx.new(|cx| ProjectView::new(theme.clone(), cx));
+        // Visible until the platform says otherwise.
+        let presence = Rc::new(Presence::default());
+        project.update(cx, |project, _| project.presence = presence.clone());
+        let app = cx.weak_entity();
+        let visibility = window.observe_window_visibility(move |visibility, _, cx| {
+            let _ = app.update(cx, |app, cx| {
+                app.set_window_visible(visibility.is_visible(), cx)
+            });
+        });
         let project_events =
             cx.subscribe(&project, |this, _, event: &project::ProjectEvent, cx| {
                 this.on_project_event(event, cx);
@@ -633,6 +716,8 @@ impl RoomiaApp {
             theme_path,
             theme_overridden,
             file_poll_wake,
+            presence,
+            _visibility: visibility,
             window_active: true,
             auto,
             auto_status,
@@ -843,12 +928,12 @@ impl RoomiaApp {
                 if alive.is_err() {
                     break;
                 }
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.registry_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.registry_ms))
                 else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }
@@ -897,12 +982,12 @@ impl RoomiaApp {
     fn watch_selected_room(window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.room_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.room_ms))
                 else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
                 let Ok((selected, pending)) = this.read_with(cx, |app, _| {
                     let pending = app
                         .switching
@@ -1085,12 +1170,12 @@ impl RoomiaApp {
             let mut last_leaders_stamp = None::<std::time::SystemTime>;
             let mut checked_panes = std::collections::HashSet::<(PathBuf, u32)>::new();
             loop {
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.wake_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.wake_ms))
                 else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
                 // Output counters are read before the mailboxes, so later output is seen next poll.
                 let Ok((idle_on, terminals)) = this.read_with(cx, |app, cx| {
                     let terminals = app
@@ -1276,12 +1361,12 @@ impl RoomiaApp {
     fn watch_jobs(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.jobs_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.jobs_ms))
                 else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
                 let Ok(read) = this.update(cx, |app, _| {
                     (app.shown_tab() == Tab::Jobs)
                         .then(|| app.start_job_history())
@@ -1350,12 +1435,12 @@ impl RoomiaApp {
     fn watch_memory(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.memory_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.memory_ms))
                 else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
                 let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
                     (
                         // The sidebar's vault card reads the notes too, unless it only
@@ -1397,14 +1482,17 @@ impl RoomiaApp {
         include_logs: bool,
         cx: &mut gpui::AsyncApp,
     ) {
-        let Ok((revision, previous, staleness_due, level)) = this.update(cx, |app, _| {
+        let Ok(Some((revision, previous, staleness_due, level))) = this.update(cx, |app, _| {
             app.memory.show_room(&path);
-            (
-                app.memory_read_revision,
-                app.memory.latest_snapshot(),
-                app.memory.take_staleness_due(Instant::now()),
-                app.hardware.level,
-            )
+            // No vault read while nobody can see it: `watch_memory` reads on the return.
+            app.presence.visible().then(|| {
+                (
+                    app.memory_read_revision,
+                    app.memory.latest_snapshot(),
+                    app.memory.take_staleness_due(Instant::now()),
+                    app.hardware.level,
+                )
+            })
         }) else {
             return;
         };
@@ -1703,13 +1791,23 @@ impl RoomiaApp {
                     }
                     app.auto_tick(sample, cx);
                     app.sync_project(cx);
-                    app.poll_every(app.settings.poll.files_ms)
+                    let (every, presence) = app.poll_wait(app.settings.poll.files_ms);
+                    let every = if presence.visible() {
+                        every
+                    } else {
+                        every.min(HIDDEN_TICK_MAX)
+                    };
+                    (every, presence)
                 });
-                let Ok(every) = alive else {
+                let Ok((every, presence)) = alive else {
                     break;
                 };
+                // A wait begun while hidden also ends when the window returns.
+                let returns = (!presence.visible()).then(|| presence.returns.get());
                 let _ = poll_fn(|cx| {
-                    if wake.pending.get() {
+                    let returned =
+                        returns.is_some_and(|seen| presence.poll_returned(seen, cx).is_ready());
+                    if wake.pending.get() || returned {
                         Poll::Ready(())
                     } else {
                         wake.waiter.set(Some(cx.waker().clone()));
@@ -1817,12 +1915,36 @@ impl RoomiaApp {
         })
     }
 
-    fn globe_can_spin(&self) -> bool {
-        self.window_active && self.globe_power_allows_spin && motion::moving()
+    /// The window was hidden (covered, minimized, on a sleeping screen) or is seen again.
+    fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !self.presence.set_visible(visible) {
+            return;
+        }
+        for pane in self.leaders.values() {
+            pane.view.update(cx, |terminal, _| terminal.set_unseen(!visible));
+        }
+        if visible {
+            // An open chat's job may have finished meanwhile: ask at once, not beats from now.
+            self.check_open_chat_now();
+        } else {
+            self.motion_frame.set_deadline(None);
+        }
+        // The Project pane's polls take their interval from here.
+        self.sync_project(cx);
+        if visible {
+            cx.notify();
+        }
     }
 
-    /// Starts the 30 fps ticker when a globe may be shown. A tick only repaints after a globe
-    /// was painted, and the next render can restart the ticker after it stops.
+    fn globe_can_spin(&self) -> bool {
+        self.presence.visible()
+            && self.window_active
+            && self.globe_power_allows_spin
+            && motion::moving()
+    }
+
+    /// Starts the [`GLOBE_FRAME`] ticker when a globe may be shown. A tick only repaints after a
+    /// globe was painted, and the next render can restart the ticker after it stops.
     fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
         let sidebar_globe = self.sidebar_open
             && self.memory.preview == VaultPreview::Graph
@@ -1857,11 +1979,17 @@ impl RoomiaApp {
 
     /// Seconds since the app started: the clock Auto's controller runs on.
     fn poll_every(&self, base_ms: u64) -> std::time::Duration {
-        crate::state::settings::effective_interval(
-            base_ms,
-            self.auto.knobs().poll_scale,
-            self.window_active,
-        )
+        let scale = self.auto.knobs().poll_scale;
+        if self.presence.visible() {
+            crate::state::settings::effective_interval(base_ms, scale, self.window_active)
+        } else {
+            crate::state::settings::hidden_interval(base_ms, scale)
+        }
+    }
+
+    /// [`Self::poll_every`] with what waits it out, see [`Presence::pause`].
+    fn poll_wait(&self, base_ms: u64) -> (Duration, Rc<Presence>) {
+        (self.poll_every(base_ms), self.presence.clone())
     }
 
     fn auto_now(&self) -> f64 {
@@ -2829,6 +2957,37 @@ mod tests {
         assert!(work(Tab::from_setting("project")).focus_project);
         let leader = work(Tab::from_setting("leader"));
         assert!(!leader.read_jobs && !leader.read_memory);
+    }
+
+    #[test]
+    fn only_a_return_from_hidden_ends_the_waits() {
+        #[derive(Default)]
+        struct Woken(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let woken = Arc::new(Woken::default());
+        // Cloned once so it compares equal to the clones the waits keep.
+        let waker = Waker::from(woken.clone()).clone();
+        let context = std::task::Context::from_waker(&waker);
+        let presence = Presence::default();
+        assert!(presence.visible());
+        assert!(!presence.set_visible(true), "nothing changed");
+
+        assert!(presence.set_visible(false));
+        assert!(!presence.set_visible(false), "nothing changed");
+        assert!(!presence.visible());
+        let seen = presence.returns.get();
+        assert!(presence.poll_returned(seen, &context).is_pending());
+        assert!(presence.poll_returned(seen, &context).is_pending());
+        assert_eq!(presence.waiters.borrow().len(), 1, "one task waits once");
+
+        assert!(presence.set_visible(true));
+        assert!(presence.visible());
+        assert_eq!(woken.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(presence.poll_returned(seen, &context).is_ready());
     }
 
     #[test]

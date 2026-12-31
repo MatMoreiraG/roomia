@@ -586,6 +586,7 @@ impl RoomiaApp {
             theme_path: self.theme_path.clone(),
             theme_overridden: self.theme_overridden,
             file_poll_wake: self.file_poll_wake.clone(),
+            presence: self.presence.clone(),
             settings_source: SettingsSource::new(self.settings_path.clone()),
             main: cx.entity().downgrade(),
         };

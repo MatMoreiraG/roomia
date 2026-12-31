@@ -30,6 +30,7 @@ use roomia_core::{
 use roomia_term::element::{CellMetrics, terminal_font};
 
 use super::{
+    Presence,
     project_issues::ProjectIssues,
     project_preview::ProjectPreview,
     widgets::{Icon, button, hsla, icon, pill},
@@ -209,6 +210,8 @@ pub(super) struct ProjectView {
     focus: FocusHandle,
     find_focus: FocusHandle,
     every: Duration,
+    /// The main window's, which the polls wait on.
+    pub(super) presence: Rc<Presence>,
     file_cap: usize,
     watch: Option<Task<()>>,
     pub(super) repo: ProjectRepoState,
@@ -271,6 +274,7 @@ impl ProjectView {
             focus: cx.focus_handle(),
             find_focus: cx.focus_handle(),
             every: Duration::ZERO,
+            presence: Default::default(),
             file_cap: 0,
             watch: None,
             repo: ProjectRepoState::new(),

@@ -56,12 +56,12 @@ impl SettingsWindow {
                         app.apply_settings(read);
                         cx.notify();
                     }
-                    ms(app.settings.poll.files_ms)
+                    (ms(app.settings.poll.files_ms), app.presence.clone())
                 });
-                let Ok(every) = alive else {
+                let Ok((every, presence)) = alive else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.beat(every, cx.background_executor()).await;
             }
         })
     }
@@ -88,12 +88,12 @@ impl SettingsWindow {
                         app.apply_hardware(config);
                         cx.notify();
                     }
-                    ms(app.settings.poll.files_ms)
+                    (ms(app.settings.poll.files_ms), app.presence.clone())
                 });
-                let Ok(every) = alive else {
+                let Ok((every, presence)) = alive else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.beat(every, cx.background_executor()).await;
             }
         })
     }
@@ -110,7 +110,9 @@ impl SettingsWindow {
     pub(super) fn watch_room(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((watched, every)) = this.update(cx, |app, _| app.room_to_watch()) else {
+                let Ok(((watched, every), presence)) = this.update(cx, |app, _| {
+                    (app.room_to_watch(), app.presence.clone())
+                }) else {
                     break;
                 };
                 if let Some((selected, seen)) = watched {
@@ -130,7 +132,7 @@ impl SettingsWindow {
                         let _ = this.update(cx, |app, cx| app.watched_read(&wanted, read, cx));
                     }
                 }
-                cx.background_executor().timer(every).await;
+                presence.beat(every, cx.background_executor()).await;
             }
         })
     }
@@ -138,12 +140,16 @@ impl SettingsWindow {
     pub(super) fn watch_misc(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((target, every)) = this.update(cx, |app, _| {
+                let Ok((target, every, presence)) = this.update(cx, |app, _| {
                     let target = app
                         .can_read_misc()
                         .then(|| app.misc_read.clone().map(|read| (app.misc_source(), read)))
                         .flatten();
-                    (target, ms(app.settings.poll.files_ms))
+                    (
+                        target,
+                        ms(app.settings.poll.files_ms),
+                        app.presence.clone(),
+                    )
                 }) else {
                     break;
                 };
@@ -172,7 +178,7 @@ impl SettingsWindow {
                         });
                     }
                 }
-                cx.background_executor().timer(every).await;
+                presence.beat(every, cx.background_executor()).await;
             }
         })
     }

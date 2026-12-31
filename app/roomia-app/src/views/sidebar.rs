@@ -212,7 +212,7 @@ impl RoomiaApp {
     pub(super) fn watch_room_usage(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((open, rooms, every)) = this.read_with(cx, |app, _| {
+                let Ok((open, rooms, interval)) = this.read_with(cx, |app, _| {
                     let rooms = app
                         .shell
                         .entries()
@@ -225,7 +225,7 @@ impl RoomiaApp {
                     } else {
                         30_000
                     };
-                    (app.sidebar_open, rooms, app.poll_every(interval))
+                    (app.sidebar_open, rooms, interval)
                 }) else {
                     break;
                 };
@@ -253,7 +253,12 @@ impl RoomiaApp {
                         break;
                     }
                 }
-                cx.background_executor().timer(every).await;
+                // Taken after the read: the window may have come back during it.
+                let Ok((every, presence)) = this.read_with(cx, |app, _| app.poll_wait(interval))
+                else {
+                    break;
+                };
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }

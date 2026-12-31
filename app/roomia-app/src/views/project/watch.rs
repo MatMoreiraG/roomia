@@ -27,7 +27,7 @@ impl ProjectView {
                             .map_err(|error| error.to_string())
                     })
                     .await;
-                let Ok(every) = this.update(cx, |view, cx| {
+                let Ok((every, presence)) = this.update(cx, |view, cx| {
                     let outcome = view.repo.apply_result(&request, result);
                     if outcome.changed() {
                         view.ci.sync(&view.repo, view.sub == ProjectSub::Ci, cx);
@@ -41,11 +41,11 @@ impl ProjectView {
                             .sync(root, &view.repo, view.sub == ProjectSub::Prs, cx);
                         cx.notify();
                     }
-                    view.every
+                    (view.every, view.presence.clone())
                 }) else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }
@@ -94,7 +94,7 @@ impl ProjectView {
                     })
                     .await;
                 previous = (!read.as_ref().is_some_and(Result::is_err)).then_some(stamp);
-                let Ok(every) = this.update(cx, |view, cx| {
+                let Ok((every, presence)) = this.update(cx, |view, cx| {
                     if let Some((path, now)) = image {
                         view.image_checked(&path, now, cx);
                     }
@@ -116,11 +116,11 @@ impl ProjectView {
                         view.select_preview(cx);
                         cx.notify();
                     }
-                    view.every
+                    (view.every, view.presence.clone())
                 }) else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }

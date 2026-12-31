@@ -160,8 +160,13 @@ pub struct TerminalView {
     bell: Option<Instant>,
     title: Option<String>,
     exit: Option<Exit>,
+    /// See [`TerminalView::set_unseen`].
+    unseen: bool,
     _tasks: [Task<()>; 2],
 }
+
+/// How many times less often an unseen terminal does its housekeeping.
+const UNSEEN_SLOWER: u32 = 10;
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
@@ -212,7 +217,14 @@ impl TerminalView {
         });
         let housekeeping = cx.spawn(async move |this, cx| {
             loop {
-                let tick = this.read_with(cx, |this, _| this.config.settings.housekeeping);
+                let tick = this.read_with(cx, |this, _| {
+                    let tick = this.config.settings.housekeeping;
+                    if this.unseen {
+                        tick * UNSEEN_SLOWER
+                    } else {
+                        tick
+                    }
+                });
                 let Ok(tick) = tick else { break };
                 cx.background_executor().timer(tick).await;
                 if this.update(cx, |this, cx| this.housekeep(cx)).is_err() {
@@ -241,8 +253,15 @@ impl TerminalView {
             bell: None,
             title: None,
             exit: None,
+            unseen: false,
             _tasks: [output, housekeeping],
         }
+    }
+
+    /// The window is not visible: the cursor's blink, the bell, a resize and the program's exit
+    /// are looked at less often. Output is read as before.
+    pub fn set_unseen(&mut self, unseen: bool) {
+        self.unseen = unseen;
     }
 
     pub fn session(&self) -> &Session {

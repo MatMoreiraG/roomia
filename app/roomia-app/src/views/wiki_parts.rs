@@ -398,8 +398,13 @@ impl RoomiaApp {
                     }
                 })
                 .detach();
+            let Ok(presence) = this.read_with(cx, |app, _| app.presence.clone()) else {
+                return;
+            };
             loop {
-                cx.background_executor().timer(NOTE_REFRESH_POLL).await;
+                presence
+                    .beat(NOTE_REFRESH_POLL, cx.background_executor())
+                    .await;
                 let ended = outcome.lock().ok().and_then(|mut slot| slot.take());
                 let alive = this.update(cx, |app, cx| {
                     cx.notify();
