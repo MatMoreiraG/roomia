@@ -1084,13 +1084,20 @@ impl RoomiaApp {
     }
 
     /// The diff's lines. For a waiting job, the first line of each change has its keep or drop
-    /// control after the text, and a click on a line of a hunk writes a note on it (#170).
+    /// control after the text, and a click on a line of a hunk writes a note on it (#170). For a
+    /// landed job that can be reverted, the control picks the change to revert.
     fn job_diff_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
             return Vec::new();
         };
         let marks = self.jobs.open().and_then(|id| self.jobs.marks(id));
         let editing = marks.and_then(Marks::editing).map(|(line, _)| line);
+        let picks = !doc.landed
+            || self.jobs.open().is_some_and(|id| {
+                self.jobs.row_list().iter().any(|row| {
+                    row.id == id && row.review.as_ref().is_some_and(|review| review.revertible)
+                })
+            });
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -1108,15 +1115,20 @@ impl RoomiaApp {
                     LineKind::Removed => c.diff_removed,
                     LineKind::Plain => c.muted,
                 };
-                let takes_note = unit.is_some()
+                let takes_note = !doc.landed
+                    && unit.is_some()
                     && matches!(kind, LineKind::Added | LineKind::Removed | LineKind::Plain);
-                let toggle = doc.unit_from(ix).map(|unit| {
+                let toggle = doc.unit_from(ix).filter(|_| picks).map(|unit| {
                     let id = unit.id;
-                    let label = match (dropped, unit.whole.is_some()) {
-                        (false, false) => text::drop_change(),
-                        (false, true) => text::drop_file(),
-                        (true, false) => text::keep_change(),
-                        (true, true) => text::keep_file(),
+                    let label = match (doc.landed, dropped, unit.whole.is_some()) {
+                        (false, false, false) => text::drop_change(),
+                        (false, false, true) => text::drop_file(),
+                        (false, true, false) => text::keep_change(),
+                        (false, true, true) => text::keep_file(),
+                        (true, false, false) => text::revert_change(),
+                        (true, false, true) => text::revert_file(),
+                        (true, true, false) => text::unrevert_change(),
+                        (true, true, true) => text::unrevert_file(),
                     };
                     div()
                         .id(ElementId::NamedInteger("job-diff-drop".into(), id as u64))
@@ -1200,7 +1212,7 @@ impl RoomiaApp {
         let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
             return None;
         };
-        if doc.units.is_empty() {
+        if doc.units.is_empty() || doc.landed {
             return None;
         }
         let marks = self.jobs.marks(self.jobs.open()?)?;
@@ -2184,14 +2196,30 @@ impl RoomiaApp {
             // Its own row, after everything that was there, so nothing moves.
             return block
                 .when(review.revertible, |el| {
-                    let command = idle.then_some(ReviewCommand::Revert);
-                    el.child(row().child(self.command_button(
-                        id,
-                        "job-revert",
-                        text::revert(),
-                        command,
-                        cx,
-                    )))
+                    // With changes picked on the diff, only those go back; the label says so.
+                    let only = self
+                        .jobs
+                        .marks(id)
+                        .map(Marks::to_revert)
+                        .unwrap_or_default();
+                    let count = only.len();
+                    let label = if count == 0 {
+                        text::revert()
+                    } else {
+                        text::revert_chosen()
+                    };
+                    let command = idle.then_some(ReviewCommand::Revert { only });
+                    el.child(
+                        row().child(self.command_button(id, "job-revert", label, command, cx)),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.warn))
+                                .child(SharedString::from(text::revert_chosen_note(count))),
+                        )
+                    })
                 })
                 .when(review.asked_leader && status == Status::Done, |el| {
                     el.child(hint(text::sent_to_leader()))
@@ -2406,6 +2434,7 @@ impl RoomiaApp {
             ReviewCommand::Approve { .. }
                 | ReviewCommand::SendBack { .. }
                 | ReviewCommand::Reject { .. }
+                | ReviewCommand::Revert { .. }
         );
         cx.spawn(async move |this, cx| {
             let (run_room, run_id) = (room.clone(), id.clone());
@@ -2897,6 +2926,18 @@ mod text {
         t("jobs.review.revert", "Revert")
     }
 
+    pub fn revert_chosen() -> &'static str {
+        t("jobs.review.revert_chosen", "Revert chosen changes")
+    }
+
+    pub fn revert_chosen_note(count: usize) -> String {
+        t(
+            "jobs.review.revert_chosen_note",
+            "Revert takes back the {count} change(s) picked on the diff, in a new commit. The rest of the job stays.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
     pub fn sent_to_leader() -> &'static str {
         t(
             "jobs.review.sent_to_leader",
@@ -3068,6 +3109,22 @@ mod text {
 
     pub fn keep_file() -> &'static str {
         t("jobs.diff.keep_file", "Dropped: keep whole file")
+    }
+
+    pub fn revert_change() -> &'static str {
+        t("jobs.diff.revert", "Pick to revert")
+    }
+
+    pub fn unrevert_change() -> &'static str {
+        t("jobs.diff.unrevert", "To revert: keep")
+    }
+
+    pub fn revert_file() -> &'static str {
+        t("jobs.diff.revert_file", "Pick whole file to revert")
+    }
+
+    pub fn unrevert_file() -> &'static str {
+        t("jobs.diff.unrevert_file", "To revert: keep whole file")
     }
 
     pub fn noted() -> &'static str {

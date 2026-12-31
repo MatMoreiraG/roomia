@@ -574,7 +574,8 @@ when the user rejected, in the app). The choice goes to the leader's mailbox, an
 the call; `later` sends nothing. Roomia starts no call by itself and locks no tool.
 
 Revert (#170, `jobs/reviewed.rs`). `roomia merge revert ID` (the user from their own terminal, or
-the leader) and "Revert" in the Jobs tab take back a landed job. The revert is a job of its own
+the leader; with `--only`, only the user) and "Revert" in the Jobs tab take back a landed job.
+The revert is a job of its own
 (agent `roomia`, role junior, `paths` the reverted files, `reverts` / `reverted_by` on the records)
 with one new commit that reverses only that job's own changes (from `own_start`,
 `Worktree::commit_revert`), and it goes through the merge queue and its review rules like any job.
@@ -585,7 +586,10 @@ approval in part (below) but on the landed job's own changes, so later work neve
 `roomia merge review ID` lists them for a landed job too. It replays the change from the landed
 commit to its tree without them (`Worktree::revert_target`). The revert job keeps the numbers in
 `reverts_only`, and `standing_revert` then names no job, so the rest can still be reverted, one
-revert at a time. Naming every change is a full revert. The app only reverts whole jobs.
+revert at a time. Naming every change is a full revert. Choosing changes is the user's alone:
+`--only` runs from their own terminal, and `prepare_revert` refuses it for the leader. In the app
+they are picked on the landed job's diff (`DiffDoc::landed`), and "Revert" then reads "Revert
+chosen changes"; what was dropped while the job waited for review is not carried over.
 
 Nobody answers (#226). `[merge] unanswered_review` is `wait` (default), `land` or `park`, and
 `unanswered_after` (unset: at once) how long a review waits first. No daemon applies it
