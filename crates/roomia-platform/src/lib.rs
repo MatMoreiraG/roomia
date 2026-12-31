@@ -352,6 +352,15 @@ pub mod process {
         imp::detach(cmd);
     }
 
+    /// [`detach`] for an agent job runner, which gives way first when the machine is under load
+    /// (issue 431). The child, and what it starts, run at low CPU priority (nice 10, below normal
+    /// on Windows), at low IO priority on Linux and macOS, and on Linux with an `oom_score_adj`
+    /// of at least 500. The caller's own priority does not change, and nothing here stops the
+    /// child from starting. Never use it for a leader or the app.
+    pub fn detach_background(cmd: &mut Command) {
+        imp::detach_background(cmd);
+    }
+
     /// Close every descriptor above stderr on exec, without changing the parent's descriptors.
     #[cfg(target_os = "linux")]
     pub fn close_extra_fds_on_exec(cmd: &mut Command) {

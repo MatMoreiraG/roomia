@@ -11,6 +11,24 @@ use std::{
 
 use crate::process::{ProcInfo, Terminal};
 
+/// The macOS IO half of [`crate::process::detach_background`]: the "utility" disk IO policy,
+/// which what the process starts inherits. A failure is ignored. Async-signal-safe.
+pub(crate) fn lower_io_priority() {
+    // From <sys/resource.h>.
+    const IOPOL_TYPE_DISK: libc::c_int = 0;
+    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const IOPOL_UTILITY: libc::c_int = 4;
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // SAFETY: a plain system call on the calling process.
+    unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY) };
+}
+
 fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();

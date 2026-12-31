@@ -269,12 +269,45 @@ pub(crate) fn detach(cmd: &mut Command) {
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+                return Err(io::Error::last_os_error());
             }
+            // A job runner's children in sessions of their own stay low on CPU.
+            #[cfg(target_os = "linux")]
+            crate::linux::carry_nice_to_autogroup();
+            Ok(())
         })
     };
+}
+
+/// The nice value of a background process.
+const BACKGROUND_NICE: libc::c_int = 10;
+
+pub(crate) fn detach_background(cmd: &mut Command) {
+    detach(cmd);
+    // SAFETY: `lower_priority` makes only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            lower_priority();
+            Ok(())
+        })
+    };
+}
+
+/// Lower the priority of the calling process. Every failure is ignored: the job must start.
+fn lower_priority() {
+    // SAFETY: plain system calls on the calling process; a nice value is only ever raised.
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS, 0) < BACKGROUND_NICE {
+            libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::lower_oom_and_io_priority();
+        crate::linux::carry_nice_to_autogroup();
+    }
+    #[cfg(target_os = "macos")]
+    crate::macos::lower_io_priority();
 }
 
 pub(crate) fn exec_replace(mut cmd: Command) -> io::Error {
@@ -1012,6 +1045,40 @@ mod tests {
         let session = unsafe { libc::getsid(child.id() as i32) };
         assert_eq!(session, child.id() as i32);
         assert_ne!(session, unsafe { libc::getsid(0) });
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn detach_background_lowers_only_the_child() {
+        // SAFETY: plain system calls that only read priorities.
+        let nice = |pid: u32| unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        let before = nice(0);
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        process::detach_background(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        assert_eq!(nice(child.id()), before.max(10));
+        assert_eq!(nice(0), before);
+        #[cfg(target_os = "linux")]
+        {
+            let score = |pid: &str| -> i32 {
+                let text = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
+                text.trim().parse().unwrap()
+            };
+            let own = score("self");
+            assert_eq!(score(&child.id().to_string()), own.max(500));
+            // SAFETY: reads the IO priority of the child; 1 is IOPRIO_WHO_PROCESS.
+            let io = unsafe {
+                libc::syscall(
+                    libc::SYS_ioprio_get,
+                    1 as libc::c_long,
+                    libc::c_long::from(child.id() as i32),
+                )
+            };
+            // Best-effort level 7, or the idle class it already had.
+            assert!(io == (2 << 13) | 7 || io >> 13 == 3, "IO priority {io}");
+        }
         child.kill().unwrap();
         child.wait().unwrap();
     }

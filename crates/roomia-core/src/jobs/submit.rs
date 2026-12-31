@@ -264,9 +264,8 @@ pub(super) fn kick_auto_garden(room: &Path) {
         .stdin(Stdio::null())
         .stdout(log())
         .stderr(log());
-    if let Err(error) =
-        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
-    {
+    roomia_platform::process::detach_background(&mut command);
+    if let Err(error) = command.spawn() {
         eprintln!("Warning: could not start the auto garden after a landing: {error:#}");
     }
 }
@@ -293,14 +292,14 @@ pub(super) fn kick_auto_wiki(room: &Path) {
         .stdin(Stdio::null())
         .stdout(log())
         .stderr(log());
-    if let Err(error) =
-        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
-    {
+    roomia_platform::process::detach_background(&mut command);
+    if let Err(error) = command.spawn() {
         eprintln!("Warning: could not start the wiki refresh after a landing: {error:#}");
     }
 }
 
-/// `roomia job-run ID` in a session of its own, with its errors in the job log.
+/// `roomia job-run ID` in a session of its own, with its errors in the job log. The runner and
+/// what it starts run at low priority (issue 431).
 pub(super) fn runner_command(runner: &Path, room: &Room, id: &str, log: File) -> Result<Command> {
     let mut command = Command::new(runner);
     command
@@ -310,7 +309,7 @@ pub(super) fn runner_command(runner: &Path, room: &Room, id: &str, log: File) ->
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    detach(&mut command)?;
+    roomia_platform::process::detach_background(&mut command);
     Ok(command)
 }
 
