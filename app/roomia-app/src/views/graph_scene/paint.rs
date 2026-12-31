@@ -11,8 +11,9 @@ pub(in crate::views) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -
 fn paint_planes(layer: &flight::PlaneLayer, origin: Point<Pixels>, window: &mut Window) {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let moving;
-    let planes = if super::super::motion::moving() {
-        let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.;
+    let pace = f64::from(super::super::memory_graph::graph_pace());
+    let planes = if pace > 0.0 {
+        let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000. * pace;
         moving = layer.routes.planes(&layer.camera, Some(ms));
         &moving
     } else {

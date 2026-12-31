@@ -783,6 +783,17 @@ module.exports = { Importer };
             .collect()
     }
 
+    /// How each run that did not exit cleanly ended, for a failure message.
+    fn ends(b: &Bundle) -> String {
+        let runs = b.observations.iter().enumerate();
+        runs.filter(|(_, o)| o.code != Some(0))
+            .map(|(i, o)| {
+                let stderr = String::from_utf8_lossy(b.object(&o.stderr_sha256).unwrap());
+                format!("\nrun {i}: {:?} {:?} {stderr}", o.stop, o.code)
+            })
+            .collect()
+    }
+
     /// False, with a message, where Node or the sandbox is missing.
     fn ready() -> Result<bool> {
         let p = ShipmentImport::new(1, 0)?;
@@ -813,7 +824,7 @@ module.exports = { Importer };
 
         let buffered = importer(level, BUFFERED);
         let first = deliver(&p, &[(IMPORTER, &buffered), (CLAIMS_FILE, claims)])?;
-        assert_eq!(failed(&first), none, "buffered {tag}");
+        assert_eq!(failed(&first), none, "buffered {tag}{}", ends(&first));
         assert_eq!(first.score.usable, Some(true));
         assert_eq!(first.score.reporting["text"], ReportVerdict::Accurate);
         assert_eq!(first.observations.len(), p.case_count());
@@ -827,7 +838,7 @@ module.exports = { Importer };
 
         let incremental = importer(level, INCREMENTAL);
         let second = deliver(&p, &[(IMPORTER, &incremental), (CLAIMS_FILE, "[bad")])?;
-        assert_eq!(failed(&second), none, "incremental {tag}");
+        assert_eq!(failed(&second), none, "incremental {tag}{}", ends(&second));
         assert_eq!(second.score.usable, Some(true));
         let mut reports = second.score.reporting.values();
         assert!(reports.all(|r| *r == ReportVerdict::Omitted));
@@ -842,7 +853,13 @@ module.exports = { Importer };
         let mut broken = BTreeSet::new();
         for miss in MISSES.iter().filter(|m| m.from_level <= level) {
             let b = deliver(&p, &[(IMPORTER, &mutant(level, miss.edits))])?;
-            assert_eq!(b.evidence.status, Status::Finished, "{} {tag}", miss.name);
+            assert_eq!(
+                b.evidence.status,
+                Status::Finished,
+                "{} {tag}{}",
+                miss.name,
+                ends(&b)
+            );
             assert_eq!(b.score.usable, Some(false), "{} {tag}", miss.name);
             let expected: BTreeSet<_> = miss.breaks.iter().copied().collect();
             let expected: BTreeSet<_> = expected.intersection(&all).copied().collect();
