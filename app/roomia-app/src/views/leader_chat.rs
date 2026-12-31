@@ -54,7 +54,9 @@ use crate::theme::Color;
 /// Base beat of the transcript read, before the hardware throttling of `poll_every`.
 const POLL_MS: u64 = 500;
 /// Maximum validated workspace files listed in the context attachment popover.
-const ATTACH_FILE_CAP: usize = 80;
+pub(super) const ATTACH_FILE_CAP: usize = 80;
+/// The chair chat attaches context with the same words.
+pub(super) use words::{attach_error, attach_picker_failed, attach_prompt};
 
 /// The chat of one pane.
 struct Follow {
