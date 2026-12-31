@@ -37,19 +37,57 @@ static CARGO_PASS_AFTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|should)\s+pass\b|\bneeds\s+to\s+pass\b").unwrap());
 static NEGATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
+/// The merge gate or queue as the subject, right before its verb: what it does is a description.
+static GATE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        ^\s*(?:[-+]\s+)?(?:(?:the|our)\s+)?(?:merge\s+(?:gate|queue)|gate)
+        (?:\s+(?:will|would|can|could|may|might|must|should|does|also|then|always|still|now|itself))*
+        (?:\s+(?:reports?|records?|prints?|shows?|lists?)(?:\s+the)?)?
+        \s*$",
+    )
+    .unwrap()
+});
+/// The same subject before a cargo command, which may follow other commands the gate runs.
+static GATE_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        ^\s*(?:[-+]\s+)?(?:(?:the|our)\s+)?(?:merge\s+(?:gate|queue)|gate)
+        (?:\s+(?:will|would|can|could|may|might|must|should|does|also|then|always|still|now|itself))*
+        \s+(?:runs?|executes?)\s+
+        (?:
+            (?:cargo\s+[\w-]+(?:\s+(?:-p\s+[\w-]+|-[\w=-]+))*|fmt|clippy|the\s+tests)
+            (?:\s*,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+(?:then\s+)?|\s*&&\s*)
+        )*
+        $",
+    )
+    .unwrap()
+});
+/// A parser that reads result counts, right before the counts it reads.
+static PARSER_READS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \bparser\b[^,:]*?\b(?:reads?|reading|parses?|parsing|extracts?|extracting)\s+
+        (?:(?:the|its|a|result|test|summary|run)\s+)*(?:counts?\s+(?:of\s+)?)?$",
+    )
+    .unwrap()
+});
+/// Words that turn a sentence about the gate back to the agent.
+static AGENT_ADDRESSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\byourself\b|\bbefore\s+you\b").unwrap());
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""[^"\n]*"|“[^”\n]*”|`[^`\n]*`"#).unwrap());
 /// Words that show a quoted span is content to write or explain, such as a guide, message or error.
 static QUOTE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:says?|said|saying|reads?|quotes?|quoted|example|message|text|guide|error|output|heading|title|docs?|documentation|comment|label|string|line)\b",
+        r"(?i)\b(?:says?|said|saying|reads?|quotes?|quoted|example|message|text|guide|error|output|heading|title|docs?|documentation|comment|label|string|line|shows?|shown|showing)\b",
     )
     .unwrap()
 });
 /// Words that address the agent before a quote, which keep the quoted span a request.
 static QUOTE_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|use|then|and|please|keep|kick|tell|ask|try)\b",
+        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|use|then|and|please|keep|kick|tell|ask|try|shows?\s+(?:the\s+)?(?:agent|worker))\b",
     )
     .unwrap()
 });
@@ -85,17 +123,27 @@ pub fn asks_to_run_tests(task: &str) -> Option<String> {
         SENTENCE_END
             .split(&plain)
             .any(|sentence| {
+                // Matches that only describe behaviour are passed over, so a later request counts.
+                let describes = |subject: &Regex, start: usize| {
+                    let before = &sentence[..start];
+                    PARSER_READS.is_match(before)
+                        || (subject.is_match(before) && !AGENT_ADDRESSED.is_match(sentence))
+                };
                 let other_request = TEST_REQUEST
-                    .find(sentence)
+                    .find_iter(sentence)
+                    .find(|request| !describes(&GATE_SUBJECT, request.start()))
                     .is_some_and(|request| !NEGATION.is_match(&sentence[..request.start()]));
-                let cargo_request = BARE_CARGO.find(sentence).is_some_and(|request| {
-                    let before = &sentence[..request.start()];
-                    let after = &sentence[request.end()..];
-                    (CARGO_AT_SENTENCE_START.is_match(before)
-                        || CARGO_REQUEST_BEFORE.is_match(before)
-                        || CARGO_PASS_AFTER.is_match(after))
-                        && !NEGATION.is_match(before)
-                });
+                let cargo_request = BARE_CARGO
+                    .find_iter(sentence)
+                    .find(|request| !describes(&GATE_COMMAND, request.start()))
+                    .is_some_and(|request| {
+                        let before = &sentence[..request.start()];
+                        let after = &sentence[request.end()..];
+                        (CARGO_AT_SENTENCE_START.is_match(before)
+                            || CARGO_REQUEST_BEFORE.is_match(before)
+                            || CARGO_PASS_AFTER.is_match(after))
+                            && !NEGATION.is_match(before)
+                    });
                 other_request || cargo_request
             })
             .then(|| line.to_owned())
@@ -260,6 +308,35 @@ mod tests {
             "Write a guide and say \"Run the tests.\"",
             "Tell the agent the guide says \"run cargo test\".",
             "Run \"cargo test --workspace\".",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
+        }
+    }
+
+    #[test]
+    fn accepts_descriptions_of_the_gate_labels_and_parsers() {
+        for task in [
+            "The merge gate will run the tests.",
+            "The merge queue should run clippy.",
+            "The merge queue runs `cargo test --workspace`.",
+            "The merge queue runs `cargo test --workspace` and `cargo clippy`.",
+            "The button shows \"Run tests\".",
+            "The parser reads the passed, failed and ignored counts.",
+        ] {
+            assert_eq!(asks_to_run_tests(task), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn still_refuses_requests_beside_descriptions() {
+        for line in [
+            "The merge gate is slow, so run the tests.",
+            "The merge gate runs the tests and report the test counts.",
+            "The merge queue runs cargo test and you run cargo clippy.",
+            "The merge queue runs cargo fmt, then cargo test yourself.",
+            "Show the agent \"Run the tests.\"",
+            "Fix the parser and report the test counts.",
         ] {
             let task = format!("Update the parser.\n  {line}\nReply in English.");
             assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");

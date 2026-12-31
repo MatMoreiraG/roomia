@@ -1084,6 +1084,9 @@ impl RoomiaApp {
         let c = &theme.colors;
         let now = Utc::now();
         let open = self.jobs.open().map(ToOwned::to_owned);
+        // Roomier than the app's lists: this is where jobs are reviewed.
+        let (title_size, meta_size) = (s.text_title, s.text_small + 1.);
+        let (row_pad, line_gap) = (18., 8.);
         range
             .filter_map(|ix| self.jobs.visible_row(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
@@ -1119,8 +1122,8 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))
-                    .text_size(px(14.))
-                    .line_height(px(14. * 1.42))
+                    .text_size(px(title_size))
+                    .line_height(px(title_size * 1.42))
                     .child(
                         div()
                             .flex_1()
@@ -1177,14 +1180,14 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(14.))
                     .overflow_hidden()
-                    .text_size(px(12.))
-                    .line_height(px(12. * 1.42))
+                    .text_size(px(meta_size))
+                    .line_height(px(meta_size * 1.42))
                     .font_weight(FontWeight::NORMAL)
                     .child(
                         div()
                             .flex_none()
                             .font(self.fonts.mono.clone())
-                            .text_size(px(11.))
+                            .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
                             .font_features(no_ligatures())
                             .child(id.clone()),
@@ -1237,7 +1240,7 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(15.))
                     .px(px(s.page_pad))
-                    .py(px(14.))
+                    .py(px(row_pad))
                     .border_b_1()
                     .border_color(hsla(c.line))
                     .text_color(hsla(c.muted))
@@ -1267,7 +1270,7 @@ impl RoomiaApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(7.))
+                            .gap(px(line_gap))
                             .child(first)
                             .child(second),
                     )
@@ -1276,7 +1279,7 @@ impl RoomiaApp {
                             div()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .text_size(px(s.text_small))
+                                .text_size(px(meta_size))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(hsla(c.muted))
                                 .child(review),
@@ -1287,7 +1290,7 @@ impl RoomiaApp {
                 // Keep uniform_list's measured row height stable during the stamp.
                 div()
                     .relative()
-                    .h(px(2. * 14. + 1. + 7. + (14. + 12.) * 1.42))
+                    .h(px(2. * row_pad + 1. + line_gap + (title_size + meta_size) * 1.42))
                     .overflow_hidden()
                     .child(job_feedback(div().size_full().child(row), changed, &theme))
                     .into_any_element()
@@ -1454,11 +1457,21 @@ impl RoomiaApp {
         };
         let section = |title: &'static str| {
             div()
-                .pt(px(s.small))
-                .text_size(px(s.text_small))
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.muted))
+                .text_color(hsla(c.ink))
                 .child(title)
+        };
+        // One part of the report: a rule, its heading and what goes under it.
+        let block = |title: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.small))
+                .pt(px(s.pad_small))
+                .border_t_1()
+                .border_color(hsla(c.line))
+                .child(section(title))
         };
         let text = |value: String| {
             div()
@@ -1623,14 +1636,37 @@ impl RoomiaApp {
                 let reply = display_report(reply);
                 preview_text(reply, PREVIEW_LINES, PREVIEW_CHARS, detail.reply_cut).0
             });
+        // Who did it and how long it took, in sentences.
+        let who = (!agent.is_empty()).then(|| match job.model.as_deref() {
+            Some(model) => text::report_who_model(&agent, &display_name(model)),
+            None => text::report_who(&agent),
+        });
+        let started = short_time(job.started);
+        let spent = duration(seconds);
+        let when = if job.finished.is_some() {
+            text::report_took(&started, &spent)
+        } else if matches!(status, Status::Queued | Status::Waiting) {
+            // These count no runtime.
+            text::report_not_running(&started)
+        } else {
+            text::report_so_far(&started, &spent)
+        };
+        let summary = match who {
+            Some(who) => format!("{who} {when}"),
+            None => when,
+        };
         let task_open = self.jobs.expanded(Fold::Task);
-        let quota_open = self.jobs.expanded(Fold::Quota);
+        // The quota fold holds all the technical fields, the quota readings among them.
+        let technical_open = self.jobs.expanded(Fold::Quota);
         let fold_head = |button_id: &'static str,
                          title: &'static str,
                          fold: Fold,
                          open: bool,
                          cx: &mut Context<Self>| {
             section(title)
+                .pt(px(s.pad_small))
+                .border_t_1()
+                .border_color(hsla(c.line))
                 .id(button_id)
                 .cursor_pointer()
                 .hover(|style| style.text_color(hsla(c.text)))
@@ -1656,10 +1692,17 @@ impl RoomiaApp {
         let body = body
             .child(
                 div()
-                    .text_size(px(s.text_label))
+                    .text_size(px(s.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(outcome_color))
                     .child(outcome),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .line_height(px(s.text_label * 1.5))
+                    .text_color(hsla(c.text))
+                    .child(summary),
             )
             .when_some(saved_note, |el, saved| el.child(note(&theme, saved)))
             .when_some(details, |el, details| {
@@ -1680,8 +1723,10 @@ impl RoomiaApp {
             })
             .child(actions)
             .when_some(review, |el, review| {
-                el.child(section(text::section_review()))
-                    .child(self.job_review(&id, status, review, window, cx))
+                el.child(
+                    block(text::section_review())
+                        .child(self.job_review(&id, status, review, window, cx)),
+                )
             })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
@@ -1691,40 +1736,38 @@ impl RoomiaApp {
                         .child(error.to_owned()),
                 )
             })
-            .when_some(merge_note, |el, (note, color)| {
-                el.child(section(text::section_merge()))
-                    .child(text(note).text_color(hsla(color)))
-            })
-            .when_some(diff, |el, diff| {
-                el.child(section(text::section_changes()))
-                    .child(self.job_changed_files(diff, cx))
-            })
-            .when_some(detail.report.cost, |el, cost| {
-                el.child(section(text::section_cost()))
-                    .child(text(cost.line()))
-            })
+            // What the agent says it did, then what came of it.
             .when_some(done, |el, done| {
-                el.child(section(text::section_done()))
-                    .child(prose("done", done))
+                el.child(block(text::section_done()).child(prose("done", done)))
             })
             .when_some(left, |el, left| {
-                el.child(section(text::section_left()))
-                    .child(prose("left", left))
+                el.child(block(text::section_left()).child(prose("left", left)))
             })
             .when_some(reply_preview, |el, reply| {
-                el.child(section(text::section_reply()))
-                    .child(prose("reply", reply))
+                el.child(block(text::section_reply()).child(prose("reply", reply)))
             })
             .when(detail.reply.is_some(), |el| {
                 el.child(chat_link("job-reply-chat", id.clone(), cx))
             })
             .when(detail.reply.is_none() && !status.pending(), |el| {
-                el.child(section(text::section_reply()))
-                    .child(note(&theme, text::no_reply()))
+                el.child(block(text::section_reply()).child(note(&theme, text::no_reply())))
             })
             .when_some(detail.report.verdict.as_ref(), |el, verdict| {
-                el.child(section(text::section_verdict()))
-                    .child(text(verdict_line(verdict)))
+                el.child(
+                    block(text::section_verdict())
+                        .child(text(verdict_line(verdict)).text_size(px(13.))),
+                )
+            })
+            .when_some(merge_note, |el, (note, color)| {
+                el.child(
+                    block(text::section_merge())
+                        .child(text(note).text_size(px(13.)).text_color(hsla(color))),
+                )
+            })
+            .when_some(diff, |el, diff| {
+                el.child(
+                    block(text::section_changes()).child(self.job_changed_files(diff, cx)),
+                )
             })
             .when_some(deviation_summary(job), |el, (heading, lines)| {
                 el.child(
@@ -1740,14 +1783,32 @@ impl RoomiaApp {
                         .text_color(hsla(c.muted))
                         .font(self.fonts.mono.clone())
                 }))
-            })
-            // Who ran it and when.
-            .child(
+            });
+        let body = body.child(fold_head(
+            "job-fold-task",
+            text::section_task(),
+            Fold::Task,
+            task_open,
+            cx,
+        ));
+        let body = body.when(task_open, |el| {
+            el.child(text(job.full_task.trim().to_owned()))
+                .child(chat_link("job-task-chat", id.clone(), cx))
+        });
+        // The raw fields, for whoever wants them.
+        body.child(fold_head(
+            "job-fold-technical",
+            text::section_technical(),
+            Fold::Quota,
+            technical_open,
+            cx,
+        ))
+        .when(technical_open, |el| {
+            el.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
-                    .pt(px(s.pad_small))
                     .child(field(text::field_agent(), agent))
                     .child(field(
                         text::field_model(),
@@ -1772,6 +1833,10 @@ impl RoomiaApp {
                         against_estimate(seconds, job.estimate_minutes),
                     )),
             )
+            .when_some(detail.report.cost, |el, cost| {
+                el.child(section(text::section_cost()))
+                    .child(text(cost.line()))
+            })
             .when_some(
                 detail
                     .prompt_parts
@@ -1785,34 +1850,13 @@ impl RoomiaApp {
                                 .font(self.fonts.mono.clone())
                         }))
                 },
-            );
-        let body = body.child(fold_head(
-            "job-fold-task",
-            text::section_task(),
-            Fold::Task,
-            task_open,
-            cx,
-        ));
-        let body = body.when(task_open, |el| {
-            el.child(text(job.full_task.trim().to_owned()))
-                .child(chat_link("job-task-chat", id.clone(), cx))
-        });
-        if job.quota_attempts.is_empty() {
-            return body;
-        }
-        body.child(fold_head(
-            "job-fold-quota",
-            text::section_quota(),
-            Fold::Quota,
-            quota_open,
-            cx,
-        ))
-        .when(quota_open, |el| {
-            el.children(
-                job.quota_attempts
-                    .iter()
-                    .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
             )
+            .when(!job.quota_attempts.is_empty(), |el| {
+                el.child(section(text::section_quota()))
+                    .children(job.quota_attempts.iter().map(|attempt| {
+                        text(quota_line(attempt)).font(self.fonts.mono.clone())
+                    }))
+            })
         })
     }
 
@@ -2548,6 +2592,37 @@ mod text {
 
     pub fn section_task() -> &'static str {
         t("jobs.section.task", "Task")
+    }
+
+    pub fn section_technical() -> &'static str {
+        t("jobs.section.technical", "Technical details")
+    }
+
+    pub fn report_who(agent: &str) -> String {
+        t("jobs.report.who", "{agent} worked on this.").replace("{agent}", agent)
+    }
+
+    pub fn report_who_model(agent: &str, model: &str) -> String {
+        t("jobs.report.who_model", "{agent} worked on this with {model}.")
+            .replace("{agent}", agent)
+            .replace("{model}", model)
+    }
+
+    pub fn report_took(started: &str, duration: &str) -> String {
+        t("jobs.report.took", "Started {started}, it took {duration}.")
+            .replace("{started}", started)
+            .replace("{duration}", duration)
+    }
+
+    pub fn report_not_running(started: &str) -> String {
+        t("jobs.report.not_running", "Asked {started}, not running now.")
+            .replace("{started}", started)
+    }
+
+    pub fn report_so_far(started: &str, duration: &str) -> String {
+        t("jobs.report.so_far", "Started {started}, {duration} so far.")
+            .replace("{started}", started)
+            .replace("{duration}", duration)
     }
 
     pub fn section_prompt() -> &'static str {
