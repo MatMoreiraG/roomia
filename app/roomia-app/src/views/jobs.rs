@@ -3,7 +3,12 @@
 //! right. Rows, details and diffs come from `state::job_read` on background threads; this file
 //! only draws.
 
-use std::{ops::Range, path::Path, time::Instant};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use gpui::{
@@ -14,8 +19,10 @@ use gpui::{
 };
 
 use roomia_core::{
+    adapter::capture,
     jobs::{NextStep, ReviewState, Reviewer, Status},
     models::display_name,
+    thread::TurnId,
     vault::explain_reply::display_report,
     workspace::hunks::send_back_note,
 };
@@ -2296,6 +2303,36 @@ impl RoomiaApp {
         id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.run_on_job(
+            id,
+            move |binary, room, id, timeout| job_read::run(binary, room, command, id, timeout),
+            cx,
+        );
+    }
+
+    /// Cancels one waiting turn of job `id`; the other turns and the replies stay.
+    pub(super) fn cancel_queued_turn(&mut self, id: &str, turn: TurnId, cx: &mut Context<Self>) {
+        self.run_on_job(
+            id,
+            move |binary, room, id, timeout| {
+                let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+                let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+                capture(cancel_turn_command(&binary, room, id, turn), timeout)
+                    .and_then(|output| output.ensure_success("roomia"))
+                    .map_err(|error| format!("{error:#}"))
+            },
+            cx,
+        );
+    }
+
+    fn run_on_job(
+        &mut self,
+        id: &str,
+        run: impl FnOnce(Result<PathBuf, String>, &Path, &str, Duration) -> Result<(), String>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
@@ -2309,12 +2346,13 @@ impl RoomiaApp {
             let read_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { job_read::run(binary, &room, command, &read_id, timeout) })
+                .spawn(async move { run(binary, &room, &read_id, timeout) })
                 .await;
             let failed = result.is_err();
             let alive = this.update(cx, |app, cx| {
                 app.jobs
                     .finish_command(&id, result, Instant::now(), visible_for);
+                app.check_chat_now(&id);
                 app.read_jobs(cx);
                 app.read_selected_room(cx);
                 cx.notify();
@@ -2327,6 +2365,17 @@ impl RoomiaApp {
         .detach();
         cx.notify();
     }
+}
+
+/// `roomia --room ROOM jobs cancel JOB TURN`: names one turn of one job's conversation.
+pub(super) fn cancel_turn_command(binary: &Path, room: &Path, job: &str, turn: TurnId) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["jobs", "cancel", job])
+        .arg(turn.0.to_string());
+    command
 }
 
 mod text {
