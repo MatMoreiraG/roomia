@@ -425,12 +425,9 @@ fn raise_to_senior(room: &Room, agent: &str) -> Result<()> {
 }
 
 fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
-    let output = cli(room, fixture).arg("trust").output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // `roomia trust` needs the user's own terminal, which a test does not have.
+    let _state = TestStateHome::set(fixture.join("state"));
+    roomia_core::trust::set(&room.workspace(), true)?;
     Ok(())
 }
 

@@ -12,11 +12,13 @@ use roomia_core::{
     leaders::new_run_id,
     room::Room,
     thread::{Author, OperationId, Thread, ThreadId, TurnId},
+    trust,
 };
 
 use super::{
     args::{JobsAction, PlanAction, WaitUntil},
     common::{can_delegate, human_command},
+    rooms::cli_trust_notice,
 };
 use crate::{calls, cost, plan, providers};
 
@@ -407,7 +409,11 @@ pub(crate) fn check_command(
         dir.as_deref(),
         base.as_deref(),
     )?);
-    println!("{text}");
+    // The report words the untrusted notice for an agent; a person reads their own here.
+    println!(
+        "{}",
+        text.replace(&trust::notice(&room), &cli_trust_notice(&room))
+    );
     if code != 0 {
         std::process::exit(code);
     }

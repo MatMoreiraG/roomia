@@ -231,18 +231,15 @@ pub(crate) fn status_command(json: bool, all: bool, room_path: &Path) -> Result<
             println!("{agent}: reserved for this room.");
         }
         if let Ok(queue) = &view.merge_queue
-            && queue.job_records > 0
+            && queue.landed_outside_count > 0
         {
-            let share = queue
-                .landed_outside_share
-                .map_or("n/a".to_owned(), |share| format!("{share:.1}%"));
             println!(
-                "Landed outside the queue: {} of {} job records ({share})",
+                "Jobs whose changes reached the project without Roomia merging them: {} of {}",
                 queue.landed_outside_count, queue.job_records
             );
         }
         for (id, reason) in view.outside_plan_reasons {
-            println!("Job {id} is outside a plan. {reason}");
+            println!("Job {id} is not part of a plan. Reason given: {reason}");
         }
     }
     Ok(())

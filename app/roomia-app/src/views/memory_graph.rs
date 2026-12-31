@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use super::{
-    RoomiaApp, globe,
+    MOTION_FRAME, RoomiaApp, globe,
     graph_scene::{Frost, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
     widgets::{button, hsla, menu_surface, note as note_message, tip},
 };
@@ -186,6 +186,30 @@ pub(in crate::views) fn graph_pace() -> f32 {
     }
 }
 
+/// How soon the graph view has to draw again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextFrame {
+    /// Nothing moves: the next change draws it.
+    OnChange,
+    /// Only the idle spin turns the shape. Every frame draws the whole window and the spin is
+    /// slow, so one each [`MOTION_FRAME`] is enough.
+    Spin,
+    /// The physics, the camera, a morph or a new size: every display frame.
+    Display,
+}
+
+impl NextFrame {
+    fn of(moving: bool, spinning: bool) -> Self {
+        if moving {
+            Self::Display
+        } else if spinning {
+            Self::Spin
+        } else {
+            Self::OnChange
+        }
+    }
+}
+
 /// State local to this graph. Previewing a note never changes the reader's selection.
 #[derive(Default)]
 pub(super) struct GraphNav {
@@ -277,10 +301,10 @@ impl RoomiaApp {
         // The previous paint's cost goes to Auto before the density takes it.
         self.auto.note_graph_ms(self.memory.graph.frame_ms.get());
         self.memory.graph.take_frame_time();
-        let wants_frame = if flat {
-            let wants_frame = self.memory.graph.advance(Instant::now());
+        let next_frame = if flat {
+            let moving = self.memory.graph.advance(Instant::now());
             self.prepare_map_level();
-            wants_frame
+            NextFrame::of(moving, false)
         } else {
             if let Some(job) = self.memory.take_shape_switch_job() {
                 self.spawn_shape_switch(job, cx);
@@ -344,9 +368,9 @@ impl RoomiaApp {
             if nav.fit_preview && self.memory.graph.camera.viewport.iter().all(|&n| n > 1.) {
                 nav.fit_preview = false;
                 self.graph_fit(None);
-                true
+                NextFrame::Display
             } else {
-                moving || spinning || pending_focus
+                NextFrame::of(moving || pending_focus, spinning)
             }
         };
         let graph_state = &self.memory.graph;
@@ -381,6 +405,7 @@ impl RoomiaApp {
         let viewport = graph_state.viewport.clone();
         let frame_ms = graph_state.frame_ms.clone();
         let frame_requested = graph_state.frame_requested.clone();
+        let motion_frame = self.motion_frame.clone();
         let drawn = self.fps.is_some().then(|| graph_state.drawn.clone());
         let calls = if flat {
             None
@@ -420,14 +445,22 @@ impl RoomiaApp {
                         ms: (built + painted).as_secs_f32() * 1000.0,
                     });
                 }
-                let animate = (wants_frame || resized)
-                    && window.is_visible()
+                let next_frame = if resized {
+                    NextFrame::Display
+                } else {
+                    next_frame
+                };
+                let animate = window.is_visible()
                     && (window.is_window_active() || super::motion::graph_unfocused(level));
-                if animate {
+                let every_frame = animate && next_frame == NextFrame::Display;
+                if every_frame {
                     window.request_animation_frame();
                     frame_requested.set(true);
+                } else if animate && next_frame == NextFrame::Spin {
+                    // Not `frame_requested`: Auto would read this pace as slow frames.
+                    motion_frame.painted(Instant::now() + MOTION_FRAME);
                 }
-                present_timing(nodes_moving && animate, built + painted, cx);
+                present_timing(nodes_moving && every_frame, built + painted, cx);
             },
         )
         .absolute()
@@ -2570,6 +2603,14 @@ mod tests {
 
     fn map_of(notes: &[CardNote]) -> BiomeMap {
         build(&card_map_input(7, notes))
+    }
+
+    #[test]
+    fn only_the_idle_spin_draws_at_the_slow_pace() {
+        assert_eq!(NextFrame::of(false, false), NextFrame::OnChange);
+        assert_eq!(NextFrame::of(false, true), NextFrame::Spin);
+        assert_eq!(NextFrame::of(true, false), NextFrame::Display);
+        assert_eq!(NextFrame::of(true, true), NextFrame::Display);
     }
 
     #[test]

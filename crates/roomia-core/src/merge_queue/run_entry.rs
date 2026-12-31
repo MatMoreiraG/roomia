@@ -243,7 +243,13 @@ fn run_entry_with(
                 }
             },
         };
-        let commit = candidate.commit().map(str::to_owned);
+        let commit = match &tested {
+            Tested::Ran {
+                reused_from: Some(original),
+                ..
+            } => Some(original.clone()),
+            _ => candidate.commit().map(str::to_owned),
+        };
         if landed_outside::branch_head(&step.room.workspace(), &worktree.merge_source().target)
             .is_some_and(|current| current != parent)
         {
@@ -322,6 +328,13 @@ fn run_entry_with(
             } else {
                 step.tested(MergeState::TestsFailed, reason, &tested, &policy)
             };
+            if matches!(outcome.check, Some(CheckRun::Failed { .. }))
+                && step.entry.probe.is_none()
+                && let Some(sha) = &commit
+            {
+                step.pending.failed_gate =
+                    Some(Box::new(FailedGate::new(sha.clone(), &policy, run.clone())));
+            }
             outcome.batch_note = note;
             outcome.tested = commit;
             outcome.retests = retests;

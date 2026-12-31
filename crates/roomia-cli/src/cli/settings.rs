@@ -127,7 +127,8 @@ pub(crate) fn lesson_command(agent: String, lesson: String, room_path: &Path) ->
 }
 
 pub(crate) fn trust_command(path: Option<PathBuf>, explicit_room: Option<&Path>) -> Result<()> {
-    human_command()?;
+    // Trust lets a folder's settings widen what agents may do, so it is the user's to give.
+    user_command()?;
     println!(
         "trusted {}",
         trust::set(&trust_path(path, explicit_room)?, true)?.display()

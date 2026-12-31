@@ -487,7 +487,7 @@ impl RoomiaApp {
             })
             .map(|el| {
                 if pending {
-                    el.child(spinner(theme))
+                    el.child(spinner(theme, self.motion_frame.clone()))
                 } else {
                     el.child(glyph(Glyph::Spark, 15.0, c.highlight))
                 }
