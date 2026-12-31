@@ -334,8 +334,11 @@ pub struct DiffDoc {
     lines: Vec<(Range<usize>, LineKind)>,
     /// The longest line's position, which sets the width the list scrolls sideways.
     pub longest: usize,
-    /// The changes of a waiting job that can be kept or dropped (#170); none for another job.
+    /// The changes that can be picked one by one (#170): those an approval of a waiting job can
+    /// leave out, or with `landed` those a revert can take back.
     pub units: Vec<Unit>,
+    /// `units` are changes of a landed job.
+    pub landed: bool,
 }
 
 impl DiffDoc {
@@ -343,6 +346,12 @@ impl DiffDoc {
     pub fn with_units(mut self, units: Vec<Unit>) -> Self {
         self.units = units;
         self
+    }
+
+    /// This diff of a landed job with the changes of it that can be reverted.
+    pub fn with_landed_units(mut self, units: Vec<Unit>) -> Self {
+        self.landed = true;
+        self.with_units(units)
     }
 
     /// The change line `ix` belongs to.
@@ -364,8 +373,12 @@ impl DiffDoc {
             .map_or("", |(range, _)| &self.text[range.clone()])
     }
 
-    /// The file and line a note on line `ix` names, without the note's text.
+    /// The file and line a note on line `ix` names, without the note's text. A landed job takes
+    /// no notes: nothing is sent back.
     pub fn place(&self, ix: usize) -> Option<LineNote> {
+        if self.landed {
+            return None;
+        }
         let anchor = line_anchor(|line| self.raw(line), ix)?;
         let span = self
             .unit_at(ix)?
@@ -414,6 +427,7 @@ impl DiffDoc {
             lines,
             longest,
             units: Vec::new(),
+            landed: false,
         }
     }
 
@@ -440,11 +454,14 @@ impl DiffDoc {
     }
 }
 
-/// What the user picked on one commit of one job's diff: the changes to drop and the notes on
-/// its lines. It outlives the diff view, so closing it loses nothing.
+/// What the user picked on one commit of one job's diff: the changes to drop, or of a landed
+/// job to revert, and the notes on its lines. It outlives the diff view, so closing it loses
+/// nothing.
 #[derive(Debug, Default)]
 pub struct Marks {
     commit: String,
+    /// Picked on the diff of the landed job.
+    landed: bool,
     dropped: BTreeSet<usize>,
     /// How many changes the diff has.
     units: usize,
@@ -459,6 +476,7 @@ impl Marks {
     fn of(doc: &DiffDoc) -> Self {
         Self {
             commit: doc.commit.clone(),
+            landed: doc.landed,
             units: doc.units.len(),
             ..Self::default()
         }
@@ -471,6 +489,16 @@ impl Marks {
 
     pub fn is_dropped(&self, unit: usize) -> bool {
         self.dropped.contains(&unit)
+    }
+
+    /// The ids of the changes to revert. What was dropped while the job waited for review is
+    /// not a choice to revert it.
+    pub fn to_revert(&self) -> Vec<usize> {
+        if self.landed {
+            self.dropped()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Nothing would land, so only a rejection makes sense.
@@ -1790,7 +1818,11 @@ impl JobsTab {
                 self.shown.insert(id.to_owned(), shown);
                 // What was picked names lines and changes of one commit only.
                 let marks = self.marks.entry(id.to_owned()).or_default();
-                if marks.commit != doc.commit || marks.units != doc.units.len() {
+                // A job can land the very commit it waited with: the picks mean something else.
+                if marks.commit != doc.commit
+                    || marks.landed != doc.landed
+                    || marks.units != doc.units.len()
+                {
                     *marks = Marks::of(&doc);
                 }
                 DiffLoad::Ready(Arc::new(doc))
@@ -2811,6 +2843,46 @@ mod tests {
         assert_eq!(tab.marks("a1").unwrap().dropped(), Vec::<usize>::new());
         tab.clear_marks("a1");
         assert!(tab.marks("a1").is_none());
+    }
+
+    #[test]
+    fn only_changes_picked_on_the_landed_diff_are_reverted() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![JobRow::from_view(&view("a1", Status::Done, None))]),
+        );
+        tab.toggle("a1");
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+        let doc = || DiffDoc::new("c1".into(), "r1".into(), text.into());
+        let units = || {
+            vec![Unit {
+                id: 1,
+                header: Some("@@ -1 +1 @@".into()),
+                whole: None,
+                spans: vec![Span {
+                    path: "x".into(),
+                    start: 3,
+                    end: 6,
+                }],
+            }]
+        };
+        tab.open_diff();
+        // Dropped while the job waited: the same commit, once landed, starts clean.
+        assert!(tab.set_diff(room, "a1", Ok(doc().with_units(units()))));
+        let (_, marks) = tab.marked_diff().unwrap();
+        marks.toggle_drop(1);
+        assert!(marks.to_revert().is_empty());
+
+        assert!(tab.set_diff(room, "a1", Ok(doc().with_landed_units(units()))));
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert!(marks.to_revert().is_empty());
+        marks.toggle_drop(1);
+        assert_eq!(marks.to_revert(), [1]);
+        // A landed job takes no line notes.
+        assert!(!marks.edit(&diff, 5));
     }
 
     #[test]

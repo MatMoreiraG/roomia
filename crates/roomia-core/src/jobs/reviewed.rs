@@ -778,7 +778,8 @@ impl Jobs {
     /// (see [`crate::workspace::Worktree::commit_revert`]), or those named in `only` by their
     /// [`Jobs::landed_units`] ids. The caller sends the returned commit through the merge queue
     /// like any other. A conflict, an unknown id or nothing left to revert refuses, with no job
-    /// made. History is not rewritten, and the project's checkout is not touched.
+    /// made. History is not rewritten, and the project's checkout is not touched. Only the user
+    /// names changes in `only`.
     pub(crate) fn prepare_revert(
         &self,
         room: &Room,
@@ -786,6 +787,10 @@ impl Jobs {
         by: Reviewer,
         only: Option<&[usize]>,
     ) -> Result<(String, PendingMerge, String)> {
+        ensure!(
+            only.is_none() || by == Reviewer::User,
+            "only the user can choose which changes of a job to revert"
+        );
         let only: Option<std::collections::BTreeSet<usize>> =
             only.map(|ids| ids.iter().copied().collect());
         let _lock = self.lock()?;

@@ -480,15 +480,17 @@ pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
         _ => String::new(),
     };
     let (commit, receipt, text) = (take("commit"), take("receipt"), take("diff"));
-    // Only a waiting job's changes can be picked. A diff they cannot be read for is still shown,
-    // and is then approved or rejected whole.
-    let units = if waiting {
-        jobs.review_units(&room, &selector, &commit)
-            .unwrap_or_default()
+    // The changes an approval can leave out of a waiting job, or a revert can take back from a
+    // landed one. A diff they cannot be read for is still shown, and is then decided whole.
+    if waiting {
+        let units = jobs
+            .review_units(&room, &selector, &commit)
+            .unwrap_or_default();
+        Ok(DiffDoc::new(commit, receipt, text).with_units(units))
     } else {
-        Vec::new()
-    };
-    Ok(DiffDoc::new(commit, receipt, text).with_units(units))
+        let units = jobs.landed_units(&room, &selector).unwrap_or_default();
+        Ok(DiffDoc::new(commit, receipt, text).with_landed_units(units))
+    }
 }
 
 /// What the user does to a job from the Jobs tab.
@@ -515,7 +517,10 @@ pub enum ReviewCommand {
     Next {
         step: NextStep,
     },
-    Revert,
+    /// `only` names the changes of the landed job to revert; none reverts the whole job.
+    Revert {
+        only: Vec<usize>,
+    },
 }
 
 /// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
@@ -558,9 +563,13 @@ pub fn review(
         }
         ReviewCommand::AskLeader { reason } => jobs.ask_leader_review(&room, &selector, &reason),
         ReviewCommand::Next { step } => jobs.choose_next_step(&room, &selector, step),
-        ReviewCommand::Revert => {
-            jobs.hand_off_revert(&room, &selector, Reviewer::User, Some(&program()?))
-        }
+        ReviewCommand::Revert { only } => jobs.hand_off_revert_of(
+            &room,
+            &selector,
+            Reviewer::User,
+            (!only.is_empty()).then_some(only.as_slice()),
+            Some(&program()?),
+        ),
     };
     done.map(drop).map_err(|error| format!("{error:#}"))
 }
