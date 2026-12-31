@@ -101,13 +101,6 @@ pub struct Policy {
     pub max_mem_pressure: f64,
 }
 
-impl Policy {
-    /// Leave another GiB for the leader and the app as they grow during a build.
-    fn reserve_mb(&self) -> u64 {
-        self.reserve_desktop_mb.saturating_add(1024)
-    }
-}
-
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -138,7 +131,7 @@ pub fn admit(
 
     let free_mb = snapshot
         .mem_available_mb
-        .saturating_sub(policy.reserve_mb())
+        .saturating_sub(policy.reserve_desktop_mb)
         .saturating_sub(reserved_mb);
     if free_mb < cost.peak_mb {
         let held = match reserved_mb {
@@ -151,10 +144,8 @@ pub fn admit(
         };
         return Decision::Wait {
             reason: format!(
-                "waiting for memory: needs {} MB; {} MB available, {} MB kept for the desktop, leader and app{held}{learned}",
-                cost.peak_mb,
-                snapshot.mem_available_mb,
-                policy.reserve_mb()
+                "waiting for memory: needs {} MB; {} MB available, {} MB kept for the desktop{held}{learned}",
+                cost.peak_mb, snapshot.mem_available_mb, policy.reserve_desktop_mb
             ),
         };
     }
@@ -417,7 +408,7 @@ fn would_delay(
     let no_memory = snapshot.is_some_and(|snapshot| {
         snapshot
             .mem_available_mb
-            .saturating_sub(policy.reserve_mb())
+            .saturating_sub(policy.reserve_desktop_mb)
             .saturating_sub(reserved_mb)
             < ahead_mb.saturating_add(cost.peak_mb)
     });
@@ -1100,7 +1091,7 @@ mod tests {
                 0,
                 cost(4500, 0),
                 Some(
-                    "waiting for memory: needs 4500 MB; 6172 MB available, 4096 MB kept for the desktop, leader and app",
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop",
                 ),
             ),
             (
@@ -1110,7 +1101,7 @@ mod tests {
                 0,
                 cost(4500, 7),
                 Some(
-                    "waiting for memory: needs 4500 MB; 6172 MB available, 4096 MB kept for the desktop, leader and app, learned from 7 runs",
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs",
                 ),
             ),
             // Free memory clamps to zero.
@@ -1121,11 +1112,11 @@ mod tests {
                 4096,
                 cost(4096, 0),
                 Some(
-                    "waiting for memory: needs 4096 MB; 1000 MB available, 4096 MB kept for the desktop, leader and app, 4096 MB held by other test runs",
+                    "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs",
                 ),
             ),
             (
-                9216,
+                8192,
                 40.0,
                 0.0,
                 0,
@@ -1133,7 +1124,7 @@ mod tests {
                 Some("waiting for CPU pressure, 40% avg10, limit 40%"),
             ),
             (
-                9216,
+                8192,
                 39.9,
                 10.0,
                 0,
@@ -1141,15 +1132,15 @@ mod tests {
                 Some("waiting for memory pressure, 10% avg10, limit 10%"),
             ),
             // Reserved memory counts, up to the last megabyte.
-            (9216, 0.0, 0.0, 1024, rust(), None),
+            (8192, 0.0, 0.0, 1024, rust(), None),
             (
-                9216,
+                8192,
                 0.0,
                 0.0,
                 1025,
                 rust(),
                 Some(
-                    "waiting for memory: needs 4096 MB; 9216 MB available, 4096 MB kept for the desktop, leader and app, 1025 MB held by other test runs",
+                    "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs",
                 ),
             ),
         ] {
@@ -1180,7 +1171,7 @@ mod tests {
 
     fn roomy() -> io::Result<Snapshot> {
         Ok(Snapshot {
-            mem_available_mb: 9216,
+            mem_available_mb: 8192,
             cpu_pressure_avg10: 0.0,
             mem_pressure_avg10: 0.0,
         })
@@ -1239,11 +1230,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 7400, 1);
-        // 4096 for the desktop, leader and app, 7400 for the older one and 4096 for this one.
-        let refused = ask(&check, 15_591);
+        // 3072 for the desktop, 7400 for the older one and 4096 for this one.
+        let refused = ask(&check, 14_567);
         let own = queued_path(&check.dir, std::process::id());
         let queued = fs::read_to_string(&own).unwrap();
-        let admitted = ask(&check, 15_592);
+        let admitted = ask(&check, 14_568);
         end(child);
         let reason = refused.unwrap_err();
         assert!(
@@ -1269,9 +1260,9 @@ mod tests {
         let (first, _) = other_queued(&check, 4096, 1);
         let (second, _) = other_queued(&check, 4096, 2);
         let (younger, _) = other_queued(&check, 50_000, 200);
-        // 4096 for the desktop, leader and app and 4096 for each of the two older ones and this one.
-        let refused = ask(&check, 16_383);
-        let admitted = ask(&check, 16_384);
+        // 3072 for the desktop and 4096 for each of the two older ones and this one.
+        let refused = ask(&check, 15_359);
+        let admitted = ask(&check, 15_360);
         end(first);
         end(second);
         end(younger);
@@ -1298,7 +1289,7 @@ mod tests {
         let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 50_000, 1);
         end(child);
-        assert!(ask(&check, 9216).is_ok());
+        assert!(ask(&check, 8192).is_ok());
         assert!(!mark.exists());
     }
 
@@ -1307,7 +1298,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let merge = gate(dir.path());
         let (child, mark) = other_queued(&merge, 50_000, 1);
-        let admitted = ask(&merge, 9216);
+        let admitted = ask(&merge, 8192);
         let kept = mark.exists();
         end(child);
         assert!(admitted.is_ok());
@@ -1347,9 +1338,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let check = roomia_check(dir.path());
         let (child, mark) = other_waiter(&check, 7400, 0);
-        // 4096 for the desktop, leader and app, 7400 for the merge and 4096 for the check.
-        let refused = ask(&check, 15_591);
-        let admitted = ask(&check, 15_592);
+        // 3072 for the desktop, 7400 for the merge and 4096 for the check.
+        let refused = ask(&check, 14_567);
+        let admitted = ask(&check, 14_568);
         end(child);
         let reason = refused.unwrap_err();
         assert!(reason.contains("merge gate"), "{reason}");
@@ -1375,7 +1366,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let merge = gate(dir.path());
         let (child, _mark) = other_waiter(&merge, UNKNOWN_PEAK, 0);
-        let admitted = ask(&merge, 9216);
+        let admitted = ask(&merge, 8192);
         end(child);
         assert!(admitted.is_ok());
     }
@@ -1387,7 +1378,7 @@ mod tests {
         let (dead, dead_mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
         end(dead);
         let (silent, silent_mark) = other_waiter(&check, UNKNOWN_PEAK, MARK_STALE.as_secs());
-        let admitted = ask(&check, 9216);
+        let admitted = ask(&check, 8192);
         end(silent);
         assert!(admitted.is_ok());
         assert!(!dead_mark.exists());
@@ -1610,7 +1601,7 @@ mod tests {
         // A merge gate waiting for a slot has no `.slot` file yet; yielding here would deadlock
         // because this check holds the only slot.
         let (waiting_merge, _mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
-        let admitted = ask(&check, 9216);
+        let admitted = ask(&check, 8192);
         end(waiting_merge);
         assert!(admitted.is_ok());
         drop(admitted);
@@ -1618,8 +1609,8 @@ mod tests {
         // A merge gate that already holds its own slot and waits for memory is still yielded to.
         let (slotted_merge, _mark) = other_waiter(&check, 7400, 0);
         fs::write(slot_path(&check.dir, slotted_merge.id()), "0 0\n").unwrap();
-        let refused = ask(&check, 15_591);
-        let fits = ask(&check, 15_592);
+        let refused = ask(&check, 14_567);
+        let fits = ask(&check, 14_568);
         end(slotted_merge);
         let reason = refused.unwrap_err();
         assert!(reason.contains("merge gate"), "{reason}");
@@ -1749,7 +1740,7 @@ mod tests {
         assert!(!waits.is_empty());
         assert_eq!(
             waits[0],
-            "waiting for memory: needs 4096 MB; 9216 MB available, 4096 MB kept for the desktop, leader and app, 4096 MB held by other test runs"
+            "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs"
         );
     }
 
@@ -1849,7 +1840,7 @@ mod tests {
         let (mut check, _entry) = other_gate(&gate, 2048);
         reserve_job(&gate, "job-a", job.id(), &agent_cost()).unwrap();
         let (job_pid, check_pid) = (job.id(), check.id());
-        // 9216 less 4096 for the desktop, leader and app leaves 5120, and 4096 is reserved.
+        // 8192 less 3072 for the desktop leaves 5120, and 4096 is reserved.
         let ask = |used: &[(u32, u64)]| {
             let read = |_: &[u32]| used.iter().copied().collect::<BTreeMap<u32, u64>>();
             let own = std::process::id();
@@ -1889,7 +1880,7 @@ mod tests {
         // Nothing runs, so the first job starts whatever the memory.
         let first = admit_job(&gate, &none, unread, &one, other.id(), &agent_cost()).unwrap();
         assert!(holds_job(&one, other.id()));
-        // 9216 less 4096 for the desktop, leader and app and 2048 of the other room leaves 3072.
+        // 8192 less 3072 for the desktop and 2048 of the other room leaves 3072.
         let fits = admit_job(&gate, &roomy(), unread, &two, own, &agent_cost()).unwrap();
         release_job(&two);
         let big = Cost {
@@ -1926,7 +1917,7 @@ mod tests {
     #[test]
     fn a_running_gate_counts_for_jobs_until_it_ends() {
         let dir = tempfile::tempdir().unwrap();
-        let reservation = ask(&gate(dir.path()), 9216).unwrap();
+        let reservation = ask(&gate(dir.path()), 8192).unwrap();
         let machine = machine_dir().unwrap();
         assert_eq!(live_entries(&machine, birth).unwrap(), (4096, 1));
         drop(reservation);

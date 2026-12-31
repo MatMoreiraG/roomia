@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(one.read("first")?.status, Status::Running);
 
         queue(&two, "second", "codex", &config)?;
-        for free in [Some(4096 + 2 * 1536 - 1), None] {
+        for free in [Some(3072 + 2 * 1536 - 1), None] {
             schedule(&two, free)?;
             let second = two.read("second")?;
             assert_eq!((second.status, second.chair), (Status::Queued, None));
@@ -892,7 +892,7 @@ mod tests {
         for _ in 0..3 {
             admission_costs::record_agent(second.path(), "codex", 1000)?;
         }
-        schedule(&two, Some(4096 + 1536 + 1100))?;
+        schedule(&two, Some(3072 + 1536 + 1100))?;
         let second = two.read("second")?;
         assert_eq!((second.status, second.phase()), (Status::Running, None));
 
@@ -914,7 +914,7 @@ mod tests {
         drop(jobs.lock()?);
         let config = Config::default();
         let schedule = |used: fn(&[u32]) -> BTreeMap<u32, u64>| {
-            let mut memory = admission_memory(Some(4096 + 1536 + 536));
+            let mut memory = admission_memory(Some(3072 + 1536 + 536));
             if let Some(gate) = &mut memory.gate {
                 gate.used = used;
             }
