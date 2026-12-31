@@ -190,10 +190,16 @@ impl Jobs {
         }
     }
 
-    /// What a job shows while it waits for memory. It names no reading that changes, so a wait
-    /// does not rewrite the record on every ask.
+    /// What a job shows while it waits for memory, with who reserved most of it. It names no
+    /// reading that changes, so a wait does not rewrite the record on every ask.
     pub(super) fn memory_phase(&self, job: &Job) -> String {
-        format!("{MEMORY_WAIT}: needs {} MB", self.job_cost(job).peak_mb)
+        let holder = admission::largest_reservation()
+            .map(|holder| format!("; {holder}"))
+            .unwrap_or_default();
+        format!(
+            "{MEMORY_WAIT}: needs {} MB{holder}",
+            self.job_cost(job).peak_mb
+        )
     }
 
     /// Whether an agent runs for a job of this room other than `id`.
@@ -882,11 +888,15 @@ mod tests {
         assert_eq!(one.read("first")?.status, Status::Running);
 
         queue(&two, "second", "codex", &config)?;
+        let waits = format!(
+            "waiting for memory: needs 1536 MB; largest reservation 1536 MB, job first (pid {})",
+            one.read("first")?.pid
+        );
         for free in [Some(3072 + 2 * 1536 - 1), None] {
             schedule(&two, free)?;
             let second = two.read("second")?;
             assert_eq!((second.status, second.chair), (Status::Queued, None));
-            assert_eq!(second.phase(), Some("waiting for memory: needs 1536 MB"));
+            assert_eq!(second.phase(), Some(waits.as_str()));
         }
         // A learned peak replaces the default.
         for _ in 0..3 {
