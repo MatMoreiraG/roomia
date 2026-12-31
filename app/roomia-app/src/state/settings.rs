@@ -50,6 +50,7 @@ pub fn ms(value: u64) -> Duration {
 /// A poll interval under the hardware level: `base_ms` times `scale` (never below 1), times
 /// `UNFOCUSED_FACTOR` while the window is not active. Never shorter than `base_ms`.
 /// The approvals poll and the crash heartbeat do not go through this.
+/// A window that is not visible polls by [`hidden_interval`] instead.
 pub fn effective_interval(base_ms: u64, scale: f64, focused: bool) -> Duration {
     let scale = if scale.is_finite() {
         scale.max(1.0)
@@ -62,6 +63,15 @@ pub fn effective_interval(base_ms: u64, scale: f64, focused: bool) -> Duration {
 }
 
 const UNFOCUSED_FACTOR: f64 = 2.0;
+
+/// How many times longer a poll waits while the window is not visible.
+pub const HIDDEN_FACTOR: u32 = 10;
+
+/// A poll interval while the window is not visible: [`HIDDEN_FACTOR`] times the focused one.
+/// Focus adds nothing: a hidden window is not drawn, so what it last knew of focus is stale.
+pub fn hidden_interval(base_ms: u64, scale: f64) -> Duration {
+    effective_interval(base_ms, scale, true).saturating_mul(HIDDEN_FACTOR)
+}
 
 pub fn secs(value: u64) -> Duration {
     Duration::from_secs(value)
@@ -261,6 +271,14 @@ mod tests {
         assert_eq!(e(1000, f64::NAN, true).as_millis(), 1000);
         assert_eq!(e(1000, 1.5, false).as_millis(), 3000);
         assert!(e(1000, 1.0, false) > e(1000, 1.0, true));
+    }
+
+    #[test]
+    fn a_hidden_window_polls_ten_times_less_often() {
+        use super::hidden_interval as h;
+        assert_eq!(h(1000, 1.0).as_millis(), 10_000);
+        assert_eq!(h(1000, 2.0).as_millis(), 20_000);
+        assert_eq!(h(250, 0.2).as_millis(), 2_500);
     }
 
     use super::*;

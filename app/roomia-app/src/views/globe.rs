@@ -308,6 +308,11 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_the_corner_globe_moves_a_dot_under_a_quarter_pixel() {
+        assert!(YAW_RATE * GLOBE_SIZE / 2.0 * GLOBE_FRAME.as_secs_f32() < 0.25);
+    }
+
+    #[test]
     fn turning_half_way_round_hides_the_front() {
         let front = [0.0, 0.0, 0.98];
         let visible = |turn| {

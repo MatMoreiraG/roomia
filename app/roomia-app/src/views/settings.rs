@@ -30,7 +30,7 @@ use roomia_core::{
 };
 
 use super::{
-    FilePollWake, RoomiaApp, ThemeNote,
+    FilePollWake, Presence, RoomiaApp, ThemeNote,
     settings_controls::{
         self, CheckboxEvent, DropdownEvent, GroupEvent, NumberEvent, OrderedListEvent, SwitchEvent,
     },
@@ -133,6 +133,8 @@ pub struct SettingsWindowStart {
     pub theme_path: Option<PathBuf>,
     pub theme_overridden: bool,
     pub file_poll_wake: Rc<FilePollWake>,
+    /// The main window's, which the file checks wait on.
+    pub presence: Rc<Presence>,
     pub settings_source: SettingsSource,
     /// The main window's view, for the Accounts button.
     pub main: gpui::WeakEntity<RoomiaApp>,
@@ -160,6 +162,7 @@ pub struct SettingsWindow {
     theme_files: Vec<String>,
     theme_overridden: bool,
     file_poll_wake: Rc<FilePollWake>,
+    pub(super) presence: Rc<Presence>,
     /// The hardware file's config in use; its warnings show on the Performance page.
     hardware: HardwareConfig,
     /// The hardware file the window reads and watches, whether or not it exists.
@@ -275,6 +278,7 @@ impl SettingsWindow {
             theme_files: Vec::new(),
             theme_overridden: start.theme_overridden,
             file_poll_wake: start.file_poll_wake,
+            presence: start.presence,
             hardware: start.hardware,
             hardware_path,
             auto_status: start.auto_status,

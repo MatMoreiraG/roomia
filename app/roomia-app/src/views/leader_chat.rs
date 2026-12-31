@@ -367,10 +367,12 @@ impl RoomiaApp {
             let mut first = true;
             loop {
                 if !first {
-                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(POLL_MS)) else {
+                    let Ok((every, presence)) =
+                        this.read_with(cx, |app, _| app.poll_wait(POLL_MS))
+                    else {
                         return;
                     };
-                    cx.background_executor().timer(every).await;
+                    presence.pause(every, cx.background_executor()).await;
                 }
                 first = false;
                 let jobs = this.update(cx, |app, _| {

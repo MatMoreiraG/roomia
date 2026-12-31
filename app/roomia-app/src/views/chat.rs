@@ -918,9 +918,13 @@ impl RoomiaApp {
     }
 
     /// The busy chairs whose tiles are on screen: those of the selected room on the Leader tab,
-    /// while no chat covers them and the window is active.
+    /// while no chat covers them and the window is active and visible.
     fn wanted_previews(&self) -> Vec<Wanted> {
-        if !self.window_active || self.chat.is_some() || self.shown_tab() != Tab::Leader {
+        if !self.presence.visible()
+            || !self.window_active
+            || self.chat.is_some()
+            || self.shown_tab() != Tab::Leader
+        {
             return Vec::new();
         }
         let Some(room) = self.shell.selected() else {
@@ -959,11 +963,12 @@ impl RoomiaApp {
             let mut first = true;
             loop {
                 if !first {
-                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(PREVIEW_POLL_MS))
+                    let Ok((every, presence)) =
+                        this.read_with(cx, |app, _| app.poll_wait(PREVIEW_POLL_MS))
                     else {
                         return;
                     };
-                    cx.background_executor().timer(every).await;
+                    presence.pause(every, cx.background_executor()).await;
                 }
                 first = false;
                 let jobs = this.update(cx, |app, _| {
@@ -1161,11 +1166,12 @@ impl RoomiaApp {
             let mut beats = 0u32;
             loop {
                 if beats > 0 {
-                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(CHAT_POLL_MS))
+                    let Ok((every, presence)) =
+                        this.read_with(cx, |app, _| app.poll_wait(CHAT_POLL_MS))
                     else {
                         return;
                     };
-                    cx.background_executor().timer(every).await;
+                    presence.pause(every, cx.background_executor()).await;
                 }
                 let asked = this.update(cx, |app, _| {
                     if !app.chat_accepts(&room, &job_id, generation) {
@@ -1531,6 +1537,13 @@ impl RoomiaApp {
         if let Some(chat) = self.chat.as_mut()
             && chat.state.job_id == job_id
         {
+            chat.check_now = true;
+        }
+    }
+
+    /// [`Self::check_chat_now`] for whichever chat is open.
+    pub(super) fn check_open_chat_now(&mut self) {
+        if let Some(chat) = self.chat.as_mut() {
             chat.check_now = true;
         }
     }

@@ -318,12 +318,12 @@ impl RoomiaApp {
         }
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(every) =
-                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.room_ms))
+                let Ok((every, presence)) =
+                    this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.room_ms))
                 else {
                     return;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
                 let watching = this.update(cx, |this, cx| {
                     this.meetings.watching = !this.meetings.open.is_empty();
                     // The chair chat covers the panes unless it is docked beside them.
