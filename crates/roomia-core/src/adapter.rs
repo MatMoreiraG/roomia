@@ -138,6 +138,13 @@ pub(crate) fn stays_out_of_room_checkout(
         && worktree_unavailable(room)?.is_none())
 }
 
+/// Why no job of `room` can get its own checkout, as its workspace is now; `None` if it can.
+/// Whether the room turns worktrees off is [`RoomPolicy`]'s to say. Runs Git, so not for a UI
+/// thread.
+pub fn isolated_checkout_unavailable(room: &Room) -> Result<Option<&'static str>> {
+    worktree_unavailable(room)
+}
+
 /// Checks the input checkout before creating a private clone. Setup errors after these
 /// checks still fail the call, since they are not a reason to switch to the shared checkout.
 fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
