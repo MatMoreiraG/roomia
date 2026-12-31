@@ -233,6 +233,12 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && exe=roomwrap.exe
           echo "ROOMIA_TEST_ROOMWRAP=$RUNNER_TEMP/roomwrap/bin/$exe" >> "$GITHUB_ENV"
           echo "ROOMIA_REQUIRE_ROOMWRAP=1" >> "$GITHUB_ENV"
+      # Git for Windows' programs share a mount table that lasts only while one of them runs. Tests
+      # starting `sh` side by side can then set it up at the same time, and one dies with
+      # "add_item ... errno 1" (#408). One idle process keeps the table up for the later steps.
+      - name: Keep Git's shell runtime loaded
+        shell: powershell
+        run: Start-Process -WindowStyle Hidden "$env:ProgramFiles\Git\usr\bin\sleep.exe" 7200
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
       # The desktop app is its own workspace; build, lint and test it here too.

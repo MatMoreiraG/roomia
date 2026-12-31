@@ -92,9 +92,73 @@ pub(super) fn overrun_line(overrun: &Value) -> String {
 }
 
 impl Jobs {
+    /// Reconcile saved threads after restart, including jobs whose runner exited
+    /// after saving its result but before handing off to the next turn.
+    pub fn recover_threads(&self) -> Result<()> {
+        let room = self.0.parent().context("missing room")?;
+        if !room.join("threads").try_exists()? {
+            return Ok(());
+        }
+        let mut resume = Vec::new();
+        let lock = self.lock()?;
+        for entry in fs::read_dir(room.join("threads"))? {
+            let entry = entry?;
+            // One damaged job or thread must not keep the others from being recovered.
+            match self.recover_thread(room, &entry) {
+                Ok(id) => resume.extend(id),
+                Err(error) => eprintln!(
+                    "roomia: could not recover thread {}: {error:#}",
+                    entry.file_name().to_string_lossy()
+                ),
+            }
+        }
+        // continue_conversation rechecks the queue under the jobs lock.
+        drop(lock);
+        for id in resume {
+            self.continue_conversation(&id);
+        }
+        Ok(())
+    }
+
+    /// Settles one thread of [`Jobs::recover_threads`], which holds the jobs lock. Returns the
+    /// job whose conversation has turns waiting and no runner.
+    fn recover_thread(&self, room: &Path, entry: &fs::DirEntry) -> Result<Option<String>> {
+        use crate::thread::{DeliveryState, Thread, ThreadId};
+
+        let Ok(id) = ThreadId::new(entry.file_name().to_string_lossy()) else {
+            return Ok(None);
+        };
+        if !entry.file_type()?.is_dir() || !self.path(id.as_str(), "json")?.try_exists()? {
+            return Ok(None);
+        }
+        let mut job = self.read(id.as_str())?;
+        self.refresh(&mut job)?;
+        if job.status.pending() || job.stopping {
+            return Ok(None);
+        }
+        let error = job.error.as_deref();
+        let (state, reason) = match error {
+            _ if job.status == Status::Done => (DeliveryState::Completed, None),
+            Some(CANCELLED_ERROR) => (DeliveryState::Cancelled, error),
+            Some(reason) if reason.starts_with("stale job:") => (DeliveryState::Ambiguous, error),
+            _ => (DeliveryState::Failed, error),
+        };
+        let open = job.status == Status::Done && job.conversation.is_some();
+        let waiting = Thread::recover(room, &id, state, reason, open)?
+            // A finishing runner may still own the handoff. Drop the probe
+            // before the next runner needs the same file.
+            && self.hold_runner_lock(&job.id).is_ok();
+        Ok(waiting.then_some(job.id))
+    }
+
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
         install_cancel_handler()?;
-        let _runner = self.hold_runner_lock(id)?;
+        let runner = self.hold_runner_lock(id)?;
+        // A new runner can also pick up work stranded by earlier runners.
+        // An unrelated damaged thread must not prevent this job from running.
+        if let Err(error) = self.recover_threads() {
+            eprintln!("roomia: could not recover threads: {error:#}");
+        }
         let (task, plan) = {
             let _lock = self.lock()?;
             let mut job = self.read(id)?;
@@ -118,7 +182,11 @@ impl Jobs {
             self.await_chair(id)?;
             execute(&task, plan)
         });
-        self.finish(id, run.as_ref().map(Value::clone))
+        let finished = self.finish(id, run.as_ref().map(Value::clone));
+        // The runner of the next turn takes the same lock.
+        drop(runner);
+        self.continue_conversation(id);
+        finished
     }
 
     pub fn run_sync<T>(
@@ -190,7 +258,7 @@ impl Jobs {
         let capacity = RoomPolicy::load(room)?.chairs;
         let settings = Settings::load(room)?;
         #[cfg(target_os = "linux")]
-        let _runner;
+        let runner;
         let isolated = submission.access.is_some()
             && Room::open(room).is_ok_and(|room| {
                 starts_isolated(&room, agent, config, submission.access.as_ref())
@@ -206,7 +274,7 @@ impl Jobs {
             let (id, log) = self.reserve_id(job_seed())?;
             #[cfg(target_os = "linux")]
             {
-                _runner = self
+                runner = self
                     .create_runner_lock(&id)
                     .and_then(|()| self.hold_runner_lock(&id))
                     .map_err(|error| self.discard_start(&id, error))?;
@@ -235,6 +303,9 @@ impl Jobs {
         // A failed hand-back must not skip `finish`, or the job stays running with a live pid.
         let returned = holder.map(|holder| self.return_lent_chair(holder, &id));
         let finish = self.finish(&id, run.as_ref().map(job_result));
+        #[cfg(target_os = "linux")]
+        drop(runner);
+        self.continue_conversation(&id);
         let result = run?;
         finish?;
         returned.transpose()?;
@@ -341,6 +412,7 @@ impl Jobs {
             job.stop_queue_clock(now);
             job.mark_finished(now);
         }
+        let turn = running_turn(&job);
         job.plan = None;
         let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
         let late_output = run
@@ -350,6 +422,8 @@ impl Jobs {
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
+                    // Nothing was sent, so a file the task names is from an earlier turn.
+                    && !error.is::<crate::adapter::TurnRefused>()
                     && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })
@@ -431,6 +505,7 @@ impl Jobs {
         job.stages.record_ended(now);
         self.note_overrun(&mut job);
         self.save(&job)?;
+        self.settle_turns(&job, turn);
         self.note_completion_facts(&job, stop);
         self.note_vault_completion(&mut job);
         recorded
@@ -599,6 +674,83 @@ mod tests {
         };
         jobs.finish(id, run.as_ref().map(Value::clone))?;
         jobs.read(id)
+    }
+
+    #[test]
+    fn recovery_settles_a_saved_result_once_and_never_replays_an_interrupted_send() -> Result<()> {
+        use crate::thread::{
+            Appended, Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let jobs = Jobs::at(room.join("jobs"));
+        for (name, expected) in [
+            ("done", DeliveryState::Completed),
+            ("lost", DeliveryState::Ambiguous),
+        ] {
+            let id = ThreadId::new(name)?;
+            let mut job = finished_job(&jobs, name, None, None, 1, true)?;
+            if name == "lost" {
+                job.status = Status::Failed;
+                job.error = Some("stale job: runner exited without recording a result".into());
+                jobs.save(&job)?;
+            }
+            let send = NewTurn {
+                operation: OperationId::new("send")?,
+                author: Author::Person,
+                text: "question".into(),
+                state: DeliveryState::Queued,
+                strict: false,
+                job: Some(name.into()),
+            };
+            let turn = Thread::append(room, &id, send.clone(), Utc::now())?;
+            Thread::begin(room, &id, turn.turn().id)?;
+            jobs.recover_threads()?;
+            jobs.recover_threads()?;
+            let retry = Thread::append(room, &id, send, Utc::now())?;
+            assert!(matches!(retry, Appended::Duplicate(_)));
+            assert_eq!(retry.turn().state, expected);
+            assert_eq!(retry.turn().id, turn.turn().id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_skips_damaged_entries_and_settles_the_healthy_threads() -> Result<()> {
+        use crate::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let jobs = Jobs::at(room.join("jobs"));
+        let id = ThreadId::new("good")?;
+        finished_job(&jobs, "good", None, None, 1, true)?;
+        let turn = Thread::append(
+            room,
+            &id,
+            NewTurn {
+                operation: OperationId::new("send")?,
+                author: Author::Person,
+                text: "question".into(),
+                state: DeliveryState::Queued,
+                strict: false,
+                job: Some("good".into()),
+            },
+            Utc::now(),
+        )?;
+        Thread::begin(room, &id, turn.turn().id)?;
+        // A truncated job record, and a truncated thread of a sound job.
+        finished_job(&jobs, "badthread", None, None, 1, true)?;
+        fs::create_dir_all(room.join("threads/badthread"))?;
+        fs::write(room.join("threads/badthread/thread.json"), "{")?;
+        fs::create_dir_all(room.join("threads/badjob"))?;
+        fs::write(room.join("jobs/badjob.json"), "{")?;
+
+        jobs.recover_threads()?;
+
+        let thread = Thread::load(room, &id)?.context("missing thread")?;
+        assert_eq!(thread.turns[0].state, DeliveryState::Completed);
+        Ok(())
     }
 
     #[test]

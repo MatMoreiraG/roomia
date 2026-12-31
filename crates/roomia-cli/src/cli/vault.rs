@@ -2,10 +2,18 @@ use std::{io, path::Path};
 
 use anyhow::{Context, Result};
 use clap::CommandFactory;
-use roomia_core::room::Room;
+use roomia_core::{
+    room::Room,
+    vault::{
+        RebuildSelection,
+        garden::{GardenSelection, ReviewSelection},
+    },
+};
 
 use super::{
-    args::{ClaimAction, Cli, NoteAction, VaultAction},
+    args::{
+        ClaimAction, Cli, GardenCategory, NoteAction, PageCategory, ReviewCategory, VaultAction,
+    },
     common::{human_command, user_command, user_command_piped},
 };
 use crate::{lead, vault};
@@ -31,7 +39,9 @@ pub(crate) fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
         VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
         VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
-        VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
+        VaultAction::Rebuild { categories } => {
+            print!("{}", vault::rebuild(&room, rebuild_selection(&categories))?);
+        }
         VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
         VaultAction::Affects { path } => print!("{}", vault::affects(&room, cwd, &path)?),
         VaultAction::Find { term, all: false } => {
@@ -71,6 +81,7 @@ pub(crate) fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -
             plan: _,
             apply,
             only,
+            categories,
             packet,
             count,
             agent,
@@ -87,6 +98,7 @@ pub(crate) fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -
                         cwd,
                         apply,
                         only.as_deref(),
+                        garden_selection(&categories),
                         packet,
                         count,
                         agent.as_deref(),
@@ -97,12 +109,20 @@ pub(crate) fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -
         }
         VaultAction::Review {
             apply,
+            categories,
             count,
             agent,
             model,
         } => print!(
             "{}",
-            vault::review(&room, apply, count, agent.as_deref(), model.as_deref())?
+            vault::review(
+                &room,
+                apply,
+                review_selection(&categories),
+                count,
+                agent.as_deref(),
+                model.as_deref()
+            )?
         ),
         VaultAction::Log {
             agent,
@@ -137,6 +157,38 @@ pub(crate) fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -
         }
     }
     Ok(())
+}
+
+// No `--category` selects everything.
+
+fn rebuild_selection(chosen: &[PageCategory]) -> RebuildSelection {
+    if chosen.is_empty() {
+        return RebuildSelection::default();
+    }
+    RebuildSelection {
+        days: chosen.contains(&PageCategory::Days),
+        agents: chosen.contains(&PageCategory::Agents),
+    }
+}
+
+fn garden_selection(chosen: &[GardenCategory]) -> GardenSelection {
+    if chosen.is_empty() {
+        return GardenSelection::default();
+    }
+    GardenSelection {
+        empty: chosen.contains(&GardenCategory::Empty),
+        stale: chosen.contains(&GardenCategory::Stale),
+    }
+}
+
+fn review_selection(chosen: &[ReviewCategory]) -> ReviewSelection {
+    if chosen.is_empty() {
+        return ReviewSelection::default();
+    }
+    ReviewSelection {
+        never: chosen.contains(&ReviewCategory::Never),
+        changed: chosen.contains(&ReviewCategory::Changed),
+    }
 }
 
 pub(crate) fn note_command(action: NoteAction, cwd: &Path, room_path: &Path) -> Result<()> {

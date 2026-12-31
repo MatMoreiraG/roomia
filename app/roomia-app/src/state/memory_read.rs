@@ -4,17 +4,25 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use chrono::Utc;
 use roomia_core::{
+    chat::{
+        ChatKind, ChatParseState,
+        transcript::{line_start, read_transcript},
+    },
+    leader_input::{self, Request as LeaderRequest, State as LeaderInputState, Store, Target},
     room::Room,
     settings::TomlFile,
     vault::{
-        NoteActor, RebuildReport, Vault,
+        NoteActor, NoteChange, RebuildReport, RebuildSelection, Vault,
         affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
         inventory, is_user_note,
@@ -23,6 +31,8 @@ use roomia_core::{
         parts, slug,
         stale::Staleness,
     },
+    wake::{LEADER_RECIPIENT, Registry},
+    wake_codex,
 };
 
 use super::hardware::HardwareLevel;
@@ -49,13 +59,6 @@ mod words {
             "memory_read.no_vault",
             "No vault yet: run `roomia vault init`.",
         )
-    }
-    pub fn no_inventory(error: &str) -> String {
-        t(
-            "memory_read.no_inventory",
-            "{error}: run `roomia vault inventory` and `roomia vault scaffold --apply` first",
-        )
-        .replace("{error}", error)
     }
     pub fn no_binary(error: &str) -> String {
         t("memory_read.no_binary", "No roomia binary: {error}").replace("{error}", error)
@@ -111,6 +114,31 @@ mod words {
             "The room folder {path} no longer exists.",
         )
         .replace("{path}", path)
+    }
+    pub fn leader_unknown_agent(agent: &str) -> String {
+        t(
+            "memory.leader_unknown_agent",
+            "The leader recommended \"{agent}\", which is not available here.",
+        )
+        .replace("{agent}", agent)
+    }
+    pub fn leader_invalid_reply() -> &'static str {
+        t(
+            "memory.leader_invalid_reply",
+            "Could not read a worker name from the leader's reply.",
+        )
+    }
+    pub fn leader_codex_not_bound() -> &'static str {
+        t(
+            "memory.leader_codex_not_bound",
+            "The Codex leader session is not bound yet.",
+        )
+    }
+    pub fn leader_request_missing() -> &'static str {
+        t(
+            "memory.leader_request_missing",
+            "The leader request is no longer recorded.",
+        )
     }
 }
 
@@ -610,30 +638,99 @@ pub fn states_of(snapshot: &Snapshot) -> HashMap<String, Staleness> {
         .collect()
 }
 
-/// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages again from
-/// the session notes and commits them. Runs no agent. Blocking: call it off the UI thread.
-pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
+/// The day and agent pages "Update summaries" covers, all of them. Writes nothing. Blocking: call
+/// it off the UI thread.
+pub fn summary_counts(room_path: &Path) -> Result<(usize, usize), String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
         return Err(words::no_vault().to_owned());
     }
-    vault.rebuild().map_err(|error| format!("{error:#}"))
+    Ok(vault.rebuild_counts())
 }
 
-/// The garden plan for the Memory tab's "Refresh notes with AI" card: the batches `roomia vault
-/// garden --plan` lists, each packet measured once, today's spending and limit, and the agents
-/// routing `vault`. Calls no agent. Blocking: call it off the UI thread.
-pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
+/// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages `selection`
+/// takes again from the session notes and commits them. Runs no agent. Blocking: call it off the
+/// UI thread.
+pub fn rebuild_pages(
+    room_path: &Path,
+    selection: RebuildSelection,
+) -> Result<RebuildReport, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Err(words::no_vault().to_owned());
+    }
+    vault
+        .rebuild_selected(selection)
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Builds what the garden plan reads when the room has no readable inventory: `roomia vault
+/// inventory`, then `roomia vault scaffold --apply`. The scaffold writes notes, so without
+/// `confirmed` `false` is returned and nothing runs. Calls no agent. Blocking: call it off the UI thread.
+pub fn prepare_garden(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    confirmed: bool,
+) -> Result<bool, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    let file = room.path().join(roomia_core::vault::INVENTORY_FILE);
+    // Without a vault, `garden_plan` says so.
+    if !vault.exists() || inventory::load(&file).is_ok() {
+        return Ok(true);
+    }
+    if !confirmed {
+        return Ok(false);
+    }
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    run_cli(
+        vault_command(&binary, room_path, &["inventory"]),
+        "roomia vault inventory",
+    )?;
+    if let Err(error) = run_cli(
+        vault_command(&binary, room_path, &["scaffold", "--apply"]),
+        "roomia vault scaffold",
+    ) {
+        // The next click must run both steps again.
+        let _ = fs::remove_file(&file);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn vault_command(binary: &Path, room: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .arg("vault")
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// The garden plan for the Memory tab's "Update notes" dialog: the batches `roomia vault
+/// garden --plan --category ...` lists for the notes `selection` takes, each packet measured
+/// once, today's spending and limit, and the agents routing `vault`. Calls no agent. Blocking:
+/// call it off the UI thread.
+pub fn garden_plan(
+    room_path: &Path,
+    selection: garden::GardenSelection,
+) -> Result<GardenPlan, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
         return Err(words::no_vault().to_owned());
     }
     let error = |error: anyhow::Error| format!("{error:#}");
-    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
-        .map_err(|error| words::no_inventory(&format!("{error:#}")))?;
-    let batches = vault.garden_plan(&found, None).map_err(error)?;
+    let found =
+        inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE)).map_err(error)?;
+    let batches = vault
+        .garden_plan_selected(&found, None, selection)
+        .map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
     let ages = vault.plan_ages(&batches);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -644,6 +741,11 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
         limit: vault.garden_daily_tokens(),
         agents: garden::gardeners(&settings),
         order: garden::plan_order(&batches, &ages),
+        refresh: batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter(|item| item.refresh)
+            .count(),
     })
 }
 
@@ -682,7 +784,7 @@ pub fn set_garden_writer(
     )
 }
 
-/// The plan for the Memory tab's "Review pending notes" card: the notes never reviewed or
+/// The plan for the Memory tab's "Verify notes" dialog: the notes never reviewed or
 /// changed since their last review, in the garden's order, each packet measured, today's
 /// spending and limit, and the agents the room can call (quotas read from disk). Calls no
 /// agent. Blocking: call it off the UI thread.
@@ -819,6 +921,12 @@ fn review_command(
         .args(["--agent", &run.agent]);
     if let Some(model) = &run.model {
         command.args(["--model", model]);
+    }
+    if let Some(categories) = category_flag(&[
+        (run.selection.never, "never"),
+        (run.selection.changed, "changed"),
+    ]) {
+        command.arg("--category").arg(categories);
     }
     command.stdin(std::process::Stdio::null());
     command
@@ -977,11 +1085,23 @@ pub fn garden_runs_since(room_path: &Path, start: usize) -> Vec<GardenRun> {
     garden::runs(room_path).into_iter().skip(start).collect()
 }
 
+/// The `--category` value of the names a selection takes; `None` when it takes all of them, so
+/// the CLI gets no flag and selects the same notes.
+fn category_flag(names: &[(bool, &str)]) -> Option<String> {
+    let taken: Vec<&str> = names
+        .iter()
+        .filter(|(taken, _)| *taken)
+        .map(|(_, name)| *name)
+        .collect();
+    (taken.len() < names.len()).then(|| taken.join(","))
+}
+
 /// `writer` is the picked gardener and its model; a model is never passed without one.
 fn garden_command(
     binary: &Path,
     room: &Path,
     count: usize,
+    selection: garden::GardenSelection,
     writer: Option<(&str, Option<&str>)>,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
@@ -991,6 +1111,11 @@ fn garden_command(
         .args(["vault", "garden", "--apply", "--count"])
         .arg(count.to_string())
         .stdin(std::process::Stdio::null());
+    if let Some(categories) =
+        category_flag(&[(selection.empty, "empty"), (selection.stale, "stale")])
+    {
+        command.arg("--category").arg(categories);
+    }
     if let Some((agent, model)) = writer {
         command.args(["--agent", agent]);
         if let Some(model) = model {
@@ -1012,20 +1137,22 @@ fn garden_done(stdout: &str) -> Option<(usize, usize)> {
     Some((filed.parse().ok()?, failed.parse().ok()?))
 }
 
-/// `roomia vault garden --apply --count N [--agent A [--model M]]` for the card's Run: the
-/// agents write the first `count` notes of the plan through the CLI's own apply path. Returns
-/// the notes filed and failed. Blocking for the whole run: call it off the UI thread.
+/// `roomia vault garden --apply --count N [--category ...] [--agent A [--model M]]` for the
+/// card's Run: the agents write the first `count` notes of the plan for `selection` through the
+/// CLI's own apply path. Returns the notes filed and failed. Blocking for the whole run: call it
+/// off the UI thread.
 pub fn run_garden(
     binary: Result<PathBuf, String>,
     room_path: &Path,
     count: usize,
+    selection: garden::GardenSelection,
     writer: Option<(&str, Option<&str>)>,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
-        garden_command(&binary, room_path, count, writer),
+        garden_command(&binary, room_path, count, selection, writer),
         "roomia vault garden",
     )?;
     Ok(garden_done(&stdout).unwrap_or_else(|| {
@@ -1138,6 +1265,23 @@ pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result
         .map_err(|error| format!("{error:#}"))
 }
 
+/// Appends the user's comment to the note at `relative`, as `roomia note comment` does.
+pub fn comment_note(room_path: &Path, relative: &str, text: &str) -> Result<(), String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    // `change_note` reports success without a vault, and the comment would be lost.
+    if !vault.exists() {
+        return Err(words::vault_gone().into());
+    }
+    vault
+        .change_note(
+            NoteActor::User,
+            relative,
+            NoteChange::Comment(text.to_owned()),
+        )
+        .map_err(|error| format!("{error:#}"))
+}
+
 pub fn find_obsidian() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).find_map(|dir| {
@@ -1157,9 +1301,568 @@ fn open_room(path: &Path) -> Result<Room, String> {
     Room::open(path).map_err(|error| format!("{error:#}"))
 }
 
+/// Prefix the leader uses to return a machine-readable worker recommendation.
+pub const WORKER_PICK_MARKER: &str = "ROOMIA_WORKER_PICK:";
+
+static LEADER_PICK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Which Memory vault dialog is asking the running leader to recommend a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LeaderPickKind {
+    Refresh,
+    Review,
+}
+
+impl LeaderPickKind {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Review => "review",
+        }
+    }
+}
+
+/// The worker recommendation returned by the running leader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaderSuggestion {
+    pub agent: String,
+    pub model: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// State of a leader-assisted worker selection for one Memory dialog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LeaderPickState {
+    /// Automatic routing or an explicit worker is selected.
+    #[default]
+    Idle,
+    /// Submitting or delivering the session-bound request to the running leader.
+    Sending { request_id: Option<String> },
+    /// The leader session acknowledged the request; waiting for its recommendation.
+    Waiting { request_id: String },
+    /// The leader session was unavailable or the request could not be completed.
+    Unavailable {
+        request_id: Option<String>,
+        reason: String,
+    },
+    /// Delivery could not be confirmed; do not resend automatically.
+    Ambiguous { request_id: String, reason: String },
+    /// The leader replied; waiting for the person to confirm before anything starts.
+    Proposed {
+        request_id: String,
+        suggestion: LeaderSuggestion,
+    },
+    /// The person confirmed the leader's recommendation.
+    Confirmed(LeaderSuggestion),
+}
+
+impl LeaderPickState {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// True whenever leader-assisted selection has not been confirmed yet, so Start stays blocked.
+    pub fn blocks_start(&self) -> bool {
+        !matches!(self, Self::Idle | Self::Confirmed(_))
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Sending { request_id } | Self::Unavailable { request_id, .. } => {
+                request_id.as_deref()
+            }
+            Self::Waiting { request_id }
+            | Self::Ambiguous { request_id, .. }
+            | Self::Proposed { request_id, .. } => Some(request_id.as_str()),
+            Self::Idle | Self::Confirmed(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LeaderPickSlot {
+    revision: u64,
+    state: LeaderPickState,
+}
+
+static LEADER_PICKS: OnceLock<Mutex<HashMap<(PathBuf, LeaderPickKind), LeaderPickSlot>>> =
+    OnceLock::new();
+
+fn leader_picks() -> &'static Mutex<HashMap<(PathBuf, LeaderPickKind), LeaderPickSlot>> {
+    LEADER_PICKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn leader_pick_state(room: &Path, kind: LeaderPickKind) -> LeaderPickState {
+    let map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    map.get(&(room.to_path_buf(), kind))
+        .map(|slot| slot.state.clone())
+        .unwrap_or_default()
+}
+
+pub fn clear_leader_pick(room: &Path, kind: LeaderPickKind) {
+    let mut map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let slot = map.entry((room.to_path_buf(), kind)).or_default();
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.state = LeaderPickState::Idle;
+}
+
+pub fn start_leader_pick(room: &Path, kind: LeaderPickKind) -> u64 {
+    let mut map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let slot = map.entry((room.to_path_buf(), kind)).or_default();
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.state = LeaderPickState::Sending { request_id: None };
+    slot.revision
+}
+
+pub fn update_leader_pick(
+    room: &Path,
+    kind: LeaderPickKind,
+    revision: u64,
+    state: LeaderPickState,
+) -> bool {
+    let mut map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(slot) = map.get_mut(&(room.to_path_buf(), kind)) else {
+        return false;
+    };
+    if slot.revision != revision {
+        return false;
+    }
+    slot.state = state;
+    true
+}
+
+pub fn leader_pick_is_current(room: &Path, kind: LeaderPickKind, revision: u64) -> bool {
+    let map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    map.get(&(room.to_path_buf(), kind))
+        .is_some_and(|slot| slot.revision == revision)
+}
+
+pub fn confirm_leader_pick(room: &Path, kind: LeaderPickKind) -> Option<LeaderSuggestion> {
+    let mut map = leader_picks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let slot = map.get_mut(&(room.to_path_buf(), kind))?;
+    let LeaderPickState::Proposed { suggestion, .. } = &slot.state else {
+        return None;
+    };
+    let confirmed = suggestion.clone();
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.state = LeaderPickState::Confirmed(confirmed.clone());
+    Some(confirmed)
+}
+
+/// Summary of the pending Memory operation sent to the running leader.
+#[derive(Clone, Debug)]
+pub struct LeaderPickContext {
+    pub kind: LeaderPickKind,
+    pub notes: usize,
+    pub categories: String,
+    pub estimated_tokens: u64,
+    pub estimated_calls: usize,
+    pub budget_left: u64,
+    pub agents: Vec<ReviewAgent>,
+}
+
+/// Builds the session-bound prompt asking the running leader to recommend a worker.
+pub fn build_worker_pick_prompt(ctx: &LeaderPickContext) -> String {
+    let task = match ctx.kind {
+        LeaderPickKind::Refresh => "update vault notes (Memory refresh)",
+        LeaderPickKind::Review => "verify vault notes (Memory review)",
+    };
+    let mut lines = vec![
+        format!("Choose one worker to {task}."),
+        format!(
+            "Scope: {} notes ({}), estimated {} tokens in {} calls, {} tokens left in today's budget.",
+            ctx.notes, ctx.categories, ctx.estimated_tokens, ctx.estimated_calls, ctx.budget_left
+        ),
+        "Available workers:".to_owned(),
+    ];
+    for agent in &ctx.agents {
+        let mut flags = Vec::new();
+        if !agent.quota_left {
+            flags.push("no quota");
+        }
+        if agent.leader {
+            flags.push("leader");
+        }
+        let mut models = Vec::new();
+        for model in agent.model.iter().chain(&agent.models) {
+            if !models.iter().any(|seen| seen == model) {
+                models.push(model.clone());
+            }
+        }
+        let flag_text = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        let model_text = if models.is_empty() {
+            "models: CLI default".to_owned()
+        } else {
+            format!("models: {}", models.join(", "))
+        };
+        lines.push(format!("- {}{} ({})", agent.agent, flag_text, model_text));
+    }
+    lines.push(
+        "Do not run any command or start the refresh/review yourself. The user will confirm first."
+            .to_owned(),
+    );
+    lines.push(format!(
+        "Reply with one line in this exact format:\n{WORKER_PICK_MARKER} agent=<name> model=<model-or-default> reason=<short reason>"
+    ));
+    lines.join("\n")
+}
+
+/// Parses a leader reply for `ROOMIA_WORKER_PICK: agent=... [model=...] [reason=...]`.
+/// Returns `None` when the marker is not present yet.
+pub fn parse_worker_pick_reply(
+    text: &str,
+    agents: &[ReviewAgent],
+) -> Option<Result<LeaderSuggestion, String>> {
+    let payload = text.lines().rev().find_map(|line| {
+        line.find(WORKER_PICK_MARKER)
+            .map(|idx| &line[idx + WORKER_PICK_MARKER.len()..])
+    })?;
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return Some(Err(words::leader_invalid_reply().to_owned()));
+    }
+    let mut agent_raw: Option<String> = None;
+    let mut model_raw: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut rest = payload;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("reason=") {
+            let trimmed = after.trim().trim_matches('`').trim();
+            if !trimmed.is_empty() {
+                reason = Some(trimmed.to_owned());
+            }
+            break;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        if let Some(value) = token.strip_prefix("agent=") {
+            agent_raw = Some(clean_pick_token(value));
+        } else if let Some(value) = token.strip_prefix("model=") {
+            model_raw = Some(clean_pick_token(value));
+        }
+    }
+    let Some(agent_name) = agent_raw.filter(|name| !name.is_empty()) else {
+        return Some(Err(words::leader_invalid_reply().to_owned()));
+    };
+    let Some(matched) = agents
+        .iter()
+        .find(|candidate| candidate.agent.eq_ignore_ascii_case(&agent_name))
+    else {
+        return Some(Err(words::leader_unknown_agent(&agent_name)));
+    };
+    let model = model_raw.and_then(|value| {
+        let lower = value.to_ascii_lowercase();
+        if value.is_empty() || matches!(lower.as_str(), "default" | "none" | "-" | "cli" | "auto") {
+            None
+        } else {
+            Some(value)
+        }
+    });
+    Some(Ok(LeaderSuggestion {
+        agent: matched.agent.clone(),
+        model,
+        reason,
+    }))
+}
+
+fn clean_pick_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | ',' | ';'))
+        .to_owned()
+}
+
+pub fn next_leader_pick_id(kind: LeaderPickKind) -> String {
+    let seq = LEADER_PICK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let millis = Utc::now().timestamp_millis();
+    format!("memory-{}-{millis}-{seq}", kind.slug())
+}
+
+pub fn submit_leader_pick(
+    room: &Path,
+    id: &str,
+    target: Target,
+    prompt: &str,
+) -> Result<LeaderRequest, String> {
+    let store = Store::new(room);
+    match store.submit(id, target, prompt, Utc::now()) {
+        Ok(leader_input::Submitted::New(req) | leader_input::Submitted::Duplicate(req)) => Ok(req),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn leader_input_state(room: &Path, id: &str) -> Result<LeaderInputState, String> {
+    let store = Store::new(room);
+    let _ = store.expire(Utc::now());
+    let requests = store.requests().map_err(|error| error.to_string())?;
+    requests
+        .into_iter()
+        .find(|request| request.id == id)
+        .map(|request| request.state)
+        .ok_or_else(|| words::leader_request_missing().to_owned())
+}
+
+pub fn dismiss_leader_pick(room: &Path, id: &str) -> Result<(), String> {
+    let store = Store::new(room);
+    match store.dismiss(id, Utc::now()) {
+        Ok(_) | Err(leader_input::Error::Unknown { .. }) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Resolves the live Codex leader's session-bound `Target` and `CODEX_HOME` from the room registry.
+pub fn codex_leader_target(
+    room: &Path,
+    expected_generation: u64,
+) -> Result<(Target, Option<PathBuf>), String> {
+    let registry = Registry::load(room).map_err(|error| format!("{error:#}"))?;
+    let Some(reg) = registry.active(LEADER_RECIPIENT).filter(|r| {
+        r.room == room
+            && r.program == "codex"
+            && r.generation == expected_generation
+            && r.session_id
+                .as_deref()
+                .is_some_and(|sid| !sid.trim().is_empty())
+    }) else {
+        return Err(words::leader_codex_not_bound().to_owned());
+    };
+    let target = Target {
+        program: "codex".to_owned(),
+        session_id: reg.session_id.clone().unwrap_or_default(),
+        generation: reg.generation,
+    };
+    Ok((target, reg.codex_home.clone()))
+}
+
+pub fn deliver_codex_pick(
+    room: &Path,
+    id: &str,
+    target: &Target,
+) -> Result<LeaderRequest, leader_input::Error> {
+    leader_input::codex::deliver(&Store::new(room), id, target)
+}
+
+/// Watches the active leader session's transcript/rollout for a `ROOMIA_WORKER_PICK:` reply
+/// appended after the request was submitted.
+pub enum LeaderReplyWatch {
+    Claude {
+        path: PathBuf,
+        from: u64,
+        offset: Option<u64>,
+        parse: ChatParseState,
+    },
+    Codex {
+        codex_home: Option<PathBuf>,
+        session_id: String,
+        path: Option<PathBuf>,
+        offset: u64,
+    },
+}
+
+impl LeaderReplyWatch {
+    pub fn claude(path: PathBuf) -> Self {
+        let from = fs::symlink_metadata(&path).map_or(0, |meta| meta.len());
+        Self::Claude {
+            path,
+            from,
+            offset: None,
+            parse: ChatParseState::new("leader-worker-pick"),
+        }
+    }
+
+    pub fn codex(codex_home: Option<PathBuf>, session_id: String) -> Self {
+        let path = find_codex_rollout(codex_home.as_deref(), &session_id);
+        let offset = path
+            .as_ref()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .map_or(0, |meta| meta.len());
+        Self::Codex {
+            codex_home,
+            session_id,
+            path,
+            offset,
+        }
+    }
+
+    /// Reads any new assistant message texts appended since the last poll (newest first).
+    pub fn poll_texts(&mut self) -> Vec<String> {
+        match self {
+            Self::Claude {
+                path,
+                from,
+                offset,
+                parse,
+            } => {
+                let start = match *offset {
+                    Some(pos) => pos,
+                    None => match line_start(path, *from) {
+                        Ok(Some(pos)) => pos,
+                        _ => return Vec::new(),
+                    },
+                };
+                let Ok(chunk) = read_transcript(path, parse, start) else {
+                    return Vec::new();
+                };
+                *offset = Some(chunk.next_offset);
+                chunk
+                    .items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| match &item.kind {
+                        ChatKind::AgentMessage { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            Self::Codex {
+                codex_home,
+                session_id,
+                path,
+                offset,
+            } => {
+                if path.is_none() {
+                    *path = find_codex_rollout(codex_home.as_deref(), session_id);
+                }
+                let Some(rollout) = path.as_ref() else {
+                    return Vec::new();
+                };
+                let Some((mut texts, next_offset)) = read_codex_assistant_texts(rollout, *offset)
+                else {
+                    return Vec::new();
+                };
+                *offset = next_offset;
+                texts.reverse();
+                texts
+            }
+        }
+    }
+
+    pub fn poll(&mut self, agents: &[ReviewAgent]) -> Option<Result<LeaderSuggestion, String>> {
+        for text in self.poll_texts() {
+            if let Some(parsed) = parse_worker_pick_reply(&text, agents) {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+}
+
+fn collect_codex_rollouts(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_codex_rollouts(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-"))
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+        {
+            out.push((modified, path));
+        }
+    }
+}
+
+fn find_codex_rollout(codex_home: Option<&Path>, session_id: &str) -> Option<PathBuf> {
+    let sessions = wake_codex::sessions_dir(codex_home)?;
+    let mut files = Vec::new();
+    collect_codex_rollouts(&sessions, &mut files);
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in files {
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut first = String::new();
+        if BufReader::new(file).read_line(&mut first).is_err() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&first) else {
+            continue;
+        };
+        if value["type"].as_str() == Some("session_meta")
+            && value["payload"]["id"].as_str() == Some(session_id)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_codex_assistant_texts(path: &Path, offset: u64) -> Option<(Vec<String>, u64)> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= offset {
+        return Some((Vec::new(), offset));
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut pos = offset;
+    let mut line = String::new();
+    let mut texts = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break;
+        }
+        pos += read as u64;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match value["type"].as_str() {
+            Some("event_msg") if value["payload"]["type"].as_str() == Some("agent_message") => {
+                if let Some(msg) = value["payload"]["message"].as_str() {
+                    texts.push(msg.to_owned());
+                }
+            }
+            Some("response_item") if value["payload"]["role"].as_str() == Some("assistant") => {
+                if let Some(parts) = value["payload"]["content"].as_array() {
+                    let combined: String = parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !combined.is_empty() {
+                        texts.push(combined);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((texts, pos))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    use roomia_core::vault::garden::{self, ReviewSelection};
 
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
@@ -1183,6 +1886,7 @@ mod tests {
                 std::path::Path::new("/opt/roomia"),
                 std::path::Path::new(room),
                 count,
+                garden::GardenSelection::default(),
                 writer,
             );
             let args: Vec<_> = command
@@ -1196,6 +1900,61 @@ mod tests {
             expected.extend_from_slice(picked);
             assert_eq!(args, expected);
         }
+    }
+
+    #[test]
+    fn the_chosen_garden_and_review_categories_are_the_cli_flags() {
+        let flag = ["--category".to_owned(), "stale".to_owned()];
+        let garden_args = |selection| {
+            super::garden_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new("/work/room"),
+                8,
+                selection,
+                None,
+            )
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        let stale_only = garden::GardenSelection {
+            empty: false,
+            stale: true,
+        };
+        assert!(garden_args(stale_only).ends_with(&flag));
+        assert!(
+            !garden_args(garden::GardenSelection::default())
+                .iter()
+                .any(|arg| arg == "--category")
+        );
+
+        let review = |selection| crate::state::memory::ReviewRun {
+            count: 2,
+            agent: "auto".into(),
+            model: None,
+            selection,
+        };
+        let never_only = ReviewSelection {
+            never: true,
+            changed: false,
+        };
+        let path = std::path::Path::new("/work/room");
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            path,
+            &review(never_only),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.ends_with(&["--category".to_owned(), "never".to_owned()]));
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            path,
+            &review(ReviewSelection::default()),
+        );
+        assert!(!command.get_args().any(|arg| arg == "--category"));
     }
 
     #[test]
@@ -1280,6 +2039,7 @@ mod tests {
             count: 25,
             agent: "claude2".into(),
             model: Some("opus".into()),
+            selection: ReviewSelection::default(),
         };
         let command = super::review_command(
             std::path::Path::new("/opt/roomia"),
@@ -1439,6 +2199,15 @@ mod tests {
         let (_project, room_path) = test_room(temp.path());
         assert!(save_user_note(&room_path, "../knowledge/agent.md", "x").is_err());
         assert!(save_user_note(&room_path, "user/nested/note.md", "x").is_err());
+    }
+
+    #[test]
+    fn a_comment_needs_a_vault_and_a_note_that_takes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        assert!(comment_note(&room_path, "decisions/a.md", "x").is_err());
+        let relative = create_user_note(&room_path, None).unwrap();
+        assert!(comment_note(&room_path, &relative, "x").is_err());
     }
 
     #[test]
@@ -1876,7 +2645,7 @@ mod tests {
     fn wiki_pages_on_disk_become_lands_while_the_wiki_is_on() {
         use crate::state::{
             graph_prepare::PreparedGraph,
-            memory::{MemoryTab, is_proposed, is_unverified, stale_section},
+            memory::{MemoryTab, is_proposed, is_unverified},
             memory_index::ResolveIndex,
         };
         let temp = tempfile::tempdir().unwrap();
@@ -1911,7 +2680,6 @@ mod tests {
             assert_eq!(shown.state, Staleness::Fresh);
             assert!(!is_proposed(shown) && !is_unverified(shown));
         }
-        assert_eq!(stale_section(&on.notes), None);
         let rows = rows_of(&on);
         for index_page in ["wiki/Home.md", "wiki/All files.md"] {
             assert!(rows.iter().any(|row| row == index_page), "{index_page}");
@@ -2093,5 +2861,98 @@ mod tests {
                 .iter()
                 .any(|note| note.path == "bulletin/2026-12-06.md")
         );
+    }
+
+    #[test]
+    fn leader_worker_pick_prompt_and_parser_validate_agents_and_models() {
+        let agents = vec![
+            ReviewAgent {
+                agent: "codex".into(),
+                models: vec!["gpt-5".into()],
+                model: None,
+                weight: 1,
+                quota_left: true,
+                leader: false,
+            },
+            ReviewAgent {
+                agent: "claude".into(),
+                models: vec!["sonnet".into()],
+                model: None,
+                weight: 1,
+                quota_left: false,
+                leader: true,
+            },
+        ];
+        let prompt = build_worker_pick_prompt(&LeaderPickContext {
+            kind: LeaderPickKind::Refresh,
+            notes: 12,
+            categories: "empty, stale".into(),
+            estimated_tokens: 45_000,
+            estimated_calls: 3,
+            budget_left: 200_000,
+            agents: agents.clone(),
+        });
+        assert!(prompt.contains(WORKER_PICK_MARKER));
+        assert!(prompt.contains("codex"));
+        assert!(prompt.contains("Do not run any command"));
+
+        assert_eq!(
+            parse_worker_pick_reply("Thinking about it...", &agents),
+            None
+        );
+        let parsed = parse_worker_pick_reply(
+            "Here is my pick:\nROOMIA_WORKER_PICK: agent=Codex model=gpt-5 reason=Has quota left",
+            &agents,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.agent, "codex");
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5"));
+        assert_eq!(parsed.reason.as_deref(), Some("Has quota left"));
+
+        let default_model = parse_worker_pick_reply(
+            "ROOMIA_WORKER_PICK: agent=codex model=default reason=Fastest",
+            &agents,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(default_model.model, None);
+
+        assert!(
+            parse_worker_pick_reply("ROOMIA_WORKER_PICK: agent=unknown", &agents)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn leader_pick_blocks_start_until_confirmed() {
+        let room = PathBuf::from("/tmp/roomia-leader-pick-test-room");
+        clear_leader_pick(&room, LeaderPickKind::Refresh);
+        assert!(!leader_pick_state(&room, LeaderPickKind::Refresh).blocks_start());
+
+        let rev = start_leader_pick(&room, LeaderPickKind::Refresh);
+        assert!(leader_pick_state(&room, LeaderPickKind::Refresh).blocks_start());
+
+        let suggestion = LeaderSuggestion {
+            agent: "codex".into(),
+            model: Some("gpt-5".into()),
+            reason: Some("Quota left".into()),
+        };
+        assert!(update_leader_pick(
+            &room,
+            LeaderPickKind::Refresh,
+            rev,
+            LeaderPickState::Proposed {
+                request_id: "req-1".into(),
+                suggestion: suggestion.clone(),
+            },
+        ));
+        assert!(leader_pick_state(&room, LeaderPickKind::Refresh).blocks_start());
+
+        let confirmed = confirm_leader_pick(&room, LeaderPickKind::Refresh);
+        assert_eq!(confirmed, Some(suggestion));
+        assert!(!leader_pick_state(&room, LeaderPickKind::Refresh).blocks_start());
+        clear_leader_pick(&room, LeaderPickKind::Refresh);
     }
 }

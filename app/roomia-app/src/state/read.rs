@@ -45,6 +45,22 @@ pub fn rooms_with_paths(
 /// One room's details from a read-only `RoomView`, with the leaders that run for it outside this
 /// window (`own` are the shells of this window's leader terminals).
 pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails, String> {
+    room_inner(path, own, settings, true)
+}
+
+/// Strictly read-only room read for headless snapshots: never reconciles landings or writes to
+/// the room.
+#[cfg(feature = "snapshots")]
+pub fn room_readonly(path: &Path, settings: RoomRead) -> Result<RoomDetails, String> {
+    room_inner(path, &[], settings, false)
+}
+
+fn room_inner(
+    path: &Path,
+    own: &[u32],
+    settings: RoomRead,
+    reconcile_landings: bool,
+) -> Result<RoomDetails, String> {
     let paths = RoomPaths::read();
     let (room, moved) = open_room_with_location(path, &paths)?;
     let now = Utc::now();
@@ -54,7 +70,8 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
         progress_bytes: settings.progress_bytes,
     };
     let mut view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
-    if !moved
+    if reconcile_landings
+        && !moved
         && let Ok(queue) = &view.merge_queue
         && let Err(error) = view::reconcile_outside_landings(&room, queue)
     {
@@ -388,7 +405,7 @@ mod tests {
         let details = room_details_or_panic(room.path());
         let merge = &details.merge;
         assert_eq!(merge.error, None);
-        assert_ne!(merge.line(), "empty", "{merge:?}");
+        assert!(merge.has_items(), "{merge:?}");
         assert_eq!(merge.head().map(|entry| entry.id.as_str()), Some("m1"));
         assert_eq!(merge.waiting(), 1);
         let phases: Vec<_> = merge

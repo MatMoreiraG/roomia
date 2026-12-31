@@ -1108,6 +1108,8 @@ pub struct Rounds {
     pub fix_tokens: u64,
     /// The failures the last fix round was asked to fix.
     pub digest: Option<String>,
+    /// The session was resumed once because the job only wrote under `deliverables/` (#390).
+    pub sent_back: bool,
 }
 
 /// What follows a test run: the agent's session resumes with this prompt, or the rounds are over.
@@ -1306,6 +1308,9 @@ mod tests {
     fn a_command_that_fails_once_then_passes_lets_the_job_finish() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let script = "if [ -f marker ]; then exit 0; else touch marker; echo flaky; exit 1; fi";
+        // Git for Windows' `sh` can take seconds to start on a loaded runner, and a timeout is
+        // never retried: the limit only bounds a hang.
+        let timeout = Duration::from_secs(60);
         let run = test_runner::run(
             dir.path(),
             &[TestCmd {
@@ -1313,7 +1318,7 @@ mod tests {
                 command: script.into(),
             }],
             &RunOpts {
-                timeout: Duration::from_secs(5),
+                timeout,
                 retry_failed: true,
                 kill_pause: Duration::ZERO,
                 env: Default::default(),
@@ -1322,7 +1327,7 @@ mod tests {
                 gate_test_threads: None,
             },
         );
-        let check = from_outcome(&run, 3, Duration::from_secs(600));
+        let check = from_outcome(&run, 3, timeout);
         assert_eq!(
             check,
             CheckRun::Passed {

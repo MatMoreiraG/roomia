@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     account, app_parity, blame_cmd, calls, desktop, jobs_history, manual, menu, plugin, preflight,
-    sandbox_cmd, scores_cmd,
+    project_cmd, sandbox_cmd, scores_cmd,
 };
 
 pub(crate) fn run(
@@ -286,8 +286,22 @@ pub(crate) fn run(
         Action::Jobs {
             json,
             wait_finish,
+            action: Some(jobs_action),
+            ..
+        } => {
+            // `--provisional` and `--timeout` require `--wait-finish`, so this covers them.
+            anyhow::ensure!(
+                wait_finish.is_none(),
+                "--wait-finish cannot be used with a jobs subcommand"
+            );
+            jobs_action_command(jobs_action, json, room_path)?
+        }
+        Action::Jobs {
+            json,
+            wait_finish,
             provisional,
             timeout,
+            action: None,
             ..
         } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
         Action::Blame { file } => blame_cmd::run(&file, room_path)?,
@@ -311,6 +325,7 @@ pub(crate) fn run(
         ),
         Action::Languages { action } => languages_command(action, room_path)?,
         Action::Plugin { action } => plugin::run(action, room_path),
+        Action::Project { action } => project_cmd::run(action, room_path)?,
         Action::Check { dir, base } => check_command(dir, base, room_path)?,
         Action::Inbox { clear } => inbox_command(clear, room_path)?,
         Action::Worktrees {
@@ -484,10 +499,9 @@ pub(crate) fn run(
         } => println!("{}", calls::salvage(&Room::open(room_path)?, &id)?),
         Action::Route {
             task,
-            tier,
             kind,
             session_hours,
-        } => route_command(task, tier, kind, session_hours, room_path)?,
+        } => route_command(task, kind, session_hours, room_path)?,
         Action::Plan { action } => plan_command(action, room_path)?,
         Action::Vault { action } => vault_command(action, &cwd, room_path)?,
         Action::Note { action } => note_command(action, &cwd, room_path)?,

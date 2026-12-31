@@ -189,6 +189,18 @@ fn fresh_start(room: &Room, jobs: &Jobs, adapter: &str, config: &Config) -> Opti
     if login_changed(jobs, adapter, config, &resume).ok()? {
         return Some(FreshStart::LoginChanged);
     }
+    context_limit(room, jobs, adapter, config, &costs, &resume).map(FreshStart::MaxContext)
+}
+
+pub(super) fn context_limit(
+    room: &Room,
+    jobs: &Jobs,
+    adapter: &str,
+    config: &Config,
+    costs: &[CostEntry],
+    resume: &str,
+) -> Option<MaxContextFresh> {
+    let options = &config.sessions;
     if options.max_context == 0 {
         return None;
     }
@@ -204,7 +216,7 @@ fn fresh_start(room: &Room, jobs: &Jobs, adapter: &str, config: &Config) -> Opti
         .find_map(|entry| entry.metrics.context_end);
     let compact_available = options.on_max_context == OnMaxContext::Compact
         && can_compact(room, adapter, options.max_context, config);
-    check_max_context(last_context, options, compact_available).map(FreshStart::MaxContext)
+    check_max_context(last_context, options, compact_available)
 }
 
 #[derive(Default)]
@@ -339,6 +351,7 @@ mod tests {
                 .next()
                 .and_then(|entry| entry.job)
                 .context("first job id")?;
+            let saved = jobs.session_job_with_costs(&first_id, None, &room.costs()?)?;
             let second_config = Config {
                 sessions: SessionOptions {
                     continuation: Continue::Job(first_id),
@@ -347,6 +360,16 @@ mod tests {
                 },
                 ..first_config
             };
+            let eligibility =
+                second_config.resume_eligibility(&room, "codex", Some(&saved), None)?;
+            assert_eq!(eligibility.is_ok(), !over);
+            assert_eq!(
+                eligibility
+                    .err()
+                    .and_then(|reason| reason.context_limit())
+                    .map(|limit| limit.fresh.last_context),
+                over.then_some(context_end)
+            );
             let warning = max_context_fresh_warning(&room, &jobs, "codex", &second_config);
             assert_eq!(warning.is_some(), over, "{warning:?}");
             if let Some(warning) = &warning {

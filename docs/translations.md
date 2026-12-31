@@ -12,8 +12,11 @@ See `crates/roomia-i18n/lang/pt-BR.toml` for a working example.
 
 ## Adding a language
 
-1. Copy `crates/roomia-i18n/lang/en.toml` to `crates/roomia-i18n/lang/<code>.toml`, where
-   `<code>` is a language tag such as `es`, `fr` or `pt-BR`.
+1. Download the English template from
+   [roomia.dev/translations/en.toml](https://roomia.dev/translations/en.toml) (also in this
+   repository at [site/translations/en.toml](../site/translations/en.toml)) and save it as
+   `crates/roomia-i18n/lang/<code>.toml`, where `<code>` is a language tag such as `es`, `fr`
+   or `pt-BR`.
 2. Open your new file and translate only the text on the right of each `=`. Never change the
    key on the left.
 3. Keep every `{placeholder}` (such as `{count}`, `{error}` or `{room}`) spelled the same way;
@@ -31,7 +34,7 @@ const LANGUAGES: &[(&str, &str)] = &[
 
 ## Checking and trying your translation
 
-Run the catalog check:
+Run the catalog check, which scans the source directly:
 
 ```sh
 cargo test -p roomia-i18n
@@ -41,9 +44,12 @@ What its messages mean:
 
 - `<code>.toml is invalid TOML`: a syntax error, usually an unescaped quote (`\"`) or missing
   closing quote.
-- `key does not exist in en.toml`: the key on the left has a typo or was removed from the app.
+- `value must be a string`: the value on the right is not a quoted string.
 - `translation is empty`: the text on the right is blank; either translate it or delete the line.
 - `placeholders differ`: a `{placeholder}` was renamed, dropped or added compared to English.
+- `warning: <code>.toml has N stale key(s) not found in source`: a key has a typo or was
+  removed from the app. Ordinary tests warn instead of failing; run the strict check below to
+  fail on stale keys.
 - `<code>.toml: N of M keys missing`: informational only — missing keys do not fail the check.
 
 To try it in the app, start `roomia-app`, open **Settings -> General**, and pick your code under
@@ -54,9 +60,21 @@ example, `Add Spanish (es) translation`).
 
 ## Updating a translation
 
-When the app gains new texts, `crates/roomia-i18n/lang/en.toml` is updated with them. Compare
-your `lang/<code>.toml` against `en.toml`, add any new keys you want to translate, remove keys
-that `cargo test -p roomia-i18n` reports as no longer in `en.toml`, and re-run the check.
+`site/translations/en.toml` (published at
+[roomia.dev/translations/en.toml](https://roomia.dev/translations/en.toml)) is refreshed when a
+release is prepared. To see unreleased keys from a checkout, write a fresh template to any
+path:
+
+```sh
+cargo run -p roomia-i18n --example catalog -- /tmp/en.toml
+```
+
+Compare your `lang/<code>.toml` against it, add new keys you want to translate, and remove
+stale keys reported by the strict check:
+
+```sh
+cargo run -p roomia-i18n --example catalog -- --strict
+```
 
 ## For developers
 
@@ -65,9 +83,14 @@ dotted key. When a sentence includes dynamic values, use a template with named `
 (for example, `t("jobs.count_many", "{count} jobs").replace("{count}", &n.to_string())`) rather
 than concatenating fragments, so translators can reorder words naturally.
 
-After adding, changing or removing `t(...)` calls, regenerate `en.toml` and verify:
+Ordinary changes do not need to regenerate any English catalog file. `cargo test -p roomia-i18n`
+scans the source directly and checks conflicts, empty or non-string values and placeholders.
+
+Before preparing a release, run the strict check and refresh the published English template:
 
 ```sh
-ROOMIA_UPDATE_LANG=1 cargo test -p roomia-i18n --test catalog
-cargo test -p roomia-i18n
+cargo run -p roomia-i18n --example catalog -- --strict site/translations/en.toml
 ```
+
+Pushing a release tag (`p<N>.*`) runs the same check and refresh in
+`.github/workflows/changelog.yml`.

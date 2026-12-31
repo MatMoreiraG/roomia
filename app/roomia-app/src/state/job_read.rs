@@ -5,52 +5,360 @@
 //! screen, and core records the receipt and the decision.
 
 use std::{
-    collections::HashSet,
-    fs::File,
+    collections::{HashMap, HashSet},
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Jobs, NextStep, Reviewer},
+    jobs::{self, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
     registry::RoomPaths,
     room::Room,
+    thread::{DeliveryState, Thread, ThreadId, TurnId},
     view,
 };
+use serde::{Deserialize, de::IgnoredAny};
 
 use super::{
+    chair_reply,
+    chat::{ChatSession, ChatTurn, SessionReadError},
     jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
     merge::Diff,
 };
 
 mod chat_tail;
 pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
+pub(super) use chat_tail::{MAX_ITEMS, MAX_TEXT_BYTES, merge_items, text_bytes, trim_items};
 
 fn open(path: &Path) -> Result<Room, String> {
     super::read::open_room(path, &RoomPaths::read())
 }
 
+/// Blocking read of one exact session: every job of the session (oldest first, later jobs
+/// included) with its prompt provenance, every saved durable thread named by those jobs,
+/// and explicit partial-read errors. Missing rooms, missing or unreadable selected jobs,
+/// and corrupt thread files fail explicitly.
+#[allow(dead_code)]
+pub fn session_thread(path: &Path, job_id: &str) -> Result<ChatSession, String> {
+    let room = open(path)?;
+    session_thread_in(&room, job_id)
+}
+
+/// [`session_thread`] for an already opened [`Room`].
+#[allow(dead_code)]
+pub fn session_thread_in(room: &Room, job_id: &str) -> Result<ChatSession, String> {
+    read_session_thread(room, job_id, |entry| entry.prompt_provenance(room))
+}
+
+fn read_session_thread(
+    room: &Room,
+    job_id: &str,
+    mut provenance: impl FnMut(
+        &view::HistoryEntry,
+    ) -> anyhow::Result<Option<roomia_core::chat::PromptProvenance>>,
+) -> Result<ChatSession, String> {
+    let session = view::session_thread(room, job_id).map_err(|error| format!("{error:#}"))?;
+    let mut errors = Vec::new();
+    let mut turns = Vec::with_capacity(session.jobs.len());
+    for entry in session.jobs {
+        let provenance = match provenance(&entry) {
+            Ok(parts) => parts,
+            Err(error) => {
+                errors.push(SessionReadError::Provenance {
+                    job_id: entry.job_id.clone(),
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        };
+        turns.push(ChatTurn { entry, provenance });
+    }
+    for thread in &session.threads {
+        let unreadable = thread.unreadable();
+        if unreadable > 0 {
+            errors.push(SessionReadError::UnreadableTurns {
+                thread_id: thread.id.to_string(),
+                count: unreadable,
+            });
+        }
+    }
+    Ok(ChatSession {
+        turns,
+        threads: session.threads,
+        errors,
+    })
+}
+
+/// What a job's record says about replying to it, beyond what `view::job_view` shows.
+#[derive(Deserialize)]
+struct ReplyRecord {
+    chair: Option<usize>,
+    session: Option<String>,
+    conversation: Option<Conversation>,
+    #[serde(default)]
+    stopping: bool,
+    dismissed: Option<IgnoredAny>,
+    chair_freed: Option<IgnoredAny>,
+    merge: Option<IgnoredAny>,
+    changes: Option<IgnoredAny>,
+    work: Option<IgnoredAny>,
+    #[serde(default)]
+    reviews: Vec<IgnoredAny>,
+    plan: Option<serde_json::Value>,
+}
+
+/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
+/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
+/// thread that cannot be read in full is an error, never an empty queue.
+#[allow(dead_code)] // Consumed when the chat view wires the chair composer.
+pub fn reply_target(path: &Path, job_id: &str) -> Result<chair_reply::Target, String> {
+    reply_target_in(&open(path)?, job_id)
+}
+
+/// [`reply_target`] for an already opened [`Room`].
+#[allow(dead_code)]
+pub fn reply_target_in(room: &Room, job_id: &str) -> Result<chair_reply::Target, String> {
+    let error = |error: anyhow::Error| format!("{error:#}");
+    // The view projects the status: a job whose process is gone is no longer running.
+    let job = view::job_view(room, job_id, Utc::now()).map_err(error)?;
+    let file = view::job_file(room, &job.id, "json").map_err(error)?;
+    let record: ReplyRecord = fs::read(&file)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .map_err(|cause| error(cause.context(format!("reading {}", file.display()))))?;
+    let session_root = view::session_history(room, &job.id)
+        .map_err(error)?
+        .into_iter()
+        .next()
+        .map_or_else(|| job.id.clone(), |entry| entry.job_id);
+    let thread = ThreadId::new(job.id.as_str())
+        .and_then(|id| Thread::load(room.path(), &id))
+        .map_err(error)?;
+    if let Some(thread) = &thread
+        && thread.unreadable() > 0
+    {
+        return Err(format!(
+            "thread {} has unreadable turns: {}",
+            thread.id,
+            thread.unreadable()
+        ));
+    }
+    let turns = thread.as_ref().map_or(&[][..], |thread| &thread.turns);
+    let running = record
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["conversation_turn"]["turn"].as_u64())
+        .map(TurnId);
+    let read_only = record.merge.is_none()
+        && record.changes.is_none()
+        && record.work.is_none()
+        && record.reviews.is_empty()
+        && job.access.as_ref().is_none_or(|access| {
+            access.edit.is_empty() && access.moved.is_empty() && access.shared.is_empty()
+        });
+    let facts = chair_reply::Facts {
+        status: job.status,
+        session: record
+            .session
+            .is_some_and(|session| !session.trim().is_empty()),
+        conversation: record.conversation,
+        chair: record.chair.is_some(),
+        stopping: record.stopping,
+        dismissed: record.dismissed.is_some(),
+        chair_freed: record.chair_freed.is_some(),
+        read_only,
+        // A finished record still names the turn it ran last.
+        turn_running: job.status.pending() && running.is_some(),
+        queued_turns: turns
+            .iter()
+            .filter(|turn| turn.state == DeliveryState::Queued && Some(turn.id) != running)
+            .count(),
+        last_unfinished: turns
+            .iter()
+            .rev()
+            .map(|turn| &turn.state)
+            .find(|state| !matches!(state, DeliveryState::Completed | DeliveryState::Cancelled))
+            .cloned(),
+        resume_check: None,
+    };
+    Ok(chair_reply::Target {
+        job_id: job.id,
+        session_root,
+        facts,
+    })
+}
+
 /// Every job of the room, newest first.
 pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
+    read_history(path, None).map(|(rows, _)| rows)
+}
+
+/// Each refresh takes a snapshot of its room's cache. Only the latest response for the
+/// selected room can replace it or publish rows.
+#[derive(Default)]
+pub struct HistoryReads {
+    revision: u64,
+    rooms: HashMap<PathBuf, Arc<HistoryCache>>,
+}
+
+impl HistoryReads {
+    pub fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    pub fn start(&mut self, path: PathBuf) -> HistoryRead {
+        self.invalidate();
+        HistoryRead {
+            revision: self.revision,
+            previous: self.rooms.get(&path).cloned(),
+            path,
+        }
+    }
+
+    pub fn accept(
+        &mut self,
+        response: HistoryResponse,
+        selected: &Path,
+    ) -> Option<Result<Vec<JobRow>, String>> {
+        if self.revision != response.revision || selected != response.path {
+            return None;
+        }
+        Some(match response.result {
+            Ok((rows, cache)) => {
+                self.rooms.insert(response.path, Arc::new(cache));
+                Ok(rows)
+            }
+            Err(error) => Err(error),
+        })
+    }
+}
+
+pub struct HistoryRead {
+    revision: u64,
+    path: PathBuf,
+    previous: Option<Arc<HistoryCache>>,
+}
+
+impl HistoryRead {
+    pub fn run(self) -> HistoryResponse {
+        let result = read_history(&self.path, self.previous.as_deref());
+        HistoryResponse {
+            revision: self.revision,
+            path: self.path,
+            result,
+        }
+    }
+}
+
+pub struct HistoryResponse {
+    revision: u64,
+    path: PathBuf,
+    result: Result<(Vec<JobRow>, HistoryCache), String>,
+}
+
+/// Core caches the parsed history. Keep the extra facts used by the Jobs tab alongside
+/// it, so stage, review and gardener tags do not require opening a finished record again.
+struct HistoryCache {
+    room: PathBuf,
+    records: HashMap<String, (RecordRevision, HistoryFacts)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RecordRevision {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    status: Status,
+}
+
+impl RecordRevision {
+    fn read(path: &Path, job: &view::JobView) -> Option<Self> {
+        if job.status.pending() {
+            return None;
+        }
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: meta.ino(),
+            status: job.status,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct HistoryFacts {
+    stage: Option<Stage>,
+    review: Option<ReviewState>,
+    gardener: bool,
+    reverts: Option<String>,
+}
+
+fn read_history(
+    path: &Path,
+    previous: Option<&HistoryCache>,
+) -> Result<(Vec<JobRow>, HistoryCache), String> {
     let room = open(path)?;
-    let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    history_rows(&room, previous, |path| fs::read(path).ok())
+}
+
+fn history_rows(
+    room: &Room,
+    previous: Option<&HistoryCache>,
+    mut read_record: impl FnMut(&Path) -> Option<Vec<u8>>,
+) -> Result<(Vec<JobRow>, HistoryCache), String> {
+    let jobs = view::job_history(room, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    let previous = previous.filter(|cache| cache.room == room.path());
+    let mut cache = HistoryCache {
+        room: room.path().to_owned(),
+        records: HashMap::with_capacity(jobs.len()),
+    };
     let mut reverted = HashSet::new();
     let mut rows: Vec<JobRow> = jobs
         .iter()
         .map(|job| {
-            let record = view::job_file(&room, &job.id, "json")
+            let facts = view::job_file(room, &job.id, "json")
                 .ok()
-                .and_then(|path| std::fs::read(path).ok());
-            let record = record.as_deref();
-            reverted.extend(record.and_then(|record| jobs::standing_revert(record, job.status)));
+                .and_then(|path| {
+                    // Take the stamp before reading so a concurrent replacement is checked again.
+                    let revision = RecordRevision::read(&path, job);
+                    let facts = match previous.and_then(|cache| cache.records.get(&job.id)) {
+                        Some((seen, facts)) if Some(seen) == revision.as_ref() => facts.clone(),
+                        _ => {
+                            let record = read_record(&path)?;
+                            HistoryFacts {
+                                stage: Stage::of(job.status, &record),
+                                review: jobs::review_state(&record, job.status),
+                                gardener: is_gardener(&record),
+                                reverts: jobs::standing_revert(&record, job.status),
+                            }
+                        }
+                    };
+                    if let Some(revision) = revision {
+                        cache
+                            .records
+                            .insert(job.id.clone(), (revision, facts.clone()));
+                    }
+                    Some(facts)
+                })
+                .unwrap_or_default();
+            reverted.extend(facts.reverts);
             JobRow {
-                stage: record.and_then(|record| Stage::of(job.status, record)),
-                review: record.and_then(|record| jobs::review_state(record, job.status)),
-                gardener: record.is_some_and(is_gardener),
+                stage: facts.stage,
+                review: facts.review,
+                gardener: facts.gardener,
                 ..JobRow::from_view(job)
             }
         })
@@ -62,7 +370,7 @@ pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
             review.revertible = false;
         }
     }
-    Ok(rows)
+    Ok((rows, cache))
 }
 
 /// Applies `[merge] unanswered_review` to the room at `path` as the app sees time pass. A landing
@@ -324,22 +632,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reads_history_and_a_detail_with_its_reply_and_log() {
-        let dir = tempfile::tempdir().unwrap();
+    fn history_room(root: &Path) -> PathBuf {
         // The room is read by its real path (`/private/var` on macOS).
-        let project = roomia_platform::fs::canonicalize(dir.path())
+        let project = roomia_platform::fs::canonicalize(root)
             .unwrap()
             .join("project");
         let room = project.join(".roomia");
-        let jobs = room.join("jobs");
-        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(room.join("jobs")).unwrap();
         fs::write(room.join("sessions.json"), "{}").unwrap();
         fs::write(
             room.join("room.toml"),
             format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
         )
         .unwrap();
+        room
+    }
+
+    #[test]
+    fn history_refresh_reads_only_changed_and_pending_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = history_room(dir.path());
+        let room = open(&path).unwrap();
+        let write = |id: &str, status: &str, merge: &str| {
+            fs::write(
+                path.join("jobs").join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"{status}","agent":"codex","task":"Task {id}",
+                       "started":"2026-12-01T10:00:00Z","pid":0,"merge":{merge}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("a", "done", "null");
+        write("b", "done", "null");
+        write("live", "review", "null");
+
+        let refresh = |previous| {
+            let mut reads = Vec::new();
+            let (rows, cache) = history_rows(&room, previous, |path| {
+                reads.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+                fs::read(path).ok()
+            })
+            .unwrap();
+            (rows, cache, reads)
+        };
+        let (initial, cache, reads) = refresh(None);
+        assert_eq!(reads, ["a", "b", "live"]);
+        let (idle, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["live"]);
+        assert_eq!(idle, initial);
+
+        fs::remove_file(path.join("jobs/a.json")).unwrap();
+        write(
+            "b",
+            "done",
+            r#"{"state":"accepted","from":"base","to":"landed","head":"job-head"}"#,
+        );
+        write("live", "done", "null");
+        let (changed, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["b", "live"]);
+        assert_eq!(changed[0].stage, Some(Stage::Landed));
+        assert!(changed[0].review.as_ref().unwrap().revertible);
+        assert_eq!(changed[1].status, Status::Done);
+        assert!(!cache.records.contains_key("a"));
+        assert!(refresh(Some(&cache)).2.is_empty());
+
+        let revert = path.join("jobs/revert.json");
+        fs::write(
+            &revert,
+            r#"{"id":"revert","status":"done","agent":"codex","task":"Revert b",
+                "started":"2026-12-01T10:00:00Z","pid":0,"reverts":"b"}"#,
+        )
+        .unwrap();
+        let (reverted, cache, reads) = refresh(Some(&cache));
+        assert_eq!(reads, ["revert"]);
+        assert!(!reverted[0].review.as_ref().unwrap().revertible);
+
+        fs::remove_file(revert).unwrap();
+        let (restored, _, reads) = refresh(Some(&cache));
+        assert!(reads.is_empty());
+        assert!(restored[0].review.as_ref().unwrap().revertible);
+    }
+
+    #[test]
+    fn newer_history_reads_win_and_room_caches_are_reused_on_return() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a = history_room(a.path());
+        let b = history_room(b.path());
+        let mut reads = HistoryReads::default();
+        let old = reads.start(a.clone()).run();
+        let new = reads.start(a.clone()).run();
+        assert!(reads.accept(new, &a).unwrap().unwrap().is_empty());
+        let first_cache = Arc::clone(&reads.rooms[&a]);
+        assert!(reads.accept(old, &a).is_none());
+        assert!(Arc::ptr_eq(&reads.rooms[&a], &first_cache));
+
+        let wrong_room = reads.start(b.clone()).run();
+        assert!(reads.accept(wrong_room, &a).is_none());
+        assert!(!reads.rooms.contains_key(&b));
+        let pending = reads.start(a.clone()).run();
+        reads.invalidate();
+        assert!(reads.accept(pending, &a).is_none());
+
+        let other = reads.start(b.clone());
+        assert!(other.previous.is_none());
+        assert!(reads.accept(other.run(), &b).is_some());
+        let back = reads.start(a);
+        assert!(Arc::ptr_eq(back.previous.as_ref().unwrap(), &first_cache));
+    }
+
+    #[test]
+    fn reads_history_and_a_detail_with_its_reply_and_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
         for (id, started) in [
             ("old", "2026-12-01T10:00:00Z"),
             ("new", "2026-12-02T10:00:00Z"),
@@ -370,6 +777,18 @@ mod tests {
         assert_eq!(history(&room).unwrap()[0].stage, Some(Stage::Landed));
         fs::write(jobs.join("old.md"), "Reply text").unwrap();
         fs::write(jobs.join("old.log"), "{}").unwrap();
+
+        let opened = open(&room).unwrap();
+        let old_session = session_thread_in(&opened, "old").unwrap();
+        assert!(old_session.turns[0].provenance.is_none());
+        assert!(old_session.threads.is_empty());
+        assert!(old_session.errors.is_empty());
+        let new_session = session_thread_in(&opened, "new").unwrap();
+        assert!(!new_session.is_partial());
+        let parts = new_session.turns[0].provenance.as_ref().unwrap();
+        assert_eq!(parts.caller.len(), 2);
+        assert_eq!(parts.additions.len(), 3);
+        assert_eq!(parts.additions[1].name, "unknown");
 
         let rows = history(&room).unwrap();
         assert_eq!(
@@ -472,6 +891,326 @@ mod tests {
             fs::write(jobs.join("job.json"), record(bad)).unwrap();
             assert!(detail(&room, "job", 256 * 1024).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn session_thread_keeps_later_jobs_durable_turns_and_provenance_for_exact_session() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        let write_job = |id: &str,
+                         account: &str,
+                         session: Option<&str>,
+                         minute: u8,
+                         parts: &str| {
+            let session = match session {
+                Some(s) => format!("{s:?}"),
+                None => "null".into(),
+            };
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"{account}",
+                       "task":"Task {id}","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":{session}{parts}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_job(
+            "j0001",
+            "work",
+            Some("s1"),
+            1,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":10},{"name":"worktree","author":"roomia","start":10,"end":30}]"#,
+        );
+        write_job("j0002", "other", Some("s1"), 2, "");
+        write_job(
+            "j0003",
+            "work",
+            Some("s1"),
+            3,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":12},{"name":"vault_draft","author":"vault","start":12,"end":40}]"#,
+        );
+        write_job("j0004", "work", None, 4, "");
+
+        let append = |id: &str, op: &str, author: Author, text: &str, state: DeliveryState| {
+            Thread::append(
+                &room,
+                &ThreadId::new(id).unwrap(),
+                NewTurn {
+                    operation: OperationId::new(op).unwrap(),
+                    author,
+                    text: text.into(),
+                    state,
+                    strict: false,
+                    job: Some(id.into()),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        };
+        append(
+            "j0001",
+            "op-1",
+            Author::Person,
+            "first reply",
+            DeliveryState::Completed,
+        );
+        append(
+            "j0001",
+            "op-2",
+            Author::Agent,
+            "agent answer",
+            DeliveryState::Completed,
+        );
+        append(
+            "j0002",
+            "op-other",
+            Author::Person,
+            "wrong account",
+            DeliveryState::Queued,
+        );
+        append(
+            "j0003",
+            "op-3",
+            Author::Leader,
+            "later turn",
+            DeliveryState::Queued,
+        );
+        append(
+            "j0004",
+            "op-4",
+            Author::Roomia,
+            "solo turn",
+            DeliveryState::Completed,
+        );
+
+        // Selecting the earlier job includes the later job of the same exact session, both
+        // provenance records and only their durable threads.
+        for selector in ["j0001", "j0003"] {
+            let found = session_thread(&room, selector).unwrap();
+            assert!(!found.is_partial());
+            assert!(found.errors.is_empty());
+            let job_ids: Vec<&str> = found
+                .turns
+                .iter()
+                .map(|t| t.entry.job_id.as_str())
+                .collect();
+            assert_eq!(job_ids, ["j0001", "j0003"]);
+            assert_eq!(
+                found.turns[0].provenance.as_ref().unwrap().additions[0].name,
+                "worktree"
+            );
+            assert_eq!(
+                found.turns[1].provenance.as_ref().unwrap().additions[0].name,
+                "vault_draft"
+            );
+            let thread_ids: Vec<&str> = found.threads.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(thread_ids, ["j0001", "j0003"]);
+            let texts: Vec<(&str, &Author, &str)> = found
+                .durable_turns()
+                .map(|(thread, turn)| (thread.id.as_str(), &turn.author, turn.text.as_str()))
+                .collect();
+            assert_eq!(
+                texts,
+                [
+                    ("j0001", &Author::Person, "first reply"),
+                    ("j0001", &Author::Agent, "agent answer"),
+                    ("j0003", &Author::Leader, "later turn"),
+                ]
+            );
+        }
+
+        // A job with no session reads only itself and its own thread.
+        let solo = session_thread(&room, "j0004").unwrap();
+        assert!(!solo.is_partial());
+        assert_eq!(solo.turns.len(), 1);
+        assert_eq!(solo.turns[0].entry.job_id, "j0004");
+        assert!(solo.turns[0].provenance.is_none());
+        assert_eq!(solo.threads.len(), 1);
+        assert_eq!(solo.threads[0].turns[0].text, "solo turn");
+    }
+
+    #[test]
+    fn session_thread_reports_partial_reads_and_corrupt_files_explicitly() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        for (id, minute, parts) in [
+            ("j0001", 1u8, ""),
+            (
+                "j0002",
+                2u8,
+                r#","prompt_parts":[{"name":"task","author":"caller","start":0,"end":8},{"name":"worktree","author":"roomia","start":8,"end":20}]"#,
+            ),
+        ] {
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"work",
+                       "task":"Task {id}","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":"s1"{parts}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        Thread::append(
+            &room,
+            &ThreadId::new("j0001").unwrap(),
+            NewTurn {
+                operation: OperationId::new("op-1").unwrap(),
+                author: Author::Person,
+                text: "good turn".into(),
+                state: DeliveryState::Completed,
+                strict: false,
+                job: Some("j0001".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+        // Inject an unreadable turn into j0001's saved thread alongside the valid one.
+        let thread_path = room.join("threads/j0001/thread.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&thread_path).unwrap()).unwrap();
+        saved["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"broken": true}));
+        fs::write(&thread_path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+        // Partial read: readable turns and later jobs stay intact, and unreadable turns are
+        // reported as an explicit error.
+        let partial = session_thread(&room, "j0001").unwrap();
+        assert!(partial.is_partial());
+        assert_eq!(partial.turns.len(), 2);
+        assert_eq!(partial.threads.len(), 1);
+        assert_eq!(partial.threads[0].turns.len(), 1);
+        assert_eq!(partial.threads[0].turns[0].text, "good turn");
+        assert_eq!(
+            partial.errors,
+            vec![SessionReadError::UnreadableTurns {
+                thread_id: "j0001".into(),
+                count: 1,
+            }]
+        );
+
+        // Provenance failure for one job is reported explicitly without dropping the rest.
+        let opened = open(&room).unwrap();
+        let with_prov_err = read_session_thread(&opened, "j0001", |entry| {
+            if entry.job_id == "j0001" {
+                anyhow::bail!("corrupt prompt_parts");
+            }
+            entry.prompt_provenance(&opened)
+        })
+        .unwrap();
+        assert!(with_prov_err.is_partial());
+        assert!(with_prov_err.turns[0].provenance.is_none());
+        assert!(with_prov_err.turns[1].provenance.is_some());
+        assert_eq!(
+            with_prov_err.errors,
+            vec![
+                SessionReadError::Provenance {
+                    job_id: "j0001".into(),
+                    error: "corrupt prompt_parts".into(),
+                },
+                SessionReadError::UnreadableTurns {
+                    thread_id: "j0001".into(),
+                    count: 1,
+                },
+            ]
+        );
+
+        // Corrupt thread JSON fails the session read explicitly instead of defaulting to empty.
+        let broken_thread = room.join("threads/j0002");
+        fs::create_dir_all(&broken_thread).unwrap();
+        fs::write(broken_thread.join("thread.json"), "{not json").unwrap();
+        assert!(session_thread(&room, "j0001").is_err());
+
+        // Missing job and missing room fail explicitly.
+        assert!(session_thread(&room, "missing").is_err());
+        assert!(session_thread(&dir.path().join("gone"), "j0001").is_err());
+    }
+
+    #[test]
+    fn reply_targets_share_a_draft_only_within_the_exact_session() {
+        use super::super::{chair_reply::reply, chat_drafts::ChatDrafts};
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, Thread, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let room = history_room(dir.path());
+        let jobs = room.join("jobs");
+        let write = |id: &str, minute: u8, account: &str, extra: &str| {
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","status":"done","agent":"codex","account":"{account}",
+                       "task":"Task","started":"2026-12-01T10:{minute:02}:00Z",
+                       "finished":"2026-12-01T10:{minute:02}:30Z","pid":0,"session":"s1"{extra}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("j0001", 1, "work", "");
+        write("j0002", 2, "other", "");
+        write(
+            "j0003",
+            3,
+            "work",
+            r#","chair":1,"conversation":{"round_trips":2,"limit":4,"on_limit":"cancel"},
+               "plan":{"conversation_turn":{"turn":1}}"#,
+        );
+        for (op, state) in [
+            ("op-1", DeliveryState::Failed),
+            ("op-2", DeliveryState::Queued),
+        ] {
+            Thread::append(
+                &room,
+                &ThreadId::new("j0003").unwrap(),
+                NewTurn {
+                    operation: OperationId::new(op).unwrap(),
+                    author: Author::Person,
+                    text: op.into(),
+                    state,
+                    strict: false,
+                    job: Some("j0003".into()),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        }
+
+        let first = reply_target(&room, "j0001").unwrap();
+        let other = reply_target(&room, "j0002").unwrap();
+        let later = reply_target(&room, "j0003").unwrap();
+        assert_eq!(later.job_id, "j0003");
+        assert_eq!(later.session_root, "j0001");
+        assert_eq!(other.session_root, "j0002");
+        let mut drafts = ChatDrafts::new();
+        let key = first.draft_key(&mut drafts, &room);
+        assert_eq!(later.draft_key(&mut drafts, &room), key);
+        assert_ne!(other.draft_key(&mut drafts, &room), key);
+
+        assert!(later.facts.chair && later.facts.read_only && later.facts.session);
+        assert!(!later.facts.turn_running);
+        assert_eq!(later.facts.queued_turns, 1);
+        assert_eq!(later.facts.last_unfinished, Some(DeliveryState::Queued));
+        let shown = reply(&later.facts);
+        assert!(shown.composer);
+        assert!(shown.queued_label.is_some());
+        // A job without a conversation needs the preflight before it offers a reply.
+        assert!(!reply(&first.facts).composer);
+
+        write("j0001", 1, "work", r#","access":{"edit":["a"]}"#);
+        assert!(!reply_target(&room, "j0001").unwrap().facts.read_only);
+        assert!(reply_target(&room, "missing").is_err());
+        fs::write(room.join("threads/j0003/thread.json"), "{not json").unwrap();
+        assert!(reply_target(&room, "j0003").is_err());
     }
 
     #[test]

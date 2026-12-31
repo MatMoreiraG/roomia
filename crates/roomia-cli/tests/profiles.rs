@@ -321,7 +321,6 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         "custom.graph.shadow_limit",
         "custom.memory.body_cache",
         "custom.live.poll_scale",
-        "tiers",
         "weight",
         "models",
         "args",
@@ -413,11 +412,8 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
     assert!(config.contains("[room]\nchairs = 2\n"), "{config}");
     let routing = fs::read_to_string(room.join("routing.toml"))?;
     let settings = Settings::parse_at(&routing, &room)?;
-    assert_eq!(settings.ranking("codex").map(|(_, _, w)| w), Some(7));
-    assert_eq!(
-        table(&routing, "claude"),
-        ["tiers = [\"heavy\"]", "enabled = false"]
-    );
+    assert_eq!(settings.ranking("codex").map(|(_, w)| w), Some(7));
+    assert_eq!(table(&routing, "claude"), ["enabled = false"]);
     assert!(table(&routing, "codex").contains(&"weight = 7".to_owned()));
     // The room comes up: the check passes and `agents` shows the profile's settings.
     let agents = fixture.roomia(&["agents"])?;

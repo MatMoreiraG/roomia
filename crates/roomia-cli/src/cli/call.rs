@@ -7,7 +7,7 @@ use roomia_core::{
     call_policy::{Continue, RoomPolicy},
     instances as core_instances, roles,
     room::Room,
-    route::{Decision, Settings, Tier},
+    route::{Decision, Settings},
     trust,
 };
 
@@ -17,7 +17,6 @@ use crate::{Agent, briefing, calls, handoff, menu, providers};
 pub(crate) fn route_task(
     room: &Room,
     task: &str,
-    tier: Option<Tier>,
     kind: Option<&str>,
     settings: &Settings,
 ) -> Result<Decision> {
@@ -38,10 +37,9 @@ pub(crate) fn route_task(
         })
         .collect();
     let general = crate::instances::general_settings();
-    let decision =
-        roomia_core::route::route(task, tier, kind, &quotas, settings, Utc::now(), || {
-            Local::default().available(room)
-        });
+    let decision = roomia_core::route::route(task, kind, &quotas, settings, Utc::now(), || {
+        Local::default().available(room)
+    });
     // #218 step 2: the answer also carries the defaults a call to each ranked agent would get.
     // The policy is optional so a room whose room.toml cannot be read still routes as before.
     let policy = roles::Policy::load(room).ok();
@@ -154,19 +152,12 @@ pub(crate) fn handoff_gemini(task: String, room_path: &Path) -> Result<()> {
 
 pub(crate) fn route_command(
     task: String,
-    tier: Option<Tier>,
     kind: Option<String>,
     session_hours: Option<f64>,
     room_path: &Path,
 ) -> Result<()> {
     let room = Room::open(room_path)?;
-    let decision = route_task(
-        &room,
-        &task,
-        tier,
-        kind.as_deref(),
-        &Settings::load(room.path())?,
-    )?;
+    let decision = route_task(&room, &task, kind.as_deref(), &Settings::load(room.path())?)?;
     let picks: Vec<_> = decision
         .ranked
         .iter()

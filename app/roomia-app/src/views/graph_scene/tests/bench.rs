@@ -968,3 +968,60 @@ fn t54_scale_check_1m_map_level() {
         &rows,
     );
 }
+
+/// Fixed-seed overview workloads. Run with graph_density_counts --ignored --nocapture.
+#[test]
+#[ignore = "builds a 50,000-note vault"]
+fn graph_density_counts() {
+    let theme = crate::theme::Theme::default();
+    for n in [0, 32, 3_200, 50_000] {
+        let notes = synthetic_notes(n, 7);
+        let mut graph = placed(&notes);
+        assert_eq!(graph.positions().len(), n);
+        graph.hover = (0..n).min_by_key(|&i| graph.importance.rank_of(i));
+        for (profile, _, budget) in profiles() {
+            let scene = build_scene(&graph, graph.hover, &theme, &budget);
+            let nodes = scene.nodes.len();
+            let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+            let labels = scene.labels.len();
+            let shadows = scene
+                .nodes
+                .iter()
+                .filter(|node| node.shadow.is_some())
+                .count();
+            println!(
+                "{n} notes {profile} nodes={nodes} edges={edges} labels={labels} shadows={shadows}"
+            );
+            assert_eq!(nodes == 0, n == 0);
+            assert!(nodes <= budget.max_nodes + budget.point_cells as usize);
+            assert!(edges <= budget.edge_limit);
+            assert!(labels <= budget.label_limit);
+            assert!(shadows <= budget.shadow_limit);
+        }
+    }
+}
+
+#[test]
+fn hovered_links_and_clusters_share_the_point_budget() {
+    let mut graph = placed(&synthetic_notes(64, 7));
+    graph.hover = Some(0);
+    let theme = crate::theme::Theme::default();
+    let tight = Budget {
+        max_nodes: 2,
+        point_cells: 4.0,
+        edge_limit: 1,
+        label_limit: 1,
+        ..budget(Density::High)
+    };
+    let scene = build_scene(&graph, Some(1), &theme, &tight);
+    assert!(scene.nodes.len() <= 6);
+    assert!(
+        scene
+            .edges
+            .iter()
+            .map(|batch| batch.edges.len())
+            .sum::<usize>()
+            <= 1
+    );
+    assert!(scene.labels.len() <= 1);
+}
