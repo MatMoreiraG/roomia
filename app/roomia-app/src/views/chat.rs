@@ -16,14 +16,13 @@ use std::{
 use chrono::{DateTime, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, ElementId, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, ease_in_out, point,
-    prelude::FluentBuilder, px,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, ease_in_out,
+    point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
     jobs::Status,
-    models::display_name,
     registry::RoomPaths,
     room::Room,
     thread::{Author, DeliveryState, Thread, ThreadId, Turn, TurnId},
@@ -32,13 +31,18 @@ use roomia_core::{
 use roomia_platform::fs::open_nofollow;
 
 use super::{
-    RoomiaApp, Tab, hsla, motion,
+    RoomiaApp, Tab, hsla,
+    leader_chat::{ATTACH_FILE_CAP, attach_error, attach_picker_failed, attach_prompt},
+    motion,
     terminal::Closing,
     widgets::{
         button,
         chat::{ChatCtx, ChatEvent, Emit, HeaderInfo, chat_body, chat_header, report_scroll},
-        chat_links::LinkTarget,
-        composer::{Composer, ComposerEvent},
+        chat_links::{
+            AttachPathError, LinkTarget, list_workspace_files, validate_workspace_file,
+            validate_workspace_files,
+        },
+        composer::{AttachEvent, Composer, ComposerEvent},
     },
 };
 use crate::state::{
@@ -82,7 +86,6 @@ struct Info {
     chair: String,
     agent: String,
     role: String,
-    model: Option<String>,
 }
 
 /// The job record as the chat needs it.
@@ -194,6 +197,10 @@ pub(super) struct ChatController {
     draft: Option<DraftKey>,
     /// The reply composer, only while the job takes replies.
     editor: Option<Entity<Composer>>,
+    /// Why the last context file was not added.
+    attach_error: Option<&'static str>,
+    /// The system file chooser is open.
+    attach_picking: bool,
     /// The next beat reads the job record too, to show a turn just sent.
     check_now: bool,
     scroll: ScrollHandle,
@@ -564,7 +571,6 @@ fn read_meta(room: &Room, job_id: &str) -> Result<Meta, String> {
             chair: job.chair.map(text::chair).unwrap_or_default(),
             agent: job.agent.clone(),
             role: job.role.clone().unwrap_or_default(),
-            model: job.model.clone(),
         },
         started: job.started,
         finished: job.finished,
@@ -1093,6 +1099,8 @@ impl RoomiaApp {
             target: None,
             draft: None,
             editor: None,
+            attach_error: None,
+            attach_picking: false,
             check_now: false,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -1421,25 +1429,34 @@ impl RoomiaApp {
         let editor = chat.editor.get_or_insert_with(|| {
             let editor = cx.new(|cx| {
                 let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
-                editor.set_placeholder(text::composer_placeholder(), cx);
+                editor.set_chair(cx);
+                editor.set_attach_enabled(true, cx);
                 editor
             });
             cx.subscribe(&editor, |app, editor, event, cx| {
                 app.chair_composer_event(&editor, event, cx);
             })
             .detach();
+            cx.subscribe_in(&editor, window, |app, editor, event, window, cx| {
+                app.chair_attach_event(editor, event, window, cx);
+            })
+            .detach();
             editor
         });
+        let placeholder = if chat.info.chair.is_empty() {
+            text::composer_placeholder().to_owned()
+        } else {
+            text::composer_placeholder_named(&chat.info.chair)
+        };
         let drafts = &self.chair_replies.drafts;
         let draft = drafts.draft_text(&key).unwrap_or_default();
         // The label also holds the next message back until this one has its receipt.
         let sending = drafts
             .has_in_flight(&key)
             .then(|| text::sending().to_owned());
-        let model = chat.info.model.as_deref().map(display_name);
         editor.update(cx, |editor, cx| {
             editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
-            editor.set_status(model, Default::default(), cx);
+            editor.set_placeholder(placeholder, cx);
             if editor.text() != draft {
                 editor.set_text(draft, window, cx);
             }
@@ -1467,7 +1484,14 @@ impl RoomiaApp {
         };
         match event {
             ComposerEvent::Changed => {
-                *self.chair_replies.drafts.composer_mut(&key) = editor.read(cx).state().clone();
+                let state = editor.read(cx).state().clone();
+                let slot = self.chair_replies.drafts.composer_mut(&key);
+                if *slot != state {
+                    *slot = state;
+                    if let Some(chat) = self.chat.as_mut() {
+                        chat.attach_error = None;
+                    }
+                }
             }
             ComposerEvent::Send(text) => {
                 let raise = chair_reply::reply(&target.facts).raises_limit.is_some();
@@ -1484,6 +1508,160 @@ impl RoomiaApp {
                 }
             }
         }
+    }
+
+    /// The room's workspace, from which context files are attached.
+    fn chair_workspace(&self) -> Option<PathBuf> {
+        let room = self.chat.as_ref()?.state.room.as_path();
+        match self.shell.details() {
+            Some(Details::Ready(details)) if details.room == room => {
+                Some(details.workspace.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn chair_attach_event(
+        &mut self,
+        editor: &Entity<Composer>,
+        event: &AttachEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picking) = self
+            .chat
+            .as_ref()
+            .filter(|chat| chat.editor.as_ref() == Some(editor))
+            .map(|chat| chat.attach_picking)
+        else {
+            return;
+        };
+        let editor = editor.clone();
+        let workspace = self.chair_workspace();
+        match event {
+            AttachEvent::Open => {
+                let Some(workspace) = workspace else {
+                    return;
+                };
+                editor.update(cx, |editor, cx| {
+                    editor.set_attach_files(Vec::new(), true, cx)
+                });
+                cx.spawn(async move |this, cx| {
+                    let files = cx
+                        .background_executor()
+                        .spawn(async move {
+                            list_workspace_files(&workspace, &[], ATTACH_FILE_CAP)
+                        })
+                        .await;
+                    let _ = this.update(cx, |_, cx| {
+                        editor.update(cx, |editor, cx| editor.set_attach_files(files, false, cx));
+                    });
+                })
+                .detach();
+            }
+            AttachEvent::SelectFile(relative) => {
+                let Some(workspace) = workspace else {
+                    let error = Some(AttachPathError::WorkspaceUnavailable);
+                    self.insert_chair_files(&editor, &[], error, window, cx);
+                    return;
+                };
+                let relative = PathBuf::from(relative);
+                cx.spawn_in(window, async move |this, cx| {
+                    let validated = cx
+                        .background_executor()
+                        .spawn(async move { validate_workspace_file(&workspace, &relative) })
+                        .await;
+                    let _ = this.update_in(cx, |app, window, cx| match validated {
+                        Ok(path) => app.insert_chair_files(&editor, &[path], None, window, cx),
+                        Err(error) => {
+                            app.insert_chair_files(&editor, &[], Some(error), window, cx)
+                        }
+                    });
+                })
+                .detach();
+            }
+            AttachEvent::Browse => {
+                if picking {
+                    return;
+                }
+                let Some(workspace) = workspace else {
+                    let error = Some(AttachPathError::WorkspaceUnavailable);
+                    self.insert_chair_files(&editor, &[], error, window, cx);
+                    return;
+                };
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.attach_picking = true;
+                    chat.attach_error = None;
+                }
+                let picked = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(attach_prompt().into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let (valid, rejected, failed) = match picked.await {
+                        Ok(Ok(Some(paths))) => {
+                            let (valid, rejected) = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    validate_workspace_files(&workspace, &paths)
+                                })
+                                .await;
+                            (valid, rejected, false)
+                        }
+                        Ok(Ok(None)) => (Vec::new(), None, false),
+                        Ok(Err(_)) | Err(_) => (Vec::new(), None, true),
+                    };
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.insert_chair_files(&editor, &valid, rejected, window, cx);
+                        if let Some(chat) = app
+                            .chat
+                            .as_mut()
+                            .filter(|chat| chat.editor.as_ref() == Some(&editor))
+                        {
+                            chat.attach_picking = false;
+                            if failed {
+                                chat.attach_error = Some(attach_picker_failed());
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Adds `valid` files to the reply and says why a file was rejected.
+    fn insert_chair_files(
+        &mut self,
+        editor: &Entity<Composer>,
+        valid: &[String],
+        rejected: Option<AttachPathError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self
+            .chat
+            .as_ref()
+            .filter(|chat| chat.editor.as_ref() == Some(editor))
+            .and_then(|chat| chat.draft.clone())
+        else {
+            return;
+        };
+        let inserted = !valid.is_empty()
+            && editor.update(cx, |editor, cx| {
+                editor.insert_context_files(valid, window, cx)
+            });
+        if inserted {
+            // Saved now, so that the `Changed` that follows does not clear the error.
+            *self.chair_replies.drafts.composer_mut(&key) = editor.read(cx).state().clone();
+        }
+        if let Some(chat) = self.chat.as_mut() {
+            chat.attach_error = rejected.map(attach_error);
+        }
+        window.focus(&editor.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// Sends the turn whose outcome is unknown again, as the same turn.
@@ -1821,6 +1999,7 @@ impl RoomiaApp {
             .problem(room, job_id)
             .map(|problem| masked(problem, hide));
         let hint = chat.composer_reply().as_ref().and_then(composer_hint);
+        let attach_error = chat.editor.as_ref().and(chat.attach_error);
         if chat.editor.is_none() && unconfirmed.is_none() && problem.is_none() {
             return None;
         }
@@ -1859,6 +2038,9 @@ impl RoomiaApp {
                         )
                 }))
                 .children(hint.map(|text| div().flex().child(line(text, c.muted))))
+                .children(
+                    attach_error.map(|text| div().flex().child(line(text.to_owned(), c.warn))),
+                )
                 .children(chat.editor.clone())
                 .into_any_element(),
         )
@@ -2187,6 +2369,10 @@ mod text {
 
     pub fn composer_placeholder() -> &'static str {
         t("chat.composer_placeholder", "Message the agent…")
+    }
+
+    pub fn composer_placeholder_named(name: &str) -> String {
+        t("chat.composer_placeholder_named", "Message {name}…").replace("{name}", name)
     }
 
     pub fn sending() -> &'static str {

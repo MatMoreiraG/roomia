@@ -8,13 +8,13 @@
 //! selection, copy/cut/paste, `Shift+Enter` for a new line, and `Enter` to send (emitting
 //! [`ComposerEvent::Send`]). Pure editing state lives in [`crate::state::composer`].
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
     ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
     TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -82,6 +82,10 @@ const MIN_LINE_HEIGHT_PX: f32 = 24.0;
 const TEXT_SIZE_PX: f32 = 16.0;
 /// Share of the faint colour in the placeholder; the rest is the text colour.
 const PLACEHOLDER_FAINT_SHARE: f32 = 0.78;
+/// How long the border takes to change colour, as in the mockup.
+const BORDER_MS: f32 = 180.0;
+/// How long the send arrow takes to leave and come back, as in the mockup.
+const SEND_MS: f32 = 390.0;
 /// Width of the caret bar in pixels.
 const CARET_WIDTH_PX: f32 = 2.0;
 /// Width of the subtle vertical scrollbar thumb when content overflows.
@@ -237,6 +241,12 @@ pub struct Composer {
     keep_cursor_visible: bool,
     is_selecting: bool,
     last_layout: Option<LayoutSnapshot>,
+    /// A reply to a chair: it names the sender in place of the model and has no context meter.
+    chair: bool,
+    /// The border colour change: from, to, and when it started.
+    border: Option<(Color, Color, Instant)>,
+    /// When the last message was sent, to move the send arrow.
+    sent_at: Option<Instant>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -268,7 +278,16 @@ impl Composer {
             keep_cursor_visible: false,
             is_selecting: false,
             last_layout: None,
+            chair: false,
+            border: None,
+            sent_at: None,
         }
+    }
+
+    /// Makes this the composer of a chair chat.
+    pub fn set_chair(&mut self, cx: &mut Context<Self>) {
+        self.chair = true;
+        cx.notify();
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
@@ -305,8 +324,11 @@ impl Composer {
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
-        cx.notify();
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     pub fn set_disabled(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
@@ -384,6 +406,7 @@ impl Composer {
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(message) = self.state.submit() {
+            self.sent_at = Some(Instant::now());
             self.context_open = false;
             self.attach_open = false;
             self.scroll_y = 0.0;
@@ -427,6 +450,7 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::Send(message) => {
+                self.sent_at = Some(Instant::now());
                 self.scroll_y = 0.0;
                 self.keep_cursor_visible = true;
                 window.notify_text_input_changed(&self.focus_handle);
@@ -1376,6 +1400,40 @@ impl Render for Composer {
             c.strong
         };
         let background = if disabled { c.sidebar } else { c.raised };
+        let (from, to, at) = self
+            .border
+            .get_or_insert_with(|| (border_color, border_color, Instant::now()));
+        let step = |at: Instant| {
+            if motion::moving() {
+                motion::eased(at, 0.0, BORDER_MS, motion::EASE)
+            } else {
+                1.0
+            }
+        };
+        if *to != border_color {
+            *from = motion::mix(*from, *to, step(*at));
+            *to = border_color;
+            *at = Instant::now();
+        }
+        let progress = step(*at);
+        let shown_border = motion::mix(*from, *to, progress);
+        let border_moving = progress < 1.0;
+
+        // The send arrow leaves upwards and comes back from below.
+        let sending = self
+            .sent_at
+            .filter(|at| motion::moving() && motion::since(*at) < SEND_MS)
+            .map(|at| motion::eased(at, 0.0, SEND_MS, motion::EASE_OUT));
+        let (arrow_dy, arrow_alpha) = sending.map_or((0.0, 1.0), |t| {
+            (
+                motion::keyframes(
+                    &[(0.0, 0.0), (1. / 3., -17.0), (2. / 3., 7.0), (1.0, 0.0)],
+                    t,
+                ),
+                motion::keyframes(&[(0.0, 1.0), (1. / 3., 0.0), (2. / 3., 0.0), (1.0, 1.0)], t),
+            )
+        });
+        let arrow_color = if can_send { c.button_text } else { c.faint };
 
         let disabled_reason = self.state.disabled_reason().map(str::to_owned);
         let queued_label = self.state.queued_label().map(str::to_owned);
@@ -1403,10 +1461,11 @@ impl Render for Composer {
                 self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
-            .child(send_icon(
+            .child(div().relative().top(px(arrow_dy)).child(send_icon(
                 14.0,
-                if can_send { c.button_text } else { c.faint },
-            ));
+                arrow_color.alpha(arrow_color.a * arrow_alpha),
+            )))
+            .children(sending.map(|_| motion::frames()));
 
         let attach_button = self.attach_enabled.then(|| {
             let enabled = !disabled;
@@ -1476,7 +1535,7 @@ impl Render for Composer {
         let tools_row = div()
             .relative()
             .w_full()
-            .mt(px(6.))
+            .when(!self.chair, |el| el.mt(px(6.)))
             .flex()
             .items_center()
             .gap(px(3.))
@@ -1485,7 +1544,27 @@ impl Render for Composer {
                 el.child(deferred(self.context_popover(model)).with_priority(1))
             })
             .children(attach_button)
-            .child(
+            .when(self.chair, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(icon(Icon::Person, 13.0, c.muted))
+                        .child(t("composer.sending_as", "Sending as"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(t("composer.sender_you", "You")),
+                        ),
+                )
+            })
+            .children((!self.chair).then(|| {
                 div()
                     .id("composer-model")
                     .min_w_0()
@@ -1500,8 +1579,8 @@ impl Render for Composer {
                     .text_color(hsla(c.text))
                     .cursor_pointer()
                     .on_click(toggle())
-                    .child(model.to_owned()),
-            )
+                    .child(model.to_owned())
+            }))
             .when_some(disabled_reason, |el, reason| {
                 el.child(
                     div()
@@ -1528,7 +1607,7 @@ impl Render for Composer {
                 })
             })
             .child(div().flex_1())
-            .child(
+            .children((!self.chair).then(|| {
                 div()
                     .id("composer-context")
                     .flex_none()
@@ -1546,8 +1625,8 @@ impl Render for Composer {
                     })
                     .when(percent.is_none(), |el| {
                         el.child(t("composer.context_unknown", "Context unknown"))
-                    }),
-            )
+                    })
+            }))
             .child(div().flex_none().ml(px(7.)).child(send_button));
 
         div()
@@ -1558,10 +1637,16 @@ impl Render for Composer {
             .rounded(px(theme.radii.composer))
             .bg(hsla(background))
             .border_1()
-            .border_color(hsla(border_color))
+            .border_color(hsla(shown_border))
+            .children(border_moving.then(motion::frames))
             .px(px(s.pad))
-            .pt(px(s.pad))
-            .pb(px(s.pad_small))
+            .map(|el| {
+                if self.chair {
+                    el.pt(px(8.)).pb(px(6.))
+                } else {
+                    el.pt(px(s.pad)).pb(px(s.pad_small))
+                }
+            })
             .font(self.fonts.ui.clone())
             .when(motion::shadow(), |el| {
                 el.shadow(vec![
