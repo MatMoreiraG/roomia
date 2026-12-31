@@ -514,6 +514,12 @@ pub(crate) enum Action {
         /// Print a job as JSON, as when the output is not a terminal.
         #[arg(long)]
         json: bool,
+        /// With `log`: keep printing until the job ends.
+        #[arg(long, conflicts_with_all = ["all", "recover"])]
+        follow: bool,
+        /// With `log`: print the log file as it is, not as a conversation.
+        #[arg(long, conflicts_with_all = ["all", "recover"])]
+        raw: bool,
     },
     /// Run a job in this process (internal).
     #[command(hide = true)]

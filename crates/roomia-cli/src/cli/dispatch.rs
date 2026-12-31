@@ -316,8 +316,18 @@ pub(crate) fn run(
             until,
             recover,
             json,
+            follow,
+            raw,
             ..
-        } => job_command(id, target, more, timeout, until, (recover, json), room_path)?,
+        } => job_command(
+            id,
+            target,
+            more,
+            timeout,
+            until,
+            (recover, json, follow, raw),
+            room_path,
+        )?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
             action: TestsAction::Detect { write },
