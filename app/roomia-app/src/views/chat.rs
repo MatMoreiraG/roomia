@@ -71,6 +71,8 @@ const PREVIEW_MESSAGES: usize = 4;
 const SLIDE_PX: f32 = 48.0;
 /// How long a toast stays.
 const TOAST: Duration = Duration::from_secs(5);
+/// How long until a failed load is tried again.
+const LOAD_RETRY: Duration = Duration::from_secs(3);
 /// Bytes of a log one "Load earlier" window holds.
 const EARLIER_BYTES: u64 = 512 * 1024;
 
@@ -147,6 +149,9 @@ struct Beat {
     reset: Vec<String>,
     /// The record of the chat's own job.
     meta: Option<Meta>,
+    /// The session, read again when the job's status changed: a send-back reason is in its
+    /// history.
+    session: Option<Result<ChatSession, String>>,
     /// Where a reply goes now, read with the record of an open conversation.
     target: Option<Target>,
     /// The saved turns of the chat's own job, read with `target`.
@@ -181,6 +186,8 @@ pub(super) struct ChatController {
     replies: u64,
     /// Why the session could not be read; partial failures are kept in the state.
     error: Option<String>,
+    /// The load failed and was said so; it is being tried again.
+    load_failed: bool,
     /// Where a reply goes, as last read.
     target: Option<Target>,
     /// The draft slot of the session `target` names.
@@ -638,18 +645,27 @@ fn scope_events(items: &mut [ChatItem], job_id: &str) {
 
 /// Blocking: one beat. Reads what was appended to each log still followed; with `check` also
 /// reads the job records. A finished job's log is read to its end, drained and let go, except the
-/// chat's own while its conversation is `open`: the next turn goes on in the same log.
+/// chat's own while its conversation is `open`: the next turn goes on in the same log. The
+/// session is read again when the job's status is not `seen`.
 fn beat(
     follows: &Mutex<Vec<Follow>>,
     room_path: &Path,
     job_id: &str,
     check: bool,
     open: bool,
+    seen: Option<Status>,
 ) -> Beat {
     let mut follows = follows.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut out = Beat::default();
     if check && let Ok(room) = crate::state::read::open_room(room_path, &RoomPaths::read()) {
         out.meta = read_meta(&room, job_id).ok();
+        if out
+            .meta
+            .as_ref()
+            .is_some_and(|meta| Some(meta.status) != seen)
+        {
+            out.session = Some(session_thread_in(&room, job_id));
+        }
         if open {
             out.target = reply_target_in(&room, job_id).ok();
             out.thread = ThreadId::new(job_id)
@@ -1068,6 +1084,7 @@ impl RoomiaApp {
             status: None,
             replies: 0,
             error: None,
+            load_failed: false,
             target: None,
             draft: None,
             editor: None,
@@ -1146,17 +1163,23 @@ impl RoomiaApp {
             }) else {
                 return;
             };
-            let loaded = {
-                let (room, job_id) = (room.clone(), job_id.clone());
-                cx.background_executor()
-                    .spawn(async move { load(&room, &job_id, reply_bytes) })
-                    .await
-            };
-            let started = this.update(cx, |app, cx| {
-                app.chat_loaded(generation, &room, &job_id, loaded, cx)
-            });
-            let Ok(Some(follows)) = started else {
-                return;
+            let follows = loop {
+                let loaded = {
+                    let (room, job_id) = (room.clone(), job_id.clone());
+                    cx.background_executor()
+                        .spawn(async move { load(&room, &job_id, reply_bytes) })
+                        .await
+                };
+                let failed = loaded.meta.is_err();
+                let started = this.update(cx, |app, cx| {
+                    app.chat_loaded(generation, &room, &job_id, loaded, cx)
+                });
+                match started {
+                    Ok(Some(follows)) => break follows,
+                    // Closing the chat drops this task, which ends the retries.
+                    Ok(None) if failed => cx.background_executor().timer(LOAD_RETRY).await,
+                    _ => return,
+                }
             };
             let mut beats = 0u32;
             loop {
@@ -1173,9 +1196,11 @@ impl RoomiaApp {
                     }
                     let chat = app.chat.as_mut()?;
                     let now = std::mem::take(&mut chat.check_now);
-                    Some((now, chat.conversation_open()))
+                    // A session that could not be read is tried again with each check.
+                    let seen = chat.status.filter(|_| chat.error.is_none());
+                    Some((now, chat.conversation_open(), seen))
                 });
-                let Ok(Some((now, open))) = asked else {
+                let Ok(Some((now, open, seen))) = asked else {
                     return;
                 };
                 let check = now || beats.is_multiple_of(STATUS_EVERY);
@@ -1184,7 +1209,7 @@ impl RoomiaApp {
                     let follows = follows.clone();
                     let (room, job_id) = (room.clone(), job_id.clone());
                     cx.background_executor()
-                        .spawn(async move { beat(&follows, &room, &job_id, check, open) })
+                        .spawn(async move { beat(&follows, &room, &job_id, check, open, seen) })
                         .await
                 };
                 match this.update(cx, |app, cx| {
@@ -1240,7 +1265,10 @@ impl RoomiaApp {
                 (!follows.is_empty()).then(|| Arc::new(Mutex::new(follows)))
             }
             Err(error) => {
-                self.chat_toast(&error, |error| text::could_not_read_job(job_id, error), cx);
+                // Said once, not with every retry.
+                if !std::mem::replace(&mut chat.load_failed, true) {
+                    self.chat_toast(&error, |error| text::could_not_read_job(job_id, error), cx);
+                }
                 None
             }
         };
@@ -1267,6 +1295,19 @@ impl RoomiaApp {
             return true;
         };
         let mut changed = retargeted || !beat.reset.is_empty();
+        if let Some(read) = beat.session {
+            match read {
+                Ok(session) => {
+                    if let Some(history) = &mut chat.history {
+                        history.set_session(session.clone());
+                    }
+                    chat.state.set_session(session);
+                    chat.error = None;
+                }
+                Err(error) => chat.error = Some(error),
+            }
+            changed = true;
+        }
         if let Some(thread) = beat.thread {
             if let Some(history) = &mut chat.history {
                 changed |= history.set_thread(thread.clone());
@@ -2491,7 +2532,7 @@ mod tests {
             .into_iter()
             .map(|log| Follow::new("codex", log))
             .collect();
-        let read = beat(&Mutex::new(follows), &room, "j0001", true, false);
+        let read = beat(&Mutex::new(follows), &room, "j0001", true, false, None);
         assert!(read.done && read.own_done);
         let mut state = ChatState::new(&room, "j0001", "chairs");
         state.set_session(loaded.session);
@@ -2577,7 +2618,7 @@ mod tests {
                 .map(|log| Follow::new("codex", log))
                 .collect(),
         );
-        let first = beat(&follows, &room, "j0002", true, true);
+        let first = beat(&follows, &room, "j0002", true, true, None);
         assert!(first.own_done && !first.done);
         assert!(first.thread.is_none());
 
@@ -2598,12 +2639,12 @@ mod tests {
         std::fs::write(&log, text).unwrap();
         // Between two reads of the record an idle conversation costs nothing.
         assert!(
-            beat(&follows, &room, "j0002", false, true)
+            beat(&follows, &room, "j0002", false, true, None)
                 .outcome
                 .items
                 .is_empty()
         );
-        let next = beat(&follows, &room, "j0002", true, true);
+        let next = beat(&follows, &room, "j0002", true, true, None);
         assert_eq!(next.outcome.items.len(), 1);
         assert_eq!(next.target.unwrap().facts.queued_turns, 1);
 
@@ -2618,7 +2659,7 @@ mod tests {
 
         // The conversation ended: the log is let go.
         write_job(&room, "done", r#","chair":1"#);
-        assert!(beat(&follows, &room, "j0002", true, true).done);
+        assert!(beat(&follows, &room, "j0002", true, true, None).done);
     }
 
     #[test]
@@ -2725,7 +2766,7 @@ mod tests {
                 .filter(|log| log.job_id == "j0002")
                 .map(|log| Follow::new("codex", log))
                 .collect();
-            let read = beat(&Mutex::new(follows), &room, own, true, false);
+            let read = beat(&Mutex::new(follows), &room, own, true, false, None);
             let mut live = ChatState::new(&room, own, "chairs");
             live.apply(read.outcome);
             let all = live.display_items();
@@ -2764,7 +2805,7 @@ mod tests {
             .map(|log| Follow::new("codex", log))
             .collect();
         let follows = Mutex::new(follows);
-        beat(&follows, &room, "j0002", true, true);
+        beat(&follows, &room, "j0002", true, true, None);
 
         let log = room.join("jobs/j0002.log");
         let long = "x".repeat(400 * 1024);
@@ -2775,7 +2816,7 @@ mod tests {
             ));
         }
         std::fs::write(&log, text).unwrap();
-        let read = beat(&follows, &room, "j0002", true, true);
+        let read = beat(&follows, &room, "j0002", true, true, None);
         assert_eq!(answers(&read.outcome.items), [long.as_str(), "the end"]);
     }
 
@@ -2794,7 +2835,7 @@ mod tests {
         let reply = room.join("jobs/j0002.md");
         std::fs::write(&reply, "first reply\n").unwrap();
         let read = || {
-            let beat = beat(&follows, &room, "j0002", true, true);
+            let beat = beat(&follows, &room, "j0002", true, true, None);
             beat.reply.map(|reply| (reply.text, reply.cut))
         };
         assert_eq!(read(), Some(("first reply".to_owned(), false)));
