@@ -49,15 +49,6 @@ jobs:
         run: |
           base64 -d <<< "$CERTIFICATE" > certificate.pem
           tar -C "$RUNNER_TEMP" -c fuzz | openssl cms -encrypt -binary -aes256 -outform DER -out crash.cms certificate.pem
-      - name: The encrypted input, small enough for the log
-        if: failure()
-        run: |
-          base64 -d <<< "$CERTIFICATE" > certificate.pem
-          cd "$RUNNER_TEMP/fuzz"
-          grep -a -B5 -A60 'ERROR\|SUMMARY\|panicked' log | head -c 60000 > excerpt || true
-          tail -c 20000 log > end
-          tar -cz excerpt end cpu $(find . -maxdepth 1 -type f -size -64k \( -name 'crash-*' -o -name 'oom-*' -o -name 'timeout-*' -o -name 'leak-*' \)) \
-            | openssl cms -encrypt -binary -aes256 -outform DER "$OLDPWD/certificate.pem" | base64 | sed 's/^/CMS /'
       - uses: actions/upload-artifact@v4
         if: failure() && env.CERTIFICATE != ''
         with:
