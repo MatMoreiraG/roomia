@@ -736,8 +736,13 @@ impl Jobs {
         if repair.rounds.is_none() || from_earlier_boot(repair.started_boot) {
             return Ok(true);
         }
+        // The probe unlocks what it took: closing alone leaves the lock held while a process
+        // forked meanwhile has a copy of the descriptor, and the next probe reads a live repair.
         #[cfg(unix)]
-        return Ok(self.try_batch_repair_lock(&job.id)?.is_some());
+        return Ok(self
+            .try_batch_repair_lock(&job.id)?
+            .map(UnlockOnDrop)
+            .is_some());
         // Windows locks belong to the runner even if a child inherits the handle.
         #[cfg(not(unix))]
         {

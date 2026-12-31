@@ -39,7 +39,12 @@ fn system_output(path: &str, args: &[&str]) -> Result<String> {
         .current_dir("/")
         .args(args)
         .output()?;
-    ensure!(output.status.success(), "cannot inspect {path}");
+    ensure!(
+        output.status.success(),
+        "cannot inspect {path}: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
@@ -424,7 +429,7 @@ fn supervise(child: Child, info: File, limits: &Limits) -> Result<Execution> {
     let mut out = Execution::default();
     let mut remaining = limits.output_bytes + 1;
     loop {
-        let done = child.try_wait()?.is_some();
+        let done = child.try_wait()?;
         drain(&mut stdout, &mut out.stdout, &mut remaining)?;
         drain(&mut stderr, &mut out.stderr, &mut remaining)?;
         let (pid, code) = status(&info)?;
@@ -434,10 +439,10 @@ fn supervise(child: Child, info: File, limits: &Limits) -> Result<Execution> {
             if out.stderr.pop().is_none() {
                 out.stdout.pop();
             }
-        } else if done {
+        } else if let Some(exit) = done {
             out.code = Some(code.with_context(|| {
                 format!(
-                    "isolation unavailable: {}",
+                    "isolation unavailable: bwrap ended with {exit}: {}",
                     String::from_utf8_lossy(&out.stderr)
                 )
             })?);
@@ -452,7 +457,7 @@ fn supervise(child: Child, info: File, limits: &Limits) -> Result<Execution> {
         }
         // Leave the monitor alive to reap PID 1. Verify parentage after
         // obtaining a stable handle so PID reuse cannot target another job.
-        if !done && let Some(pid) = pid {
+        if done.is_none() && let Some(pid) = pid {
             kill_payload(pid, child.id());
             // The monitor reports the signal and reaps its child before
             // exiting. Fall back to group termination on setup failure.
