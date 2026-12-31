@@ -33,7 +33,7 @@ use super::{
 };
 
 mod chat_tail;
-pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
+pub use chat_tail::{ChatTail, ReadOutcome, parse_page, retain_items, turn_of};
 pub(super) use chat_tail::{MAX_ITEMS, MAX_TEXT_BYTES, merge_items, text_bytes, trim_items};
 
 fn open(path: &Path) -> Result<Room, String> {

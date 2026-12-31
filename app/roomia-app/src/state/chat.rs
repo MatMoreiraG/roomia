@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -712,6 +713,29 @@ impl ChatState {
         }
     }
 
+    /// Whether the messages of `job_id` already say its reply file: the newest message of its log
+    /// is a closing answer, or messages in a row say `reply` together. OpenCode marks none as
+    /// closing, and its reply joins every message of the call. A `cut` reply is only the start of
+    /// the file.
+    pub fn shows_reply(&self, job_id: &str, reply: &str, cut: bool) -> bool {
+        let mut closed = false;
+        let mut said = Vec::new();
+        for item in self.items.iter().filter(|item| item.job_id == job_id) {
+            if let ChatKind::AgentMessage { text, final_ } = &item.kind {
+                // An item without a place in the log is the reply file of an earlier turn.
+                if item.offset != u64::MAX {
+                    closed = *final_;
+                }
+                said.push(squash(text));
+            }
+        }
+        let reply = squash(reply);
+        closed
+            || run_saying(&said, &reply, cut).is_some()
+            // The messages before these are on an earlier page.
+            || (self.earlier_history && !said.is_empty() && reply.ends_with(&said.concat()))
+    }
+
     /// Build a reading window from a page and the preceding view. The later copy of
     /// a command wins, including results that arrived after the page was written.
     pub fn prepend(&self, page: Earlier) -> Self {
@@ -1080,6 +1104,32 @@ fn merge_indexed(
     }
 }
 
+/// `text` without its white space, to compare messages that were trimmed or joined.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The first messages in a row that say `want` together, or a text that starts with it when
+/// `want` is `cut`. All texts are squashed.
+fn run_saying(said: &[String], want: &str, cut: bool) -> Option<Range<usize>> {
+    if want.is_empty() {
+        return None;
+    }
+    (0..said.len()).find_map(|first| {
+        let mut text = String::new();
+        for (at, part) in said.iter().enumerate().skip(first) {
+            text.push_str(part);
+            if text == want || (cut && text.starts_with(want)) {
+                return Some(first..at + 1);
+            }
+            if !want.starts_with(&text) {
+                return None;
+            }
+        }
+        None
+    })
+}
+
 /// Builds the full unmasked timeline in O(|history| + |items|) by grouping log items by `job_id`
 /// once instead of scanning `items` for every turn in `history`. The saved turns of `threads`
 /// follow the log of the job that carries them; their authors are returned by row id.
@@ -1150,14 +1200,18 @@ fn collect_authored_unmasked(
 
         // A turn that only repeats the task or a reply of the log is not drawn twice.
         let mut task_open = true;
-        let mut replies: Vec<&str> = mine
+        let turns = saved.remove(entry.job_id.as_str()).unwrap_or_default();
+        let mut replies: Vec<String> = Vec::new();
+        if turns
             .iter()
-            .filter_map(|&i| match &items[i].kind {
-                ChatKind::AgentMessage { text, .. } => Some(text.trim()),
+            .any(|(_, turn)| turn_author(&turn.author) == ChatAuthor::Agent)
+        {
+            replies.extend(mine.iter().filter_map(|&i| match &items[i].kind {
+                ChatKind::AgentMessage { text, .. } => Some(squash(text)),
                 _ => None,
-            })
-            .collect();
-        for (thread_id, turn) in saved.remove(entry.job_id.as_str()).unwrap_or_default() {
+            }));
+        }
+        for (thread_id, turn) in turns {
             let author = turn_author(&turn.author);
             let text = turn.text.trim();
             if task_open
@@ -1169,9 +1223,9 @@ fn collect_authored_unmasked(
                 continue;
             }
             if author == ChatAuthor::Agent
-                && let Some(at) = replies.iter().position(|reply| *reply == text)
+                && let Some(run) = run_saying(&replies, &squash(text), false)
             {
-                replies.swap_remove(at);
+                replies.drain(run);
                 continue;
             }
             let id = format!("turn-{thread_id}-{}", turn.id.0);
@@ -2546,6 +2600,35 @@ mod tests {
         assert_eq!(entries[1].row_id, "j1:42#1");
         assert_eq!(s.row_index_for_id("j1:42"), Some(0));
         assert_eq!(s.row_index_for_id("j1:42#1"), Some(1));
+    }
+
+    #[test]
+    fn a_reply_the_log_already_says_is_not_shown_again() {
+        let mut s = state();
+        s.apply(read(vec![agent("p1", "Looking."), agent("p2", "All  done")]));
+        // OpenCode joins the messages of a call and marks none as closing.
+        assert!(s.shows_reply("j1", "Looking.\nAll done\n", false));
+        assert!(s.shows_reply("j1", "All done", false));
+        assert!(!s.shows_reply("j1", "All", false));
+        assert!(s.shows_reply("j1", "Looking.\nAll d", true));
+        assert!(!s.shows_reply("j1", "Something else", false));
+        assert!(!s.shows_reply("j2", "All done", false));
+        // With older messages left out, the end of the reply is what can be compared.
+        let longer = "Before.\nLooking.\nAll done";
+        assert!(!s.shows_reply("j1", longer, false));
+        s.earlier_history = true;
+        assert!(s.shows_reply("j1", longer, false));
+
+        let mut closing = agent("a", "answer");
+        closing.kind = ChatKind::AgentMessage {
+            text: "answer".into(),
+            final_: true,
+        };
+        s.apply(read(vec![closing]));
+        assert!(s.shows_reply("j1", "Something else", false));
+        // The closing answer of an earlier turn does not stand for the next one.
+        s.apply(read(vec![agent("b", "next turn")]));
+        assert!(!s.shows_reply("j1", "Something else", false));
     }
 
     #[test]
