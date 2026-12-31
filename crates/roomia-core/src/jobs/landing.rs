@@ -1323,8 +1323,13 @@ impl Jobs {
             // outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
-            // A failed batch split can also leave a blocked job with a recoverable entry.
-            let recovered_landing = job.status == Status::Blocked && outcome.recovered && landed;
+            // A failed batch split can leave a blocked job with a recoverable entry.
+            // Acceptance alone can also mean nothing moved. Only a recorded landing
+            // supersedes a block for a reason other than an interrupted merge.
+            let recovered_landing = job.status == Status::Blocked
+                && outcome.recovered
+                && landed
+                && landing_commit(&merge).is_some();
             let merging = job.status == Status::Merging;
             if ((merging || interrupted) && (landed || outcome.recovered))
                 || recovered_landing
