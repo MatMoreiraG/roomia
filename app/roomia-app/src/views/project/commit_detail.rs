@@ -37,6 +37,8 @@ use crate::{
 const MAX_LINE_CHARS: usize = 2_000;
 /// Maximum height of the changed-files list above the diff viewport.
 const FILES_LIST_MAX_HEIGHT: f32 = 180.0;
+/// Text size of the commit's diff.
+const DIFF_TEXT_SIZE: f32 = 13.0;
 
 mod labels {
     use roomia_i18n::t;
@@ -421,8 +423,7 @@ impl CommitDetailPane {
 
     // ---- drawing ----
 
-    /// Renders the detail pane for the currently selected commit, or `None` when nothing is
-    /// selected.
+    /// Renders the detail pane for the activated commit, or `None` when none is open.
     pub(super) fn render(
         &self,
         theme: &Arc<Theme>,
@@ -430,7 +431,7 @@ impl CommitDetailPane {
         state: &ProjectCommitsState,
         cx: &mut Context<ProjectView>,
     ) -> Option<Div> {
-        let row = state.selected_commit()?;
+        let row = state.selected_commit().filter(|_| state.detail_open())?;
         let s = &theme.sizes;
         let c = &theme.colors;
         let features = no_ligatures();
@@ -837,7 +838,6 @@ impl CommitDetailPane {
 
         let mut font = code.font.clone();
         font.features = no_ligatures();
-        let font_size = theme.terminal.font_size;
         let theme = theme.clone();
         let line_count = parsed.lines.len();
         let list = uniform_list(
@@ -853,7 +853,7 @@ impl CommitDetailPane {
         .min_h_0()
         .w_full()
         .font(font)
-        .text_size(px(font_size));
+        .text_size(px(DIFF_TEXT_SIZE));
 
         container.children(truncated_banner).child(list)
     }
