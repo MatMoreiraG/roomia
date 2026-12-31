@@ -1,0 +1,37 @@
+# Dependency updates arrive as pull requests; patch updates merge on their own once the
+# required checks pass (.github/workflows/dependabot-merge.yml).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      patches:
+        update-types: [patch]
+  - package-ecosystem: cargo
+    directory: /app
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      patches:
+        update-types: [patch]
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      patches:
+        update-types: [patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3

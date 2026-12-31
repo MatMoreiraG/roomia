@@ -1,6 +1,119 @@
 use super::*;
+use roomia_core::{
+    room::Room,
+    vault::{NoteActor, NoteChange, Vault},
+};
+use roomia_i18n::t;
+
+#[derive(Clone, Copy)]
+pub(super) enum NoteAction {
+    MarkWrong,
+    MarkOutdated,
+    Copy,
+}
+
+impl NoteAction {
+    pub(super) fn available(self, path: &str, writer: Option<&str>) -> bool {
+        match self {
+            Self::MarkWrong | Self::MarkOutdated => can_comment(path, writer),
+            // A root-level name is a basename search in core, which can match a different note.
+            Self::Copy => {
+                path.ends_with(".md")
+                    && !is_wiki(path)
+                    && path
+                        .split_once('/')
+                        .is_some_and(|(folder, _)| folder != "log" && !folder.starts_with('.'))
+            }
+        }
+    }
+
+    fn apply(self, vault: &Vault, path: &str) -> anyhow::Result<String> {
+        let vault_gone = || t("memory_read.vault_gone", "The room vault no longer exists.");
+        anyhow::ensure!(vault.exists(), "{}", vault_gone());
+        let status = match self {
+            Self::MarkWrong => "wrong",
+            Self::MarkOutdated => "outdated",
+            Self::Copy => {
+                anyhow::ensure!(
+                    self.available(path, None),
+                    "{}",
+                    words::action_unavailable()
+                );
+                let copy = vault
+                    .copy_note(NoteActor::User, path, None)?
+                    .ok_or_else(|| anyhow::anyhow!(vault_gone()))?;
+                let relative = copy.strip_prefix(vault.root())?;
+                return Ok(t("memory.note_copied", "Copied to {path}.")
+                    .replace("{path}", &relative.display().to_string()));
+            }
+        };
+        vault.change_note(
+            NoteActor::User,
+            path,
+            NoteChange::Mark {
+                status: status.into(),
+                reason: None,
+            },
+        )?;
+        Ok(t("memory.note_marked", "Note marked.").into())
+    }
+}
 
 impl RoomiaApp {
+    pub(super) fn run_memory_note_action(
+        &mut self,
+        action: NoteAction,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory.saving || self.memory.selected_path() != Some(path) {
+            return;
+        }
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        self.memory.saving = true;
+        self.memory.error = None;
+        let source = path.to_owned();
+        let action_room = room.clone();
+        cx.spawn(async move |this, cx| {
+            let path = source.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let room = Room::open(&action_room)?;
+                    let vault = Vault::at(room.path(), &room.workspace());
+                    action.apply(&vault, &path)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() != Some(room.as_path()) {
+                    return;
+                }
+                app.memory.saving = false;
+                match result {
+                    Ok(message) => {
+                        app.read_memory(cx);
+                        app.show_toast(message, cx);
+                    }
+                    Err(error) if app.memory.selected_path() == Some(source.as_str()) => {
+                        app.memory.error = Some(
+                            t(
+                                "memory.note_action_failed",
+                                "Could not complete the note action: {error}",
+                            )
+                            .replace("{error}", &format!("{error:#}")),
+                        );
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn memory_editor_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -118,7 +231,9 @@ impl RoomiaApp {
                 }
                 cx.notify();
             }
-            super::MemoryInput::Finder | super::MemoryInput::Title => {}
+            super::MemoryInput::Finder
+            | super::MemoryInput::GraphFinder
+            | super::MemoryInput::Title => {}
             super::MemoryInput::Editor => {
                 let Some(editor) = &mut self.memory.editor else {
                     return;
@@ -258,6 +373,9 @@ impl RoomiaApp {
     }
 
     fn create_memory_note(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.memory.saving {
+            return;
+        }
         let Some(room) = self.shell.selected().map(ToOwned::to_owned) else {
             self.memory.error = Some(words::select_room_before_creating().into());
             cx.notify();
@@ -276,10 +394,10 @@ impl RoomiaApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.memory.saving = false;
                 if app.shell.selected() != Some(room.as_path()) {
                     return;
                 }
+                app.memory.saving = false;
                 match result {
                     Ok(path) => {
                         // A titled note opens on its heading; an empty title keeps a blank note.
@@ -344,5 +462,95 @@ impl RoomiaApp {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod note_action_tests {
+    use super::*;
+    use roomia_core::vault::note::Note;
+    use std::fs;
+
+    #[test]
+    fn actions_follow_the_source_note_type() {
+        for action in [NoteAction::MarkWrong, NoteAction::MarkOutdated] {
+            assert!(action.available("knowledge/notes/source.md", Some("codex")));
+            assert!(!action.available("knowledge/source.md", Some("roomia")));
+            assert!(!action.available("knowledge/source.md", None));
+            assert!(!action.available("user/source.md", None));
+            assert!(!action.available("sessions/source.md", Some("codex")));
+        }
+        let copy = NoteAction::Copy;
+        assert!(copy.available("knowledge/source.md", Some("roomia")));
+        assert!(copy.available("user/source.md", None));
+        assert!(copy.available("sessions/source.md", Some("codex")));
+        assert!(!copy.available("log/source.md", Some("codex")));
+        assert!(!copy.available("wiki/source.md", Some("roomia")));
+        assert!(!copy.available(".trash/source.md", Some("codex")));
+        assert!(!copy.available("source.md", None));
+    }
+
+    #[test]
+    fn actions_persist_against_the_full_vault_path() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join(".roomia");
+        let vault = Vault::at(&room, temp.path());
+        let path = "knowledge/source.md";
+        let source = vault.root().join(path);
+        let other = vault.root().join("decisions/source.md");
+        let original = "---\nwriter: codex\n---\nOriginal prose\n";
+        for file in [&source, &other] {
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, original)?;
+        }
+        let vault = Vault::init(&room, temp.path())?;
+
+        for (action, status) in [
+            (NoteAction::MarkWrong, "wrong"),
+            (NoteAction::MarkOutdated, "outdated"),
+        ] {
+            action.apply(&vault, path)?;
+            let marked = Note::parse(&fs::read_to_string(&source)?);
+            assert_eq!(marked.status(), Some(status));
+            assert!(marked.body.contains(&format!("user: marked {status}")));
+        }
+        let marked = fs::read_to_string(&source)?;
+        assert_eq!(fs::read_to_string(other)?, original);
+
+        NoteAction::Copy.apply(&vault, path)?;
+        let copy = Note::parse(&fs::read_to_string(
+            vault.root().join("user/source-copy.md"),
+        )?);
+        assert!(copy.belongs_to_user());
+        assert_eq!(copy.field("copied_from"), Some(path));
+        assert_eq!(copy.body, Note::parse(&marked).body);
+
+        assert!(
+            NoteAction::Copy
+                .apply(&vault, "knowledge/missing.md")
+                .is_err()
+        );
+        assert!(
+            NoteAction::MarkWrong
+                .apply(&vault, "user/source-copy.md")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(source)?, marked);
+        assert_eq!(fs::read_dir(vault.root().join("user"))?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn actions_fail_when_the_vault_is_gone() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::at(&temp.path().join(".roomia"), temp.path());
+        for action in [
+            NoteAction::MarkWrong,
+            NoteAction::MarkOutdated,
+            NoteAction::Copy,
+        ] {
+            assert!(action.apply(&vault, "knowledge/source.md").is_err());
+        }
+        Ok(())
     }
 }

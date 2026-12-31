@@ -834,7 +834,16 @@ fn isolation<'a>(problems: impl Iterator<Item = &'a Box<dyn Problem>>) -> Result
     Ok(())
 }
 
-fn lock(runs: &Path, key: &str) -> Result<fs::File> {
+struct RunLock(fs::File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A child forked by another thread can still hold the descriptor until exec.
+        let _ = self.0.unlock_file();
+    }
+}
+
+fn lock(runs: &Path, key: &str) -> Result<RunLock> {
     fs::create_dir_all(runs)?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -842,7 +851,7 @@ fn lock(runs: &Path, key: &str) -> Result<fs::File> {
         .write(true)
         .open(runs.join(format!("{key}.lock")))?;
     match file.try_lock_file() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(RunLock(file)),
         Err(TryLockError::WouldBlock) => {
             bail!("a test of this configuration is already running; nothing was started")
         }

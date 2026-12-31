@@ -2,12 +2,9 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use roomia_core::{
-    call_policy::{Continue, parse_duration},
-    route::Tier,
-};
+use roomia_core::call_policy::{Continue, parse_duration};
 
-use crate::{cost, jobs_history, plugin, providers, sandbox_cmd, scores_cmd};
+use crate::{cost, jobs_history, plugin, project_cmd, providers, sandbox_cmd, scores_cmd};
 
 mod accounts;
 mod jobs;
@@ -396,9 +393,6 @@ pub(crate) enum Action {
         /// Task text to route.
         #[arg(allow_hyphen_values = true)]
         task: String,
-        /// Require the light, medium, or heavy routing tier.
-        #[arg(long)]
-        tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
         #[arg(long)]
         kind: Option<String>,
@@ -455,7 +449,7 @@ pub(crate) enum Action {
         #[command(subcommand)]
         command: MailAction,
     },
-    /// List occupied chairs, finished markers, and queued jobs.
+    /// List occupied chairs, finished markers, and queued jobs; or manage job threads.
     Jobs {
         /// Print the jobs as JSON.
         #[arg(long)]
@@ -477,6 +471,8 @@ pub(crate) enum Action {
         timeout: Option<Duration>,
         #[command(flatten)]
         history: jobs_history::Filters,
+        #[command(subcommand)]
+        action: Option<JobsAction>,
     },
     /// Show who wrote each line of a file: git blame with the agent, model and job, as the app's
     /// Project tab does. Lines without a Roomia mark show the git author.
@@ -539,6 +535,11 @@ pub(crate) enum Action {
     Plugin {
         #[command(subcommand)]
         action: plugin::Action,
+    },
+    /// Guarded local Git commands (commit, fetch, push) with JSON output.
+    Project {
+        #[command(subcommand)]
+        action: project_cmd::Action,
     },
     /// Run the room's check ([tests] commands for the changed paths) and print a short digest
     /// of the failures. Exits 1 when it fails and 2 when it could not run.

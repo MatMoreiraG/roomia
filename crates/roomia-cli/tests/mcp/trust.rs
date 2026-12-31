@@ -37,7 +37,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","tier":"light","task":"read"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"read"}),
             ),
             tool(
                 3,

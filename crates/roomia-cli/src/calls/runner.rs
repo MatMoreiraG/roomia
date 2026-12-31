@@ -3,6 +3,14 @@ use super::*;
 /// Runs the job, or the review decision its record holds, then lets its plan start the task
 /// ordered after it, if the job landed.
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
+    // Why this process ends is recorded for the recovery of its merge queue entry.
+    merge_queue::watch_runner(room, id);
+    run_work(room, id).inspect_err(|error| {
+        merge_queue::runner_ended(&format!("returned an error: {error:#}"));
+    })
+}
+
+fn run_work(room: &Room, id: &str) -> Result<()> {
     let result = match Jobs::new(room).review_work(id)? {
         Some(ReviewWork::Merge) => merge_queue::run_handed_off_approval(room, id),
         Some(ReviewWork::Revision(note)) => {
@@ -16,6 +24,16 @@ pub fn run_job(room: &Room, id: &str) -> Result<()> {
 
 fn run_recorded(room: &Room, id: &str) -> Result<()> {
     Jobs::new(room).run(id, |task, plan| {
+        if let Some(turn) = plan.get("conversation_turn") {
+            let strict = turn["strict"] == true;
+            return roomia_core::adapter::run_conversation_turn(
+                room,
+                id,
+                |instance, config, message| {
+                    check_conversation_turn(room, id, instance, config, message, strict)
+                },
+            );
+        }
         let attempts = plan["attempts"]
             .as_array()
             .context("missing job attempts")?
@@ -32,6 +50,57 @@ fn run_recorded(room: &Room, id: &str) -> Result<()> {
             id,
         )
     })
+}
+
+/// The policy and quota checks of a fresh call, on the recorded turn of job `id`: settings,
+/// trust, reservations and quota can change after the conversation opened. Nobody can answer a
+/// card here, so a turn that needs an approval is refused.
+fn check_conversation_turn(
+    room: &Room,
+    id: &str,
+    instance: &Instance,
+    config: &mut Config,
+    message: &str,
+    strict: bool,
+) -> Result<()> {
+    let name = instance.name();
+    let options = Options {
+        mcp: strict,
+        read_only: true,
+        conversation: true,
+        access: Jobs::new(room).declared_access(id),
+        // The opening call already accepted a model that is not in the agent's list.
+        allow_unknown_model: true,
+        ..Options::default()
+    };
+    let settings = Settings::load(room.path())?;
+    let cx = CallContext::load(room, settings, name, message, &options)?;
+    ensure!(
+        cx.settings.conversation(name),
+        "{name} does not allow conversations; set conversation = true in its routing table"
+    );
+    // The model needs no new reason, but a block since the conversation opened holds.
+    if let Some(file) = &cx.settings_file
+        && let CallVerdict::Refuse { reason } = model_verdict(
+            file.settings(),
+            instance.account_name(),
+            config.model.as_deref(),
+            config.effort.map(Effort::name),
+        )
+    {
+        anyhow::bail!(reason);
+    }
+    let role = config.role.clone();
+    authorize_attempt(
+        &cx,
+        instance,
+        0,
+        config,
+        &options,
+        role.as_deref(),
+        &mut None,
+    )?;
+    dispatch_quota(room, &cx.settings, instance, config, strict, false)
 }
 
 /// Whether an auto call reads this adapter's quota before it starts, for the same stale-reading
@@ -167,14 +236,9 @@ pub(super) fn execute(
     let mut failures = Vec::new();
     let mut limit_hit = false;
     let mut attempts = attempts.into_iter().peekable();
-    while let Some(Attempt {
-        agent,
-        mut config,
-        account_dir,
-        model_warning,
-        ..
-    }) = attempts.next()
-    {
+    while let Some(mut attempt) = attempts.next() {
+        let agent = attempt.agent;
+        let config = &mut attempt.config;
         let instance = Instance::resolve(room, &settings, config.agent(agent.name()))?;
         let mut current = Config::default();
         instance.configure(&mut current);
@@ -183,27 +247,29 @@ pub(super) fn execute(
             instance.adapter() == agent
                 && config.account == current.account
                 && (legacy_plan || config.config_dir == current.config_dir)
-                && account_dir
+                && attempt
+                    .account_dir
                     .as_ref()
                     .is_none_or(|dir| Some(dir) == current.account_dir(agent.name()).as_ref()),
             "agent {} changed since the job was queued; submit the job again",
             instance.name()
         );
-        instance.configure(&mut config);
+        instance.configure(config);
         let name = instance.name();
-        if let Some(warning) = &model_warning {
+        if let Some(warning) = &attempt.model_warning {
             Jobs::new(room).append_warning(id, warning.clone())?;
         }
         if background {
             jobs::check_cancelled()?;
         }
-        let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
-        let available = dispatch_quota(room, &settings, &instance, &config, mcp, auto);
+        let chair = Jobs::new(room).attempt(id, agent.name(), config)?;
+        let available = dispatch_quota(room, &settings, &instance, config, mcp, auto);
         let (result, retry_safe) = match available {
             Ok(()) => {
-                instance.bind_login(&mut config)?;
+                instance.bind_login(config)?;
                 config.hidden_account_dirs.extend(settings.config_dirs());
-                let adapter = agent.adapter(config.clone());
+                attempt.recheck_reply(room, &settings, &instance, task, id)?;
+                let adapter = agent.adapter(attempt.config.clone());
                 let result = adapter.call(room, task);
                 let retry_safe = result
                     .as_ref()
@@ -260,8 +326,8 @@ pub(super) fn execute(
             let summary: String = turn.text.chars().take(200).collect();
             room.append_minutes(&format!("{name} did: {first_line}"), &summary)?;
         }
-        let mut result = turn.result(agent.name(), &config);
-        if let Some(warning) = model_warning {
+        let mut result = turn.result(agent.name(), &attempt.config);
+        if let Some(warning) = attempt.model_warning {
             append_warning(&mut result, warning);
         }
         result["id"] = id.into();
@@ -282,6 +348,7 @@ mod tests {
 
     fn attempt(agent: Agent, instance: Option<&str>) -> Attempt {
         Attempt {
+            reply: None,
             agent,
             config: Config {
                 instance: instance.map(str::to_owned),
@@ -409,6 +476,135 @@ mod tests {
                     "read -r a; read -r b; read -r c\nprintf '%s\\n' '{reply}'"
                 ));
                 check().unwrap();
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_reply_cannot_use_a_reason_in_place_of_a_new_approval() {
+        crate::with_test_home(
+            "calls::runner::tests::a_queued_reply_cannot_use_a_reason_in_place_of_a_new_approval",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "codex").unwrap();
+                let config = Config {
+                    role: Some("junior".into()),
+                    timeout: Duration::from_secs(7200),
+                    read_only: true,
+                    ..Config::default()
+                };
+                let submission = Submission {
+                    access: Some(roomia_core::access::JobAccess {
+                        read: vec![".".into()],
+                        ..Default::default()
+                    }),
+                    above_default_reasons: BTreeMap::from([("caps".into(), "Long review".into())]),
+                    ..Submission::default()
+                };
+                let jobs = Jobs::new(&room);
+                let result = jobs
+                    .run_sync_with(
+                        "codex",
+                        &config,
+                        "Review",
+                        |id| Ok(json!({"id": id, "text": "Done", "session_id": "session-1"})),
+                        Value::clone,
+                        submission,
+                    )
+                    .unwrap();
+                let id = result["id"].as_str().unwrap();
+                let mut target = ReplyTarget {
+                    session: "session-1".into(),
+                    explicit_timeout: true,
+                    ..ReplyTarget::default()
+                };
+                let check = |target: &ReplyTarget| {
+                    recheck_reply_policy(&room, &instance, &config, target, "Review", id)
+                };
+                let error = check(&target).unwrap_err();
+                assert!(
+                    error.to_string().contains("caps now needs approval"),
+                    "{error:#}"
+                );
+                target.caps_card = true;
+                check(&target).unwrap();
+            },
+        );
+    }
+
+    /// A recorded conversation turn meets the settings and quota there are when it runs, not
+    /// those the conversation opened with.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_turn_gets_the_checks_of_a_fresh_call() {
+        crate::with_test_home(
+            "calls::runner::tests::a_conversation_turn_gets_the_checks_of_a_fresh_call",
+            |home| {
+                let config_root = home.join(".config/roomia");
+                fs::create_dir_all(&config_root).unwrap();
+                fs::write(
+                    config_root.join("budgets.toml"),
+                    "[codex]\nweekly_cap = 50\n",
+                )
+                .unwrap();
+                fs::write(
+                    config_root.join("settings.json"),
+                    json!({"model_permissions": {"accounts": {"codex": {
+                        "models": {"held-model": "blocked"},
+                    }}}})
+                    .to_string(),
+                )
+                .unwrap();
+                let room = Room::init(home.join("room")).unwrap();
+                roomia_core::trust::set(&room.workspace(), true).unwrap();
+                let conversations = |on: bool| {
+                    fs::write(
+                        room.path().join("routing.toml"),
+                        format!("[codex]\nconversation = {on}\n"),
+                    )
+                    .unwrap();
+                };
+                let used = |percent: u32| {
+                    let reset = (Utc::now() + chrono::TimeDelta::days(2)).timestamp();
+                    roomia_core::quota::cache_codex_rates(
+                        home,
+                        None,
+                        &json!({"secondary": {"used_percent": percent, "resets_at": reset}}),
+                        Utc::now(),
+                    )
+                    .unwrap();
+                };
+                let check = |model: Option<&str>| {
+                    let settings = Settings::load(room.path()).unwrap();
+                    let instance = Instance::resolve(&room, &settings, "codex").unwrap();
+                    let mut config = Config {
+                        role: Some("intern".into()),
+                        model: model.map(str::to_owned),
+                        read_only: true,
+                        ..Config::default()
+                    };
+                    instance.configure(&mut config);
+                    check_conversation_turn(&room, "absent", &instance, &mut config, "Go on", true)
+                };
+
+                conversations(true);
+                used(20);
+                check(None).unwrap();
+
+                let error = check(Some("held-model")).unwrap_err().to_string();
+                assert!(error.contains("held-model is blocked"), "{error}");
+
+                used(60);
+                let error = check(None).unwrap_err();
+                assert!(error.is::<LimitReached>(), "{error:#}");
+                assert!(error.to_string().contains("quota cap"), "{error:#}");
+
+                used(20);
+                conversations(false);
+                let error = check(None).unwrap_err().to_string();
+                assert!(error.contains("does not allow conversations"), "{error}");
             },
         );
     }

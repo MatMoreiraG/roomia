@@ -59,7 +59,6 @@ pub(super) fn tool_route(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Val
     let decision = route_task(
         room,
         task,
-        cx.tier()?,
         cx.kind()?.as_deref(),
         &Settings::load(room.path())?,
     )?;
@@ -113,7 +112,6 @@ pub(super) fn tool_plan(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Valu
         crate::plan::Request {
             goal: cx.string("goal")?,
             paths: &paths,
-            tier: cx.tier()?,
             kind: cx.kind()?,
             max_tasks,
             client: client.as_deref(),

@@ -23,11 +23,7 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
 "#,
     )?;
     roomia_core::make_test_program(agy)?;
-    let route = || {
-        cli(&room, home)
-            .args(["route", "--tier", "heavy", "review this"])
-            .output()
-    };
+    let route = || cli(&room, home).args(["route", "review this"]).output();
     assert!(route()?.status.success());
     assert!(!home.join("agy-probes").exists());
     for _ in 0..2 {
@@ -134,9 +130,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
         room.path().join("routing.toml"),
         "[agy]\nweight = 10\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
     )?;
-    let output = cli(&room, home)
-        .args(["route", "--tier", "heavy", "review this"])
-        .output()?;
+    let output = cli(&room, home).args(["route", "review this"]).output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.starts_with("codex:"), "{stdout}");

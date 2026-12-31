@@ -53,11 +53,11 @@ impl SettingsWindow {
         match row.kind {
             RowKind::Toggle => {
                 let on = value == "true";
-                toggle(&theme, SharedString::from(format!("toggle-{key}")), on)
+                let toggle = toggle(&theme, SharedString::from(format!("toggle-{key}")), on)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.save_control(&target, Value::Bool(!on), cx)
-                    }))
-                    .into_any_element()
+                    }));
+                at_row_end(toggle)
             }
             RowKind::Choice(options) => {
                 // An unset icon style shows the icon job's default.
@@ -217,7 +217,7 @@ impl SettingsWindow {
         let on = value == "true";
         let entity = cx.entity().downgrade();
         let target = target.clone();
-        settings_controls::switch_control(
+        let switch = settings_controls::switch_control(
             &theme,
             SharedString::from(format!("switch-{}", target.key())),
             on,
@@ -226,8 +226,8 @@ impl SettingsWindow {
                     this.save_control(&target, Value::Bool(!on), cx);
                 });
             },
-        )
-        .into_any_element()
+        );
+        at_row_end(switch)
     }
 
     /// The choices roomia knows for a text setting, when it has a chooser.
@@ -491,6 +491,8 @@ impl SettingsWindow {
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 this.settings_input_key(&target, row, event, cx)
             }))
+            .flex()
+            .justify_end()
             .child(field)
             .into_any_element()
     }
@@ -516,9 +518,10 @@ impl SettingsWindow {
             .rounded(px(theme.radii.button))
             .border_1()
             .border_color(hsla(if open { c.accent } else { c.line }))
+            .bg(hsla(c.raised))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
-            .text_size(px(s.text_label))
+            .text_size(px(13.))
             .child(
                 div()
                     .flex_1()
@@ -575,9 +578,6 @@ impl SettingsWindow {
         current: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
         let key = target.key();
         menu_card(
             &self.theme,
@@ -587,27 +587,24 @@ impl SettingsWindow {
             let chosen = value == current;
             let value = value.to_owned();
             let target = target.clone();
-            div()
-                .id(ElementId::NamedInteger(
-                    SharedString::from(format!("choice-{key}")),
-                    index as u64,
-                ))
-                .px(px(s.pad))
-                .py(px(s.tiny))
-                .text_size(px(s.text_label))
-                .cursor_pointer()
-                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .hover(|style| style.bg(hsla(c.hover)))
-                .child(label.to_owned())
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let id =
+                ElementId::NamedInteger(SharedString::from(format!("choice-{key}")), index as u64);
+            settings_controls::menu_row(&self.theme, id, label.to_owned(), chosen).on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.close_dropdown(cx);
                     if !chosen {
                         this.save_control(&target, Value::Text(value.clone()), cx);
                     }
-                }))
+                }),
+            )
         }))
         .into_any_element()
     }
+}
+
+/// A narrow control, against the right edge of its row's control column.
+fn at_row_end(control: impl IntoElement) -> AnyElement {
+    div().flex().justify_end().child(control).into_any_element()
 }
 
 /// The stored value one shown-unit step from `state`, when it stays in range.

@@ -15,28 +15,33 @@ impl SettingsWindow {
             .text_size(px(s.text_small))
             .font_weight(FontWeight::MEDIUM)
             .text_color(hsla(c.faint))
+            // The widths are bases: the columns shrink together in a narrow window.
             .child(
                 div()
-                    .flex_none()
                     .w(px(160.0))
+                    .min_w_0()
+                    .truncate()
                     .child(words::routing_col_agent()),
             )
             .child(
                 div()
-                    .flex_none()
                     .w(px(76.0))
+                    .min_w_0()
+                    .truncate()
                     .child(words::routing_col_status()),
             )
             .child(
                 div()
-                    .flex_none()
                     .w(px(136.0))
+                    .min_w_0()
+                    .truncate()
                     .child(words::routing_col_role()),
             )
             .child(
                 div()
-                    .flex_none()
                     .w(px(96.0))
+                    .min_w_0()
+                    .truncate()
                     .child(words::routing_col_sandbox()),
             )
             .child(div().flex_1().min_w_0().child(words::routing_col_details()))
@@ -82,20 +87,23 @@ impl SettingsWindow {
         let header = if !advanced {
             let status_el = match summary.enabled {
                 Some(true) => div()
-                    .flex_none()
                     .w(px(76.0))
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.good))
                     .child(words::routing_enabled()),
                 Some(false) => div()
-                    .flex_none()
                     .w(px(76.0))
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
                     .child(words::routing_disabled()),
                 None => div()
-                    .flex_none()
                     .w(px(76.0))
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
                     .child("—"),
@@ -140,8 +148,8 @@ impl SettingsWindow {
                 }))
                 .child(
                     div()
-                        .flex_none()
                         .w(px(160.0))
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(s.icon_gap))
@@ -170,8 +178,8 @@ impl SettingsWindow {
                 .child(status_el)
                 .child(
                     div()
-                        .flex_none()
                         .w(px(136.0))
+                        .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -181,8 +189,8 @@ impl SettingsWindow {
                 )
                 .child(
                     div()
-                        .flex_none()
                         .w(px(96.0))
+                        .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -232,8 +240,8 @@ impl SettingsWindow {
                 }))
                 .child(
                     div()
-                        .flex_none()
                         .w(px(160.0))
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(s.icon_gap))
@@ -292,11 +300,9 @@ impl SettingsWindow {
                         .child(note.clone()),
                 );
             }
-            let mut visible = 0usize;
             for (offset, row) in group.rows.iter().enumerate() {
                 if row.field.advanced == advanced {
-                    body = body.child(self.misc_row(base_index + offset, visible > 0, row, cx));
-                    visible += 1;
+                    body = body.child(self.misc_row(base_index + offset, row, cx));
                 }
             }
             if !advanced
