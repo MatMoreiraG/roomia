@@ -222,6 +222,42 @@ fn build(text: &str) -> (SharedString, Vec<Run>) {
     (SharedString::from(display), runs)
 }
 
+/// Splits overlapping highlights at their boundaries, sorts them, and merges their styles.
+/// Later entries win on conflicting attributes, so selection backgrounds cover code tints.
+fn merge_highlights(
+    highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let mut boundaries: Vec<usize> = highlights
+        .iter()
+        .flat_map(|(range, _)| [range.start, range.end])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut merged = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut style = HighlightStyle::default();
+        let mut covered = false;
+        for (range, later) in &highlights {
+            if range.start <= start && end <= range.end {
+                style.font_weight = later.font_weight.or(style.font_weight);
+                style.font_style = later.font_style.or(style.font_style);
+                style.background_color = later.background_color.or(style.background_color);
+                style.color = later.color.or(style.color);
+                covered = true;
+            }
+        }
+        if covered {
+            merged.push((start..end, style));
+        }
+    }
+    merged
+}
+
 impl Render for ChatProse {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
@@ -288,6 +324,7 @@ impl Render for ChatProse {
                 },
             ));
         }
+        let highlights = merge_highlights(highlights);
 
         let text = StyledText::new(self.display.clone())
             .with_highlights(highlights)
@@ -313,11 +350,32 @@ impl Render for ChatProse {
 
 #[cfg(test)]
 mod tests {
-    use super::build;
+    use super::{build, merge_highlights};
+    use gpui::HighlightStyle;
 
     #[test]
     fn text_after_a_fenced_block_starts_on_its_own_line() {
         assert_eq!(build("```\na\n```\nb").0.as_ref(), "a\nb");
         assert_eq!(build("```\na\n```\n").0.as_ref(), "a");
+    }
+
+    #[test]
+    fn selection_highlight_splits_and_merges_overlapping_ranges() {
+        let bold = HighlightStyle {
+            font_weight: Some(gpui::FontWeight::BOLD),
+            ..Default::default()
+        };
+        let background = Some(gpui::hsla(0., 0., 0., 1.));
+        let selection = HighlightStyle {
+            background_color: background,
+            ..Default::default()
+        };
+        let merged = merge_highlights(vec![(0..5, bold), (2..4, selection)]);
+        let ranges: Vec<_> = merged.iter().map(|(range, _)| range.clone()).collect();
+        assert_eq!(ranges, vec![0..2, 2..4, 4..5]);
+        assert_eq!(merged[0].1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(merged[1].1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(merged[1].1.background_color, background);
+        assert_eq!(merged[2].1.font_weight, Some(gpui::FontWeight::BOLD));
     }
 }
