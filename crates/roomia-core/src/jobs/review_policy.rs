@@ -25,6 +25,7 @@ impl Jobs {
                     .verdict
                     .as_ref()
                     .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
+                && (!job.meeting_guest || job.user_approved(&review.commit))
         });
         if approved {
             return false;
@@ -84,6 +85,13 @@ impl Jobs {
                 return Ok(Some(RESTORES_DISCARDED.into()));
             }
             if review.commit == pending.head {
+                // Only the user approves a guest's work: an approval that the leader or an
+                // unanswered review recorded lands nothing.
+                if job.meeting_guest && !job.user_approved(&pending.head) {
+                    return Ok(Some(
+                        "the user did not approve this commit of a meeting guest".into(),
+                    ));
+                }
                 return Ok(None);
             }
             // After a partial approval a fix round could bring the dropped work back inside
@@ -363,9 +371,115 @@ mod tests {
 
         let review = jobs.review_diff(&room, "id guest")?;
         let receipt = review["receipt"].as_str().context("receipt")?;
-        let (_, pending, _) = jobs.approve_review(&room, "guest", receipt, "fine")?;
+        // The room lets the leader approve other jobs, but not this one.
+        let refused = jobs.approve_review(&room, "guest", receipt, "fine");
+        let error = refused.err().context("the leader approved a guest")?;
+        assert!(error.to_string().contains("only the user"), "{error}");
+        assert_eq!(jobs.read("guest")?.status, Status::Review);
+
+        let user = Reviewer::User;
+        let (_, pending, _) = jobs.approve_review_by(&room, user, "guest", receipt, "fine", &[])?;
+        assert!(!jobs.needs_merge_review("guest", &pending)?);
         let outcome = crate::merge_queue::process(&room, &jobs, "guest", pending);
         assert!(outcome.state.landed(), "{outcome:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_guests_approval_counts_only_from_the_user_and_for_its_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        set_review_mode(&room, "none")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let mut pending = sealed_job(&room, "guest", &["seed.txt"], |job| {
+            job.meeting_guest = true;
+        })?;
+        assert!(waits(&jobs, "guest", &pending)?.is_some());
+
+        // An approval without the user's mark, as an older roomia or an unanswered review wrote.
+        let mut job = jobs.read("guest")?;
+        let verdict = review_verdict(ReviewAction::Approved, "fine")?;
+        let at = verdict.at;
+        job.reviews.last_mut().context("a review")?.verdict = Some(verdict);
+        job.status = Status::Merging;
+        assert!(!job.user_approved(&pending.head));
+        assert!(jobs.may_wait_for_review(&job, Some(&pending.head)));
+        job.marks.set(Reviewer::Leader, &pending.head, at);
+        assert!(!job.user_approved(&pending.head));
+        // The user looked at the diff at another time, but did not approve it.
+        let earlier = at - chrono::TimeDelta::minutes(1);
+        job.marks.set(Reviewer::User, &pending.head, earlier);
+        assert!(!job.user_approved(&pending.head));
+        jobs.save(&job)?;
+        assert!(jobs.needs_merge_review("guest", &pending)?);
+        let why = waits(&jobs, "guest", &pending)?.context("a review")?;
+        assert!(why.contains("only the user can approve it"), "{why}");
+
+        let receipt = jobs.review_diff(&room, "guest")?["receipt"]
+            .as_str()
+            .context("receipt")?
+            .to_owned();
+        let user = Reviewer::User;
+        let _ = jobs.approve_review_by(&room, user, "guest", &receipt, "fine", &[])?;
+        assert!(!jobs.needs_merge_review("guest", &pending)?);
+
+        // Also a fix round inside the declaration, which lands for any other job.
+        set_review_mode(&room, "leader")?;
+        fs::write(pending.worktree.path.join("seed.txt"), "again\n")?;
+        pending.head = pending.worktree.seal("guest", &[])?;
+        jobs.note_fix_head("guest", &pending.head)?;
+        assert!(jobs.needs_merge_review("guest", &pending)?);
+        assert!(waits(&jobs, "guest", &pending)?.is_some());
+        Ok(())
+    }
+
+    /// The user approved the child on work that was then rejected: its replayed commit is another
+    /// one, which they have not seen.
+    #[test]
+    fn a_replay_of_a_guests_approved_commit_needs_the_user_again() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+        let user = Reviewer::User;
+        let receipt = || -> Result<String> {
+            let review = jobs.review_diff(&room, "child")?;
+            Ok(review["receipt"].as_str().context("receipt")?.to_owned())
+        };
+
+        let parent = sealed_job(&room, "parent", &["seed.txt", ".gitignore"], |_| {})?;
+        assert!(waits(&jobs, "parent", &parent)?.is_some());
+        let child = child_job(&room, "child", "own.txt")?;
+        let mut job = jobs.read("child")?;
+        job.meeting_guest = true;
+        jobs.save(&job)?;
+        set_review_mode(&room, "none")?;
+        assert!(waits(&jobs, "child", &child)?.is_some());
+        let (_, approved, _) =
+            jobs.approve_review_by(&room, user, "child", &receipt()?, "fine", &[])?;
+        let sealed = approved.head.clone();
+        assert!(!jobs.needs_merge_review("child", &approved)?);
+
+        jobs.reject_review(&room, "parent", "not wanted")?;
+        let (outcome, ()) = merge_while(&room, "child", approved, || Ok(()))?;
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        assert_ne!(outcome.head.context("a head")?, sealed);
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+
+        let receipt = receipt()?;
+        assert!(
+            jobs.approve_review(&room, "child", &receipt, "fine")
+                .is_err()
+        );
+        let (_, pending, _) =
+            jobs.approve_review_by(&room, user, "child", &receipt, "still fine", &[])?;
+        let (outcome, ()) = merge_while(&room, "child", pending, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
         Ok(())
     }
 
