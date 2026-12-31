@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, StatefulInteractiveElement, Styled, canvas, div, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
+    ParentElement, PathBuilder, PathStyle, StatefulInteractiveElement, StrokeOptions, Styled,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     adapter::Effort,
@@ -217,10 +217,11 @@ impl RoomiaApp {
             .gap(px(5.))
             .min_h(px(43.))
             .text_size(px(theme.sizes.text))
+            .child(header_chair(c.text))
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.ink))
                     .child(t("meeting.participants", "Participants")),
             )
@@ -361,8 +362,8 @@ impl RoomiaApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla(c.text))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
                             .child(name.to_owned()),
                     )
                     .when(reason.is_some(), |el| el.child(raised_hand(c.warn))),
@@ -535,6 +536,48 @@ fn meeting_cards<'a>(
             }
         })
         .collect()
+}
+
+/// The mockup's `chair` icon at the dock header's 17px (`design.js`, 24 unit box, stroke 1.7).
+fn header_chair(color: Color) -> impl IntoElement {
+    let size = 17.0;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = size / 24.;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            p.move_to(o(6., 13.));
+            p.line_to(o(6., 6.));
+            p.curve_to(o(9., 3.), o(6., 3.));
+            p.line_to(o(15., 3.));
+            p.curve_to(o(18., 6.), o(18., 3.));
+            p.line_to(o(18., 13.));
+            p.move_to(o(5., 13.));
+            p.line_to(o(19., 13.));
+            let seat_radius = point(px(2. * unit), px(2. * unit));
+            p.arc_to(seat_radius, px(0.), false, true, o(19., 17.));
+            p.line_to(o(5., 17.));
+            p.arc_to(seat_radius, px(0.), false, true, o(5., 13.));
+            p.close();
+            p.move_to(o(6., 17.));
+            p.line_to(o(6., 21.));
+            p.move_to(o(18., 17.));
+            p.line_to(o(18., 21.));
+            if let Ok(path) = p.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
 
 /// The mockup's raised hand, drawn on its 24 unit grid.
