@@ -317,9 +317,10 @@ impl Presence {
 }
 
 const MOTION_FRAME: Duration = Duration::from_millis(50);
-/// Ten frames a second: the globe turns so slowly that a dot moves a fraction of a pixel per
-/// frame, and each frame repaints the whole window.
-const GLOBE_FRAME: Duration = Duration::from_millis(100);
+/// Thirty frames a second. The globe turns so slowly that a dot moves a fraction of a pixel per
+/// frame, and each frame repaints the whole window, so the ticker only runs while
+/// [`RoomiaApp::globe_can_spin`].
+const GLOBE_FRAME: Duration = Duration::from_millis(33);
 /// The longest a hidden window waits between two `crash::tick`s: the heartbeat takes a UI thread
 /// quiet for 30 s for hung.
 const HIDDEN_TICK_MAX: Duration = Duration::from_secs(20);
