@@ -71,7 +71,7 @@ pub(crate) use follow_up::{
 };
 pub use follow_up::{
     conversation_turn, hand_off_send_back, hand_off_send_back_by, run_conversation_turn,
-    run_handed_off_send_back, send_back_for_review,
+    run_handed_off_send_back, send_back_for_review, start_conversation_turn,
 };
 use prompt::{
     JOB_FACTS, capabilities_footer, gate_commands_block, prepend_prompt_part, record_prompt_append,
