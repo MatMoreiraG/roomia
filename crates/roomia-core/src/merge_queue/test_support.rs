@@ -3,7 +3,7 @@ use super::*;
 #[cfg(unix)]
 pub(super) use nix::{
     sys::{
-        signal::{Signal, kill, killpg},
+        signal::{Signal, kill},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::{ForkResult, Pid, fork},

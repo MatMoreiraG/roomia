@@ -138,8 +138,7 @@ impl Stop {
     }
 }
 
-/// Guard for every group signal: refuses pid <= 1 and the caller's own or parent's process
-/// group with a reason, so a stale or zero pid cannot reach the leader.
+/// A cleanup target must still lead a group outside the caller's session.
 pub(crate) fn checked_group(pid: i64) -> io::Result<libc::pid_t> {
     let refuse = |why: &str| {
         Err(io::Error::new(
@@ -154,12 +153,23 @@ pub(crate) fn checked_group(pid: i64) -> io::Result<libc::pid_t> {
         return refuse("it does not fit a process id");
     };
     // SAFETY: plain system calls without pointers.
-    let (own, parent) = unsafe { (libc::getpgrp(), libc::getpgid(libc::getppid())) };
-    if group == own {
+    let (own, parent, session) = unsafe {
+        (
+            libc::getpgrp(),
+            libc::getpgid(libc::getppid()),
+            libc::getsid(0),
+        )
+    };
+    if pid == i64::from(std::process::id()) || group == own {
         return refuse("it is roomia's own process group");
     }
     if group == parent {
         return refuse("it is the parent process's group (the leader's terminal)");
+    }
+    // SAFETY: plain system calls. A missing leader cannot vouch for a remembered group.
+    let (leader, target) = unsafe { (libc::getpgid(group), libc::getsid(group)) };
+    if leader != group || session < 0 || target < 0 || target == session || group == session {
+        return refuse("cannot verify a group leader outside roomia's session");
     }
     Ok(group)
 }
@@ -178,8 +188,46 @@ pub(crate) fn kill_group(pid: u32, stop: Stop) -> io::Result<()> {
     signal_group(pid, stop.number())
 }
 
+pub(crate) fn group_start(pid: u32) -> Option<u64> {
+    // Unlike birth(), include an exited leader that still pins the group id.
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::stat(pid).map(|stat| stat.start)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        birth(pid)
+    }
+}
+
+pub(crate) fn same_child(pid: u32, start: Option<u64>) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // WNOWAIT also accepts a zombie. The caller owns the Child and cannot reap
+    // it during this call, so the session id stays reserved through killpg.
+    // SAFETY: getsid takes only a process id.
+    if raw <= 1 || !unreaped_child(raw) || unsafe { libc::getsid(raw) } != raw {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        start.is_some() && group_start(pid) == start
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS omits zombies from birth(). A waitable zombie still pins its id.
+        (start.is_some() && group_start(pid) == start) || exited_child(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = start;
+        true
+    } // Only waitid and getsid are available here.
+}
+
 pub(crate) fn stop_process(pid: u32, stop: Stop) -> bool {
-    signal_process(pid, stop.number())
+    pid > 1 && pid != std::process::id() && signal_process(pid, stop.number())
 }
 
 pub(crate) fn pid_is_running(pid: u32) -> bool {
@@ -213,7 +261,7 @@ fn exited_child(pid: u32) -> bool {
 }
 
 pub(crate) fn prepare_group(cmd: &mut Command) {
-    cmd.process_group(0);
+    detach(cmd);
 }
 
 pub(crate) fn detach(cmd: &mut Command) {
@@ -935,6 +983,7 @@ mod tests {
             birth: id.birth.map(|birth| birth + 1),
             ..id
         };
+        assert!(process::stop_group(Identity { birth: None, ..id }, Stop::Terminate).is_err());
         assert_eq!(
             process::stop_group(stale, Stop::Terminate)
                 .unwrap_err()
@@ -1034,7 +1083,15 @@ mod tests {
         // SAFETY: plain system calls.
         let own = unsafe { libc::getpgrp() };
         let parent = unsafe { libc::getpgid(libc::getppid()) };
-        for pid in [-5, 0, 1, i64::from(own), i64::from(parent), i64::MAX] {
+        for pid in [
+            -5,
+            0,
+            1,
+            i64::from(std::process::id()),
+            i64::from(own),
+            i64::from(parent),
+            i64::MAX,
+        ] {
             let error = checked_group(pid).unwrap_err();
             assert!(error.to_string().contains("refusing"), "{pid}: {error}");
         }
@@ -1045,6 +1102,46 @@ mod tests {
         assert_eq!(checked_group(i64::from(id)).unwrap(), id as libc::pid_t);
         child.child().kill().unwrap();
         child.child().wait().unwrap();
+    }
+
+    #[test]
+    fn a_separate_group_in_our_session_is_still_protected() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let checked = checked_group(i64::from(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(checked.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_leader_pins_its_group_only_until_reaped() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!"])
+            .stdout(Stdio::piped());
+        let mut group = process::spawn_group(&mut cmd).unwrap();
+        let pid = group.child().id();
+        wait_for("leader exit", || exited_child(pid));
+        let start = group_start(pid).unwrap();
+        assert!(!same_child(pid, Some(start + 1)));
+        assert!(!same_child(pid, None));
+        group.stop(Stop::Kill).unwrap();
+        assert!(group.child().wait().unwrap().success());
+        assert!(group.stop(Stop::Kill).is_err());
+        let mut output = String::new();
+        group
+            .child()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        let writer = output.trim().parse().unwrap();
+        wait_for("background writer exit", || !crate::linux::alive(writer));
     }
 
     #[test]

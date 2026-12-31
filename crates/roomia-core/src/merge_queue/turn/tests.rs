@@ -5,12 +5,13 @@ use crate::merge_queue::test_support::*;
 #[test]
 fn a_holder_killed_while_testing_is_requeued_once_and_nothing_landed() -> Result<()> {
     let fx = Fixture::new()?;
-    let (mark, pid) = (fx.dir.join("mark"), fx.dir.join("pid"));
+    let (mark, release) = (fx.dir.join("mark"), fx.dir.join("release"));
     fx.config(&format!(
         "[merge]\nsandbox_tests = false\n[tests]\n\
-             command = 'if [ ! -e {0} ]; then touch {0}; echo $$ > {1}; sleep 30; fi'\n",
+             command = 'if [ ! -e {0} ]; then touch {0}; \
+             while [ -e {0} ] && [ ! -e {1} ]; do sleep 0.05; done; fi'\n",
         mark.display(),
-        pid.display()
+        release.display()
     ))?;
     let a = fx.pending("a", "a", "a\n")?;
     let b = fx.pending("b", "b", "b\n")?;
@@ -18,20 +19,14 @@ fn a_holder_killed_while_testing_is_requeued_once_and_nothing_landed() -> Result
     let queue = fx.queue()?;
 
     let child = fork_merge(&fx, "a", a)?;
-    let mut shell = None;
-    wait_until("the first test command", || {
-        shell = fs::read_to_string(&pid)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok());
-        shell.is_some()
-    })?;
+    wait_until("the first test command", || mark.exists())?;
     let entry = entry_of(&queue, "a").expect("the first entry");
     assert_eq!(entry.state, EntryState::Testing);
     assert!(matches!(entry.candidate, Some(Candidate::FastForward(_))));
     kill(child, Signal::SIGKILL)?;
     assert!(matches!(waitpid(child, None)?, WaitStatus::Signaled(..)));
-    let group = roomia_platform::process::checked_group(i64::from(shell.unwrap()))?;
-    let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+    // Let the orphaned test command exit without signalling a saved shell pid.
+    fs::write(release, "")?;
     assert_eq!(
         fx.head()?,
         fx.base,

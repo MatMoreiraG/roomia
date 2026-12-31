@@ -265,29 +265,54 @@ pub mod process {
     /// A child that leads its own process group, so the whole tree can be stopped.
     pub struct GroupChild {
         child: Child,
+        #[cfg(unix)]
+        leader: Identity,
     }
 
     impl GroupChild {
+        /// Record the leader immediately after spawning a child in a new session
+        /// (for example with [`take_terminal`]), before any wait can release its pid.
+        pub fn new(child: Child) -> Self {
+            Self {
+                #[cfg(unix)]
+                leader: Identity {
+                    pid: child.id(),
+                    birth: imp::group_start(child.id()),
+                },
+                child,
+            }
+        }
+
         pub fn child(&mut self) -> &mut Child {
             &mut self.child
         }
 
+        /// The original session leader, while its pid is still held by this child.
+        pub fn leader(&self) -> io::Result<u32> {
+            let pid = self.child.id();
+            #[cfg(unix)]
+            if pid != self.leader.pid || !imp::same_child(pid, self.leader.birth) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "child session changed",
+                ));
+            }
+            Ok(pid)
+        }
+
         /// Send `stop` to the child's whole group.
         pub fn stop(&self, stop: Stop) -> io::Result<()> {
-            imp::kill_group(self.child.id(), stop)
+            imp::kill_group(self.leader()?, stop)
         }
     }
 
-    /// Spawn `cmd` as the leader of a new process group.
+    /// Spawn `cmd` as the leader of a new process group and, on Unix, a new session.
     pub fn spawn_group(cmd: &mut Command) -> io::Result<GroupChild> {
         imp::prepare_group(cmd);
-        Ok(GroupChild {
-            child: cmd.spawn()?,
-        })
+        cmd.spawn().map(GroupChild::new)
     }
 
-    /// Send `stop` to the group led by `id`, after checking the pid is a group (not 0 or 1)
-    /// and, when `id` has a start time, that it still matches.
+    /// Stop a remembered group only while its leader's start time still matches.
     pub fn stop_group(id: Identity, stop: Stop) -> io::Result<()> {
         if id.pid <= 1 {
             return Err(io::Error::new(
@@ -295,7 +320,7 @@ pub mod process {
                 "invalid process group",
             ));
         }
-        if id.birth.is_some() && birth(id.pid) != id.birth {
+        if id.birth.is_none() || birth(id.pid) != id.birth {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "process identity changed",
@@ -411,8 +436,7 @@ pub mod process {
         imp::thaw(pid)
     }
 
-    /// The guard for signalling a process group: refuses pid <= 1 and the caller's own or
-    /// parent's group, with an error that says why.
+    /// Refuse invalid ids, the caller's pid, its session and its parent's group.
     #[cfg(unix)]
     pub fn checked_group(pid: i64) -> io::Result<i32> {
         imp::checked_group(pid)
