@@ -211,6 +211,14 @@ pub const FIELDS: &[Field] = &[
         advanced: true,
     },
     Field {
+        key: "jobs.review_overdue_minutes",
+        label: "Review overdue after",
+        kind: number(1, 10_080, "min"),
+        applies: Applies::Live,
+        help: "Sets how long a finished job can go without a review before the Jobs tab counts it as overdue and can send it to the leader. The default is 60 minutes.",
+        advanced: true,
+    },
+    Field {
         key: "close.confirm_running",
         label: "Ask before closing with running jobs",
         kind: Kind::Bool,

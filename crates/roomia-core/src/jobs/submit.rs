@@ -510,6 +510,7 @@ impl Jobs {
             fix_head: None,
             review_reason: None,
             auto_review: None,
+            leader_asked: None,
             conversation: None,
             conversation_end: None,
             worker: None,

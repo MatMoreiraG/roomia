@@ -40,10 +40,10 @@ use crate::state::{
     icon_style,
     job_read::{self, JobCommand, ReviewCommand},
     jobs::{
-        Choice, DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind,
-        against_estimate, cancellable, deviation_summary, done_and_left, duration, gardener_label,
-        kept_checkout, local_time, no_diff_reason, outcome_line, prompt_part_line, quota_line,
-        result_label, short_time, technical, verdict_line,
+        BulkRun, Choice, DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage,
+        TagKind, against_estimate, cancellable, deviation_summary, done_and_left, duration,
+        gardener_label, kept_checkout, local_time, no_diff_reason, outcome_line, overdue_after,
+        prompt_part_line, quota_line, result_label, short_time, technical, tokens, verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -531,8 +531,224 @@ impl RoomiaApp {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .child(head)
+            .when(count > 0, |el| el.child(self.jobs_actions(cx)))
             .child(split)
             .into_any_element()
+    }
+
+    /// The actions on many jobs at once (#255): have a model review every unreviewed one, or
+    /// send the leader the overdue ones. While a reviewer is picked, the choice and what it
+    /// would read show under them.
+    fn jobs_actions(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let row = || div().flex().flex_wrap().items_center().gap(px(s.small));
+        let line = |value: SharedString, color: Color| {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(value)
+        };
+
+        let idle = self.jobs.bulk == BulkRun::Idle;
+        let label: SharedString = match self.jobs.bulk {
+            BulkRun::Running { count } => text::reviewing(count).into(),
+            _ => text::review_all().into(),
+        };
+        let review = button(theme, "jobs-review-all", label, false).map(|el| {
+            if idle {
+                el.on_click(cx.listener(|this, _, _, cx| this.open_bulk_review(cx)))
+            } else {
+                disabled(el, theme, false)
+            }
+        });
+        let after = overdue_after(self.settings.jobs.review_overdue_minutes);
+        let overdue = self.jobs.overdue(after, Utc::now());
+        let can_send = overdue > 0 && !self.jobs.asking_overdue;
+        let send = button(theme, "jobs-send-overdue", text::send_overdue(overdue), false).map(|el| {
+            if can_send {
+                el.on_click(cx.listener(|this, _, _, cx| this.send_overdue(cx)))
+            } else {
+                disabled(el, theme, false)
+            }
+        });
+
+        let bar = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .px(px(s.page_pad))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_size(px(13.))
+            .child(row().child(review).child(send));
+        let BulkRun::Choosing {
+            agents,
+            agent,
+            plan,
+        } = &self.jobs.bulk
+        else {
+            return bar;
+        };
+
+        let choices = std::iter::once(None)
+            .chain(agents.iter().cloned().map(Some))
+            .enumerate()
+            .map(|(index, choice)| {
+                let picked = choice == *agent;
+                let label: SharedString = choice
+                    .clone()
+                    .map_or_else(|| text::automatic().into(), SharedString::from);
+                button(
+                    theme,
+                    ElementId::NamedInteger("jobs-bulk-agent".into(), index as u64),
+                    label,
+                    picked,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_bulk_reviewer(choice.clone(), cx);
+                }))
+            });
+        let counted = plan.as_ref().and_then(|plan| plan.as_ref().ok());
+        let summary = match plan {
+            None => line(text::counting().into(), c.faint),
+            Some(Err(error)) => line(error.clone().into(), c.bad),
+            Some(Ok(plan)) => line(
+                text::bulk_count(plan.jobs.len(), &tokens(plan.tokens)).into(),
+                c.text,
+            ),
+        };
+        let can_start = counted.is_some_and(|plan| !plan.jobs.is_empty());
+        let start = button(theme, "jobs-bulk-start", text::start_review(), true).map(|el| {
+            if can_start {
+                el.on_click(cx.listener(|this, _, _, cx| this.start_bulk_review(cx)))
+            } else {
+                disabled(el, theme, true)
+            }
+        });
+        let cancel = button(theme, "jobs-bulk-cancel", text::cancel(), false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.jobs.bulk.close();
+                cx.notify();
+            },
+        ));
+        bar.child(
+            row()
+                .child(line(text::filter_reviewer().into(), c.muted))
+                .children(choices),
+        )
+        .child(summary)
+        .when_some(counted.filter(|plan| plan.skipped > 0), |el, plan| {
+            el.child(line(text::bulk_skipped(plan.skipped).into(), c.faint))
+        })
+        .child(row().child(start).child(cancel))
+    }
+
+    fn open_bulk_review(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.bulk.open() {
+            self.count_bulk_review(cx);
+        }
+    }
+
+    fn pick_bulk_reviewer(&mut self, agent: Option<String>, cx: &mut Context<Self>) {
+        if self.jobs.bulk.pick(agent) {
+            self.count_bulk_review(cx);
+        }
+    }
+
+    /// Counts, off the UI thread, what the picked reviewer would read.
+    fn count_bulk_review(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let BulkRun::Choosing { agent, .. } = &self.jobs.bulk else {
+            return;
+        };
+        let agent = agent.clone();
+        cx.spawn(async move |this, cx| {
+            let (read_room, read_agent) = (room.clone(), agent.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::bulk_plan(&read_room, read_agent.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() == Some(room.as_path())
+                    && app.jobs.bulk.planned(agent.as_deref(), result)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Runs `roomia merge ai-review` on the counted jobs off the UI thread.
+    fn start_bulk_review(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some((agent, ids)) = self.jobs.bulk.start() else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    job_read::bulk_review(binary, &room, agent.as_deref(), &ids)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.jobs.bulk.finish();
+                let message = match result {
+                    Ok(done) => {
+                        let line = text::bulk_done(done.reviewed, done.failed);
+                        match done.why {
+                            Some(why) => format!("{line} {why}"),
+                            None => line,
+                        }
+                    }
+                    Err(error) => error,
+                };
+                app.show_toast(message, cx);
+                app.read_jobs(cx);
+                app.read_selected_room(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_overdue(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        if std::mem::replace(&mut self.jobs.asking_overdue, true) {
+            return;
+        }
+        let minutes = self.settings.jobs.review_overdue_minutes;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::ask_leader_overdue(&room, minutes) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.jobs.asking_overdue = false;
+                let message = match result {
+                    Ok(count) => text::sent_overdue(count),
+                    Err(error) => error,
+                };
+                app.show_toast(message, cx);
+                app.read_jobs(cx);
+                app.read_selected_room(cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// The filters above the history list: state, agent, reviewer and text.
@@ -1885,6 +2101,19 @@ impl RoomiaApp {
                 .child(text)
         };
         let row = || div().flex().flex_wrap().items_center().gap(px(s.small));
+        // What a model said, which is no party's review.
+        let auto_note = review.auto.as_ref().map(|auto| {
+            let (line, color) = if auto.cleared {
+                let reviewer = auto.reviewer.clone().unwrap_or_default();
+                (text::auto_cleared(&reviewer), c.faint)
+            } else {
+                (text::auto_escalated(&auto.reason), c.warn)
+            };
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(SharedString::from(line))
+        });
 
         let can_open = review.no_diff.is_none();
         let open = review_button(&theme, "job-open-diff", text::open_diff(), can_open)
@@ -1953,16 +2182,21 @@ impl RoomiaApp {
         }
         if status != Status::Review {
             // Its own row, after everything that was there, so nothing moves.
-            return block.when(review.revertible, |el| {
-                let command = idle.then_some(ReviewCommand::Revert);
-                el.child(row().child(self.command_button(
-                    id,
-                    "job-revert",
-                    text::revert(),
-                    command,
-                    cx,
-                )))
-            });
+            return block
+                .when(review.revertible, |el| {
+                    let command = idle.then_some(ReviewCommand::Revert);
+                    el.child(row().child(self.command_button(
+                        id,
+                        "job-revert",
+                        text::revert(),
+                        command,
+                        cx,
+                    )))
+                })
+                .when(review.asked_leader && status == Status::Done, |el| {
+                    el.child(hint(text::sent_to_leader()))
+                })
+                .when_some(auto_note, |el, note| el.child(note));
         }
 
         let typed = self.jobs.note.text().trim().to_owned();
@@ -2075,20 +2309,7 @@ impl RoomiaApp {
                         .child(text::line_notes(note_count)),
                 )
             })
-            .when_some(review.auto, |el, auto| {
-                let (line, color) = if auto.cleared {
-                    let reviewer = auto.reviewer.unwrap_or_default();
-                    (text::auto_cleared(&reviewer), c.faint)
-                } else {
-                    (text::auto_escalated(&auto.reason), c.warn)
-                };
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(color))
-                        .child(SharedString::from(line)),
-                )
-            })
+            .when_some(auto_note, |el, note| el.child(note))
     }
 
     /// A button that runs `command` on job `id`; without one it is drawn disabled.
@@ -2774,6 +2995,63 @@ mod text {
             "Automatic reviewer escalated: {reason}",
         )
         .replace("{reason}", reason)
+    }
+
+    pub fn review_all() -> &'static str {
+        t("jobs.bulk.review_all", "Review all with AI")
+    }
+
+    pub fn reviewing(count: usize) -> String {
+        t("jobs.bulk.reviewing", "Reviewing {count} job(s)...")
+            .replace("{count}", &count.to_string())
+    }
+
+    pub fn automatic() -> &'static str {
+        t("jobs.bulk.automatic", "Automatic")
+    }
+
+    pub fn counting() -> &'static str {
+        t("jobs.bulk.counting", "Counting the unreviewed jobs...")
+    }
+
+    pub fn bulk_count(jobs: usize, tokens: &str) -> String {
+        t(
+            "jobs.bulk.count",
+            "{jobs} job(s) to review, about {tokens} tokens.",
+        )
+        .replace("{jobs}", &jobs.to_string())
+        .replace("{tokens}", tokens)
+    }
+
+    pub fn bulk_skipped(count: usize) -> String {
+        t(
+            "jobs.bulk.skipped",
+            "{count} left for a person: security sensitive, no reviewer of another provider, or no diff to send.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
+    pub fn start_review() -> &'static str {
+        t("jobs.bulk.start", "Start review")
+    }
+
+    pub fn bulk_done(reviewed: usize, failed: usize) -> String {
+        t("jobs.bulk.done", "Reviewed {reviewed} job(s), {failed} failed.")
+            .replace("{reviewed}", &reviewed.to_string())
+            .replace("{failed}", &failed.to_string())
+    }
+
+    pub fn send_overdue(count: usize) -> String {
+        t("jobs.bulk.send_overdue", "Send overdue to leader ({count})")
+            .replace("{count}", &count.to_string())
+    }
+
+    pub fn sent_overdue(count: usize) -> String {
+        t(
+            "jobs.bulk.sent_overdue",
+            "Sent {count} overdue job(s) to the leader.",
+        )
+        .replace("{count}", &count.to_string())
     }
 
     pub fn drop_change() -> &'static str {

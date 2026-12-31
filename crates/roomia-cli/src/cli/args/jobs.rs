@@ -150,6 +150,19 @@ pub(crate) enum MergeAction {
         #[arg(long, default_value = "")]
         reason: String,
     },
+    /// Have one agent read every unreviewed job, waiting for review or landed. Without --apply
+    /// only print which jobs and about how many tokens. It approves and lands nothing. Leader or
+    /// user.
+    AiReview {
+        /// The reviewing agent; the automatic reviewer's choice without one.
+        #[arg(long, default_value = "")]
+        agent: String,
+        /// Call the agent.
+        #[arg(long)]
+        apply: bool,
+        /// Only these jobs, with --apply.
+        ids: Vec<String>,
+    },
     /// Choose what to do with a rejected job. Only from your own terminal.
     NextStep {
         id: String,
