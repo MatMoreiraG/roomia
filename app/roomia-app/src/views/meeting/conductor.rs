@@ -12,7 +12,7 @@ use std::{
     process::Command,
     sync::mpsc::{self, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -23,7 +23,7 @@ use gpui::{
 use roomia_core::{
     adapter::capture,
     leader_input::{self, Delivery, Outcome, Store, Target},
-    meeting::{Meeting, slots::Rooms},
+    meeting::{Actor, Meeting, Status, slots::Rooms},
 };
 use roomia_platform::lock;
 use serde::Deserialize;
@@ -36,6 +36,8 @@ use crate::state::{leader_status::MessageStage, memory_read};
 
 /// How often a waiting conductor looks at the meeting, its question and the leader.
 const POLL: Duration = Duration::from_secs(2);
+/// How long the leader may take for one decision before the conductor ends the meeting.
+const LEADER_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How often a running step is checked for its end.
 const STEP_TICK: Duration = Duration::from_millis(200);
 /// Only a stuck step runs this long. A guest call inside it has its own, shorter limits.
@@ -52,6 +54,8 @@ type Key = (PathBuf, String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Conducting,
+    /// A question was sent and the leader has not answered yet.
+    Waiting,
     /// It goes on by itself once the room has a leader that can be asked.
     NoLeader(String),
     /// The leader may not have this question. An answer can still arrive.
@@ -142,6 +146,24 @@ fn running(rooms: &Rooms) -> impl Iterator<Item = &Meeting> {
         .filter_map(|slot| slot.active.as_ref())
         .chain(&rooms.overflow)
         .filter(|meeting| meeting.phase().is_some())
+}
+
+/// Whether a wait that began at `since` has reached its limit by `now`.
+fn waited_out(since: Instant, now: Instant) -> bool {
+    now.duration_since(since) >= LEADER_WAIT
+}
+
+/// Ends a running meeting at its current position, as the person's End does.
+fn end_incomplete(room: &Path, id: &str) -> Result<(), String> {
+    let now = Utc::now();
+    Meeting::update(room, id, now, |meeting| {
+        if meeting.status() == Status::Running {
+            meeting.conclude_rounds(Actor::Person, now)?;
+        }
+        Ok(())
+    })
+    .map(drop)
+    .map_err(text)
 }
 
 /// The last event of a running meeting, 0 without one. `None` when the meeting is over.
@@ -284,6 +306,28 @@ enum Leader {
     Codex(u64),
 }
 
+/// Ends the meeting after waiting too long for the leader and shows the short reason.
+async fn stop_for_timeout(
+    this: &WeakEntity<RoomiaApp>,
+    cx: &mut AsyncApp,
+    key: &Key,
+    reason: &'static str,
+) -> Option<Phase> {
+    let (room, id) = key.clone();
+    match background(cx, move || end_incomplete(&room, &id)).await {
+        Ok(()) => {
+            let room = key.0.clone();
+            this.update(cx, |app, cx| {
+                app.show_toast(reason.to_owned(), cx);
+                app.refresh_planning(&room, cx);
+            })
+            .ok()?;
+            None
+        }
+        Err(error) => Some(Phase::Failed(error)),
+    }
+}
+
 /// Conducts the meeting until it is over (`None`) or cannot go on (the reason).
 async fn drive(
     this: &WeakEntity<RoomiaApp>,
@@ -297,6 +341,7 @@ async fn drive(
         move || last_event(&room, &id)
     };
     let mut misses = 0;
+    let mut no_leader_since: Option<Instant> = None;
     // The question this task tried to send. Getting it to send again means that it failed.
     let mut tried: Option<String> = None;
     loop {
@@ -305,8 +350,15 @@ async fn drive(
             Err(error) => return Some(Phase::Failed(error)),
         };
         let target = match leader(this, cx, room).await? {
-            Ok(target) => target,
+            Ok(target) => {
+                no_leader_since = None;
+                target
+            }
             Err(reason) => {
+                let since = *no_leader_since.get_or_insert_with(Instant::now);
+                if waited_out(since, Instant::now()) {
+                    return stop_for_timeout(this, cx, key, words::no_leader_timeout()).await;
+                }
                 show(this, cx, key, Phase::NoLeader(reason))?;
                 pause(cx, POLL).await;
                 continue;
@@ -376,6 +428,8 @@ async fn drive(
             }
         }
 
+        let waiting_since = Instant::now();
+        show(this, cx, key, Phase::Waiting)?;
         loop {
             pause(cx, POLL).await;
             let same = leader(this, cx, room)
@@ -389,8 +443,16 @@ async fn drive(
                 background(cx, move || look(&room, &id, before, &request)).await
             };
             match seen {
-                Ok(Seen::Waiting) => show(this, cx, key, Phase::Conducting)?,
+                Ok(Seen::Waiting) => {
+                    if waited_out(waiting_since, Instant::now()) {
+                        return stop_for_timeout(this, cx, key, words::leader_timeout()).await;
+                    }
+                    show(this, cx, key, Phase::Waiting)?;
+                }
                 Ok(Seen::Unconfirmed) => {
+                    if waited_out(waiting_since, Instant::now()) {
+                        return stop_for_timeout(this, cx, key, words::leader_timeout()).await;
+                    }
                     show(this, cx, key, Phase::Unconfirmed(request.clone()))?;
                 }
                 Ok(Seen::Moved) => break,
@@ -400,7 +462,12 @@ async fn drive(
                         .ok()?;
                     match stage {
                         // The terminal has not claimed it yet.
-                        Some(stage) if stage.busy() => {}
+                        Some(stage) if stage.busy() => {
+                            if waited_out(waiting_since, Instant::now()) {
+                                return stop_for_timeout(this, cx, key, words::leader_timeout())
+                                    .await;
+                            }
+                        }
                         Some(MessageStage::NotSent(reason)) => {
                             return Some(Phase::Failed(reason));
                         }
@@ -563,7 +630,7 @@ impl RoomiaApp {
         .detach();
     }
 
-    /// One line per running meeting of `room` that waits for the person, with its way on.
+    /// One line per running meeting of `room` with something to show, and its way on if it waits.
     pub(super) fn conductor_notices(&self, room: &Path, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = &self.theme;
         let c = &theme.colors;
@@ -576,51 +643,60 @@ impl RoomiaApp {
                 let phase = self.meetings.conductors.phase(room, meeting.id())?;
                 let (line, color, action) = match phase {
                     Phase::Conducting => return None,
-                    Phase::NoLeader(reason) => (words::waits(reason), c.warn, words::open_leader()),
-                    Phase::Unconfirmed(_) => {
-                        (words::unconfirmed().to_owned(), c.warn, words::ask_again())
-                    }
+                    Phase::Waiting => (words::waiting().to_owned(), c.muted, None),
+                    Phase::NoLeader(reason) => (
+                        words::waits(reason),
+                        c.warn,
+                        Some(words::open_leader()),
+                    ),
+                    Phase::Unconfirmed(_) => (
+                        words::unconfirmed().to_owned(),
+                        c.warn,
+                        Some(words::ask_again()),
+                    ),
                     Phase::Replaced(_) => (
                         words::replaced().to_owned(),
                         c.warn,
-                        words::ask_this_leader(),
+                        Some(words::ask_this_leader()),
                     ),
-                    Phase::Failed(reason) => (words::failed(reason), c.bad, words::try_again()),
+                    Phase::Failed(reason) => {
+                        (words::failed(reason), c.bad, Some(words::try_again()))
+                    }
                 };
                 let to_leader = matches!(phase, Phase::NoLeader(_));
-                let (room, id) = (room.to_owned(), meeting.id().to_owned());
-                let control = button(
-                    theme,
-                    SharedString::from(format!("meeting-recover-{}-{id}", room.display())),
-                    action,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if to_leader {
-                        this.toggle_planning(&room, window, cx);
-                    } else {
-                        this.recover_conductor(&room, &id, cx);
-                    }
-                }));
-                Some(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(s.pad_small))
-                        .px(px(s.pad))
-                        .py(px(s.tiny))
-                        .text_size(px(s.text_small))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(hsla(color))
-                                .child(format!("{}: {line}", headline(meeting))),
-                        )
-                        .child(div().flex_none().child(control))
-                        .into_any_element(),
-                )
+                let mut row = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .px(px(s.pad))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(hsla(color))
+                            .child(format!("{}: {line}", headline(meeting))),
+                    );
+                if let Some(action) = action {
+                    let (room, id) = (room.to_owned(), meeting.id().to_owned());
+                    let control = button(
+                        theme,
+                        SharedString::from(format!("meeting-recover-{}-{id}", room.display())),
+                        action,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if to_leader {
+                            this.toggle_planning(&room, window, cx);
+                        } else {
+                            this.recover_conductor(&room, &id, cx);
+                        }
+                    }));
+                    row = row.child(div().flex_none().child(control));
+                }
+                Some(row.into_any_element())
             })
             .collect()
     }
@@ -642,10 +718,22 @@ mod words {
         )
         .replace("{reason}", reason)
     }
+    pub fn leader_timeout() -> &'static str {
+        t(
+            "meeting.conductor_leader_timeout",
+            "The leader did not answer in 30 minutes. The meeting ended.",
+        )
+    }
     pub fn no_leader() -> &'static str {
         t(
             "meeting.conductor_no_leader",
             "No leader is running in this room.",
+        )
+    }
+    pub fn no_leader_timeout() -> &'static str {
+        t(
+            "meeting.conductor_no_leader_timeout",
+            "No leader was available for 30 minutes. The meeting ended.",
         )
     }
     pub fn not_ready() -> &'static str {
@@ -691,6 +779,12 @@ mod words {
         )
         .replace("{program}", program)
     }
+    pub fn waiting() -> &'static str {
+        t(
+            "meeting.conductor_waiting",
+            "Waiting for the leader's answer.",
+        )
+    }
     pub fn waits(reason: &str) -> String {
         t(
             "meeting.conductor_waits",
@@ -703,7 +797,7 @@ mod words {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use roomia_core::meeting::{Actor, Guest, Limits, Seat, Setup, Status};
+    use roomia_core::meeting::{Guest, Limits, Seat, Setup};
 
     use super::*;
 
@@ -762,6 +856,7 @@ mod tests {
         Meeting::update_running(room, &id, now, |meeting| meeting.start(Actor::Person, now))?;
         assert!(!conductors.begin(&key));
         for phase in [
+            Phase::Waiting,
             Phase::NoLeader("gone".into()),
             Phase::Unconfirmed("q".into()),
         ] {
@@ -843,6 +938,24 @@ mod tests {
         assert_eq!(seen(event)?, Seen::Unconfirmed);
         withdraw(room, "q").map_err(anyhow::Error::msg)?;
         assert_eq!(seen(event)?, Seen::Moved);
+        Ok(())
+    }
+
+    #[test]
+    fn a_deadline_ends_the_meeting_as_incomplete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        let since = Instant::now();
+        assert!(!waited_out(since, since + LEADER_WAIT - Duration::from_millis(1)));
+        assert!(waited_out(since, since + LEADER_WAIT));
+
+        end_incomplete(room, &id).map_err(anyhow::Error::msg)?;
+        let meeting = Meeting::load(room, &id)?;
+        assert_eq!(meeting.status(), Status::Concluded);
+        assert!(meeting.incomplete());
+        let rooms = Rooms::load(room)?;
+        assert!(rooms.slots.iter().all(|slot| slot.active.is_none()));
         Ok(())
     }
 
