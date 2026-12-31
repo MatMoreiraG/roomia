@@ -15,8 +15,8 @@ use super::{
     super::{
         RoomiaApp, hsla,
         widgets::{
-            Icon, button, icon, modal_backdrop, modal_buttons, modal_card, modal_title, pressable,
-            toggle, wrapped_tip,
+            Icon, button, focus_ring, icon, modal_backdrop, modal_buttons, modal_card,
+            modal_title, pressable, wrapped_tip,
         },
     },
     setup::{Glyph, glyph},
@@ -272,22 +272,19 @@ impl RoomiaApp {
 
         let room_switch = room.to_owned();
         let can_edit_row = div()
+            .id("planning-instructions-can-edit")
             .flex()
             .items_center()
             .gap(px(s.pad_small))
-            .child(
-                toggle(theme, "planning-instructions-can-edit", editor.can_edit)
-                    .when(editor.field == Field::CanEdit, |el| {
-                        el.border_color(hsla(c.accent_2))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(editor) = this.instructions_editor(&room_switch) {
-                            editor.can_edit = !editor.can_edit;
-                            editor.field = Field::CanEdit;
-                            cx.notify();
-                        }
-                    })),
-            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(editor) = this.instructions_editor(&room_switch) {
+                    editor.can_edit = !editor.can_edit;
+                    editor.field = Field::CanEdit;
+                    cx.notify();
+                }
+            }))
+            .child(check_box(theme, editor.can_edit, editor.field == Field::CanEdit))
             .child(div().text_color(hsla(c.text)).child(words::can_edit()))
             .child(
                 div()
@@ -296,27 +293,14 @@ impl RoomiaApp {
                     .child(words::read_only_hint()),
             );
 
-        let room_cancel = room.to_owned();
         let room_save = room.to_owned();
-        let buttons = modal_buttons(theme)
-            .child(
-                button(
-                    theme,
-                    "planning-instructions-cancel",
-                    words::cancel(),
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_instructions(&room_cancel, false, cx);
-                })),
-            )
-            .child(
-                button(theme, "planning-instructions-save", words::save(), true).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.close_instructions(&room_save, true, cx);
-                    }),
-                ),
-            );
+        let buttons = modal_buttons(theme).child(
+            button(theme, "planning-instructions-save", words::save(), true).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.close_instructions(&room_save, true, cx);
+                }),
+            ),
+        );
 
         let room_key = room.to_owned();
         let focus_click = editor.focus.clone();
@@ -488,6 +472,25 @@ fn labelled(theme: &Theme, label: &'static str, control: impl IntoElement) -> Di
         .child(control)
 }
 
+fn check_box(theme: &Theme, checked: bool, focused: bool) -> Div {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(s.button * 0.6))
+        .rounded(px(theme.radii.button * 0.5))
+        .border_1()
+        .border_color(hsla(if checked { c.accent_2 } else { c.line }))
+        .bg(hsla(if checked { c.accent_2 } else { c.raised }))
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.text))
+        .when(focused, |el| el.shadow(vec![focus_ring(theme)]))
+        .when(checked, |el| el.child("✓"))
+}
+
 /// A text box showing the selection and, when focused, the caret.
 fn input_box(
     theme: &Theme,
@@ -522,8 +525,8 @@ fn input_box(
         .flex_none()
         .px(px(s.pad_small))
         .rounded(px(theme.radii.button))
-        .border_1()
-        .border_color(hsla(if focused { c.accent } else { c.line }))
+        .border(px(if focused { 2.0 } else { 1.0 }))
+        .border_color(hsla(if focused { c.accent_2 } else { c.line }))
         .bg(hsla(c.raised))
         .cursor_text()
         .text_size(px(s.text))
@@ -546,9 +549,6 @@ mod words {
     }
     pub fn can_edit() -> &'static str {
         t("meeting.instructions_can_edit", "Can edit files")
-    }
-    pub fn cancel() -> &'static str {
-        t("meeting.instructions_cancel", "Cancel")
     }
     pub fn instructions() -> &'static str {
         t("meeting.instructions_open", "Instructions")
