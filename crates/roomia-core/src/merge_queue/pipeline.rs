@@ -205,8 +205,35 @@ fn queue_and_run(
             Ok(Batched::Again) => continue,
             Ok(Batched::No) => {}
             Err(error) => {
+                // Recovery needs the entry, but this call is over even if its process (e.g.
+                // the MCP server) lives on. Keep any split marks already written to disk.
                 guard.keep = true;
-                return Err(error);
+                let released = queue.rewrite(&path, |entry| {
+                    entry.pid = 0;
+                    entry.birth = None;
+                    entry.must_test = true;
+                    true
+                });
+                let error = match released {
+                    Ok(_) => error,
+                    Err(release) => error.context(
+                        t(
+                            "merge.release_entry_failed",
+                            "Could not release the queue entry. {error}",
+                        )
+                        .replace("{error}", &format!("{release:#}")),
+                    ),
+                };
+                // While we still hold the turn, finish blocking the job. Otherwise recovery
+                // could mistake the live process on a still-merging job for a retry.
+                let outcome = finish(jobs, log, pending, cancel, Err(error), false);
+                if let Err(error) = jobs.finish_merge(id, false, outcome.reason.clone()) {
+                    log.line(
+                        t("merge.finish_failed", "Could not finish the merge. {error}")
+                            .replace("{error}", &format!("{error:#}")),
+                    );
+                }
+                return Ok(outcome);
             }
         }
         let outcome = run_entry(step);

@@ -484,7 +484,14 @@ fn record_batch(
     }
     recording(&step.entry.id);
     let done = outcome(step.pending, &step.entry.id, step.log);
-    let done = finish(jobs, step.log, step.pending, step.cancel, Ok(done), false);
+    let done = finish(
+        jobs,
+        step.log,
+        step.pending,
+        step.cancel,
+        Ok(done),
+        !step.cancel.own,
+    );
     settled(&step.entry.id, settle(&step.entry.id, step.path));
     note(running.close());
     step.line(format!("finished recording the batch{}", stop_note()));

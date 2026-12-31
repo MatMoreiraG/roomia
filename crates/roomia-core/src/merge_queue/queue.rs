@@ -216,6 +216,10 @@ impl Entry {
     }
 
     pub(super) fn holder_alive(&self, room: &Path) -> bool {
+        // An owner that gave up the entry may still hold the job's runner lock.
+        if self.pid == 0 {
+            return false;
+        }
         let birth = jobs::birth_here(self.birth, self.boot);
         valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, birth)
     }

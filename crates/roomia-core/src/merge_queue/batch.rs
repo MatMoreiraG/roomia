@@ -240,8 +240,8 @@ impl Record {
         self.failed || self.split.is_some()
     }
 
-    fn finish_split(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<()> {
-        self.put_back(queue, why, marks)?;
+    fn finish_split(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<Option<Room>> {
+        let repair = self.put_back(queue, why, marks)?;
         if self.tests_failed() {
             roomia_platform::fs::sync_dir(&queue.dir)?;
         }
@@ -249,11 +249,11 @@ impl Record {
         if self.tests_failed() {
             roomia_platform::fs::sync_dir(&queue.dir)?;
         }
-        Ok(())
+        Ok(repair)
     }
 
     /// Makes the remaining members waiting entries again. A missing entry stays out.
-    fn put_back(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<()> {
+    fn put_back(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<Option<Room>> {
         for (index, (member, mark)) in self.members.iter().zip(marks).enumerate() {
             if self
                 .split
@@ -310,29 +310,43 @@ impl Record {
             }
         }
         if let Some(split) = &self.split {
-            self.publish_repair(queue, why, split)?;
+            return self.publish_repair(queue, why, split);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Publish the repair last. Its owner can start as soon as the entry disappears.
-    fn publish_repair(&self, queue: &Queue, why: &str, split: &RepairSplit) -> Result<()> {
+    fn publish_repair(
+        &self,
+        queue: &Queue,
+        why: &str,
+        split: &RepairSplit,
+    ) -> Result<Option<Room>> {
         let member = &self.members[split.culprit];
         let path = queue.dir.join(&member.entry);
-        if !read_entry(&path)?.is_some_and(|entry| entry.head == member.head) {
-            return Ok(());
+        let Some(entry) = read_entry(&path)? else {
+            // The owner may have stopped after publishing and removing the entry.
+            return Ok(member
+                .open_room(queue)
+                .ok()
+                .filter(|room| Jobs::new(room).batch_repair(&member.id).is_some()));
+        };
+        if entry.head != member.head {
+            return Ok(None);
         }
         let room = member.open_room(queue)?;
         let jobs = Jobs::new(&room);
         let note = self.blame(split.culprit, split.why.clone()).note();
         let repair = jobs::Repair::new(&member.head, split.run.clone(), note);
-        if jobs.save_batch_repair(&member.id, member.approved_at, repair)? {
+        let published = jobs.save_batch_repair(&member.id, member.approved_at, repair)?;
+        if published {
             MergeLog::new(&room, &member.id).line(format!(
                 "{why}. The failure points to this job ({}). Leaving the queue for repair.",
                 split.why
             ));
         }
-        queue.remove(&path)
+        queue.remove(&path)?;
+        Ok(published.then_some(room))
     }
 
     fn blame(&self, index: usize, why: String) -> Blamed {
@@ -510,12 +524,11 @@ fn remove(queue: &Queue) -> Result<()> {
     }
 }
 
-/// Finishes the batch an earlier turn holder left behind, if there is one: every member ends
-/// either landed and marked done, or as an ordinary queue entry. It runs no tests and moves
-/// no branch. An error leaves the record as it is and stops the merge that called this.
-pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<()> {
+/// Finishes the batch an earlier turn holder left behind, without testing or moving the branch.
+/// Returns the room of the one possible repair so the caller can restart it.
+pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<Option<Room>> {
     let Some(mut record) = read(queue)? else {
-        return Ok(());
+        return Ok(None);
     };
     let project = roomia_platform::fs::canonicalize(room.workspace())?;
     let landed = match record.stage {
@@ -561,7 +574,8 @@ pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<()> {
         }
         queue.remove(&queue.dir.join(&record.members[index].entry))?;
     }
-    remove(queue)
+    remove(queue)?;
+    Ok(None)
 }
 
 /// A batch this process works on. Dropping it leaves the record for [`recover`], like a crash.
@@ -774,7 +788,7 @@ impl<'a> Batch<'a> {
             self.save_failure()?;
         }
         let why = "the tests of the batch with this job failed";
-        self.record.finish_split(self.queue, why, &marks)
+        self.record.finish_split(self.queue, why, &marks).map(drop)
     }
 
     /// Saves that the tests failed, so that a crash while the members go back cannot lose it.

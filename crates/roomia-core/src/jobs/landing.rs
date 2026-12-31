@@ -810,14 +810,20 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn skip_batch_repair(&self, id: &str, head: &str) -> Result<()> {
+    /// A failed repair may still go to its own gate, unless it was stopped or broke a rule.
+    pub(crate) fn skip_batch_repair(&self, id: &str, head: &str) -> Result<bool> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        if save_batch_answer(&mut job, RepairAnswer::from_reply(head.into(), ""), None) {
-            self.save(&job)?;
-            roomia_platform::fs::sync_dir(&self.0)?;
+        if job.stopping
+            || job.violation.is_some()
+            || !matches!(job.status, Status::Running | Status::Merging)
+            || !save_batch_answer(&mut job, RepairAnswer::from_reply(head.into(), ""), None)
+        {
+            return Ok(false);
         }
-        Ok(())
+        self.save(&job)?;
+        roomia_platform::fs::sync_dir(&self.0)?;
+        Ok(true)
     }
 
     /// Counts a failed merge queue test run of the job and decides what follows (#350). Rounds
@@ -1317,8 +1323,16 @@ impl Jobs {
             // outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
+            // A failed batch split can leave a blocked job with a recoverable entry.
+            // Acceptance alone can also mean nothing moved. Only a recorded landing
+            // supersedes a block for a reason other than an interrupted merge.
+            let recovered_landing = job.status == Status::Blocked
+                && outcome.recovered
+                && landed
+                && landing_commit(&merge).is_some();
             let merging = job.status == Status::Merging;
             if ((merging || interrupted) && (landed || outcome.recovered))
+                || recovered_landing
                 || (outcome.outside.is_some() && (merging || job.status == Status::Blocked))
                 || cancelled_after_landing
             {

@@ -1,4 +1,5 @@
 use super::*;
+use roomia_i18n::t;
 
 /// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
 /// the job (`Jobs::record_merge`). Never fails: every problem is an outcome, and an outcome
@@ -74,7 +75,14 @@ pub(super) fn process_and_fix_with(
     let mut turn: Option<adapter::Turn> = None;
     loop {
         if let Some(repair) = jobs.batch_repair(id) {
-            if let Some(fixed) = repair_batch_failure(room, jobs, id, fixer, &log, &repair)? {
+            let fixed = repair_batch_failure(room, jobs, id, fixer, &log, &repair)?;
+            // Check the original commit again even when recovery found the skip already saved.
+            let check_original = fixed.is_none()
+                && repair
+                    .answer
+                    .as_ref()
+                    .is_none_or(|answer| !answer.declined && answer.head == repair.head);
+            if let Some(fixed) = fixed {
                 pending = PendingMerge::load(room, id)?;
                 turn = Some(match turn {
                     Some(first) => first.followed_by(fixed),
@@ -82,6 +90,35 @@ pub(super) fn process_and_fix_with(
                 });
             }
             jobs.enter_merge(id)?;
+            if check_original {
+                // Do not seal a failed turn's partial edits into a new candidate.
+                let unchanged = pending.head == repair.head
+                    && pending
+                        .worktree
+                        .sealed_head()
+                        .is_ok_and(|head| head == repair.head)
+                    && pending.worktree.ensure_no_untracked_files(&[]).is_ok();
+                if !unchanged {
+                    let cancel = Cancel {
+                        room: room.path(),
+                        id,
+                        own: true,
+                    };
+                    let outcome = MergeOutcome::new(
+                        MergeState::Parked,
+                        t(
+                            "merge.batch_repair_changed",
+                            "Roomia could not verify the original commit in the checkout after the batch repair. Nothing landed. Review the checkout before running `roomia merge retry`.",
+                        ),
+                    );
+                    return Ok(Settled {
+                        outcome: finish(jobs, &log, &pending, &cancel, Ok(outcome), false),
+                        turn,
+                        check: None,
+                    });
+                }
+                log.line(t("merge.solo_gate", "Running the gate on this job alone."));
+            }
             if let Some(answer) = jobs.batch_repair(id).and_then(|repair| repair.answer) {
                 if answer.declined && pending.head != repair.head {
                     ensure!(
@@ -289,11 +326,12 @@ fn repair_batch_failure(
     let mut prompt = match next {
         Next::Resume(prompt) => prompt,
         Next::Ended(check) => {
-            log.line(format!(
-                "{}. Running the gate on this job alone.",
+            ensure!(
+                jobs.skip_batch_repair(id, &repair.head)?,
+                "{}",
                 check.reason
-            ));
-            jobs.skip_batch_repair(id, &repair.head)?;
+            );
+            log.line(check.reason);
             return Ok(None);
         }
     };
@@ -309,19 +347,22 @@ fn repair_batch_failure(
     }
     log.line("waiting for a chair to repair the batch failure");
     let number = rounds.resumes;
-    jobs.begin_fix(id, rounds)?;
-    log.line(format!(
-        "asking the agent to fix the batch failure in fix round {number}"
-    ));
-    let turn = match (fixer.resume)(room, id, &prompt) {
+    let attempt = jobs.begin_fix(id, rounds).and_then(|()| {
+        log.line(format!(
+            "asking the agent to fix the batch failure in fix round {number}"
+        ));
+        (fixer.resume)(room, id, &prompt)
+    });
+    let turn = match attempt {
         Ok(turn) => turn,
-        // As when no session can be resumed: the job's own gate decides, and blocks it if it fails.
-        Err(error) if error.is::<adapter::NoAccount>() => {
-            log.line(format!("{error:#}. Running the gate on this job alone."));
-            jobs.skip_batch_repair(id, &repair.head)?;
+        // The batch only suggested this job. A failed attempt is no verdict on its commit.
+        Err(error) => {
+            if jobs::check_cancelled().is_err() || !jobs.skip_batch_repair(id, &repair.head)? {
+                return Err(error);
+            }
+            log.line(format!("{error:#}"));
             return Ok(None);
         }
-        Err(error) => return Err(error),
     };
     let answer = jobs
         .batch_repair(id)
