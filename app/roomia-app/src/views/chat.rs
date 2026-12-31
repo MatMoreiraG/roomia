@@ -248,24 +248,15 @@ impl ChatController {
         let Some(view) = self.restore.take() else {
             return;
         };
-        if view.follow {
-            return;
+        if let Some(scroll) = view.place(&mut self.state) {
+            self.scroll.set_offset(point(px(0.0), px(-scroll)));
         }
-        self.state.scroll = view.scroll;
-        self.state.new_messages = view.new_messages || self.state.last_row() != view.last_row;
-        self.scroll.set_offset(point(px(0.0), px(-view.scroll)));
     }
 
     /// How the conversation is left now.
     fn kept_view(&self) -> KeptView {
-        KeptView {
-            expanded: self.state.expanded().clone(),
-            scroll: -f32::from(self.scroll.offset().y),
-            // Earlier pages are not kept, so their scroll position means nothing later.
-            follow: self.state.follow_tail || self.history.is_some(),
-            new_messages: self.state.new_messages,
-            last_row: self.state.last_row(),
-        }
+        let scroll = -f32::from(self.scroll.offset().y);
+        KeptView::leave(&self.state, self.history.as_ref(), scroll)
     }
 
     /// Seconds since the job started, until it finished. Returns whether the shown value changed.
@@ -1021,8 +1012,7 @@ impl RoomiaApp {
         let mut state = self.previews.new_state(&room, &job_id, origin.name());
         let restore = self.center.dock.kept(&room, &job_id).cloned();
         if let Some(view) = &restore {
-            state.set_expanded(view.expanded.clone());
-            state.follow_tail = view.follow;
+            view.open(&mut state);
         }
         self.chat = Some(ChatController {
             state,
@@ -1686,6 +1676,7 @@ impl RoomiaApp {
                 {
                     chat.check_now = true;
                     if saved {
+                        chat.restore = None;
                         chat.state.follow();
                         chat.scroll.scroll_to_bottom();
                     }
@@ -1814,12 +1805,14 @@ impl RoomiaApp {
             ChatEvent::ScrollToBottom => {
                 chat.history = None;
                 chat.loading = false;
+                chat.restore = None;
                 chat.state.follow();
                 chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
             ChatEvent::Scrolled => {
-                if chat.history.is_some() {
+                // Until the kept place is restored, the view's position is not the person's.
+                if chat.history.is_some() || chat.restore.is_some() {
                     return;
                 }
                 let before = (chat.state.follow_tail, chat.state.new_messages);
