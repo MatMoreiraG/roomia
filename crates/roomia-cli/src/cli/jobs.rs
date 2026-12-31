@@ -288,6 +288,7 @@ pub(crate) fn job_command(
         (until.is_none() && more.is_empty()) || id == "wait",
         "several job ids and --until require job wait"
     );
+    let terminal = !json && io::stdout().is_terminal();
     match id.as_str() {
         "cancel" => println!(
             "{}",
@@ -318,15 +319,22 @@ pub(crate) fn job_command(
         }
         "wait" => {
             let first = target.as_deref().context("missing job id to wait for")?;
-            if more.is_empty() {
-                // One id keeps the plain result output.
-                println!("{}", jobs.wait(first, timeout)?);
+            let result = if more.is_empty() {
+                jobs.wait(first, timeout)
             } else {
                 let ids: Vec<&str> = std::iter::once(first)
                     .chain(more.iter().map(String::as_str))
                     .collect();
                 let all = until == Some(WaitUntil::All);
-                println!("{}", jobs.wait_many(&ids, all, timeout)?);
+                jobs.wait_many(&ids, all, timeout)
+            };
+            match result {
+                Ok(value) if terminal => println!("{}", wait_text(&value, &room)),
+                Ok(value) => println!("{value}"),
+                Err(error) if terminal && io::stderr().is_terminal() => {
+                    return Err(super::call::cli_error(error, "AGENT", true));
+                }
+                Err(error) => return Err(error),
             }
         }
         _ => {
@@ -336,7 +344,7 @@ pub(crate) fn job_command(
                 let id = status["id"].as_str().context("missing job id")?;
                 status["result"] = jobs.result(&format!("id {id}"))?;
             }
-            if json || !io::stdout().is_terminal() {
+            if !terminal {
                 println!("{status}");
             } else {
                 println!("{}", job_text(&status, &room));
@@ -498,17 +506,50 @@ pub(crate) fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What to say when work landed and no test command was there to check it.
-pub(crate) fn untested_note(merge: &serde_json::Value, room: &Room) -> Option<String> {
-    let reason = merge["reason"]
-        .as_str()
-        .filter(|reason| reason.starts_with("no test command"))?;
-    (merge["state"] == "accepted_unverified").then(|| {
-        format!(
+/// A single wait returns the result directly. A group wait wraps each result with its ID.
+fn wait_text(value: &serde_json::Value, room: &Room) -> String {
+    let Some(finished) = value["finished"].as_array() else {
+        return job_text(value, room);
+    };
+    let mut lines: Vec<_> = finished
+        .iter()
+        .map(|job| job_text(&job["result"], room))
+        .collect();
+    if let Some(pending) = value["pending"].as_array().filter(|ids| !ids.is_empty()) {
+        let ids = pending
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        lines.push(format!("Still waiting for {}", ids.join(", ")));
+    }
+    lines.join("\n\n")
+}
+
+pub(crate) fn untested_note(
+    merge: &serde_json::Value,
+    room: &Room,
+    terminal: bool,
+) -> Option<String> {
+    if merge["state"] != "accepted_unverified" {
+        return None;
+    }
+    let reason = merge["reason"].as_str().unwrap_or_default();
+    if reason.starts_with("no test command") {
+        return Some(format!(
             "Nothing was tested: {reason}. Set `command` under [tests] in {}, or run `roomia \
              tests detect --write`.",
             room.path().join("room.toml").display()
-        )
+        ));
+    }
+    terminal.then(|| {
+        if reason.is_empty() {
+            "Changes landed without tests.".to_owned()
+        } else {
+            format!(
+                "Changes landed without tests. {}",
+                super::call::terminal_notice(reason)
+            )
+        }
     })
 }
 
@@ -529,7 +570,9 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
         .chars()
         .take(100)
         .collect();
-    lines.push(format!("task: {task}"));
+    if !task.is_empty() {
+        lines.push(format!("task: {task}"));
+    }
     if let Some(error) = job["error"].as_str() {
         match error.split_once("Job worktree retained at ") {
             Some((before, kept)) => {
@@ -539,18 +582,23 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
                     .min()
                     .map_or("", |at| &kept[at..]);
                 let path = kept
-                    .split([' ', '\n'])
-                    .next()
-                    .unwrap_or_default()
+                    .split_once(" (nothing to save)")
+                    .or_else(|| kept.split_once(" on "))
+                    .map_or(kept, |(path, _)| path)
                     .trim_matches('\'');
-                lines.push(format!("error: {before}{cause}"));
+                let message =
+                    super::call::cli_words(&format!("{before}{cause}"), text("agent"), true);
+                lines.push(format!("error: {message}"));
                 lines.push(if kept.contains(" (nothing to save). Git steps: ") {
                     format!("checkout kept at {path} (nothing to save)")
                 } else {
                     format!("checkout kept at {path}; Git steps: roomia job {id} --recover")
                 });
             }
-            None => lines.push(format!("error: {error}")),
+            None => lines.push(format!(
+                "error: {}",
+                super::call::cli_words(error, text("agent"), true)
+            )),
         }
     }
     lines.extend(job["message"].as_str().map(str::to_owned));
@@ -561,19 +609,20 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
     {
         lines.push(format!("latest: {last}"));
     }
-    let result = &job["result"];
+    let result = job.get("result").unwrap_or(job);
     let merge = if result["merge"].is_null() {
         &job["merge"]
     } else {
         &result["merge"]
     };
-    if let Some(state) = merge["state"].as_str() {
+    if let Some(note) = untested_note(merge, room, true) {
+        lines.push(note);
+    } else if let Some(state) = merge["state"].as_str() {
         let reason = merge["reason"]
             .as_str()
             .map_or_else(String::new, |reason| format!(": {reason}"));
         lines.push(format!("merge: {state}{reason}"));
     }
-    lines.extend(untested_note(merge, room));
     if let Some(warning) = result["warning"]
         .as_str()
         .and_then(|text| text.lines().next())
@@ -717,6 +766,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wait_shows_replies_pending_jobs_and_why_tests_were_skipped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let result = json!({"id": "a", "text": "First line\nSecond line",
+            "merge": {"state": "accepted_unverified", "reason": "documentation only"}});
+        let single = wait_text(&result, &room);
+        assert!(single.contains("Changes landed without tests. documentation only"));
+        assert!(!single.contains("tests detect"));
+        assert!(untested_note(&result["merge"], &room, false).is_none());
+        let group = json!({"finished": [{"id": "a", "result": result}], "pending": ["b", "c"]});
+        let shown = wait_text(&group, &room);
+        assert!(shown.contains("First line\nSecond line"));
+        assert!(shown.contains("Still waiting for b, c"));
+        Ok(())
+    }
+
+    #[test]
+    fn job_shows_test_setup_only_for_missing_commands() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let mut job = json!({"id": "a", "result": {"merge": {
+            "state": "accepted_unverified", "reason": "no test command configured"
+        }}});
+        assert!(job_text(&job, &room).contains("roomia tests detect --write"));
+        job["result"]["merge"]["state"] = json!("accepted");
+        assert!(!job_text(&job, &room).contains("Nothing was tested"));
+        Ok(())
+    }
+
     /// #394: a kept checkout with nothing to save offers no recovery steps.
     #[test]
     fn job_text_offers_git_steps_only_when_there_is_work_to_recover() -> Result<()> {
@@ -734,6 +813,8 @@ mod tests {
         );
         assert!(!nothing.contains("--recover"), "{nothing}");
 
+        let spaced = text("'/my work' (nothing to save). Git steps: `roomia job a --recover`");
+        assert!(spaced.contains("checkout kept at /my work (nothing to save)"));
         let saved = text("/w on roomia/a.\nInspect it with `git -C /w status`");
         assert!(saved.contains("roomia job a --recover"), "{saved}");
         Ok(())
