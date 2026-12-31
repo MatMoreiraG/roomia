@@ -262,6 +262,8 @@ pub(crate) fn login_check_command(program: &OsStr) -> Command {
     cmd
 }
 
+/// Sets no priority of its own, as the leader and the app call this too. A CLI started by a job
+/// runner inherits the runner's low priority (`process::detach_background`, issue 431).
 fn spawn_command(cmd: &mut Command) -> std::io::Result<GroupChild> {
     #[cfg(unix)]
     {

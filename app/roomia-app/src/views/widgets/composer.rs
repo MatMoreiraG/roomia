@@ -78,6 +78,10 @@ const SEND_BUTTON_PX: f32 = 30.0;
 const MIN_TEXT_AREA_PX: f32 = 27.0;
 /// Minimum line height so single-line height matches the mockup (~24–27 px).
 const MIN_LINE_HEIGHT_PX: f32 = 24.0;
+/// Size of the draft and placeholder text, as in the mockup.
+const TEXT_SIZE_PX: f32 = 16.0;
+/// Share of the faint colour in the placeholder; the rest is the text colour.
+const PLACEHOLDER_FAINT_SHARE: f32 = 0.78;
 /// Width of the caret bar in pixels.
 const CARET_WIDTH_PX: f32 = 2.0;
 /// Width of the subtle vertical scrollbar thumb when content overflows.
@@ -871,7 +875,7 @@ impl Element for ComposerTextElement {
                 let view = composer.read(cx);
                 let line_height_f32 = view.line_height_px();
                 let line_height = px(line_height_f32);
-                let font_size = px(view.theme.sizes.text_label);
+                let font_size = px(TEXT_SIZE_PX);
                 let c = &view.theme.colors;
                 let (_, visual_lines, _) = shape_paragraphs(
                     view.state.text(),
@@ -880,7 +884,7 @@ impl Element for ComposerTextElement {
                     font_size,
                     line_height,
                     hsla(c.text),
-                    hsla(c.faint),
+                    hsla(c.faint.mix(c.text, PLACEHOLDER_FAINT_SHARE)),
                     view.state.marked_range(),
                     wrap_width,
                     window,
@@ -905,13 +909,13 @@ impl Element for ComposerTextElement {
         let c = &view.theme.colors;
         let line_height_f32 = view.line_height_px();
         let line_height = px(line_height_f32);
-        let font_size = px(view.theme.sizes.text_label);
+        let font_size = px(TEXT_SIZE_PX);
         let text_color = if view.state.is_disabled() {
             hsla(c.muted)
         } else {
             hsla(c.text)
         };
-        let placeholder_color = hsla(c.faint);
+        let placeholder_color = hsla(c.faint.mix(c.text, PLACEHOLDER_FAINT_SHARE));
         let text_owned = view.state.text().to_owned();
         let selection = view.state.selected_range();
         let cursor = view.state.cursor();
@@ -1390,7 +1394,7 @@ impl Render for Composer {
             .when(can_send, |el| {
                 el.bg(hsla(c.accent))
                     .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.accent_2)))
+                    .hover(|style| style.bg(hsla(c.accent.brightness(1.12))))
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
             })
             .when(!can_send, |el| el.bg(hsla(c.hover)))
