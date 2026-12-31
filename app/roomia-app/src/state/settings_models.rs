@@ -84,6 +84,18 @@ pub mod text {
         )
     }
 
+    pub fn choose_model() -> &'static str {
+        t("settings.models.choose_model", "Choose a model")
+    }
+
+    pub fn more_marked(count: usize) -> String {
+        t(
+            "settings.models.more_marked",
+            "{count} more marked models. Choose one above to edit it.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
     pub fn loading() -> &'static str {
         t("settings.models.loading", "Reading models…")
     }
@@ -216,6 +228,29 @@ impl PermissionRow {
     }
 }
 
+/// The longest model list an account block shows whole, and the most marked models a longer
+/// one keeps in view.
+pub const LISTED_MODELS: usize = 8;
+
+/// The model rows an account block draws, and how many marked ones it leaves out. A list longer
+/// than [`LISTED_MODELS`] is reached through the model selector: only the chosen model and then
+/// the marked or unavailable ones stay in view.
+pub fn shown_models<'a>(
+    models: &'a [PermissionRow],
+    picked: Option<&str>,
+) -> (Vec<&'a PermissionRow>, usize) {
+    if models.len() <= LISTED_MODELS {
+        return (models.iter().collect(), 0);
+    }
+    let is_picked = |row: &&PermissionRow| Some(row.id.as_str()) == picked;
+    let mut marked = models
+        .iter()
+        .filter(|row| !is_picked(row) && (row.explicit.is_some() || row.unavailable));
+    let mut shown: Vec<_> = models.iter().filter(is_picked).collect();
+    shown.extend(marked.by_ref().take(LISTED_MODELS));
+    (shown, marked.count())
+}
+
 /// One expandable block per account.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccountModelsBlock {
@@ -299,6 +334,8 @@ pub struct PinState {
 pub struct ModelsUiState {
     /// Accounts whose block is currently expanded.
     pub expanded: BTreeSet<String>,
+    /// The model chosen in each account's selector.
+    pub picked: BTreeMap<String, String>,
     /// Refreshed account catalogs loaded off the UI thread (`None` while first load runs).
     pub catalogs: Option<BTreeMap<String, AccountCatalog>>,
     /// Pin state for the current room, loaded alongside catalogs.
@@ -306,6 +343,14 @@ pub struct ModelsUiState {
 }
 
 impl ModelsUiState {
+    /// Keeps the selector's choice for `account`; `None` clears it.
+    pub fn pick(&mut self, account: &str, model: Option<String>) {
+        match model {
+            Some(model) => self.picked.insert(account.to_owned(), model),
+            None => self.picked.remove(account),
+        };
+    }
+
     pub fn toggle(&mut self, account: &str) {
         if !self.expanded.remove(account) {
             self.expanded.insert(account.to_owned());
@@ -1050,6 +1095,68 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, content).unwrap();
         (dir, path)
+    }
+
+    fn model_rows(count: usize) -> Vec<PermissionRow> {
+        (0..count)
+            .map(|index| PermissionRow {
+                id: format!("m{index}"),
+                label: format!("m{index}"),
+                explicit: None,
+                builtin: ModelPermission::Ask,
+                effective: ModelPermission::Ask,
+                unavailable: false,
+            })
+            .collect()
+    }
+
+    fn ids<'a>(rows: &[&'a PermissionRow]) -> Vec<&'a str> {
+        rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_short_model_list_shows_whole() {
+        let rows = model_rows(LISTED_MODELS);
+        let (shown, hidden) = shown_models(&rows, Some("m3"));
+        assert_eq!(shown.len(), LISTED_MODELS);
+        assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn a_long_model_list_shows_the_chosen_and_marked_models_only() {
+        let mut rows = model_rows(500);
+        assert_eq!(shown_models(&rows, None), (Vec::new(), 0));
+        rows[7].explicit = Some(ModelPermission::Direct);
+        rows[9].unavailable = true;
+        let (shown, hidden) = shown_models(&rows, Some("m400"));
+        assert_eq!(ids(&shown), ["m400", "m7", "m9"]);
+        assert_eq!(hidden, 0);
+        // A chosen model that is also marked is listed once.
+        assert_eq!(ids(&shown_models(&rows, Some("m7")).0), ["m7", "m9"]);
+    }
+
+    #[test]
+    fn many_marked_models_are_capped_and_counted() {
+        let mut rows = model_rows(300);
+        for row in &mut rows {
+            row.explicit = Some(ModelPermission::Direct);
+        }
+        let (shown, hidden) = shown_models(&rows, Some("m299"));
+        assert_eq!(shown.len(), LISTED_MODELS + 1);
+        assert_eq!(shown[0].id, "m299");
+        assert_eq!(hidden, 300 - LISTED_MODELS - 1);
+    }
+
+    #[test]
+    fn each_account_keeps_its_own_chosen_model() {
+        let mut ui = ModelsUiState::default();
+        ui.pick("claude", Some("opus".into()));
+        ui.pick("codex", Some("astra".into()));
+        ui.pick("claude", None);
+        assert_eq!(
+            ui.picked,
+            BTreeMap::from([("codex".to_owned(), "astra".to_owned())])
+        );
     }
 
     #[test]

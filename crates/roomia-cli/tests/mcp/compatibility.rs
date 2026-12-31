@@ -681,7 +681,7 @@ fn copilot_saved_work() -> Result<()> {
     f.install("copilot", &format!("echo after > probe.txt\n{MONTHLY}"))?;
     // Give the router a real second choice. The stop must keep the job on Copilot.
     f.routing("[copilot]\nweight = 10\n[codex]\nweight = 1\n")?;
-    let args = json!({"tier":"light","model":"auto","read_only":false,"paths":["probe.txt"],"worktree":true,"background":true});
+    let args = json!({"model":"auto","read_only":false,"paths":["probe.txt"],"worktree":true,"background":true});
     let dry = f.preview("auto", "junior", args.clone())?;
     assert_eq!(dry["attempts"][0]["agent"], "copilot", "{dry}");
     assert_eq!(dry["attempts"][1]["agent"], "codex", "{dry}");

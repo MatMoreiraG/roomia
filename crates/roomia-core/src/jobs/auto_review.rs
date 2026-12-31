@@ -10,7 +10,6 @@ use crate::{
     call_policy::MergePolicy,
     instances::{self, Instance},
     roles::Role,
-    route::Tier,
 };
 
 /// A diff with more changed lines, or more changed files, than these is risky by its size.
@@ -217,8 +216,8 @@ struct Picked {
     model: Option<String>,
 }
 
-/// The agent `[merge] auto_review_agent` names, or else a light agent with quota left, one that
-/// does not list the heavy tier first. Either way of another provider than `author`.
+/// The agent `[merge] auto_review_agent` names, or else the agent with quota left of the highest
+/// weight. Either way of another provider than `author`.
 fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Picked> {
     let settings = Settings::load(room.path())?;
     let adapter_of = |agent: &str| -> Result<String> {
@@ -249,10 +248,10 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
     }
     let mut candidates = Vec::new();
     for agent in crate::vault::garden::review_agents(room)? {
-        let Some((tiers, _, weight)) = settings.ranking(&agent.agent) else {
+        let Some((_, weight)) = settings.ranking(&agent.agent) else {
             continue;
         };
-        if !agent.quota_left || !tiers.contains(&Tier::Light) {
+        if !agent.quota_left {
             continue;
         }
         if crate::pin::reserved_elsewhere(room, &agent.agent).is_some() {
@@ -268,23 +267,21 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
             continue;
         }
         candidates.push((
-            agent.heavy,
-            std::cmp::Reverse(weight),
+            weight,
             Picked {
                 agent: agent.agent,
                 model,
             },
         ));
     }
-    // Stable: agents that tie keep their order, strongest first.
-    candidates.sort_by_key(|(heavy, weight, _)| (*heavy, *weight));
+    // Stable: agents that tie keep their order.
+    candidates.sort_by_key(|(weight, _)| std::cmp::Reverse(*weight));
     candidates
         .into_iter()
         .next()
-        .map(|(_, _, reviewer)| reviewer)
+        .map(|(_, reviewer)| reviewer)
         .context(
-            "no light agent of another provider has quota left; [merge] auto_review_agent can name \
-             one",
+            "no agent of another provider has quota left; [merge] auto_review_agent can name one",
         )
 }
 

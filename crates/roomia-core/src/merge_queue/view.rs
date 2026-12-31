@@ -35,6 +35,7 @@ pub(crate) fn snapshot_with_records(
     let mut length = 0;
     let mut testing = None;
     let mut entries = Vec::new();
+    let batch = batch::running_members(&queue);
     for path in queue.line()? {
         if let Some(entry) = read_entry(&path)? {
             if !valid_id(&entry.id) {
@@ -45,7 +46,10 @@ pub(crate) fn snapshot_with_records(
                 length += 1;
                 continue;
             };
-            let alive = entry.holder_alive(&room_path);
+            // The batch's owner works on every member, whatever became of a member's process.
+            let batched = matches!(entry.state, EntryState::Testing | EntryState::Landing)
+                && batch.contains(&file_name(&path));
+            let alive = batched || entry.holder_alive(&room_path);
             let here = room_path == room.path();
             if here {
                 if outside.iter().any(|known| known.id == entry.id) {
@@ -87,6 +91,7 @@ pub(crate) fn snapshot_with_records(
                     _ => QueuedState::Queued,
                 },
                 head: entry.head,
+                batch: batched,
             });
         }
     }

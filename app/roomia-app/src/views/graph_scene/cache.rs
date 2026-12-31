@@ -8,8 +8,11 @@ use super::*;
 /// layout at rest; those frames reuse the scene and its paths.
 #[derive(Default)]
 pub(in crate::views) struct SceneCache {
+    pub(in crate::views) nav: super::super::memory_graph::GraphNav,
     base: Option<BaseEntry>,
     kept: Option<(u64, memory::SceneViewStamp, Rc<Scene>)>,
+    /// The last frame of the 3D shape view (see `shape_scene`).
+    pub(super) shape: Option<shape_scene::ShapeKept>,
     /// How many bases were made, read by the tests.
     pub(super) base_builds: u64,
 }
@@ -47,9 +50,17 @@ impl BaseKey {
 }
 
 impl SceneCache {
+    /// A shape's paths depend only on the edges and window origin. Label and
+    /// region hover changes can share them outright, including their tessellation.
+    pub(super) fn reuse_shape_edges(scene: &mut Scene, prior: &Scene) {
+        scene.edges.clone_from(&prior.edges);
+        scene.paths.clone_from(&prior.paths);
+    }
+
     /// What the kept scene holds, for the memory log. Paths are what the GPU is handed.
     pub(in crate::views) fn sizes(&self) -> Vec<(&'static str, u64)> {
-        let Some((_, _, scene)) = &self.kept else {
+        let flat = self.kept.as_ref().map(|(_, _, scene)| scene);
+        let Some(scene) = flat.or_else(|| self.shape.as_ref().map(|kept| &kept.scene)) else {
             return Vec::new();
         };
         let paths = scene.paths.borrow().as_ref().map_or(0, |(_, paths)| {
@@ -66,7 +77,7 @@ impl SceneCache {
         });
         let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
         [
-            ("scene_nodes", scene.nodes.len()),
+            ("scene_nodes", scene.nodes.len() + scene.decorative.len()),
             (
                 "scene_labels",
                 scene.labels.len() + scene.region_labels.len(),

@@ -104,8 +104,9 @@ impl SettingsWindow {
             } else {
                 s.pad + s.small
             }))
-            .pt(px(if titled { 8.0 } else { header_pad_y }))
-            .pb(px(header_pad_y))
+            // Under a page title the path sits close, as the mockup's h2 does over its rows.
+            .pt(px(if titled { 0.0 } else { header_pad_y }))
+            .pb(px(if titled { 8.0 } else { header_pad_y }))
             .border_b_1()
             .border_color(hsla(c.line_soft))
             .child(

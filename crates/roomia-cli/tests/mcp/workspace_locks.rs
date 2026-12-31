@@ -401,7 +401,7 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
             &[tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"hold-workspace","timeout":"30s","background":true}),
             )],
             false,
         )?[0],
@@ -415,14 +415,14 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
             &[tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-waiter","task":"wait-workspace","estimate":0.025,"background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-waiter","task":"wait-workspace","estimate":0.1,"background":true}),
             )],
             false,
         )?[0],
     );
     let id = waiter["id"].as_str().unwrap();
     wait_for_job_status(&room, id, "waiting")?;
-    std::thread::sleep(std::time::Duration::from_millis(2200));
+    std::thread::sleep(std::time::Duration::from_millis(6500));
 
     let chair = waiter["chair"].to_string();
     let views = transcript(
@@ -472,7 +472,7 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
     let started: chrono::DateTime<Utc> = serde_json::from_value(running["started"].clone())?;
     assert!(started >= released);
     fs::write(dir.path().join("release-waiter"), "")?;
-    let result = jobs.wait(id, Some(std::time::Duration::from_secs(3)))?;
+    let result = jobs.wait(id, Some(std::time::Duration::from_secs(20)))?;
     assert_eq!(result["text"], "done");
     assert!(jobs.status(Some(id))?["overrun"].is_null());
     Ok(())

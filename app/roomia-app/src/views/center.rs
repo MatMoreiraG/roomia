@@ -3,7 +3,7 @@
 //! control (`terminal.rs`).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -26,13 +26,14 @@ use super::{
     MOTION_FRAME, RoomiaApp, Tab, marquee, motion, terminal,
     widgets::{
         Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
-        note, pill, strip_card, tint_dot, wrapped_tip,
+        note, pill, tint_dot, wrapped_tip,
     },
 };
 use crate::{
     state::{
         Details, DetailsChange,
         agent_icon::{self, ChairGlyph},
+        chair_dock::ChairDock,
         chair_x,
         dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
@@ -52,6 +53,10 @@ use crate::{
 };
 
 mod chairs;
+/// The raised chairs dock: the leader as a strip on top, the rail of chairs on the left and the
+/// chosen chair's conversation beside it. The conversation is the chair chat of `views::chat`;
+/// the dock's size and keys are in `state::chair_dock`.
+mod dock;
 mod grid;
 mod layout;
 mod leader_switch;
@@ -71,6 +76,8 @@ pub(super) struct Center {
     busy_elsewhere: Vec<BusyChair>,
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
+    pub(super) dock: ChairDock,
+    motion: Rc<RefCell<dock::DockMotion>>,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
     close_prompt: Option<PaneClosePrompt>,
 }
@@ -112,6 +119,8 @@ impl Center {
             busy_elsewhere: Vec::new(),
             focus: cx.focus_handle(),
             divider_origin: Rc::new(Cell::new(px(0.0))),
+            dock: ChairDock::default(),
+            motion: Rc::default(),
             room_drag_preview: None,
             close_prompt: None,
         }
@@ -205,7 +214,12 @@ impl Center {
 }
 
 impl RoomiaApp {
-    pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `conversation` is the chair chat while the chairs are raised (`dock.rs`).
+    pub(super) fn leader_view(
+        &self,
+        conversation: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let dot = hsla(theme.colors.canvas_dot);
@@ -260,6 +274,57 @@ impl RoomiaApp {
             .and_then(|layout| layout.panes.get(layout.focused))
             .map(|pane| pane.room.as_path());
 
+        // The leader and the chairs, which the grip on the chairs sizes.
+        let panes = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.gap))
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<dock::DockDrag>, _, cx| {
+                    let changed = this.center.dock.drag_to(
+                        f32::from(event.event.position.y),
+                        f32::from(event.bounds.origin.y),
+                        f32::from(event.bounds.size.height),
+                    );
+                    // Dragging lowered chairs up raises them.
+                    if this.raised_chair().is_none() {
+                        this.raise_focused_dock(cx);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                },
+            ));
+        // A live meeting on screen takes the chairs' place with its participants. A raised chair
+        // keeps the dock.
+        let participants = focused_room
+            .filter(|_| self.raised_chair().is_none())
+            .and_then(|room| {
+                let tint = self.pane_tint(Some(room), self.pane_details(room));
+                self.meeting_participants(room, tint, cx)
+            });
+        let panes = match participants {
+            Some(participants) => panes
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .p(px(s.pad_small + s.tiny))
+                        .rounded(px(theme.radii.region))
+                        .border_1()
+                        .border_color(hsla(theme.colors.line_soft))
+                        .bg(hsla(theme.colors.region))
+                        .child(self.pane_grid(layout, cx)),
+                )
+                .child(participants),
+            None => panes.children(self.dock_panes(layout, focused_room, conversation, cx)),
+        };
+
         div()
             .flex_1()
             .min_h_0()
@@ -280,19 +345,6 @@ impl RoomiaApp {
                     .map(|layout| self.minimized_tabs(layout, cx)),
             )
             .children(top)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .p(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.region))
-                    .border_1()
-                    .border_color(hsla(theme.colors.line_soft))
-                    .bg(hsla(theme.colors.region))
-                    .child(self.pane_grid(layout, cx)),
-            )
-            .child(self.chairs_strip(focused_room, cx))
+            .child(panes)
     }
 }

@@ -6,9 +6,15 @@ pub mod approvals;
 pub mod auto_driver;
 #[cfg(test)]
 pub mod blame_cache;
+pub mod chair_dock;
+pub mod chair_reply;
 pub mod chair_x;
 pub mod chat;
+pub mod chat_activity;
+pub mod chat_drafts;
+pub mod chat_format;
 pub mod closing;
+pub mod composer;
 pub mod dropdown;
 pub mod editor;
 pub mod existing;
@@ -17,13 +23,16 @@ pub mod finder;
 mod finder_bench;
 pub mod frame_stats;
 pub mod free_tokens;
+pub mod graph_camera;
 pub mod graph_density;
 pub mod graph_entry;
 pub mod graph_filter;
 pub mod graph_importance;
 pub mod graph_lens;
 pub mod graph_map;
+pub mod graph_placement;
 pub mod graph_prepare;
+pub mod graph_shape;
 pub mod graph_sim;
 pub mod hardware;
 pub mod hardware_auto;
@@ -43,6 +52,8 @@ pub mod line_claims;
 pub mod line_input;
 pub mod login;
 pub mod map_level;
+pub mod meeting;
+pub mod meeting_catalog;
 pub mod memory;
 pub mod memory_index;
 #[cfg(test)]
@@ -60,8 +71,14 @@ pub mod plugin_approval;
 pub mod plugin_log;
 pub mod plugins;
 pub mod project;
+pub mod project_changes;
+pub mod project_ci;
+pub mod project_commits;
 pub mod project_file;
 pub mod project_issues;
+pub mod project_pulls;
+pub mod project_remote;
+pub mod project_repo;
 pub mod project_tree;
 pub mod quota_refresh;
 pub mod read;
@@ -536,6 +553,8 @@ mod tests {
         let latest = Path::new("/c");
         let mut room = details("/a");
         let row = QuotaRow {
+            account_id: "codex".into(),
+            detail: None,
             account: "work".into(),
             program: "copilot".into(),
             status: room::QuotaStatus::Error("Quota cache unavailable".into()),

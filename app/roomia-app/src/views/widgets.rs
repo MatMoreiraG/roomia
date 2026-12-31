@@ -1,16 +1,24 @@
 //! Small drawing pieces shared by the views: colour conversion, fonts, icons, the tinted card,
 //! pills and dots. Every colour, size and font comes from the theme.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub mod chat;
+pub mod chat_activity;
+pub mod chat_links;
+pub mod chat_prose;
+pub mod composer;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,
-    FontWeight, Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
-    Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window,
-    WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder, px, relative, size,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context,
+    DispatchPhase, Div, Font, FontFallbacks, FontFeatures, FontWeight, HitboxBehavior, Hsla,
+    IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled,
+    Window, WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -24,6 +32,15 @@ pub fn hsla(color: Color) -> Hsla {
         a: color.a,
     }
     .into()
+}
+
+/// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
+pub fn no_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 0),
+        ("liga".into(), 0),
+        ("clig".into(), 0),
+    ]))
 }
 
 /// The interface and monospace fonts, resolved against the installed families.
@@ -80,6 +97,8 @@ pub enum Icon {
     Gear,
     Lock,
     Plug,
+    Person,
+    Token,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -98,6 +117,33 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
         }
     };
     match icon {
+        Icon::Person => {
+            poly(
+                &mut p,
+                &[
+                    (5.7, 2.),
+                    (8.3, 2.),
+                    (9.6, 3.6),
+                    (9.6, 5.4),
+                    (8.3, 7.),
+                    (5.7, 7.),
+                    (4.4, 5.4),
+                    (4.4, 3.6),
+                    (5.7, 2.),
+                ],
+            );
+            poly(
+                &mut p,
+                &[
+                    (2.5, 12.3),
+                    (3.3, 9.9),
+                    (5.4, 9.),
+                    (8.6, 9.),
+                    (10.7, 9.9),
+                    (11.5, 12.3),
+                ],
+            );
+        }
         Icon::Side => {
             poly(
                 &mut p,
@@ -224,6 +270,20 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                 })
                 .collect();
             poly(&mut p, &hub);
+        }
+        Icon::Token => {
+            // The mockup's database cylinder (design.js `token`), drawn in its 24px
+            // viewBox scaled into the 14px icon space.
+            let radii = point(px(5.25 * s / 14.), px(2.3333 * s / 14.));
+            p.move_to(o(12.25, 4.0833));
+            p.arc_to(radii, px(0.), true, true, o(1.75, 4.0833));
+            p.arc_to(radii, px(0.), true, true, o(12.25, 4.0833));
+            p.move_to(o(1.75, 4.0833));
+            p.line_to(o(1.75, 9.9167));
+            p.cubic_bezier_to(o(12.25, 9.9167), o(1.75, 12.8333), o(12.25, 12.8333));
+            p.line_to(o(12.25, 4.0833));
+            p.move_to(o(1.75, 7.));
+            p.cubic_bezier_to(o(12.25, 7.), o(1.75, 9.9167), o(12.25, 9.9167));
         }
     }
     if let Ok(path) = p.build() {
@@ -575,24 +635,6 @@ fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
     )
 }
 
-/// A one-line card: the tinted card look with only a row of `content`, `sizes.top_card_height`
-/// tall.
-pub fn strip_card(theme: &Theme, tint: Color, content: impl IntoElement) -> Div {
-    card_frame(theme, tint).child(
-        div()
-            .relative()
-            .h(px(theme.sizes.top_card_height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(theme.sizes.pad_small))
-            .px(px(theme.sizes.pad))
-            .bg(hsla(tint.alpha(theme.card.head)))
-            .text_size(px(theme.sizes.text))
-            .child(content),
-    )
-}
-
 /// The card's border, background, wash and shadow.
 fn card_frame(theme: &Theme, tint: Color) -> Div {
     let style = &theme.card;
@@ -666,6 +708,131 @@ pub fn pill(theme: &Theme, text: impl Into<SharedString>, color: Color, backgrou
         .child(text.into())
 }
 
+/// The ring of a control focused from the keyboard. It is drawn inside the edge: CSS also
+/// puts 1px of its 2px outline outside, which an inset shadow cannot.
+pub fn focus_ring(theme: &Theme) -> BoxShadow {
+    BoxShadow::new(px(0.), px(0.), hsla(theme.colors.accent_2))
+        .spread_radius(px(2.))
+        .inset()
+}
+
+/// Where one control's hover fade stands.
+#[derive(Default)]
+struct HoverFade {
+    hovered: bool,
+    pressed: bool,
+    from: f32,
+    since: Option<Instant>,
+}
+
+impl HoverFade {
+    /// The strength of the hover fill at `now`, and whether it has stopped changing. The curve
+    /// is CSS `ease`, the default of `transition`.
+    fn at(&self, now: Instant, beat: Duration) -> (f32, bool) {
+        let target = if self.hovered { 1.0 } else { 0.0 };
+        let Some(since) = self.since.filter(|_| !beat.is_zero()) else {
+            return (target, true);
+        };
+        let t = now.duration_since(since).as_secs_f32() / beat.as_secs_f32();
+        if t >= 1.0 {
+            return (target, true);
+        }
+        let eased = super::motion::cubic_bezier(0.25, 0.1, 0.25, 1.0, t);
+        (self.from + (target - self.from) * eased, false)
+    }
+
+    fn turn(&mut self, hovered: bool, now: Instant, beat: Duration) {
+        if hovered != self.hovered {
+            self.from = self.at(now, beat).0;
+            self.since = Some(now);
+            self.hovered = hovered;
+        }
+    }
+}
+
+/// The `quiet` fill that fades in under a hovered control. It goes in as the first child of a
+/// `relative` element with an id, whose hover style redraws it when the pointer comes and goes.
+fn hover_fill(theme: &Theme, radius: f32) -> impl IntoElement {
+    let color = hsla(theme.colors.quiet);
+    let beat = Duration::from_millis(theme.motion.beat_ms);
+    canvas(
+        |bounds, window, cx| {
+            let state = window.use_keyed_state("hover-fill", cx, |_, _| HoverFade::default());
+            (window.insert_hitbox(bounds, HitboxBehavior::Normal), state)
+        },
+        move |bounds, (hitbox, state), window, cx| {
+            let beat = if super::motion::moving() {
+                beat
+            } else {
+                Duration::ZERO
+            };
+            let hovered = hitbox.is_hovered(window);
+            let now = Instant::now();
+            let (strength, settled, pressed) = state.update(cx, |fade, _| {
+                fade.turn(hovered, now, beat);
+                let (strength, settled) = fade.at(now, beat);
+                (strength, settled, fade.pressed)
+            });
+            // While pressed the control's own `active` background shows alone.
+            if !pressed && strength > 0.0 {
+                window.paint_quad(fill(bounds, color.opacity(strength)).corner_radii(px(radius)));
+            }
+            if !settled {
+                window.request_animation_frame();
+            }
+            let down = state.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered(window)
+                {
+                    down.update(cx, |fade, _| fade.pressed = true);
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    state.update(cx, |fade, _| fade.pressed = false);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The states of a plain button: fading hover fill, ink text, pressed and keyboard focus.
+/// Call it before the element gets children, and give the element no other `hover`.
+pub fn pressable(element: gpui::Stateful<Div>, theme: &Theme, radius: f32) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
+    let c = &theme.colors;
+    element
+        .relative()
+        .cursor_pointer()
+        .hover(|style| style.text_color(hsla(c.ink)))
+        .active(|style| style.bg(hsla(c.hover)))
+        .focus_visible(|style| {
+            style
+                .text_color(hsla(c.ink))
+                .bg(hsla(c.quiet))
+                .shadow(vec![focus_ring(theme)])
+        })
+        .child(hover_fill(theme, radius))
+}
+
+/// A disabled button: dimmed, with no pressed look. GPUI has no `help` cursor, so the arrow.
+pub fn disabled(element: gpui::Stateful<Div>, theme: &Theme, primary: bool) -> gpui::Stateful<Div> {
+    use gpui::StatefulInteractiveElement;
+    let pressed = if primary {
+        theme.colors.accent
+    } else {
+        theme.colors.quiet
+    };
+    element
+        .opacity(theme.opacity.disabled)
+        .cursor_default()
+        .active(|style| style.bg(hsla(pressed)))
+}
+
 /// A text button: filled with the accent when `primary`, else outlined.
 pub fn button(
     theme: &Theme,
@@ -681,23 +848,28 @@ pub fn button(
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(s.icon_gap))
-        .h(px(s.button + s.small))
-        .px(px(s.pad))
+        .justify_center()
+        .gap(px(s.pad_small))
+        .px(px(s.button_pad_x))
+        .py(px(s.button_pad_y))
+        .whitespace_nowrap()
         .rounded(px(theme.radii.button))
         .cursor_pointer()
-        .text_size(px(s.text_label))
-        .font_weight(FontWeight::MEDIUM)
-        .when(primary, |el| {
-            el.bg(hsla(c.accent))
-                .text_color(hsla(c.text))
-                .hover(|style| style.bg(hsla(c.accent_2)))
-        })
-        .when(!primary, |el| {
-            el.border_1()
-                .border_color(hsla(c.line))
-                .text_color(hsla(c.text))
-                .hover(|style| style.bg(hsla(c.hover)))
+        .text_size(px(s.text))
+        .map(|el| {
+            if primary {
+                el.bg(hsla(c.accent))
+                    .text_color(hsla(c.button_text))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|style| style.bg(hsla(c.accent.brightness(1.12))))
+                    .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
+            } else {
+                let el = el
+                    .border_1()
+                    .border_color(hsla(c.line))
+                    .text_color(hsla(c.muted));
+                pressable(el, theme, theme.radii.button)
+            }
         })
         .child(label.into())
 }
@@ -724,6 +896,7 @@ pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::
         .border_1()
         .border_color(hsla(if on { c.accent_2 } else { c.line }))
         .hover(|style| style.border_color(hsla(c.accent_2)))
+        .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
         .child(div().size(px(knob - 2.0)).rounded_full().bg(hsla(if on {
             c.text
         } else {
@@ -801,18 +974,75 @@ fn tooltip(
     }
 }
 
-/// The drop shadow of a card, unless shadows are off.
+/// The shade under a floating surface, unless shadows are off.
 pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
     element.when(super::motion::shadow(), |el| {
         el.shadow(vec![
             BoxShadow::new(
                 px(0.),
-                px(theme.card.shadow_offset),
-                hsla(theme.colors.shadow),
+                px(theme.card.shade_offset),
+                hsla(theme.colors.scrim),
             )
-            .blur_radius(px(theme.card.shadow_blur)),
+            // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
+            .blur_radius(px(theme.card.shade_blur / 2.0)),
         ])
     })
+}
+
+/// The motion gate always takes precedence over the preview style.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Effect {
+    Off,
+    Calm,
+    Kinetic,
+    Orbit,
+    Prism,
+}
+
+pub(super) fn effect() -> Effect {
+    if !super::motion::moving() {
+        return Effect::Off;
+    }
+    static STYLE: std::sync::OnceLock<Effect> = std::sync::OnceLock::new();
+    *STYLE.get_or_init(|| match std::env::var("ROOMIA_MOTION_STYLE").as_deref() {
+        Ok("Calm") => Effect::Calm,
+        Ok("Orbit") => Effect::Orbit,
+        Ok("Prism") => Effect::Prism,
+        Ok("Off") => Effect::Off,
+        _ => Effect::Kinetic,
+    })
+}
+
+pub(super) fn enter(el: Div, id: impl Into<gpui::ElementId>, theme: &Theme) -> AnyElement {
+    if effect() == Effect::Off || theme.motion.beat_ms == 0 {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(theme.motion.beat_ms))
+            .with_easing(|t| super::motion::bezier(super::motion::EASE, t)),
+        |el, t| el.relative().top(px(5. * (1. - t))).opacity(t),
+    )
+    .into_any_element()
+}
+
+/// For windows that receive the complete dialog, keep its containing block window-sized.
+pub(super) fn dialog_layer(theme: &Theme, id: &'static str, overlay: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(enter(div().size_full().child(overlay), id, theme))
+}
+
+pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
+    div()
+        .w(px(36.))
+        .whitespace_nowrap()
+        .flex_none()
+        .pr(px(14.))
+        .text_right()
+        .text_color(hsla(theme.colors.faint))
+        .child((index + 1).to_string())
 }
 
 /// The card of a dialog drawn over the window.
@@ -821,34 +1051,80 @@ pub fn modal_card(theme: &Theme, width: f32) -> Div {
     let s = &theme.sizes;
     div()
         .w(px(width))
-        .p(px(s.pad + s.small))
+        .p(px(20.))
         .flex()
         .flex_col()
         .gap(px(s.pad_small))
-        .rounded(px(theme.radii.card))
+        .rounded(px(theme.radii.dialog))
         .border_1()
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
+        .border_color(hsla(c.strong))
+        .bg(hsla(c.raised))
         .map(|el| card_shadow(el, theme))
         .text_size(px(s.text_label))
-        .text_color(hsla(c.muted))
+        .text_color(hsla(c.text))
 }
 
-/// The shade over the whole window that centres a dialog.
-pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+/// Keep the scrim and its input barrier stationary while the card enters.
+pub struct ModalBackdrop<'a> {
+    surface: gpui::Stateful<Div>,
+    theme: &'a Theme,
+}
+
+impl Styled for ModalBackdrop<'_> {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.surface.style()
+    }
+}
+
+impl gpui::InteractiveElement for ModalBackdrop<'_> {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.surface.interactivity()
+    }
+}
+
+impl gpui::StatefulInteractiveElement for ModalBackdrop<'_> {}
+
+impl ModalBackdrop<'_> {
+    pub fn child(self, card: impl IntoElement) -> gpui::Stateful<Div> {
+        let slot = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card);
+        self.surface.child(enter(slot, "modal-enter", self.theme))
+    }
+}
+
+pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> ModalBackdrop<'_> {
     use gpui::InteractiveElement;
+    // A 3px backdrop blur requires a GPUI backdrop texture sampling pass.
+    ModalBackdrop {
+        theme,
+        surface: div()
+            .id(id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .bg(hsla(theme.colors.scrim)),
+    }
+}
+
+fn modal_bar(theme: &Theme) -> Div {
     div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(theme.colors.shadow))
+        .flex_none()
+        .mx(px(-20.))
+        .px(px(17.))
+        .py(px(12.))
+        .bg(hsla(theme.colors.raised))
+        .border_color(hsla(theme.colors.line))
 }
 
 pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
-    div()
+    modal_bar(theme)
+        .mt(px(-20.))
+        .rounded_t(px(theme.radii.dialog - 1.))
+        .border_b_1()
         .text_size(px(theme.sizes.text_title))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(hsla(theme.colors.text))
@@ -857,8 +1133,10 @@ pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
 
 /// The row of buttons at the bottom of a dialog.
 pub fn modal_buttons(theme: &Theme) -> Div {
-    div()
-        .pt(px(theme.sizes.small))
+    modal_bar(theme)
+        .mb(px(-20.))
+        .rounded_b(px(theme.radii.dialog - 1.))
+        .border_t_1()
         .flex()
         .flex_wrap()
         .justify_end()
@@ -891,22 +1169,127 @@ pub fn apply_appearance(
 }
 
 /// The surface of a floating menu; the caller places it.
-pub fn menu_surface(theme: &Theme) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
+pub struct MenuSurface<'a>(&'a Theme);
+
+pub fn menu_surface(theme: &Theme) -> MenuSurface<'_> {
+    MenuSurface(theme)
+}
+
+impl MenuSurface<'_> {
+    pub fn id(self, id: impl Into<gpui::ElementId>) -> MenuCard {
+        use gpui::InteractiveElement;
+        let theme = self.0;
+        let c = &theme.colors;
+        let surface = div()
+            .flex()
+            .flex_col()
+            .p(px(5.))
+            .min_w(px(178.))
+            .max_w(px(420.))
+            .text_size(px(13.))
+            .text_color(hsla(c.text))
+            .rounded(px(theme.radii.dialog))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .map(|el| card_shadow(el, theme))
+            .id(id);
+        MenuCard {
+            surface,
+            raised: c.raised,
+            count: 0,
+        }
+    }
+}
+
+fn menu_item(item: impl IntoElement, index: usize, raised: Color) -> AnyElement {
+    use super::motion::{EASE_OUT, bezier};
+    let style = effect();
+    if style == Effect::Off {
+        return item.into_any_element();
+    }
+    let calm = style == Effect::Calm;
+    let delay = if calm { 0 } else { 34 * index as u64 };
+    let duration = if calm { 135 } else { 315 };
+    let total = duration + delay;
     div()
+        .relative()
+        .flex_none()
         .flex()
         .flex_col()
-        .py(px(s.tiny))
-        .rounded(px(theme.radii.card))
-        .border(px(s.card_border_width))
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
-        .map(|el| card_shadow(el, theme))
+        .child(item)
+        .with_animation(
+            ("menu-arrive", index),
+            Animation::new(Duration::from_millis(total)),
+            move |el, t| {
+                let t = bezier(
+                    EASE_OUT,
+                    (t * total as f32 - delay as f32) / duration as f32,
+                );
+                let remaining = 1. - t;
+                match style {
+                    Effect::Calm => el.opacity(0.66 + 0.34 * t),
+                    Effect::Prism => el.opacity(t).left(px(20. * remaining)),
+                    // Approximate the projected face by clipping its height about the centre.
+                    Effect::Orbit => {
+                        let cover = 0.5 * (1. - (88_f32.to_radians() * remaining).cos());
+                        let mask = || {
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(relative(cover))
+                                .bg(hsla(raised))
+                        };
+                        el.opacity(t).when(cover > 0., |el| {
+                            el.child(mask().top_0()).child(mask().bottom_0())
+                        })
+                    }
+                    _ => el.opacity(t).top(px(-15. * remaining)),
+                }
+            },
+        )
+        .into_any_element()
+}
+
+/// Wrap each child as it is appended so loops and iterator-built menus stagger alike.
+#[derive(gpui::IntoElement)]
+pub struct MenuCard {
+    surface: gpui::Stateful<Div>,
+    count: usize,
+    raised: Color,
+}
+
+impl Styled for MenuCard {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.surface.style()
+    }
+}
+
+impl gpui::InteractiveElement for MenuCard {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.surface.interactivity()
+    }
+}
+impl gpui::StatefulInteractiveElement for MenuCard {}
+
+impl ParentElement for MenuCard {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        for item in elements {
+            self.surface
+                .extend([menu_item(item, self.count, self.raised)]);
+            self.count += 1;
+        }
+    }
+}
+impl gpui::RenderOnce for MenuCard {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.surface
+    }
 }
 
 /// The card a dropdown's list is drawn in, under its button (the button's parent is `relative`).
-pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> MenuCard {
     use gpui::{InteractiveElement, StatefulInteractiveElement};
     let s = &theme.sizes;
     menu_surface(theme)

@@ -1,3 +1,10 @@
+use std::{
+    sync::{Mutex, mpsc},
+    time::SystemTime,
+};
+
+use chrono::DateTime;
+
 use super::*;
 
 /// Up to `max_lines` trailing lines of `text`, then at most [`EXCERPT_CHARS`] trailing
@@ -134,4 +141,105 @@ impl MergeLog {
             Ok(())
         })();
     }
+}
+
+/// The reason files of the merges this `job-run` process holds; empty in every other process.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// A recorded reason is cut to this many characters.
+const REASON_CHARS: usize = 500;
+/// How often a process touches its queue entry to say it is alive.
+const BEAT: Duration = Duration::from_secs(10);
+
+/// `jobs/<id>.end.log`, beside the merge log: one `runner PID why` line for each thing known
+/// about the end of a runner of the job. The recovery of its queue entry quotes them.
+fn end_path(room: &Path, id: &str) -> PathBuf {
+    let name = if valid_id(id) { id } else { "invalid-id" };
+    room.join("jobs").join(format!("{name}.end.log"))
+}
+
+fn append_end(path: PathBuf, pid: u32, why: &str) {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let why: String = why.chars().take(REASON_CHARS).collect();
+    MergeLog { path }.raw(&format!("runner {pid} {why}\n"));
+}
+
+/// Records why the runner `pid` of job `id` ended, as someone else saw it.
+pub(crate) fn note_runner_end(room: &Path, id: &str, pid: u32, why: &str) {
+    append_end(end_path(room, id), pid, why);
+}
+
+/// What was recorded about the end of runner `pid` of job `id`.
+pub(super) fn recorded_end(room: &Path, id: &str, pid: u32) -> Option<String> {
+    let text = fs::read_to_string(end_path(room, id)).ok()?;
+    let prefix = format!("runner {pid} ");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
+}
+
+fn hold(held: &mut Vec<PathBuf>, path: PathBuf) {
+    // Best effort: without the handlers the parent still records the signal.
+    let _ = roomia_platform::process::record_fatal_signals(&path);
+    held.push(path);
+}
+
+/// Called once by the `job-run` process of job `id`: from now on a panic, a catchable signal
+/// and [`runner_ended`] are recorded for the merges it holds.
+pub fn watch_runner(room: &Room, id: &str) {
+    if let Ok(mut held) = HELD.lock() {
+        hold(&mut held, end_path(room.path(), id));
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        runner_ended(&format!("panicked: {info}"));
+        previous(info);
+    }));
+}
+
+/// A watched runner took over the entry of job `id`, so its end is recorded for that job too.
+pub(super) fn also_watch(room: &Room, id: &str) {
+    let path = end_path(room.path(), id);
+    if let Ok(mut held) = HELD.lock()
+        && !held.is_empty()
+        && !held.contains(&path)
+    {
+        hold(&mut held, path);
+    }
+}
+
+/// Records why this runner is ending. It never waits, and does nothing unless watched.
+pub fn runner_ended(why: &str) {
+    if let Ok(held) = HELD.try_lock() {
+        for path in held.iter() {
+            append_end(path.clone(), process::id(), why);
+        }
+    }
+}
+
+/// Sets the modification time of the queue entry at `path`; a removed entry is not created.
+pub(super) fn touch(path: &Path, time: SystemTime) {
+    let _ = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(time));
+}
+
+/// Touches the entry at `path` every [`BEAT`] on a thread of its own until the returned sender
+/// is dropped, so whoever recovers it can say when its owner was last alive.
+pub(super) fn heartbeat(path: PathBuf) -> mpsc::Sender<()> {
+    let (stop, stopped) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        while stopped.recv_timeout(BEAT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            touch(&path, SystemTime::now());
+        }
+    });
+    stop
+}
+
+/// When the owner of the entry at `path` last wrote or touched it.
+pub(super) fn last_seen(path: &Path) -> Option<String> {
+    let time = fs::metadata(path).ok()?.modified().ok()?;
+    Some(DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Secs, true))
 }

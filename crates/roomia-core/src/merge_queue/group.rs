@@ -240,18 +240,53 @@ pub(super) fn run_batch(
         }
         Ok(BatchRun::Failed(run)) => {
             step.line(format!(
-                "the batch of {names} did not land: a test command did not pass"
+                "the batch of {names} did not land: a test command did not pass{}",
+                stop_note()
             ));
-            running.split(name_culprit(step, &run))?;
+            let culprit = name_culprit(step, &run);
+            running.split(culprit).inspect_err(|error| {
+                step.line(format!(
+                    "the runner stops: could not put the jobs of the batch back: {error:#}{}",
+                    stop_note()
+                ));
+            })?;
         }
         Err(error) => {
             step.line(format!(
-                "the batch of {names} did not land ({error:#}); each job is merged alone"
+                "the batch of {names} did not land ({error:#}); each job is merged alone{}",
+                stop_note()
             ));
-            running.close()?;
+            running.close().inspect_err(|error| {
+                step.line(format!(
+                    "the runner stops: could not put the jobs of the batch back: {error:#}{}",
+                    stop_note()
+                ));
+            })?;
         }
     }
     Ok(Batched::Again)
+}
+
+/// Ends a merge log line with the stop signal that reached the runner, if one did. SIGKILL and
+/// SIGHUP end it before it can write anything: then only its last line says how far it got.
+fn stop_note() -> &'static str {
+    if roomia_platform::process::stop_requested() {
+        "; a stop signal (SIGINT or SIGTERM) has reached the runner"
+    } else {
+        ""
+    }
+}
+
+/// Says in the merge logs of a batch that a panic stopped the runner while it recorded them.
+struct PanicNote<'a, 'b>(&'a Step<'b>);
+
+impl Drop for PanicNote<'_, '_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0
+                .line("the runner stops: it panicked while recording the batch");
+        }
+    }
 }
 
 /// How far [`test_and_land`] got.
@@ -371,7 +406,13 @@ fn record_batch(
     tested: &Tested,
     landed: &workspace::Landed,
 ) -> MergeOutcome {
-    step.line(format!("landed {} -> {}", landed.from, landed.to));
+    let _panic = PanicNote(step);
+    step.line(format!(
+        "landed {} -> {}{}",
+        landed.from,
+        landed.to,
+        stop_note()
+    ));
     let note = |result: Result<()>| {
         if let Err(error) = result {
             step.line(format!(
@@ -401,8 +442,22 @@ fn record_batch(
         clean_up_landed(step.room, worktree, id, log, head, &mut outcome);
         outcome
     };
+    let recording = |id: &str| {
+        step.line(format!(
+            "recording job {id}: cleaning up and saving its outcome{}",
+            stop_note()
+        ));
+    };
+    let settled = |id: &str, result: Result<()>| match result {
+        Ok(()) => step.line(format!(
+            "recorded job {id} and removed its queue entry{}",
+            stop_note()
+        )),
+        Err(error) => note(Err(error)),
+    };
     for partner in &step.partners {
         let id = &partner.entry.id;
+        recording(id);
         let done = outcome(&partner.pending, id, &partner.log);
         // Recording the outcome marks the job done, whether or not its own process still lives.
         let orphaned = !partner.entry.holder_alive(step.room.path());
@@ -415,12 +470,14 @@ fn record_batch(
             Ok(done),
             orphaned,
         );
-        note(settle(id, &partner.path));
+        settled(id, settle(id, &partner.path));
     }
+    recording(&step.entry.id);
     let done = outcome(step.pending, &step.entry.id, step.log);
     let done = finish(jobs, step.log, step.pending, step.cancel, Ok(done), false);
-    note(settle(&step.entry.id, step.path));
+    settled(&step.entry.id, settle(&step.entry.id, step.path));
     note(running.close());
+    step.line(format!("finished recording the batch{}", stop_note()));
     done
 }
 

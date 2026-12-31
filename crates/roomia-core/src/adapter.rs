@@ -62,13 +62,15 @@ pub(crate) use fix::record_shell;
 use follow_up::call_role;
 #[cfg(all(test, unix))]
 pub(crate) use follow_up::resolve_merge_conflict_with;
+#[cfg(test)]
+pub(crate) use follow_up::run_conversation_turn_with;
 use follow_up::{CONFLICT_CHECKOUT, MERGE_FIX, REVIEW_REVISION};
 pub(crate) use follow_up::{
-    call_reviewer_with, cannot_fix, fix_failed_merge, resolve_merge_conflict,
+    TurnRefused, call_reviewer_with, cannot_fix, fix_failed_merge, resolve_merge_conflict,
 };
 pub use follow_up::{
-    conversation_turn, hand_off_send_back, hand_off_send_back_by, run_handed_off_send_back,
-    send_back_for_review,
+    conversation_turn, hand_off_send_back, hand_off_send_back_by, run_conversation_turn,
+    run_handed_off_send_back, send_back_for_review,
 };
 use prompt::{
     JOB_FACTS, capabilities_footer, gate_commands_block, prepend_prompt_part, record_prompt_append,
@@ -740,7 +742,7 @@ fn run_call(
     );
     if worktree.is_some() && !resolving && !builtin_writing {
         let start = prompt.len();
-        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
+        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here, with project files at their own paths; `deliverables/` is only for reports the task asks for. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
                 " Optional: to rewrite a vault note in full, put it in {}/<note name>.md; it is checked and filed after the merge.",

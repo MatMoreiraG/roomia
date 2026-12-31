@@ -485,7 +485,10 @@ mod tests {
         let new = jobs.read("new")?;
         assert_eq!(new.status, Status::Queued);
         let reason = new.phase().context("the cap is not shown")?.to_owned();
-        assert!(reason.contains("cap of 8 unfinished jobs"), "{reason}");
+        assert!(
+            reason.contains(&format!("cap of {MAX_UNFINISHED} unfinished jobs")),
+            "{reason}"
+        );
         assert_eq!(jobs.status(Some("id new"))?["phase"], reason);
         let overview = jobs.overview()?;
         let shown = overview.iter().find(|job| job["id"] == "new");

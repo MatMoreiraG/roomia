@@ -14,7 +14,7 @@ use roomia_core::{
     names::Names,
     plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State, TaskRef},
     room::Room,
-    route::{Candidate, Settings, Tier},
+    route::{Candidate, Settings},
 };
 use serde_json::{Value, json};
 
@@ -24,7 +24,6 @@ use crate::{briefing, calls};
 pub struct Request<'a> {
     pub goal: &'a str,
     pub paths: &'a [String],
-    pub tier: Option<Tier>,
     pub kind: Option<String>,
     /// Defaults to the room's chairs.
     pub max_tasks: Option<usize>,
@@ -65,35 +64,30 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
     let settings = Settings::load(room.path())?;
     let policy = roomia_core::roles::Policy::load(room).ok();
     let names = Names::load();
-    let (ranked, skipped, route_error) = match crate::route_task(
-        room,
-        request.goal,
-        request.tier,
-        request.kind.as_deref(),
-        &settings,
-    ) {
-        Ok(decision) => (
-            decision
-                .ranked
-                .into_iter()
-                .filter(|candidate| candidate.reserved.is_none())
-                .map(|candidate| Ranked {
-                    chairs: settings.chairs(&candidate.agent),
-                    quota_note: quota_note(&candidate),
-                    intern_only: intern_only(&settings, policy.as_ref(), &candidate.agent),
-                    agent: candidate.agent,
-                    model: candidate.model,
-                })
-                .collect(),
-            decision
-                .skipped
-                .into_iter()
-                .map(|(agent, why)| (names.show(&agent).to_owned(), why))
-                .collect(),
-            None,
-        ),
-        Err(error) => (Vec::new(), Vec::new(), Some(format!("{error:#}"))),
-    };
+    let (ranked, skipped, route_error) =
+        match crate::route_task(room, request.goal, request.kind.as_deref(), &settings) {
+            Ok(decision) => (
+                decision
+                    .ranked
+                    .into_iter()
+                    .filter(|candidate| candidate.reserved.is_none())
+                    .map(|candidate| Ranked {
+                        chairs: settings.chairs(&candidate.agent),
+                        quota_note: quota_note(&candidate),
+                        intern_only: intern_only(&settings, policy.as_ref(), &candidate.agent),
+                        agent: candidate.agent,
+                        model: candidate.model,
+                    })
+                    .collect(),
+                decision
+                    .skipped
+                    .into_iter()
+                    .map(|(agent, why)| (names.show(&agent).to_owned(), why))
+                    .collect(),
+                None,
+            ),
+            Err(error) => (Vec::new(), Vec::new(), Some(format!("{error:#}"))),
+        };
     let (avoid, costs) = match briefing::estimate_inputs(room, request.client) {
         Ok((setup, costs)) => (
             setup
@@ -116,7 +110,6 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
         paths: request.paths,
         workspace: &room.workspace(),
         max_tasks,
-        tier: request.tier.map(|tier| tier.name().to_owned()),
         kind: request.kind,
         ranked,
         route_error,
@@ -228,7 +221,6 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch<'_>) -> Result<Value> {
     }
     let jobs = Jobs::new(room);
     let states = plan::states(&plan, |job| job_state(&jobs, job));
-    let tier = plan.tier.as_deref().map(str::parse::<Tier>).transpose()?;
     let mut started = Vec::new();
     let mut refused = Vec::new();
     let mut dispatch_errors = Vec::new();
@@ -254,7 +246,6 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch<'_>) -> Result<Value> {
                     access,
                     background: Some(true),
                     worktree: Some(true),
-                    tier,
                     kind: plan.kind.clone(),
                     plan: Some(calls::PlanMembership::Task(TaskRef {
                         id: plan.id.clone(),

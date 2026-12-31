@@ -1,5 +1,4 @@
 use clap::{Subcommand, ValueEnum};
-use roomia_core::route::Tier;
 
 use super::parse_agent_name;
 
@@ -7,6 +6,42 @@ use super::parse_agent_name;
 pub(crate) enum WaitUntil {
     First,
     All,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum JobsAction {
+    /// Submit a turn to a job's open conversation in the background. Prints a receipt on success.
+    Reply {
+        /// Thread id (job id) to reply to.
+        thread: String,
+        /// Message text to send.
+        #[arg(allow_hyphen_values = true)]
+        message: String,
+        /// Operation id to reuse when retrying the same send. A fresh id is generated if omitted.
+        #[arg(long, value_name = "ID")]
+        operation: Option<String>,
+        /// Author of the turn: person, leader, agent, or roomia.
+        #[arg(long, default_value = "person")]
+        author: String,
+        /// Use the strict quota check (also refuses a window that reads 100%).
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Show the status of a job thread: its turns and their delivery states.
+    Status {
+        /// Thread id (job id) to show.
+        thread: String,
+        /// Print the thread as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a pending or running turn in a job thread.
+    Cancel {
+        /// Thread id (job id) containing the turn.
+        thread: String,
+        /// Turn id to cancel.
+        turn: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -20,9 +55,6 @@ pub(crate) enum PlanAction {
         /// Files or folders the tasks must not share.
         #[arg(required = true)]
         paths: Vec<String>,
-        /// Use the light, medium, or heavy routing tier for the tasks.
-        #[arg(long)]
-        tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
         #[arg(long)]
         kind: Option<String>,
