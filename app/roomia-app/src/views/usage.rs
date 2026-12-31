@@ -301,14 +301,12 @@ fn rooms_section(theme: &Theme, report: &Report) -> Div {
     if report.rooms.is_empty() {
         return section.child(faint(theme, text::no_rooms()));
     }
-    section
-        .child(column_heads(theme))
-        .children(
-            report
-                .rooms
-                .iter()
-                .map(|room| split_block(theme, room.name.clone(), &room.usage)),
-        )
+    section.child(column_heads(theme)).children(
+        report
+            .rooms
+            .iter()
+            .map(|room| split_block(theme, room.name.clone(), &room.usage)),
+    )
 }
 
 fn quota_block(theme: &Theme, quota: &QuotaBlock) -> Div {

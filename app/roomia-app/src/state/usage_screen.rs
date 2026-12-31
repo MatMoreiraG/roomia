@@ -60,7 +60,12 @@ pub fn read(include_temporary: bool) -> Result<Report, String> {
         })
         .collect();
     let sessions = leader_usage::sessions_dir().ok();
-    Ok(build(&rooms, Utc::now(), sessions.as_deref(), &Owners::load()))
+    Ok(build(
+        &rooms,
+        Utc::now(),
+        sessions.as_deref(),
+        &Owners::load(),
+    ))
 }
 
 /// Whether a quota block's account can be used, as far as its reading says.

@@ -207,8 +207,9 @@ impl SettingsWindow {
                 .as_ref()
                 .map(|problem| words::not_applied(problem)),
             Page::Appearance => self.theme_note.problem().map(Problem::notice),
-            Page::Performance => (!self.hardware.warnings.is_empty())
-                .then(|| self.hardware.warnings.join("; ")),
+            Page::Performance => {
+                (!self.hardware.warnings.is_empty()).then(|| self.hardware.warnings.join("; "))
+            }
             Page::Room => match &self.room_page {
                 Some(Err(problem)) => Some(problem.clone()),
                 _ => None,

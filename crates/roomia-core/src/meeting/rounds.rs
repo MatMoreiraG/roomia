@@ -216,9 +216,9 @@ impl Meeting {
                         speaker: Speaker::Guest(seat),
                         ..
                     } => Some(Some(seat)),
-                    EventKind::Finish { .. }
-                    | EventKind::Skip { .. }
-                    | EventKind::Pass { .. } => Some(None),
+                    EventKind::Finish { .. } | EventKind::Skip { .. } | EventKind::Pass { .. } => {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten();

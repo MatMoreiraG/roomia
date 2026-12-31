@@ -1337,7 +1337,12 @@ mod tests {
         assert!(opening.text.contains("there is no limit now"));
         let none = r#"{"message": "Open.", "replies": 0}"#;
         assert!(decide(room, &id, &opening.id, none).is_err());
-        decide(room, &id, &opening.id, r#"{"message": "Open.", "replies": 1}"#)?;
+        decide(
+            room,
+            &id,
+            &opening.id,
+            r#"{"message": "Open.", "replies": 1}"#,
+        )?;
         reply(room, &id, 1, "Point.")?;
         reply(room, &id, 2, "Point.")?;
 

@@ -568,16 +568,13 @@ fn live_reservations(
             Some(_) => text.as_deref().and_then(job_pid),
             None => name.parse::<u32>().ok(),
         });
-        let live = pid
-            .zip(file)
-            .zip(text)
-            .and_then(|((pid, file), text)| {
-                live_record(pid, &text, &process_birth).map(|mb| Held {
-                    pid,
-                    mb,
-                    name: holder_name(file, pid, &text),
-                })
-            });
+        let live = pid.zip(file).zip(text).and_then(|((pid, file), text)| {
+            live_record(pid, &text, &process_birth).map(|mb| Held {
+                pid,
+                mb,
+                name: holder_name(file, pid, &text),
+            })
+        });
         if let Some(entry) = live {
             entries.push(entry);
         } else {
@@ -887,8 +884,8 @@ fn try_admit(
     let _lock = UnlockOnDrop(lock);
     let entries = live_reservations(dir, birth)?;
     let running = entries.len();
-    let others = machine_reservations()
-        .map(|held| held.iter().map(|entry| entry.pid).collect::<Vec<_>>());
+    let others =
+        machine_reservations().map(|held| held.iter().map(|entry| entry.pid).collect::<Vec<_>>());
     let reserved_mb = unused_by_gates(&entries, others, used);
     let holder = holders(&entries);
     let refusal = if max_parallel > 0 && running > 0 && running >= max_parallel {

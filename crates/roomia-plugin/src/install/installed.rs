@@ -407,8 +407,7 @@ pub fn revert(paths: &Paths, shown: &RevertPlan, by: By, dangerous: &[String]) -
             grants.grant(manifest, permission, by, now)?;
         }
         set_readonly(&newest, false)?;
-        fs::rename(&newest, &removed)
-            .with_context(|| format!("removing {}", newest.display()))?;
+        fs::rename(&newest, &removed).with_context(|| format!("removing {}", newest.display()))?;
         Ok(())
     });
     if let Err(error) = reverted {

@@ -837,7 +837,7 @@ fn mcp_has_no_profile_change_and_room_status_shows_the_difference() -> Result<()
     let config = fs::read_to_string(&path)?.replace("chairs = 2", "chairs = 3");
     let config = format!("leader_may_change = [\"room.chairs\"]\n{config}");
     fs::write(&path, &config)?;
-    let call =|id: u32, name: &str, arguments: serde_json::Value| {
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
         serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}})
         .to_string()
@@ -882,8 +882,7 @@ fn mcp_has_no_profile_change_and_room_status_shows_the_difference() -> Result<()
     assert_eq!(fs::read_to_string(&path)?, config);
     let status: serde_json::Value = serde_json::from_str(text(4))?;
     assert_eq!(
-        status["profile"]["label"],
-        "profile marked (custom)",
+        status["profile"]["label"], "profile marked (custom)",
         "{status}"
     );
     assert_eq!(

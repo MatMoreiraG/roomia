@@ -281,9 +281,10 @@ fn bulk_request(
     ensure!(job.reverts.is_none(), "roomia wrote this revert itself");
     let (commit, diff, files) = job.unreviewed_diff(room)?;
     // A call that was never made (cost, quota, no agent) is worth another try.
-    let read = job.auto_review.as_ref().is_some_and(|auto| {
-        auto.commit == commit && (auto.cleared || auto.reviewer.is_some())
-    });
+    let read = job
+        .auto_review
+        .as_ref()
+        .is_some_and(|auto| auto.commit == commit && (auto.cleared || auto.reviewer.is_some()));
     if read {
         return Ok(None);
     }

@@ -858,7 +858,10 @@ mod tests {
         assert!(difference.custom.is_empty());
         let after = fs::read_to_string(&room_toml)?;
         assert!(after.contains("# mine"), "comments are kept: {after}");
-        assert!(after.contains("leader_may_change"), "not rewritten: {after}");
+        assert!(
+            after.contains("leader_may_change"),
+            "not rewritten: {after}"
+        );
         assert_eq!(fs::read_to_string(&routing)?, before.1);
         let log = leader::history(dir.path())?;
         assert_eq!(log.len(), 4);

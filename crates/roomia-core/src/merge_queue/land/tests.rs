@@ -1179,7 +1179,10 @@ fn review_all(fx: &Fixture, ids: &[String], verdict: &str) -> Result<jobs::BulkD
                 prompt,
                 |_, _, role, _, prompt| {
                     assert_eq!(role.name, "intern");
-                    assert!(prompt.contains("The user asked for this review."), "{prompt}");
+                    assert!(
+                        prompt.contains("The user asked for this review."),
+                        "{prompt}"
+                    );
                     let token = prompt
                         .split_whitespace()
                         .find(|word| word.starts_with("VERDICT-"))

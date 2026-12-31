@@ -29,7 +29,11 @@ pub struct RoomUsage {
 /// at `day_start`. One entry per room, in order. A job counts for the window when its start or
 /// finish falls at or after `day_start`, a leader session when its last log entry does.
 pub fn usage_by_room(rooms: &[PathBuf], day_start: DateTime<Utc>) -> Vec<RoomUsage> {
-    usage_in(rooms, day_start, leader_usage::sessions_dir().ok().as_deref())
+    usage_in(
+        rooms,
+        day_start,
+        leader_usage::sessions_dir().ok().as_deref(),
+    )
 }
 
 /// [`usage_by_room`] with the leader sessions kept in `sessions`.

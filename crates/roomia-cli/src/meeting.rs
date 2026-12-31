@@ -853,8 +853,7 @@ mod tests {
         assert!(resume_command(path, &id, Limits::default()).is_err());
 
         assert!(
-            review_edit_command(&room, &id, "none", &mut io::empty(), &mut io::sink())
-                .is_err()
+            review_edit_command(&room, &id, "none", &mut io::empty(), &mut io::sink()).is_err()
         );
         Ok(())
     }
@@ -873,10 +872,7 @@ mod tests {
             Meeting::update(path, &id, now, |meeting| meeting.conclude(false, now))?;
             let (_, version) = plan::save(path, &id, "Ship", Vec::new(), now)?;
 
-            assert!(
-                answer_plan_command(path, &id, version + 1, approve)
-                    .is_err()
-            );
+            assert!(answer_plan_command(path, &id, version + 1, approve).is_err());
             answer_plan_command(path, &id, version, approve)?;
             let expected = if approve {
                 Approval::Approved

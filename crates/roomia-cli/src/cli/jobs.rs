@@ -652,10 +652,7 @@ impl Conversation {
                     let new = text.strip_prefix(&self.plain).unwrap_or(&text);
                     writeln!(out, "{}", printable(new.trim_start_matches('\n')))?;
                     self.plain = text;
-                } else if self
-                    .said
-                    .insert((item.offset, item.event_id, text.clone()))
-                {
+                } else if self.said.insert((item.offset, item.event_id, text.clone())) {
                     message(out, "Agent", &text)?;
                 }
             }
@@ -732,8 +729,7 @@ impl Conversation {
     ) -> Result<()> {
         if self.said.is_empty()
             && self.plain.is_empty()
-            && let Ok(reply) =
-                fs::read_to_string(roomia_core::view::job_file(room, &job.id, "md")?)
+            && let Ok(reply) = fs::read_to_string(roomia_core::view::job_file(room, &job.id, "md")?)
             && !reply.trim().is_empty()
         {
             message(out, "Agent", &reply)?;
@@ -1246,10 +1242,7 @@ mod tests {
         fs::write(jobs_dir.join("chair-job.log"), &log)?;
 
         let shown = log_text(&room, false, false)?;
-        assert!(
-            shown.contains("Leader:\nread-only conversation"),
-            "{shown}"
-        );
+        assert!(shown.contains("Leader:\nread-only conversation"), "{shown}");
         assert!(
             shown.contains("$ cargo test\n  failed (exit 1): cargo test"),
             "{shown}"

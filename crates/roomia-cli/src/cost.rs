@@ -105,8 +105,7 @@ fn report_table(report: &Report, by: GroupBy) -> String {
             format!("{tokens} + unknown")
         })
     };
-    let line =
-        |name: &str, day: &str, all: &str| format!("{name:<width$} {day:>16} {all:>16}\n");
+    let line = |name: &str, day: &str, all: &str| format!("{name:<width$} {day:>16} {all:>16}\n");
     let mut output = line(label, "24h", "All time");
     let total = ("TOTAL".to_owned(), report.total.total());
     for (name, spans) in rows.iter().chain([&total]) {

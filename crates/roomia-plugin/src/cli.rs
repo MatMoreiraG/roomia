@@ -788,7 +788,12 @@ fn revert_interactive(
         return Ok(None);
     }
     let dangerous = ask_dangerous(manifest, input, output)?;
-    Ok(Some(install::revert(paths, &plan, By::Terminal, &dangerous)?))
+    Ok(Some(install::revert(
+        paths,
+        &plan,
+        By::Terminal,
+        &dangerous,
+    )?))
 }
 
 fn scope_suffix(scope: &toml_edit::InlineTable) -> String {

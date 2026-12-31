@@ -225,13 +225,11 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     // A missing field is compatible with older records. An unreadable
     // budget must never turn a running meeting into an unlimited one.
     if meeting.status == Status::Running
-        && damage
-            .iter()
-            .any(|note| {
-                ["limits:", "setup:", "replies:"]
-                    .iter()
-                    .any(|budget| note.starts_with(budget))
-            })
+        && damage.iter().any(|note| {
+            ["limits:", "setup:", "replies:"]
+                .iter()
+                .any(|budget| note.starts_with(budget))
+        })
     {
         meeting.status = Status::Concluded;
         meeting.incomplete = true;

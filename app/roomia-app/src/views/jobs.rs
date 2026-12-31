@@ -566,7 +566,13 @@ impl RoomiaApp {
         let after = overdue_after(self.settings.jobs.review_overdue_minutes);
         let overdue = self.jobs.overdue(after, Utc::now());
         let can_send = overdue > 0 && !self.jobs.asking_overdue;
-        let send = button(theme, "jobs-send-overdue", text::send_overdue(overdue), false).map(|el| {
+        let send = button(
+            theme,
+            "jobs-send-overdue",
+            text::send_overdue(overdue),
+            false,
+        )
+        .map(|el| {
             if can_send {
                 el.on_click(cx.listener(|this, _, _, cx| this.send_overdue(cx)))
             } else {
@@ -629,12 +635,12 @@ impl RoomiaApp {
                 disabled(el, theme, true)
             }
         });
-        let cancel = button(theme, "jobs-bulk-cancel", text::cancel(), false).on_click(cx.listener(
-            |this, _, _, cx| {
+        let cancel = button(theme, "jobs-bulk-cancel", text::cancel(), false).on_click(
+            cx.listener(|this, _, _, cx| {
                 this.jobs.bulk.close();
                 cx.notify();
-            },
-        ));
+            }),
+        );
         bar.child(
             row()
                 .child(line(text::filter_reviewer().into(), c.muted))
@@ -698,9 +704,7 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    job_read::bulk_review(binary, &room, agent.as_deref(), &ids)
-                })
+                .spawn(async move { job_read::bulk_review(binary, &room, agent.as_deref(), &ids) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.jobs.bulk.finish();
@@ -2209,17 +2213,15 @@ impl RoomiaApp {
                         text::revert_chosen()
                     };
                     let command = idle.then_some(ReviewCommand::Revert { only });
-                    el.child(
-                        row().child(self.command_button(id, "job-revert", label, command, cx)),
-                    )
-                    .when(count > 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.warn))
-                                .child(SharedString::from(text::revert_chosen_note(count))),
-                        )
-                    })
+                    el.child(row().child(self.command_button(id, "job-revert", label, command, cx)))
+                        .when(count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(SharedString::from(text::revert_chosen_note(count))),
+                            )
+                        })
                 })
                 .when(review.asked_leader && status == Status::Done, |el| {
                     el.child(hint(text::sent_to_leader()))
@@ -3077,9 +3079,12 @@ mod text {
     }
 
     pub fn bulk_done(reviewed: usize, failed: usize) -> String {
-        t("jobs.bulk.done", "Reviewed {reviewed} job(s), {failed} failed.")
-            .replace("{reviewed}", &reviewed.to_string())
-            .replace("{failed}", &failed.to_string())
+        t(
+            "jobs.bulk.done",
+            "Reviewed {reviewed} job(s), {failed} failed.",
+        )
+        .replace("{reviewed}", &reviewed.to_string())
+        .replace("{failed}", &failed.to_string())
     }
 
     pub fn send_overdue(count: usize) -> String {
