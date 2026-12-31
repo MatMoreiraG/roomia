@@ -12,7 +12,9 @@ use std::{
 use crate::{
     merge_queue::LOG_TAIL_LINES,
     test_output,
-    test_runner::{CASE_TIMED_OUT, CUT_OUTPUT, FAILURES_BYTES, TestCommandOutcome, TestState},
+    test_runner::{
+        CASE_TIMED_OUT, CUT_OUTPUT, FAILURES_BYTES, Probe, TestCommandOutcome, TestState,
+    },
 };
 
 /// An output this close to [`FAILURES_BYTES`] may have lost lines of the `failures:` block.
@@ -76,6 +78,47 @@ pub(crate) fn find_culprit(
         Ok((index, why)) => Culprit::Member { index, why },
         Err(why) => Culprit::Unknown(why),
     }
+}
+
+/// The tests to run by themselves while looking for the job that broke a batch: those of the one
+/// failed command of `commands`. `None` when they cannot all be read from its output with their
+/// test program, as after a compile error, a time limit, a kill or a run without cargo-nextest.
+pub(crate) fn failing_cases(commands: &[TestCommandOutcome]) -> Option<Probe> {
+    let mut failed = commands.iter().filter(|command| {
+        !matches!(
+            command.state,
+            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+        )
+    });
+    let command = failed.next()?;
+    if failed.next().is_some()
+        || command.state != TestState::Failed
+        || command.timed_out
+        || command.killed
+        || command.low_memory
+    {
+        return None;
+    }
+    let mut probe = Probe {
+        folder: command.folder.clone(),
+        command: command.command.clone(),
+        cases: BTreeSet::new(),
+        doctests: Vec::new(),
+    };
+    for failure in read(&command.excerpt).ok()? {
+        match failure {
+            Failure::Test {
+                binary: Some(binary),
+                name,
+                ..
+            } => {
+                probe.cases.insert((binary, name));
+            }
+            Failure::Test { name, .. } if name.contains("(line ") => probe.doctests.push(name),
+            _ => return None,
+        }
+    }
+    Some(probe)
 }
 
 fn single_job(
@@ -1129,6 +1172,26 @@ error: doctest failed, to rerun pass `-p calc --doc`
             run(&[failed("", "cargo test", ONE_ERROR), skipped], &jobs()),
             Culprit::Member { index: 0, .. }
         ));
+    }
+
+    #[test]
+    fn only_failing_cases_that_can_be_named_are_probed() {
+        let cases = |output: &str| failing_cases(&[failed("", "cargo test", output)]);
+        let probe = cases(NEXTEST_PANIC).unwrap();
+        assert_eq!(
+            probe.cases,
+            BTreeSet::from([("calc::sums".to_owned(), "add::adds_a_list".to_owned())])
+        );
+        assert_eq!(probe.command, "cargo test");
+        assert!(probe.doctests.is_empty());
+        // A compile error, a test without its program, and a case that was stopped.
+        assert_eq!(cases(ONE_ERROR), None);
+        assert_eq!(cases(PANIC_IN_MUL), None);
+        let stopped = NEXTEST_PANIC.replace("not equal", CASE_TIMED_OUT);
+        assert_eq!(cases(&stopped), None);
+        let mut killed = failed("", "cargo test", NEXTEST_PANIC);
+        killed.killed = true;
+        assert_eq!(failing_cases(&[killed]), None);
     }
 
     #[test]

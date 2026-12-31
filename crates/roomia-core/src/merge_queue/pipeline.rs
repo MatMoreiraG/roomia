@@ -105,6 +105,7 @@ fn queue_and_run(
         part: None,
         blamed: None,
         must_test: jobs.batch_repair(id).is_some(),
+        probe: None,
     };
     let path = queue.append(room, &entry)?;
     let mut guard = EntryGuard {
@@ -165,6 +166,7 @@ fn queue_and_run(
                 entry.part = current.part;
                 entry.blamed = current.blamed;
                 entry.must_test |= current.must_test;
+                entry.probe = current.probe;
             }
             // A batch could not mark this entry, so it would be formed again and again.
             _ => entry.alone = true,

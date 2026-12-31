@@ -13,6 +13,7 @@ pub(super) const MAX_MEMBERS: usize = 4;
 struct Mark {
     part: Option<String>,
     blamed: Option<Blamed>,
+    probe: Option<test_runner::Probe>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,6 +259,7 @@ impl Record {
                 entry.alone |= alone;
                 entry.part.clone_from(&mark.part);
                 entry.must_test |= self.split.is_some();
+                entry.probe.clone_from(&mark.probe);
                 // One an interrupted split already wrote stays: it is still true.
                 if mark.blamed.is_some() {
                     entry.blamed.clone_from(&mark.blamed);
@@ -539,9 +541,17 @@ pub(super) struct Batch<'a> {
     _turn: &'a Turn,
     project: PathBuf,
     record: Record,
+    /// What [`Batch::split`] leaves for the next gates to run first.
+    probe: Option<test_runner::Probe>,
 }
 
 impl<'a> Batch<'a> {
+    /// The tests that failed, for [`Batch::split`].
+    pub(super) fn probing(mut self, probe: Option<test_runner::Probe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
     /// Saves a new batch of `members`, to be built on the room head `parent`.
     pub(super) fn create(
         room: &Room,
@@ -591,6 +601,7 @@ impl<'a> Batch<'a> {
             _turn: turn,
             project,
             record,
+            probe: None,
         })
     }
 
@@ -711,6 +722,12 @@ impl<'a> Batch<'a> {
         self.ensure_stage(Stage::Testing)?;
         let named = culprit.as_ref().map(|(index, _)| *index);
         let mut marks = self.record.split_marks(named);
+        // With a name only that job is still looked at; the others are expected to pass.
+        for (index, mark) in marks.iter_mut().enumerate() {
+            if named.is_none_or(|named| named == index) {
+                mark.probe.clone_from(&self.probe);
+            }
+        }
         if let Some((index, why)) = culprit {
             let mark = marks
                 .get_mut(index)

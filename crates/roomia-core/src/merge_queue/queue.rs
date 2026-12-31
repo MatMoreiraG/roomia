@@ -112,6 +112,9 @@ pub(super) struct Entry {
     /// A failed batch must be followed by a verified gate before this job can move the branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) must_test: bool,
+    /// The tests that failed in the batch, which its next gate runs first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) probe: Option<test_runner::Probe>,
 }
 
 /// Why a job was taken out of a failed batch.

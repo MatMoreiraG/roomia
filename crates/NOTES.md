@@ -920,6 +920,13 @@ match means the job changed the file, not that its lines broke it: a test in a c
 fails because of the other job's library change still names the file's job. That is why the named job
 is tested by itself before it fails.
 
+Probes (#339 item g). `culprit::failing_cases` reads the failing nextest cases and doctests of a
+failed batch and `Batch::split` leaves them on the queue entries (`probe`): on all of them without a
+named job, else only on the named one. The next gate first runs just those tests
+(`CommandPlan::probe`). Only when they fail again (twice with retries) does it stop there, with a
+failed run. A pass, no match, a build error or a command that does not run through nextest leads to
+the full plan, so nothing lands on a probe.
+
 Batch record (#350 slice 5a, `mod batch` in `merge_queue/batch.rs`). The process with the turn saves the
 batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
 branch, the room head it is built on, the candidate commit, the stage, and each member (2 to 4) with

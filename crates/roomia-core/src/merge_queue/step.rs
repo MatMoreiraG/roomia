@@ -367,6 +367,7 @@ impl Step<'_> {
             normal: &cmds,
             quick_timeout: policy.tests.quick_timeout,
             defer_unavailable: false,
+            probe: self.entry.probe.as_ref(),
         };
         let mut tested = self.progress().run(
             policy,
@@ -653,6 +654,7 @@ pub(super) fn quick_before_queue(
             normal: &[],
             quick_timeout: policy.tests.quick_timeout,
             defer_unavailable: true,
+            probe: None,
         },
         None,
         &[],
