@@ -478,19 +478,14 @@ pub(super) fn read_routing_with(
         let mut accounts: BTreeSet<_> = routing_settings.agents().map(str::to_owned).collect();
         let mut markers = BTreeMap::new();
         if let Some(difference) = difference {
-            for (changes, marker) in [
-                (difference.custom, words::marker_custom()),
-                (difference.leader, words::marker_custom()),
-            ] {
-                for setting in changes {
-                    if setting
-                        .path
-                        .first()
-                        .is_some_and(|section| section == "routing")
-                    {
-                        accounts.insert(setting.path[1].clone());
-                        markers.insert(setting.name(), marker);
-                    }
+            for setting in difference.custom {
+                if setting
+                    .path
+                    .first()
+                    .is_some_and(|section| section == "routing")
+                {
+                    accounts.insert(setting.path[1].clone());
+                    markers.insert(setting.name(), words::marker_custom());
                 }
             }
         }

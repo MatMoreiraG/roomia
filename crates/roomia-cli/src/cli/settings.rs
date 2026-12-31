@@ -186,18 +186,6 @@ pub(crate) fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Pat
             user_command()?;
             profiles::save_as(&Room::open(room_path)?, &name)?;
         }
-        ProfileAction::Set {
-            setting,
-            value,
-            reason,
-            by,
-        } => {
-            anyhow::ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "only the room's leader may change a room setting"
-            );
-            profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
-        }
     }
     Ok(())
 }

@@ -1,13 +1,7 @@
-//! The 'leader may change' checkbox (#67, part 2).
+//! Editing the room files and logging each change (#67, part 2).
 //!
-//! A profile marks settings with `leader_may_change = ["room.chairs", "routing.claude.weight"]`. The leader may change
-//! a marked setting at any time ([`change`]): roomia writes the new value to the room file every reader uses
-//! (room.toml, or routing.toml for `routing.AGENT.KEY`), checks it with the room's readers, and appends what, when,
-//! why and by whom to [`LOG`]. [`super::custom`] does not count a marked difference as custom. An unmarked setting is
-//! fixed and refused with the reason ('room.chairs is fixed by profile X').
-//! Only reversible settings are offered ([`never_offered`]): quota, folder trust, sandbox, senior switch
-//! (`roles.senior`), commit/push permission (role, CLI arguments, merge rules landing commits), `[tests]`, workspace
-//! path and the leader itself; a profile marking one is refused.
+//! The pieces [`super::custom`] and other writers share: where a setting lives (room.toml, or routing.toml for
+//! `routing.AGENT.KEY`), editing and checking those files, and the room's [`LOG`] of what, when, why and by whom.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -16,84 +10,15 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Profile, ROOM_TABLES, check_room_settings, edit_item, room_profile};
-use crate::{roles, room::atomic_write, route::Settings};
+use super::{Profile, ROOM_TABLES, check_room_settings, room_profile};
+use crate::{roles, route::Settings};
 
-/// The room's log of leader changes and resets, one JSON object per line.
+/// The room's log of setting changes and resets, one JSON object per line.
 pub const LOG: &str = "profile-changes.jsonl";
-/// The longest reason kept with a change.
-pub const MAX_REASON: usize = 300;
-
-const QUOTA: &str = "quota is never offered: spending an account window cannot be undone";
-const TRUST: &str = "folder trust, the sandbox and the senior role are never offered: they are \
-                     the user's trust choices";
-const PERMISSION: &str = "commit or push permission is never offered: what a role or an agent \
-                          may do stays fixed by the profile";
-const MERGE: &str = "commit or push permission is never offered: the merge rules decide how \
-                     commits land";
-const ROOM_OWNED: &str = "it is not part of a profile";
-const MEMBERS: &str = "the agents in the room and the description are not offered";
-const RESERVATION: &str =
-    "the agent reservation is changed with `roomia pin`, not by a profile setting";
-
-/// Role settings the leader may be offered: budgets of time, effort and tokens.
-const ROLE_BUDGETS: [&str; 4] = ["max_time", "max_effort", "max_tokens", "hard_max_tokens"];
-/// Merge settings the leader may be offered: how tests run, not how commits land.
-const MERGE_TESTS: [&str; 4] = [
-    "test_timeout",
-    "retry_failed_test",
-    "max_retests",
-    "excerpt_lines",
-];
-
-/// Why `setting` can never be marked 'leader may change', or `None` when it can be.
-pub fn never_offered(setting: &str) -> Option<&'static str> {
-    let setting = roles::current_setting(setting);
-    let parts: Vec<&str> = setting.split('.').collect();
-    match parts.as_slice() {
-        ["agents" | "description"] => Some(MEMBERS),
-        ["limits", ..] | ["accounts", ..] => Some(QUOTA),
-        [
-            "routing",
-            _,
-            "limits" | "plan" | "monthly_cap" | "pace_credits" | "overage",
-            ..,
-        ] => Some(QUOTA),
-        ["routing", _, "pinned"] => Some(RESERVATION),
-        ["tests", ..] | ["workspace", "path"] | ["posture", "leader"] | ["profile", ..] => {
-            Some(ROOM_OWNED)
-        }
-        ["routing", _, "config_dir" | "adapter"] => Some(ROOM_OWNED),
-        ["sandbox", ..] | ["protect", ..] | ["merge", "sandbox_tests"] => Some(TRUST),
-        ["routing", _, "sandbox"] | ["roles", "senior"] | ["roles", "senior", "enabled"] => {
-            Some(TRUST)
-        }
-        // Role tables from before #98 load but do nothing; their budgets stay markable so old
-        // profiles still load.
-        ["roles", _, key] if !ROLE_BUDGETS.contains(key) => Some(PERMISSION),
-        ["roles", ..] if parts.len() != 3 => Some(PERMISSION),
-        [
-            "routing",
-            _,
-            "role"
-            | "default_role"
-            | "max_role"
-            | "lock_role"
-            | "roles"
-            | "args"
-            | "allow_connected_apps"
-            | "conversation"
-            | "conversation_round_trips"
-            | "conversation_on_limit",
-        ] => Some(PERMISSION),
-        ["merge", key] if !MERGE_TESTS.contains(key) => Some(MERGE),
-        _ => None,
-    }
-}
 
 /// The file a setting lives in, and its keys there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,42 +101,6 @@ pub(crate) fn lookup<'a, S: AsRef<str>>(
     Some(value)
 }
 
-/// Checks a profile's marks: each names one offered setting the profile gives a value.
-pub(super) fn check_marks(
-    marks: &[String],
-    room: &toml::Table,
-    routing: &toml::Table,
-) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
-    for setting in marks {
-        ensure!(
-            seen.insert(setting),
-            "leader_may_change names {setting} twice"
-        );
-        if let Some(reason) = never_offered(setting) {
-            bail!("leader_may_change names {setting}, which is never offered: {reason}");
-        }
-        let (file, keys) =
-            target(setting).with_context(|| format!("leader_may_change names {setting:?}"))?;
-        let table = match file {
-            RoomFile::Room => room,
-            RoomFile::Routing => routing,
-        };
-        match lookup(table, &keys) {
-            None => bail!(
-                "leader_may_change names {setting}, which the profile does not set; give it a \
-                 value next to its mark"
-            ),
-            Some(toml::Value::Table(_)) => bail!(
-                "leader_may_change names {setting}, a table; mark one setting such as \
-                 {setting}.KEY"
-            ),
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// One line of the room's [`LOG`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Change {
@@ -232,16 +121,6 @@ pub fn value_from_text(text: &str) -> toml::Value {
         .ok()
         .and_then(|mut table| table.remove("value"))
         .unwrap_or_else(|| toml::Value::String(text.to_owned()))
-}
-
-/// A value from a JSON tool call.
-pub fn value_from_json(value: &serde_json::Value) -> Result<toml::Value> {
-    ensure!(!value.is_null(), "value must not be null");
-    toml::Value::try_from(value).context("value cannot be written as a room setting")
-}
-
-fn json(value: &toml::Value) -> Option<serde_json::Value> {
-    serde_json::to_value(value).ok()
 }
 
 /// Opens the room's log, locked, so changes and resets do not interleave.
@@ -401,20 +280,6 @@ pub(crate) fn read_file(room: &Path, file: RoomFile) -> Result<String> {
     }
 }
 
-/// The reason kept with a change: one line, at most [`MAX_REASON`] characters.
-fn reason_line(reason: &str) -> Result<String> {
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    ensure!(
-        !reason.is_empty(),
-        "give a reason: the change log keeps what, when, why and by whom"
-    );
-    ensure!(
-        reason.chars().count() <= MAX_REASON,
-        "the reason is over {MAX_REASON} characters"
-    );
-    Ok(reason)
-}
-
 /// The room's profile, from room.toml `[profile] name`.
 pub fn room_profile_of(room: &Path) -> Result<Option<Profile>> {
     let text = read_file(room, RoomFile::Room)?;
@@ -424,115 +289,12 @@ pub fn room_profile_of(room: &Path) -> Result<Option<Profile>> {
         .transpose()
 }
 
-/// The leader changes `setting` to `value` for `reason`. Refused unless the room's profile marks
-/// the setting; the change is written to the room file and logged.
-pub fn change(
-    room: &Path,
-    setting: &str,
-    value: toml::Value,
-    reason: &str,
-    by: &str,
-) -> Result<Change> {
-    let setting = roles::current_setting(setting);
-    let setting = setting.as_ref();
-    let profile = room_profile_of(room)?.context(
-        "this room has no profile, so no setting is marked 'leader may change'; the user edits \
-         room.toml",
-    )?;
-    let name = &profile.name;
-    if let Some(why) = never_offered(setting) {
-        bail!("{setting} is fixed by profile {name}: {why}");
-    }
-    if !profile.leader_may_change(setting) {
-        let marked = if profile.leader_may_change.is_empty() {
-            "it marks no setting".to_owned()
-        } else {
-            format!(
-                "the leader may change {}",
-                profile.leader_may_change.join(", ")
-            )
-        };
-        bail!(
-            "{setting} is fixed by profile {name} ({marked}). The user can mark it in the \
-             profile's leader_may_change, or edit the room file, which makes the room custom"
-        );
-    }
-    ensure!(!value.is_table(), "{setting} takes one value, not a table");
-    let reason = reason_line(reason)?;
-    let by = by.split_whitespace().collect::<Vec<_>>().join(" ");
-    ensure!(!by.is_empty(), "say who makes the change");
-    let (file, keys) = target(setting)?;
-    let mut log = lock_log(room)?;
-    let text = read_file(room, file)?;
-    let mut document = file.document(&text)?;
-    let current: toml::Table = toml::from_str(&document.to_string())
-        .with_context(|| format!("reading {}", room.join(file.name()).display()))?;
-    let from = lookup(&current, &keys).cloned();
-    set_item(&mut document, &keys, edit_item(&value)?)?;
-    file.canonicalize(&mut document);
-    let updated = document.to_string();
-    check_file(file, &updated, room)?;
-    atomic_write(&room.join(file.name()), updated.as_bytes())?;
-    let change = Change {
-        at: Utc::now(),
-        profile: name.clone(),
-        setting: setting.to_owned(),
-        from: from.as_ref().and_then(json),
-        to: json(&value),
-        reason,
-        by,
-    };
-    append(&mut log, &change)?;
-    Ok(change)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn offers_only_reversible_settings() {
-        for offered in [
-            "room.chairs",
-            "workspace.worktrees",
-            "calls.timeout",
-            "leader.max_unread",
-            "roles.senior.max_time",
-            "merge.test_timeout",
-            "routing.claude.effort",
-            "routing.codex.weight",
-            "routing.codex.enabled",
-        ] {
-            assert_eq!(never_offered(offered), None, "{offered}");
-        }
-        for (never, why) in [
-            ("limits.claude.weekly_cap", "quota"),
-            ("routing.claude.limits", "quota"),
-            ("routing.copilot.monthly_cap", "quota"),
-            ("accounts.failover", "quota"),
-            ("sandbox.home", "trust"),
-            ("protect.paths", "trust"),
-            ("merge.sandbox_tests", "trust"),
-            ("routing.codex.sandbox", "trust"),
-            ("roles.senior", "trust"),
-            ("routing.codex.role", "commit or push"),
-            ("roles.senior.can", "commit or push"),
-            ("roles.junior.shell", "commit or push"),
-            ("routing.codex.max_role", "commit or push"),
-            ("routing.codex.args", "commit or push"),
-            ("merge.land_when_dirty", "commit or push"),
-            ("tests.command", "not part of a profile"),
-            ("workspace.path", "not part of a profile"),
-            ("posture.leader", "not part of a profile"),
-            ("agents", "agents"),
-        ] {
-            let reason = never_offered(never).unwrap_or_else(|| panic!("{never} is offered"));
-            assert!(reason.contains(why), "{never}: {reason}");
-        }
-    }
-
-    #[test]
-    fn values_from_text_and_json() -> Result<()> {
+    fn values_from_text() {
         assert_eq!(value_from_text("3"), toml::Value::Integer(3));
         assert_eq!(value_from_text("false"), toml::Value::Boolean(false));
         assert_eq!(value_from_text("opus"), toml::Value::String("opus".into()));
@@ -541,12 +303,6 @@ mod tests {
             toml::Value::String("10m".into())
         );
         assert_eq!(value_from_text("10m"), toml::Value::String("10m".into()));
-        assert_eq!(
-            value_from_json(&serde_json::json!(5))?,
-            toml::Value::Integer(5)
-        );
-        assert!(value_from_json(&serde_json::Value::Null).is_err());
-        Ok(())
     }
 
     #[test]

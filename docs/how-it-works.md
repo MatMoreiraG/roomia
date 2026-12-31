@@ -261,7 +261,7 @@ The `plan` field is no longer needed. A `--reason` is optional: any single line 
 
 - One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia statusline` shows running jobs in Claude Code's status line.
 - Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
-- Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile can mark settings the leader may change, and each change is logged.
+- Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile cannot let the leader change a setting; you change settings in the app or your own terminal, and each change made through roomia is logged.
 - A background worker that feeds approved backlog tasks to the local model while your control command allows it.
 
 ## Try it

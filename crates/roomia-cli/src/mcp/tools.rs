@@ -269,12 +269,6 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &["agent"],
         ),
         tool(
-            "profile_change",
-            "Leader only. Change a room setting that the room's profile marks 'leader may change' (room_status profile.leader_may_change). The change is logged with what, when, why and who, and the room still follows its profile. A fixed setting is refused with the reason; quota, trust and commit or push permission are never changeable.",
-            json!({"setting": {"type": "string", "description": "Such as room.chairs or routing.claude.weight."}, "value": {"description": "The new value: a number, boolean, string or array."}, "reason": {"type": "string", "description": "Why, in one line. Kept in the change log."}}),
-            &["setting", "value", "reason"],
-        ),
-        tool(
             "session_note",
             "Leader only. Write this leader session's note in the room's vault: what happened since the previous note. Roomia adds the number, dates, leader, run and the jobs this run dispatched. Give at least one section. Returns the note's path.",
             json!({"asked": {"type": "string", "description": "What the person asked."}, "done": {"type": "string", "description": "What was done and why."}, "went_wrong": {"type": "string", "description": "What went wrong, the leader's own mistakes included."}, "learned": {"type": "string", "description": "What was learned."}, "decisions": {"type": "string", "description": "Decisions taken, with the alternative rejected."}, "left": {"type": "string", "description": "What is left pending."}}),

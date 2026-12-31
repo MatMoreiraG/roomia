@@ -21,10 +21,3 @@ description = "roomia's defaults: every installed agent, one or two chairs by th
 # agents left out are disabled. Without this list every built-in agent is in and routing skips
 # the ones that are not installed.
 # agents = ["claude", "codex", "opencode"]
-
-# The settings the room's leader may change ('leader may change'); every other one is fixed.
-# Each must have a value in the profile. Leader changes are logged in the room's
-# profile-changes.jsonl. Quota, trust (roles.senior included), commit or push permission,
-# [tests], workspace.path and posture.leader are never offered to the leader even when set in a
-# profile.
-# leader_may_change = ["room.chairs"]
