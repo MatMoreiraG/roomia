@@ -19,6 +19,8 @@ prints one (the newest without a name).
 | `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, free disk space of the crash folder's volume (`disk_free_kib`), load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
+Library warnings and errors (the `log` crate, GPU ones included) go to stderr too: at most 20 a minute, each cut at 2 KiB.
+
 For the four stop signals (SIGTERM, SIGHUP, SIGINT and SIGQUIT) the handler restores the
 default action and raises the signal again, so the exit status is what the sender expects.
 

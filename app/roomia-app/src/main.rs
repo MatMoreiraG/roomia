@@ -9,6 +9,7 @@
 //! Refresh, Cancel and the model test.
 
 mod crash;
+mod logger;
 mod memory_log;
 mod state;
 mod theme;
@@ -269,6 +270,8 @@ fn main() -> ExitCode {
     let gpu_choice = gpu::prepare(&preference, Some(&gpu::run_probe));
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
+    // Before GPUI starts, so its GPU errors reach `app.log`.
+    logger::init();
     // After `crash::init`, so the line reaches `app.log`.
     if let Some(line) = &gpu_oom {
         eprintln!("gpu: restarted on the integrated card after: {line}");

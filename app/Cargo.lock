@@ -4832,6 +4832,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "libc",
+ "log",
  "roomia-core",
  "roomia-i18n",
  "roomia-platform",
