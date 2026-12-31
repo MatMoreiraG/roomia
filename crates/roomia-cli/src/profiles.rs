@@ -714,4 +714,32 @@ mod tests {
         assert_ne!(room_value(&room, "room.chairs")?, "7");
         Ok(())
     }
+
+    #[test]
+    fn reset_takes_the_profiles_values_and_never_another_profiles() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        keep(&room, profile::STANDARD)?;
+        room_set(&room, "room.chairs", "7")?;
+        let config = room.path().join("room.toml");
+        let text = std::fs::read_to_string(&config)?;
+        std::fs::write(&config, format!("{text}\n[tests]\ncommand = \"true\"\n"))?;
+
+        reset(&room)?;
+        assert_ne!(room_value(&room, "room.chairs")?, "7");
+        assert_eq!(room_value(&room, "tests.command")?, "true");
+        assert!(!room.path().join(custom::FILE).exists());
+        let history = leader::history(room.path())?;
+        let last = history.last().context("no log")?;
+        assert_eq!(last.reason, "back to profile standard");
+
+        let gone = "[profile]\nname = \"no-such-profile\"\n";
+        std::fs::write(&config, gone)?;
+        let error = reset(&room).err().context("should fail")?;
+        let error = format!("{error:#}");
+        assert!(error.contains("did not fall back"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config)?, gone);
+        Ok(())
+    }
 }

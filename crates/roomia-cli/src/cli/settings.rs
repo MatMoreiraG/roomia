@@ -171,7 +171,7 @@ pub(crate) fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Pat
         ProfileAction::Check { name } => profiles::check(&name, cwd)?,
         ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
         ProfileAction::Reset => {
-            human_command()?;
+            user_command()?;
             profiles::reset(&Room::open(room_path)?)?;
         }
         ProfileAction::Keep { name } => {

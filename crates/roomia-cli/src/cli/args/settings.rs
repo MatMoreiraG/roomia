@@ -66,7 +66,8 @@ pub(crate) enum ProfileAction {
     Check { name: String },
     /// Show how this room differs from its profile: "profile X" or "profile X (custom)".
     Diff,
-    /// Put the profile's values back in this room's room.toml and routing.toml.
+    /// Put the profile's values back in this room's room.toml and routing.toml. Only from your
+    /// own terminal.
     Reset,
     /// Put this room on profile NAME and keep its values; what differs shows as custom. Only
     /// from your own terminal.

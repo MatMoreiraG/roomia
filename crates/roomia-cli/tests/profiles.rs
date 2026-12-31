@@ -244,6 +244,7 @@ fn room_and_profile_writes_refuse_an_agent_job_and_room_get_reads() -> Result<()
 
     for args in [
         &["room", "set", "room.chairs", "7"][..],
+        &["profile", "reset"],
         &["profile", "keep", "standard"],
         &["profile", "apply", "standard"],
         &["profile", "save-as", "mine"],
@@ -767,7 +768,7 @@ fn profile_set_is_gone() -> Result<()> {
 }
 
 #[test]
-fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Result<()> {
+fn a_room_that_differs_shows_custom_and_only_the_user_resets_it() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.profile("marked", MARKED)?;
     let created = fixture.roomia(&["init", "marked"])?;
@@ -807,30 +808,21 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
         "[tests] is not a difference: {file}"
     );
 
+    // Without a role marker, as in a leader session, reset still needs the user's terminal.
+    let changed = fs::read_to_string(&path)?;
     let reset = fixture.roomia(&["profile", "reset"])?;
-    assert!(reset.status.success(), "{}", stderr(&reset));
-    assert!(stdout(&reset).contains("follows profile marked again"));
-    assert!(!room.join("profile-custom.toml").exists());
-    let after = fs::read_to_string(&path)?;
+    assert!(!reset.status.success());
     assert!(
-        after.contains("command = \"true\""),
-        "reset keeps the room's [tests]: {after}"
-    );
-    assert!(after.contains("[profile]\nname = \"marked\""), "{after}");
-    assert_eq!(roomia_core::call_policy::RoomPolicy::load(&room)?.chairs, 2);
-    let diff = fixture.roomia(&["profile", "diff"])?;
-    assert!(
-        stdout(&diff).contains("matches its profile"),
+        stderr(&reset).contains("only the user"),
         "{}",
-        stdout(&diff)
+        stderr(&reset)
     );
+    assert_eq!(fs::read_to_string(&path)?, changed);
+    assert!(room.join("profile-custom.toml").exists());
     assert_eq!(
         fs::read_to_string(fixture.config().join("profiles/marked.toml"))?,
         MARKED
     );
-    let log = fs::read_to_string(room.join("profile-changes.jsonl"))?;
-    assert_eq!(log.lines().count(), 2, "{log}");
-    assert!(log.contains("back to profile marked"), "{log}");
     Ok(())
 }
 
@@ -1047,12 +1039,10 @@ fn a_broken_profile_never_falls_back_and_the_cli_says_what_it_did() -> Result<()
     let created = fixture.roomia(&["init", "fine"])?;
     assert!(created.status.success(), "{}", stderr(&created));
     fixture.profile("fine", "description = \"ok\"\nbogus = 1\n")?;
-    for command in [&["mcp"][..], &["profile", "reset"]] {
-        let output = fixture.roomia(command)?;
-        assert!(!output.status.success(), "{command:?} went on");
-        let error = stderr(&output);
-        assert!(error.contains("bogus"), "{command:?}: {error}");
-        assert!(error.contains("did not fall back"), "{command:?}: {error}");
-    }
+    let output = fixture.roomia(&["mcp"])?;
+    assert!(!output.status.success(), "mcp went on");
+    let error = stderr(&output);
+    assert!(error.contains("bogus"), "{error}");
+    assert!(error.contains("did not fall back"), "{error}");
     Ok(())
 }
