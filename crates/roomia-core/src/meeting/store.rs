@@ -162,6 +162,7 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     meeting.event_sequence = field(&mut object, "event_sequence", &mut damage).unwrap_or_default();
     meeting.recover_events(&mut damage);
     meeting.turns = items(&mut object, "turns", &mut damage);
+    meeting.edits = items(&mut object, "edits", &mut damage);
     meeting.minutes = field(&mut object, "minutes", &mut damage).unwrap_or_default();
     meeting.plan = field(&mut object, "plan", &mut damage).unwrap_or_default();
     let version = field(&mut object, "plan_version", &mut damage).unwrap_or_default();

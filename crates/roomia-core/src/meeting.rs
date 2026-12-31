@@ -201,6 +201,8 @@ pub struct Meeting {
     events: Vec<events::Event>,
     event_sequence: u64,
     turns: Vec<Turn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<edits::EditRequest>,
     minutes: String,
     plan: Option<ProposedPlan>,
     plan_version: u32,
@@ -228,6 +230,7 @@ impl Meeting {
             events: Vec::new(),
             event_sequence: 0,
             turns: Vec::new(),
+            edits: Vec::new(),
             minutes: String::new(),
             plan: None,
             plan_version: 0,
