@@ -4,25 +4,29 @@ use std::path::Path;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, StatefulInteractiveElement, Styled, canvas, div, point, prelude::FluentBuilder,
-    px,
+    PathBuilder, StatefulInteractiveElement, Styled, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder, px,
 };
-use roomia_core::meeting::{
-    Meeting, Speaker, Status,
-    events::EventKind,
-    hands::{Hand, HandState},
-    rounds::Phase,
+use roomia_core::{
+    adapter::Effort,
+    meeting::{
+        Meeting, Speaker, Status,
+        events::EventKind,
+        hands::{Hand, HandState},
+        rounds::Phase,
+    },
+    models::display_name,
 };
 use roomia_i18n::t;
 
 use super::{
     super::super::{
         RoomiaApp, hsla,
-        widgets::{Icon, agent_icon, button, card, card_head, icon, wrapped_tip},
+        widgets::{Icon, agent_icon, icon, pressable, wrapped_tip},
     },
     Composers, participant,
 };
-use crate::{state::icon_style, theme::Color};
+use crate::{state::icon_style, theme::Color, views::motion::mix};
 
 const CARD_MIN_WIDTH: f32 = 182.0;
 
@@ -46,8 +50,19 @@ impl Activity {
             Self::Researching => t("meeting.activity_researching", "researching"),
             Self::Speaking => t("meeting.activity_speaking", "speaking"),
             Self::Waiting => t("meeting.activity_waiting", "waiting"),
-            Self::Working => t("meeting.activity_working", "Working"),
+            Self::Working => t("meeting.activity_working", "working"),
         }
+    }
+}
+
+fn effort_name(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => t("meeting.setup_effort_low", "Low"),
+        Effort::Medium => t("meeting.setup_effort_medium", "Medium"),
+        Effort::High => t("meeting.setup_effort_high", "High"),
+        Effort::Xhigh => t("meeting.setup_effort_xhigh", "Xhigh"),
+        Effort::Max => t("meeting.setup_effort_max", "Max"),
+        Effort::Ultra => t("meeting.setup_effort_ultra", "Ultra"),
     }
 }
 
@@ -122,7 +137,6 @@ impl RoomiaApp {
     pub(in crate::views) fn meeting_participants(
         &self,
         room: &Path,
-        tint: Color,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         if !self.shows_planning(room) {
@@ -133,6 +147,7 @@ impl RoomiaApp {
             return None;
         }
         let theme = &self.theme;
+        let c = &theme.colors;
         let state = MeetingActivity::read(meeting);
         let joined = meeting.person_joined();
         let guests = meeting.setup().guests.iter();
@@ -145,6 +160,7 @@ impl RoomiaApp {
                 self.participant_card(room, meeting, &state, index, speaker, cx)
             })
             .collect::<Vec<_>>();
+        let count = cards.len();
 
         let key = (room.to_owned(), meeting.id().to_owned());
         let label = if joined {
@@ -152,29 +168,83 @@ impl RoomiaApp {
         } else {
             t("meeting.participants_join", "Join meeting")
         };
-        let seat = button(theme, "meeting-seat", label, false).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.seat_person(&key, !joined, cx);
-            },
-        ));
-        let head = card_head(
+        let seat = pressable(
+            div()
+                .id("meeting-seat")
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .px(px(7.))
+                .py(px(5.))
+                .whitespace_nowrap()
+                .rounded(px(theme.radii.button))
+                .text_size(px(theme.sizes.text_small))
+                .text_color(hsla(c.blue)),
             theme,
-            t("meeting.participants", "Participants"),
-            t(
-                "meeting.participants_hint",
-                "Choose a role to read its instructions",
-            ),
+            theme.radii.button,
         )
-        .child(seat);
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.seat_person(&key, !joined, cx);
+        }))
+        .child(label);
+        let header = div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .min_h(px(43.))
+            .text_size(px(theme.sizes.text))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hsla(c.ink))
+                    .child(t("meeting.participants", "Participants")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(count.to_string()),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(t(
+                        "meeting.participants_hint",
+                        "Choose a role to read its instructions",
+                    )),
+            )
+            .child(seat);
         let body = div()
             .id("meeting-participants")
             .w_full()
             .min_w_0()
             .flex()
             .gap(px(10.))
+            .pt(px(2.))
             .overflow_x_scroll()
             .children(cards);
-        Some(card(theme, tint, head, body).flex_none())
+        Some(
+            div()
+                .flex_none()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(hsla(c.line))
+                .child(header)
+                .child(body),
+        )
     }
 
     fn participant_card(
@@ -188,6 +258,7 @@ impl RoomiaApp {
     ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
+        let lower = mix(c.raised, c.base, 0.4);
         let person = participant(meeting, speaker);
         let seat = person.as_ref().and_then(|p| p.seat);
         let badge = match seat {
@@ -232,16 +303,17 @@ impl RoomiaApp {
         };
         let runs_on = match seat {
             Some(seat) => {
-                let model = seat
-                    .model
-                    .as_deref()
-                    .unwrap_or(t("meeting.setup_default_model", "Default"));
-                let effort = seat
-                    .effort
-                    .map_or(t("meeting.setup_default_effort", "Default"), |e| e.name());
-                t("meeting.chat_model", "{model} · {effort} effort")
-                    .replace("{model}", model)
-                    .replace("{effort}", effort)
+                let model = seat.model.as_deref().map_or_else(
+                    || t("meeting.setup_default_model", "Default").to_owned(),
+                    display_name,
+                );
+                let effort = seat.effort.map_or_else(
+                    || t("meeting.setup_default_effort", "Default").to_owned(),
+                    |effort| effort_name(effort).to_owned(),
+                );
+                t("meeting.participants_model", "{model} · {effort}")
+                    .replace("{model}", &model)
+                    .replace("{effort}", &effort)
             }
             None => t("meeting.chat_priority", "Priority").to_owned(),
         };
@@ -260,15 +332,21 @@ impl RoomiaApp {
             .then(|| (room.to_owned(), meeting.id().to_owned(), speaker));
         div()
             .id(("meeting-participant", index))
+            .relative()
             .flex_1()
             .min_w(px(CARD_MIN_WIDTH))
             .flex()
             .flex_col()
             .gap(px(4.))
             .px(px(14.))
-            .py(px(10.))
+            .pt(px(12.))
+            .pb(px(10.))
             .rounded(px(9.))
-            .bg(hsla(c.raised))
+            .bg(linear_gradient(
+                145.0,
+                linear_color_stop(hsla(c.raised), 0.0),
+                linear_color_stop(hsla(lower), 1.0),
+            ))
             .border_1()
             .border_color(hsla(c.line))
             .whitespace_nowrap()
@@ -295,13 +373,14 @@ impl RoomiaApp {
                 div()
                     .truncate()
                     .text_size(px(13.))
-                    .text_color(hsla(c.cyan))
+                    .text_color(hsla(c.muted))
                     .child(role.to_owned()),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .justify_between()
+                    .gap(px(6.))
                     .min_w_0()
                     .text_size(px(11.5))
                     .child(
@@ -314,7 +393,7 @@ impl RoomiaApp {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.faint))
+                            .text_color(hsla(c.muted))
                             .child(runs_on),
                     ),
             )
@@ -330,7 +409,12 @@ impl RoomiaApp {
             })
             .when_some(target, |el, target| {
                 el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
+                    .hover(|style| {
+                        style
+                            .bg(hsla(c.hover))
+                            .border_color(hsla(c.accent_2))
+                            .top(px(-2.))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.meetings.role = Some(target.clone());
                         cx.notify();

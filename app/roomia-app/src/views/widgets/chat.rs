@@ -14,9 +14,9 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, FollowMode, FontWeight, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, ParentElement, Pixels, RenderOnce, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, fill, list, point,
-    prelude::FluentBuilder, px, size,
+    LineCap, LineJoin, ListAlignment, ListOffset, ListState, ParentElement, PathBuilder, PathStyle,
+    Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, StrokeOptions,
+    Styled, Window, canvas, div, fill, list, point, prelude::FluentBuilder, px, size,
 };
 
 use super::{
@@ -920,6 +920,40 @@ fn message(
     chat_message_row(ctx, author, None, body)
 }
 
+/// The mockup's chevron (`design.js` paths `down` and `right`) beside the added-context summary.
+fn chevron(folded: bool, size_px: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = size_px / 24.;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            if folded {
+                p.move_to(o(9., 6.));
+                p.line_to(o(15., 12.));
+                p.line_to(o(9., 18.));
+            } else {
+                p.move_to(o(6., 9.));
+                p.line_to(o(12., 15.));
+                p.line_to(o(18., 9.));
+            }
+            if let Ok(path) = p.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
 /// The sections added around a job's task, by name and author. It starts open; its summary line
 /// folds it, kept as `key` among the state's toggled rows.
 fn additions_row(
@@ -969,7 +1003,7 @@ fn additions_row(
                         .text_ellipsis()
                         .child(SharedString::from(names)),
                 )
-                .child(div().flex_none().child(if folded { "▸" } else { "▾" }));
+                .child(chevron(folded, s.icon, c.text));
             body.child(summary).when(!folded, |el| {
                 el.child(
                     div()
@@ -1258,18 +1292,19 @@ fn chat_row(
                     .then(|| timeline.additions_for(&item.job_id, hide_content))
                     .flatten();
                 match added {
-                    Some(parts) => div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(MESSAGE_GAP))
-                        .child(drawn)
-                        .child({
-                            let key = format!("context:{}", item.job_id);
-                            let folded = timeline.is_expanded(&key);
-                            additions_row(ctx, key, folded, parts)
-                        })
-                        .into_any_element(),
+                    Some(parts) => {
+                        let key = format!("context:{}", item.job_id);
+                        let folded = timeline.is_expanded(&key);
+                        let context = additions_row(ctx, key, folded, parts);
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(MESSAGE_GAP))
+                            .child(context)
+                            .child(drawn)
+                            .into_any_element()
+                    }
                     None => drawn,
                 }
             }
