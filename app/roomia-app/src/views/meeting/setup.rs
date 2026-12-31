@@ -39,7 +39,7 @@ use roomia_core::{
 
 use super::{
     super::{
-        Details, RoomiaApp, hsla,
+        Details, MOTION_FRAME, MotionFrame, RoomiaApp, hsla,
         widgets::{agent_icon, button, card_shadow, disabled, note, pressable, wrapped_tip},
     },
     instructions::InstructionsEditor,
@@ -2189,7 +2189,7 @@ pub(super) fn hover_glyph(
 }
 
 /// The 14px ring whose top and right turn once per period.
-pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
+pub(super) fn spinner(theme: &Theme, frame: Rc<MotionFrame>) -> impl IntoElement {
     let track = hsla(theme.colors.line);
     let arc = hsla(theme.colors.blue);
     canvas(
@@ -2197,7 +2197,10 @@ pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
         move |bounds, _, window, _| {
             static START: OnceLock<Instant> = OnceLock::new();
             let turn = if super::super::motion::moving() {
-                window.request_animation_frame();
+                // It waits for another program, so it must not redraw at the display's rate.
+                if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                    frame.painted(Instant::now() + MOTION_FRAME);
+                }
                 let elapsed = START.get_or_init(Instant::now).elapsed().as_secs_f32();
                 (elapsed / SPINNER_PERIOD_S).fract()
             } else {

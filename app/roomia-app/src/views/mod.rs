@@ -178,6 +178,12 @@ fn needs_full_read(
         || (sidebar_open && !has_snapshot)
 }
 
+/// Whether the Jobs poll reads now: only that tab shows the history, and nobody sees it in a
+/// hidden window. The poll's wait ends when the window returns, so it is not stale then.
+fn polls_job_history(visible: bool, tab: Tab) -> bool {
+    visible && tab == Tab::Jobs
+}
+
 /// Where the current theme came from, shown in the tab bar.
 #[derive(Clone, Debug)]
 enum ThemeNote {
@@ -1391,7 +1397,7 @@ impl RoomiaApp {
                 };
                 presence.pause(every, cx.background_executor()).await;
                 let Ok(read) = this.update(cx, |app, _| {
-                    (app.shown_tab() == Tab::Jobs)
+                    polls_job_history(app.presence.visible(), app.shown_tab())
                         .then(|| app.start_job_history())
                         .flatten()
                 }) else {
@@ -3028,6 +3034,13 @@ mod tests {
         assert!(presence.visible());
         assert_eq!(woken.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(presence.poll_returned(seen, &context).is_ready());
+    }
+
+    #[test]
+    fn the_jobs_poll_reads_only_the_tab_on_a_visible_window() {
+        assert!(polls_job_history(true, Tab::Jobs));
+        assert!(!polls_job_history(false, Tab::Jobs));
+        assert!(!polls_job_history(true, Tab::Leader));
     }
 
     #[test]
