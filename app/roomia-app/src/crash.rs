@@ -489,13 +489,25 @@ pub fn check_stale_marker(
     })
 }
 
+fn matches_probe_word(lower: &str, word: &str) -> bool {
+    // "roomia-app" contains "oom". Only count the acronym as a separate
+    // token, including in kernel labels like oom-kill and oom_reaper.
+    if word == "oom" {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|token| matches!(token, "oom" | "oomd"))
+    } else {
+        lower.contains(word)
+    }
+}
+
 /// Lines that contain any of `words` (case-insensitive), at most `cap`, and how many matched.
 pub fn filter_lines<'a>(text: &'a str, words: &[&str], cap: usize) -> (Vec<&'a str>, usize) {
     let mut kept = Vec::new();
     let mut total = 0;
     for line in text.lines() {
         let lower = line.to_lowercase();
-        if words.is_empty() || words.iter().any(|w| lower.contains(w)) {
+        if words.is_empty() || words.iter().any(|w| matches_probe_word(&lower, w)) {
             total += 1;
             if kept.len() < cap {
                 kept.push(line);
@@ -542,7 +554,7 @@ pub fn render_probe(
                         let lower = line.to_lowercase();
                         let matches = USER_WORDS
                             .into_iter()
-                            .filter(|word| lower.contains(*word))
+                            .filter(|word| matches_probe_word(&lower, word))
                             .collect::<Vec<_>>();
                         out.push_str(&matches.join(", "));
                     } else {
@@ -1898,6 +1910,17 @@ mod tests {
         assert!(!notice.update(None));
         assert!(notice.update(Some(gib)));
         assert_eq!(notice.shown().as_deref(), Some("1.0 GiB"));
+    }
+
+    #[test]
+    fn oom_matches_kernel_labels_without_matching_the_app_name() {
+        let (lines, total) = filter_lines(
+            "roomia-app\nOOM-kill\noom_reaper\nsystemd-oomd\n",
+            &KERNEL_WORDS,
+            5,
+        );
+        assert_eq!(lines, ["OOM-kill", "oom_reaper", "systemd-oomd"]);
+        assert_eq!(total, 3);
     }
 
     #[test]
