@@ -1,24 +1,41 @@
 use super::{Config, Effort, Turn};
+use crate::call_policy::CallVerdict;
 use crate::call_policy::Continue;
 use crate::call_policy::MergePolicy;
 use crate::call_policy::Notes;
 use crate::call_policy::OnConflict;
 use crate::call_policy::PromptOptions;
 use crate::call_policy::RoomPolicy;
+use crate::call_policy::model_verdict;
+use crate::instances;
+use crate::instances::Agent;
 use crate::instances::Instance;
 use crate::jobs::Jobs;
 use crate::jobs::SessionJob;
+use crate::plans;
+use crate::quota::Budgets;
+use crate::quota::LimitReached;
+use crate::quota::Quota;
 use crate::roles;
 use crate::roles::Resolved;
 use crate::room::Room;
+use crate::route;
 use crate::route::Settings;
+use crate::settings::SettingsFile;
+use crate::share_watch::ShareReached;
+use crate::view::Mode;
+use crate::worker_folders;
 use crate::workspace::Worktree;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use chrono::Utc;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 
 thread_local! {
     pub(super) static CONFLICT_CHECKOUT: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -230,9 +247,72 @@ fn previous_session(
     Ok(previous)
 }
 
-/// The agent of `job` and the call that resumes its session for a fix round, or why that is not
-/// possible.
-fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)> {
+/// No account can run a fix round now: the job's own has no quota left and no other may take the
+/// work. The merge queue leaves the job blocked with this reason.
+#[derive(Debug)]
+pub(crate) struct NoAccount(pub(crate) String);
+
+impl std::fmt::Display for NoAccount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAccount {}
+
+/// An account that ran out of quota during a fix round.
+struct Spent {
+    key: (&'static str, Option<PathBuf>),
+    /// The service that stopped the round; `None` when roomia's own cap refused it before the
+    /// provider was called. Only then may another account of the service go on without
+    /// `[accounts] failover`.
+    service: Option<Agent>,
+    reason: String,
+}
+
+/// Who runs a fix round.
+struct FixRunner {
+    instance: Instance,
+    config: Config,
+    /// Why the work leaves the job's account; `None` when that account resumes its own session.
+    moved: Option<String>,
+}
+
+fn account_quota(room: &Room, settings: &Settings, instance: &Instance, config: &Config) -> Quota {
+    let model = config.model.as_deref();
+    instance
+        .quota_for_call(
+            room.path(),
+            settings,
+            &Budgets::load(Some(room.path())),
+            Mode::Refresh,
+            model,
+        )
+        .for_model(model)
+}
+
+/// Refuses the account of a job whose quota is used up or at its cap. An ask level or a reading
+/// that is only stale stops no job that already runs on the account.
+fn check_quota_left(room: &Room, instance: &Instance, config: &Config) -> Result<()> {
+    let quota = account_quota(room, &Settings::load(room.path())?, instance, config);
+    let now = Utc::now();
+    quota.check_limited()?;
+    quota.check_reported_caps(Default::default(), now)?;
+    let full = quota.windows.iter().find(|window| {
+        (window.is_five_hour() || window.is_weekly())
+            && window.resets_at.is_none_or(|reset| reset > now)
+            && window.used.minimum_used().is_some_and(|used| used >= 100.0)
+    });
+    if let Some(window) = full {
+        bail!("{} {} quota is {}", quota.agent, window.name, window.used);
+    }
+    Ok(())
+}
+
+/// The agent of `job` and the call that resumes its session for a fix round. When its account
+/// has no quota left, or is one of `spent`, the call of another account that may take the work
+/// (#339). The error says why neither is possible.
+fn fix_runner(room: &Room, jobs: &Jobs, job: &str, spent: &[Spent]) -> Result<FixRunner> {
     let (agent, config) = jobs.conflict_author(job)?;
     let (instance, mut config) =
         checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
@@ -240,6 +320,21 @@ fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)>
     // The job already runs with this role: if it is above the agent's highest one, the user
     // approved that before the job started.
     config.role_approved = true;
+    let key = instance.quota_key();
+    let why = match spent.iter().find(|spent| spent.key == key) {
+        Some(spent) => Some(spent.reason.clone()),
+        None => check_quota_left(room, &instance, &config)
+            .err()
+            .map(|error| format!("{error:#}")),
+    };
+    if let Some(why) = why {
+        let (instance, config) = substitute(room, jobs, job, &instance, &config, spent, &why)?;
+        return Ok(FixRunner {
+            instance,
+            config,
+            moved: Some(why),
+        });
+    }
     let adapter = instance.adapter().name();
     let previous = previous_session(room, jobs, job, &agent, adapter, &config)?;
     let role = call_role(room, adapter, &config)?;
@@ -250,31 +345,258 @@ fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)>
     ) {
         bail!("{reason}");
     }
-    Ok((instance, config))
+    Ok(FixRunner {
+        instance,
+        config,
+        moved: None,
+    })
 }
 
-/// Why a fix round cannot resume the session of `job`, or `None` when it can.
+/// The account that takes the repair of `job` over from `author`, and its call: the best ranked
+/// enabled agent of the room that may have the job's role and model and has quota left.
+fn substitute(
+    room: &Room,
+    jobs: &Jobs,
+    job: &str,
+    author: &Instance,
+    config: &Config,
+    spent: &[Spent],
+    why: &str,
+) -> Result<(Instance, Config)> {
+    const TASK: &str = "repair a job whose merge failed";
+    let settings = Settings::load(room.path())?;
+    let failover = RoomPolicy::load(room.path())?.account_failover;
+    let role = call_role(room, author.adapter().name(), config)?.name;
+    let workspace = room.workspace();
+    let mut agents = instances::all_or_skip(room, &settings, &mut Vec::new());
+    agents.sort_by_cached_key(instances::preference_rank);
+    let mut quotas = Vec::new();
+    let mut calls = BTreeMap::new();
+    let mut refused = Vec::new();
+    for instance in agents {
+        let name = instance.name().to_owned();
+        let key = instance.quota_key();
+        if key == author.quota_key()
+            || settings.ranking(&name).is_none_or(|(enabled, _)| !enabled)
+            || !instance.installed_in_mode(&workspace, Mode::Refresh)
+        {
+            continue;
+        }
+        if let Some(spent) = spent.iter().find(|spent| spent.key == key) {
+            refused.push(format!("{name}: {}", spent.reason));
+            continue;
+        }
+        let service = Some(instance.adapter());
+        if !failover && spent.iter().any(|spent| spent.service == service) {
+            refused.push(format!(
+                "{name}: [accounts] failover is off, and an account of its service just failed"
+            ));
+            continue;
+        }
+        match substitute_call(room, jobs, job, &settings, &instance, author, config, &role) {
+            Ok((config, mut quota)) => {
+                quota.agent.clone_from(&name);
+                // The room's routing leaves out an account that is nearly out of quota.
+                let one = std::slice::from_ref(&quota);
+                if route::route(TASK, None, one, &settings, Utc::now(), || false).is_err() {
+                    refused.push(format!("{name}: too little quota left"));
+                    continue;
+                }
+                quotas.push(quota);
+                calls.insert(name, (instance, config));
+            }
+            Err(error) => refused.push(format!("{name}: {error:#}")),
+        }
+    }
+    if !quotas.is_empty() {
+        let best = route::route(TASK, None, &quotas, &settings, Utc::now(), || false)?;
+        if let Some(call) = calls.remove(&best.agent) {
+            return Ok(call);
+        }
+    }
+    let others = if refused.is_empty() {
+        "no other agent of the room is enabled and installed".to_owned()
+    } else {
+        format!(
+            "no other allowed account can take the repair ({})",
+            refused.join("; ")
+        )
+    };
+    Err(NoAccount(format!(
+        "{} has no quota for the repair ({why}), and {others}",
+        author.account_name()
+    ))
+    .into())
+}
+
+/// The call that hands the repair of `job` to `instance`, with its quota, checked as a fallback
+/// of a new call is: nobody is there to approve a role, a model or a quota ask level.
+#[allow(clippy::too_many_arguments)]
+fn substitute_call(
+    room: &Room,
+    jobs: &Jobs,
+    job: &str,
+    settings: &Settings,
+    instance: &Instance,
+    author: &Instance,
+    from: &Config,
+    role: &str,
+) -> Result<(Config, Quota)> {
+    if let Some(reservation) = crate::pin::reserved_elsewhere(room, instance.name()) {
+        bail!("{}", reservation.reason);
+    }
+    let adapter = instance.adapter().name();
+    // The model and the effort of the job mean something only to the same service.
+    let same = instance.adapter() == author.adapter();
+    let config = Config {
+        role: Some(role.to_owned()),
+        read_only: from.read_only,
+        meeting_guest: from.meeting_guest,
+        model: from.model.clone().filter(|_| same),
+        effort: from.effort.filter(|_| same),
+        ..Config::default()
+    };
+    let (_, mut config) =
+        checkout_call_config(room, instance.name(), config, Continue::Latest(false))?;
+    jobs.keep_limits(job, &mut config)?;
+    let resolved = call_role(room, adapter, &config)?;
+    config.apply_role(adapter, &resolved.name, &resolved.capabilities)?;
+    let policy = roles::Policy::load(room)?;
+    config.check_sandbox_settings(adapter, room, settings, &policy, resolved.role)?;
+
+    let general = SettingsFile::load_default()?;
+    let account = instance.account_name();
+    let model = config.model.as_deref();
+    let effort = config.effort.map(Effort::name);
+    if let CallVerdict::Refuse { reason } =
+        model_verdict(general.settings(), account, model, effort)
+    {
+        bail!("{reason}");
+    }
+    if let Some(model) = model
+        && let Some(plan) = plans::plan_label_in(&general, account, Some(adapter))
+        && plans::refused_on_plan(&plan, adapter, model)
+    {
+        bail!("the {plan} plan of {account} does not include model {model}");
+    }
+
+    let quota = account_quota(room, settings, instance, &config);
+    quota.check_limited()?;
+    let forecast = if matches!(adapter, "claude" | "codex") && !quota.limits.is_empty() {
+        jobs.quota_history()?.forecast(adapter, &config)
+    } else {
+        Default::default()
+    };
+    let ask = quota.check_gate(forecast.for_dispatch(false), Utc::now())?;
+    super::unattended_ask(&quota, ask, false)?;
+
+    // Decided here so the job record names the login folder that later rounds resume from.
+    worker_folders::bind(&mut config, adapter, resolved.role, room, resolved.trusted)?;
+    Ok((config, quota))
+}
+
+/// Records `instance` as the agent of `job` in place of the one without quota. Returns the
+/// prompt of its first round: it starts from the saved work in the checkout, in a new session.
+fn take_over(
+    jobs: &Jobs,
+    job: &str,
+    instance: &Instance,
+    config: &Config,
+    why: &str,
+    prompt: &str,
+) -> Result<String> {
+    let (from, _) = jobs.conflict_author(job)?;
+    let session = jobs
+        .session_job_with_costs(job, None, &[])
+        .map(|saved| saved.session)
+        .unwrap_or_default();
+    let earlier = jobs.previous_task(job, &session)?;
+    jobs.attempt(job, instance.adapter().name(), config)?;
+    jobs.append_warning(
+        job,
+        format!(
+            "The merge queue repair moved from {from} to {}: {why}",
+            instance.name()
+        ),
+    )?;
+    Ok(format!(
+        "You take over the work of another agent, which cannot go on. This checkout holds its \
+         saved work, and changes that are not committed may come from a repair it did not \
+         finish. Read what is there before you change it, and keep to the task it was given.\n\n\
+         {earlier}\n\n{prompt}"
+    ))
+}
+
+/// Why a fix round cannot run on `job`, or `None` when its agent can resume its session or
+/// another account can take the work.
 pub(crate) fn cannot_fix(room: &Room, job: &str) -> Option<String> {
-    fix_author(room, &Jobs::new(room), job)
+    fix_runner(room, &Jobs::new(room), job, &[])
         .err()
         .map(|error| format!("{error:#}"))
 }
 
 /// Resumes the author of `job`, whose tests failed in the merge queue, in its checkout and
-/// session with `prompt`, and seals what it leaves (#350). The job holds a chair.
+/// session with `prompt`, and seals what it leaves (#350). When the author's account has no quota
+/// left, before or during the round, another allowed account goes on from the checkout (#339).
+/// The job holds a chair.
 pub(crate) fn fix_failed_merge(room: &Room, job: &str, prompt: &str) -> Result<Turn> {
+    fix_failed_merge_with(room, job, prompt, &|instance, config, prompt| {
+        instance.adapter().adapter(config).call(room, prompt)
+    })
+}
+
+fn fix_failed_merge_with(
+    room: &Room,
+    job: &str,
+    prompt: &str,
+    run: &dyn Fn(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<Turn> {
     let jobs = Jobs::new(room);
-    let (instance, config) = fix_author(room, &jobs, job)?;
-    jobs.as_job(job, || {
-        let previous = MERGE_FIX.replace(Some(job.into()));
-        let result = instance.adapter().adapter(config).call(room, prompt);
-        MERGE_FIX.set(previous);
-        result
-    })
-    .map_err(|error| match Worktree::load(room, job) {
-        Ok(worktree) if !jobs.stopped_at_limit(job) => error.context(worktree.recovery()),
-        _ => error,
-    })
+    // Every pass adds an account that no later pass uses, so the loop ends.
+    let mut spent: Vec<Spent> = Vec::new();
+    loop {
+        let FixRunner {
+            instance,
+            config,
+            moved,
+        } = fix_runner(room, &jobs, job, &spent)?;
+        let result = jobs.as_job(job, || {
+            let prompt = match &moved {
+                Some(why) => Cow::Owned(take_over(&jobs, job, &instance, &config, why, prompt)?),
+                None => Cow::Borrowed(prompt),
+            };
+            let previous = MERGE_FIX.replace(Some(job.into()));
+            let result = run(&instance, config, &prompt);
+            MERGE_FIX.set(previous);
+            result
+        });
+        match result {
+            Err(error) if out_of_quota(&error) => {
+                jobs.note_attempt_stop(job, &error);
+                spent.push(Spent {
+                    key: instance.quota_key(),
+                    service: (!error.is::<LimitReached>()).then(|| instance.adapter()),
+                    reason: format!("{error:#}"),
+                });
+            }
+            result => {
+                return result.map_err(|error| match Worktree::load(room, job) {
+                    Ok(worktree) if !jobs.stopped_at_limit(job) => {
+                        error.context(worktree.recovery())
+                    }
+                    _ => error,
+                });
+            }
+        }
+    }
+}
+
+/// Whether the account of a round ran out of quota. The hard token cap is the job's own limit,
+/// so no other account goes on past it.
+fn out_of_quota(error: &anyhow::Error) -> bool {
+    super::provider_refusal(error).is_some()
+        || error.is::<LimitReached>()
+        || error.is::<ShareReached>()
 }
 
 pub(super) fn call_role(room: &Room, adapter: &str, config: &Config) -> Result<Resolved> {
@@ -883,6 +1205,161 @@ mod tests {
                 assert!(error.contains(reason), "{adapter}: {error}");
             }
         }
+        Ok(())
+    }
+
+    /// #339: a repair whose account has no quota, before the round or during it, goes on in
+    /// another account from the same checkout, and only in one the room allows for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_moves_to_an_allowed_account_with_quota() -> Result<()> {
+        use crate::adapter::test_support::{git_room, job_record};
+        const CHILD: &str = "ROOMIA_REPAIR_ACCOUNT_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = crate::canonical_tempdir()?;
+            let bin = home.path().join("bin");
+            fs::create_dir(&bin)?;
+            for name in ["claude", "codex"] {
+                fs::write(bin.join(name), "#!/bin/sh\nexit 1\n")?;
+                crate::make_test_program(bin.join(name))?;
+            }
+            let path = env::var_os("PATH").unwrap_or_default();
+            let path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapter::follow_up::tests::a_repair_moves_to_an_allowed_account_with_quota",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", path)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .env("XDG_CACHE_HOME", home.path().join("cache"))
+                .env_remove("CODEX_HOME")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+
+        let (_temp, room, _) = git_room()?;
+        let root = quota::config_root().context("no config folder")?;
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("budgets.toml"), "[codex]\nweekly_cap = 50\n")?;
+        let codex_used = |percent: u32| {
+            let reset = (Utc::now() + chrono::TimeDelta::days(2)).timestamp();
+            let rates = json!({"secondary": {"used_percent": percent, "resets_at": reset}});
+            quota::cache_codex_rates(&Config::default().home, None, &rates, Utc::now())
+        };
+        // Only codex, which runs the jobs, and claude can take work here.
+        let claude = |table: &str| {
+            let mut text = format!("[claude]\n{table}\n");
+            for name in ["agy", "copilot", "cursor", "devin", "local", "opencode"] {
+                text.push_str(&format!("[{name}]\nenabled = false\n"));
+            }
+            fs::write(room.path().join("routing.toml"), text)
+        };
+        let jobs = Jobs::new(&room);
+        let config = Config {
+            role: Some("junior".into()),
+            ..Config::default()
+        };
+        let job = |check: &dyn Fn(&str) -> Result<()>| {
+            jobs.run_sync(
+                "codex",
+                &config,
+                "First task",
+                |id| {
+                    let worktree = Worktree::create(&room, id)?;
+                    fs::write(worktree.path.join("seed"), "first\n")?;
+                    jobs.record_session(id, "sess-1")?;
+                    check(id)
+                },
+                |_| json!({"text": "Done"}),
+            )
+        };
+        let calls = RefCell::new(Vec::new());
+        let fix = |id: &str| {
+            fix_failed_merge_with(&room, id, "Fix it", &|instance, config, prompt| {
+                let adapter = instance.adapter().name();
+                call(
+                    adapter,
+                    &room,
+                    &config,
+                    prompt,
+                    |room, _, _, session, prompt| {
+                        let resumed = session.resume.clone();
+                        calls
+                            .borrow_mut()
+                            .push((adapter, resumed, prompt.to_owned()));
+                        if adapter == "codex" {
+                            return Err(crate::adapters::devin::QuotaRefused.into());
+                        }
+                        let work = room.workspace().join("seed");
+                        assert_eq!(fs::read_to_string(&work)?, "first\n");
+                        turn(Some("sess-2"), Some("Fixed"), Usage::default())
+                    },
+                )
+            })
+        };
+
+        // At its cap, codex is not called. The next round resumes the session of claude.
+        claude("enabled = true")?;
+        codex_used(80)?;
+        job(&|id| {
+            assert_eq!(cannot_fix(&room, id), None);
+            fix(id)?;
+            let record = job_record(&room, id)?;
+            assert_eq!(record["agent"], "claude", "{record}");
+            assert_eq!(record["account"], "claude", "{record}");
+            assert_eq!(record["session"], "sess-2", "{record}");
+            let warning = record["warnings"][0].as_str().unwrap_or_default();
+            assert!(warning.contains("from codex to claude"), "{record}");
+            assert_eq!(cannot_fix(&room, id), None);
+            fix(id)?;
+            Ok(())
+        })?;
+        let ran = calls.take();
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert_eq!((ran[0].0, ran[0].1.as_deref()), ("claude", None));
+        assert!(ran[0].2.contains("First task"), "{}", ran[0].2);
+        assert!(ran[0].2.ends_with("Fix it"), "{}", ran[0].2);
+        assert_eq!((ran[1].0, ran[1].1.as_deref()), ("claude", Some("sess-2")));
+        assert_eq!(ran[1].2, "Fix it");
+
+        // The provider refuses during the round.
+        codex_used(20)?;
+        job(&|id| fix(id).map(drop))?;
+        let ran = calls.take();
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert_eq!((ran[0].0, ran[0].1.as_deref()), ("codex", Some("sess-1")));
+        assert_eq!((ran[1].0, ran[1].1.as_deref()), ("claude", None));
+
+        // No other account may take it: the job keeps its agent and nothing is called.
+        codex_used(80)?;
+        for (table, reason) in [
+            ("enabled = false", "no other agent"),
+            ("role = 'intern'", "above its highest role"),
+        ] {
+            claude(table)?;
+            job(&|id| {
+                let why = cannot_fix(&room, id).context("the repair was not refused")?;
+                assert!(why.contains("quota cap"), "{why}");
+                assert!(why.contains(reason), "{why}");
+                let error = fix(id).err().context("the repair ran")?;
+                assert!(error.is::<NoAccount>(), "{error:#}");
+                assert_eq!(job_record(&room, id)?["agent"], "codex");
+                Ok(())
+            })?;
+        }
+        assert!(calls.take().is_empty());
         Ok(())
     }
 

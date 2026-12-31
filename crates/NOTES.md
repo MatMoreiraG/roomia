@@ -738,7 +738,14 @@ stopped (`max_resumes`, `stop_without_progress`, fix allowance). In the `check` 
 `tokens` is still the whole job, the new `fix_tokens` the rounds alone, and `budget` is now the
 fix allowance, not a whole-job budget. Agents that cannot resume headless (local),
 roles without `session_continue`, or a missing session id are blocked on the first real
-failure. A stop ends the job `blocked` with `check` in its result and the digest in its error;
+failure. An account whose quota is used up or at its cap, before the round or during it, does not
+end the job (#339): `fix_runner` in `adapter/follow_up.rs` hands the round to the best ranked other
+enabled agent that may have the job's role and model without an approval and passes the quota checks
+of a new call. It starts a session of its own from the job's checkout, and `Jobs::attempt` records
+it as the job's agent, so later rounds resume that session. After a refusal by a provider another
+account of the same service needs `[accounts] failover`. With no such account the job stays
+`blocked` with the reason of each (`NoAccount`), and that round does not count.
+A stop ends the job `blocked` with `check` in its result and the digest in its error;
 the checkout stays and `roomia merge retry ID` still lands it through the queue, which tests it.
 `roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0

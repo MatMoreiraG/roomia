@@ -555,6 +555,35 @@ fn a_failure_blocks_at_once_when_no_session_can_resume_or_check_is_off() -> Resu
     Ok(())
 }
 
+/// #339: the quota runs out after the round got its chair and no other account may take it.
+#[test]
+fn a_repair_no_account_can_take_blocks_the_job_and_does_not_count() -> Result<()> {
+    let fx = Fixture::new()?;
+    fix_config(&fx, "enabled = true\nmax_resumes = 1")?;
+    let (id, settled) = merge_with_fixes(&fx, "broken\n", None, &|_, _, _| {
+        Err(adapter::NoAccount("codex has no quota".into()).into())
+    })?;
+    assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+    let reason = settled.outcome.reason.unwrap_or_default();
+    assert!(reason.contains("codex has no quota"), "{reason}");
+    assert!(reason.contains("roomia merge retry"), "{reason}");
+    let jobs = Jobs::new(&fx.room);
+    let job = jobs.status(Some(&format!("id {id}")))?;
+    assert_eq!(job["status"], "blocked", "{job}");
+    assert_eq!(fx.head()?, fx.base);
+
+    // With quota again, a retry gets the one round the room allows for the same failure.
+    let (id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+    let settled = settle(&fx, &id, pending, None, &|room, id, _| {
+        commit(&Worktree::load(room, id)?.path, "a", "fixed\n")?;
+        fix_turn()
+    })?;
+    let outcome = settled.outcome;
+    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+    jobs.finish_merge(&id, true, None)?;
+    Ok(())
+}
+
 #[test]
 fn closing_a_parked_job_records_the_reason_and_needs_one() -> Result<()> {
     let fx = Fixture::new()?;

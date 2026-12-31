@@ -30,9 +30,11 @@ impl Settled {
 
 /// The agent side of a fix round.
 pub(super) struct Fixer<'a> {
-    /// Why the job's session cannot be resumed, or `None` when it can.
+    /// Why no account can run a fix round of the job, or `None` when one can.
     pub(super) cannot_resume: &'a dyn Fn(&Room, &str) -> Option<String>,
-    /// Resumes the session, seals what it leaves, and records the result on the job.
+    /// Resumes the session, or hands the work to another account when the job's own has no quota
+    /// (#339), seals what it leaves, and records the result on the job. The error is an
+    /// [`adapter::NoAccount`] when no account can take it.
     pub(super) resume: &'a dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
 }
 
@@ -199,6 +201,7 @@ pub(super) fn process_and_fix_with(
                 rounds.resumes
             ),
         });
+        let earlier = jobs.rounds(id)?;
         if let Err(error) = jobs.begin_fix(id, rounds) {
             if jobs::cancelled_record(room.path(), id) {
                 outcome.state = MergeState::Cancelled;
@@ -213,7 +216,23 @@ pub(super) fn process_and_fix_with(
             record_again(jobs, id, &outcome, &log);
             return settled(outcome, turn, None);
         }
-        let next = (fixer.resume)(room, id, &prompt)?;
+        let next = match (fixer.resume)(room, id, &prompt) {
+            Ok(next) => next,
+            // The quota ran out after `cannot_resume` looked: the job stays blocked, with its
+            // work in the checkout, and a retry may start this round again.
+            Err(error) if error.is::<adapter::NoAccount>() => {
+                jobs.restore_rounds(id, earlier)?;
+                jobs.enter_merge(id)?;
+                outcome.reason = Some(format!(
+                    "{}\nNo account could fix it: {error:#}\nThe job checkout is kept: fix it \
+                     there, or wait for the quota, and run `roomia merge retry {id}` to land it.",
+                    outcome.reason.as_deref().unwrap_or("the tests failed")
+                ));
+                record_again(jobs, id, &outcome, &log);
+                return settled(outcome, turn, None);
+            }
+            Err(error) => return Err(error),
+        };
         jobs.add_fix_tokens(id, next.usage)?;
         let unfinished = crate::vault::declared_unfinished(&next.text);
         turn = Some(match turn {
@@ -294,7 +313,16 @@ fn repair_batch_failure(
     log.line(format!(
         "asking the agent to fix the batch failure in fix round {number}"
     ));
-    let turn = (fixer.resume)(room, id, &prompt)?;
+    let turn = match (fixer.resume)(room, id, &prompt) {
+        Ok(turn) => turn,
+        // As when no session can be resumed: the job's own gate decides, and blocks it if it fails.
+        Err(error) if error.is::<adapter::NoAccount>() => {
+            log.line(format!("{error:#}. Running the gate on this job alone."));
+            jobs.skip_batch_repair(id, &repair.head)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let answer = jobs
         .batch_repair(id)
         .and_then(|repair| repair.answer)

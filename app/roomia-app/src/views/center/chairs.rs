@@ -3,6 +3,7 @@ use roomia_core::jobs::Status;
 use gpui::{linear_color_stop, linear_gradient};
 
 use super::*;
+use crate::state::chat::MASK;
 
 /// The waveform of a working chair: its bars and its size in pixels.
 const WAVE_BARS: usize = 12;
@@ -561,7 +562,7 @@ impl RoomiaApp {
         if !finished && !merging {
             let activity = self.chat_activity(room, &job.id, usize::MAX);
             let activity = if activity.is_empty() {
-                job.progress.clone().unwrap_or_default()
+                shown_progress(job.progress.as_deref(), self.hides_content())
             } else {
                 activity
             };
@@ -981,6 +982,16 @@ impl RoomiaApp {
     }
 }
 
+/// The progress line of a job's record for the hover. It quotes the agent, so Hide content masks
+/// it.
+fn shown_progress(progress: Option<&str>, hide: bool) -> String {
+    match progress {
+        Some(text) if hide && !text.is_empty() => MASK.to_owned(),
+        Some(text) => text.to_owned(),
+        None => String::new(),
+    }
+}
+
 /// The mockup's `pulse`, `seconds` into it: it holds at 0.45, rises and holds at full height,
 /// then runs backwards (`infinite alternate`).
 fn wave_scale(seconds: f64) -> f32 {
@@ -1033,6 +1044,15 @@ mod pane_tests {
         let small = fit(558.0, 590.0, 174.0);
         assert_eq!((small.columns, small.rows, small.compact), (3, 2, true));
         assert_eq!(fit(100.0, 590.0, 174.0).columns, 1);
+    }
+
+    #[test]
+    fn hide_content_masks_the_progress_of_the_record() {
+        assert_eq!(shown_progress(Some("secret"), false), "secret");
+        assert_eq!(shown_progress(Some("secret"), true), MASK);
+        // Nothing to hide leaves the hover without an activity.
+        assert_eq!(shown_progress(Some(""), true), "");
+        assert_eq!(shown_progress(None, true), "");
     }
 
     #[test]

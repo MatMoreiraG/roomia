@@ -858,6 +858,21 @@ impl Jobs {
         Ok((!std::mem::replace(&mut rounds.sent_back, true)).then_some(rounds))
     }
 
+    /// The test runs and fix rounds counted on the job so far.
+    pub(crate) fn rounds(&self, id: &str) -> Result<Option<Rounds>> {
+        let _lock = self.lock()?;
+        Ok(self.read(id)?.fix_rounds)
+    }
+
+    /// Puts back the rounds from before a fix round that no account could run (#339): like one
+    /// that never got a chair, it does not count.
+    pub(crate) fn restore_rounds(&self, id: &str, rounds: Option<Rounds>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fix_rounds = rounds;
+        self.save(&job)
+    }
+
     /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
     /// round (#350). It has already left the queue, so waiting for the chair holds up no other
     /// job, and neither the merge nor that wait counts as runtime.
