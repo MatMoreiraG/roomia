@@ -1,11 +1,8 @@
 //! Meeting records (plan row M32): a concluded or archived meeting's minutes, rendered from
-//! [`Meeting::generate_minutes`], and its plan, on separate pages. The plan page approves a
-//! pending plan; resume is offered where [`Meeting::resume`] still allows it.
+//! [`Meeting::generate_minutes`], and its plan, on separate pages. The plan page approves or
+//! rejects a pending plan; resume is offered where [`Meeting::resume`] still allows it.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use chrono::Utc;
 use gpui::{
@@ -24,15 +21,11 @@ use super::{
     spending,
 };
 use crate::{
-    state::meeting::{ArchiveSection, Operation, PlanningTab},
+    state::meeting::{ArchiveSection, Operation, PlanAnswer, PlanAnswers, PlanningTab},
     theme::Theme,
 };
 
-/// Plan approvals by workspace room and meeting ID: `None` while in flight, else the failure.
-#[derive(Default)]
-struct PlanApprovals(HashMap<(PathBuf, String), Option<String>>);
-
-impl Global for PlanApprovals {}
+impl Global for PlanAnswers {}
 
 impl RoomiaApp {
     /// The records page of a concluded or archived meeting: its minutes and spending, or its plan.
@@ -131,6 +124,12 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(title),
             );
+            column = column.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(words::version(proposal.version)),
+            );
         }
         column = column.child(decision_block(theme, meeting));
 
@@ -218,7 +217,7 @@ impl RoomiaApp {
                 Approval::Pending
                     if meeting.status() == Status::Concluded && !meeting.incomplete() =>
                 {
-                    column = self.approve_control(column, room, meeting, proposal.version, cx);
+                    column = self.answer_control(column, room, meeting, proposal.version, cx);
                 }
                 Approval::Pending | Approval::Rejected => {}
             }
@@ -289,8 +288,9 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The "Approve plan" button and the failure of the last try, added to `column`.
-    fn approve_control(
+    /// The "Reject plan" and "Approve plan" buttons and the failure of the last try, added to
+    /// `column`.
+    fn answer_control(
         &self,
         column: Div,
         room: &Path,
@@ -299,33 +299,45 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let key = (room.to_owned(), meeting.id().to_owned());
         let state = cx
-            .try_global::<PlanApprovals>()
-            .and_then(|approvals| approvals.0.get(&key))
+            .try_global::<PlanAnswers>()
+            .and_then(|answers| answers.get(room, meeting.id()))
             .cloned();
-        let approving = matches!(state, Some(None));
-        let button = button(
-            theme,
-            SharedString::from(format!("planning-approve-{}", room.display())),
-            if approving {
-                words::approving()
-            } else {
-                words::approve()
-            },
-            true,
-        );
-        let approve = if approving {
-            disabled(button, theme, true)
-        } else {
-            let room = room.to_owned();
-            let id = meeting.id().to_owned();
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.approve_plan(&room, &id, version, cx);
-            }))
+        let saving = match state {
+            Some(PlanAnswer::Saving { approve }) => Some(approve),
+            _ => None,
         };
-        let mut column = column.child(div().flex().justify_end().child(approve));
-        if let Some(Some(error)) = state {
+        let buttons = [false, true].map(|approve| {
+            let (name, label) = match (approve, saving == Some(approve)) {
+                (true, true) => ("approve", words::approving()),
+                (true, false) => ("approve", words::approve()),
+                (false, true) => ("reject", words::rejecting()),
+                (false, false) => ("reject", words::reject()),
+            };
+            let button = button(
+                theme,
+                SharedString::from(format!("planning-{name}-{}", room.display())),
+                label,
+                approve,
+            );
+            if saving.is_some() {
+                disabled(button, theme, approve)
+            } else {
+                let room = room.to_owned();
+                let id = meeting.id().to_owned();
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_meeting_plan(&room, &id, version, approve, cx);
+                }))
+            }
+        });
+        let mut column = column.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(theme.sizes.pad_small))
+                .children(buttons),
+        );
+        if let Some(PlanAnswer::Failed(error)) = state {
             column = column.child(
                 div()
                     .text_size(px(theme.sizes.text_small))
@@ -336,44 +348,48 @@ impl RoomiaApp {
         column
     }
 
-    /// Records the person's approval of plan `version` and reloads the room's meetings. It
-    /// dispatches no job.
-    fn approve_plan(&mut self, room: &Path, id: &str, version: u32, cx: &mut Context<Self>) {
-        let key = (room.to_owned(), id.to_owned());
-        let approvals = &mut cx.default_global::<PlanApprovals>().0;
-        if matches!(approvals.get(&key), Some(None)) {
+    /// Records the person's answer to plan `version` and reloads the room's meetings, also after
+    /// a refusal, so that a plan that changed is shown anew. It dispatches no job.
+    fn answer_meeting_plan(
+        &mut self,
+        room: &Path,
+        id: &str,
+        version: u32,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.default_global::<PlanAnswers>().begin(room, id, approve) {
             return;
         }
-        approvals.insert(key.clone(), None);
         if let Some(tab) = self.meetings.tab_mut(room) {
             tab.invalidate_refresh();
         }
 
+        let room = room.to_owned();
+        let id = id.to_owned();
         cx.spawn(async move |this, cx| {
-            let (room, id) = key.clone();
-            let result = cx
+            let (result, rooms) = cx
                 .background_executor()
-                .spawn(async move {
-                    plan::answer(&room, &id, Actor::Person, version, true, Utc::now())
-                        .map_err(|error| format!("{error:#}"))?;
-                    Ok::<_, String>(Rooms::load(&room).map_err(|error| format!("{error:#}")))
+                .spawn({
+                    let room = room.clone();
+                    let id = id.clone();
+                    async move {
+                        let result =
+                            plan::answer(&room, &id, Actor::Person, version, approve, Utc::now())
+                                .map(|_| ())
+                                .map_err(|error| format!("{error:#}"));
+                        let rooms = Rooms::load(&room).map_err(|error| format!("{error:#}"));
+                        (result, rooms)
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(rooms) => {
-                        cx.default_global::<PlanApprovals>().0.remove(&key);
-                        if let Some(tab) = this.meetings.tab_mut(&key.0)
-                            && let Some(token) = tab.begin_refresh()
-                        {
-                            tab.apply_refresh(token, rooms);
-                        }
-                    }
-                    Err(error) => {
-                        cx.default_global::<PlanApprovals>()
-                            .0
-                            .insert(key.clone(), Some(error));
-                    }
+                cx.default_global::<PlanAnswers>()
+                    .finish(&room, &id, result);
+                if let Some(tab) = this.meetings.tab_mut(&room)
+                    && let Some(token) = tab.begin_refresh()
+                {
+                    tab.apply_refresh(token, rooms);
                 }
                 cx.notify();
             });
@@ -741,6 +757,15 @@ mod words {
     }
     pub fn approving() -> &'static str {
         t("meeting.records_approving", "Approving…")
+    }
+    pub fn reject() -> &'static str {
+        t("meeting.records_reject", "Reject plan")
+    }
+    pub fn rejecting() -> &'static str {
+        t("meeting.records_rejecting", "Rejecting…")
+    }
+    pub fn version(n: u32) -> String {
+        t("meeting.records_version", "Version {version}").replace("{version}", &n.to_string())
     }
     pub fn approved_no_jobs() -> &'static str {
         t(
