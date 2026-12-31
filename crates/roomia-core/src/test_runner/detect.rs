@@ -249,9 +249,16 @@ fn marker_counts(dir: &Path, name: &str) -> bool {
     }
 }
 
-/// `cargo test` found through a `Cargo.toml` with a `[workspace]` table becomes
-/// `cargo test --workspace`.
+/// `cargo check && cargo test` found through a `Cargo.toml` with a `[workspace]` table becomes
+/// `cargo check --workspace && cargo test --workspace`.
 fn refine_command(dir: &Path, marker: &str, command: &str) -> String {
+    if marker == "Cargo.toml"
+        && command == "cargo check && cargo test"
+        && fs::read_to_string(dir.join(marker)).is_ok_and(|text| cargo_workspace(&text))
+    {
+        return "cargo check --workspace && cargo test --workspace".to_owned();
+    }
+    // Backward compatibility: refine the old `cargo test` command if it appears.
     if marker == "Cargo.toml"
         && command == "cargo test"
         && fs::read_to_string(dir.join(marker)).is_ok_and(|text| cargo_workspace(&text))
@@ -382,8 +389,8 @@ mod tests {
         )?;
 
         let found = detect(root);
-        assert_eq!(detected(&found, ""), Some("cargo test --workspace"));
-        assert_eq!(detected(&found, "plain"), Some("cargo test"));
+        assert_eq!(detected(&found, ""), Some("cargo check --workspace && cargo test --workspace"));
+        assert_eq!(detected(&found, "plain"), Some("cargo check && cargo test"));
         assert_eq!(detected(&found, "node"), Some("npm test"));
         assert_eq!(detected(&found, "node/no-test"), None);
         assert_eq!(detected(&found, "python"), Some("python -m pytest"));
@@ -430,7 +437,7 @@ mod tests {
         let found = detect_with(&workspace, &langs, &BTreeMap::new());
         assert_eq!(
             detected(&found.commands, ""),
-            Some("cargo test --workspace")
+            Some("cargo check --workspace && cargo test --workspace")
         );
         assert_eq!(detected(&found.commands, "web"), Some("npm test"));
         assert_eq!(detected(&found.commands, "py"), Some("python -m pytest"));

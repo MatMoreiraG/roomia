@@ -14,4 +14,4 @@ import_patterns = []
 doc_comments = ["//!", "/*! */"]
 outline_patterns = []
 test_markers = ["Cargo.toml"]
-test_command = "cargo test"
+test_command = "cargo check && cargo test"
