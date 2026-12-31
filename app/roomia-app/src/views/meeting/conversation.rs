@@ -1,6 +1,8 @@
-//! The discussion shared by running meetings and saved conversations. A running meeting adds the
-//! person's priority message box under it.
+//! The discussion shared by running meetings and saved conversations. A running meeting adds its
+//! next step, the raised hands and the person's priority message box under it, and End and live
+//! Minutes above it. The person conducts no turn.
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -13,13 +15,21 @@ use gpui::{
 };
 use roomia_core::meeting::{
     Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
-    events::{EventKind, HandAction},
+    events::{EventKind, FinishAction, HandAction},
+    hands::HandState,
+    priority::NextAction,
+    rounds::Phase,
 };
 use roomia_i18n::t;
 
-use super::super::{
-    RoomiaApp, hsla,
-    widgets::{Icon, button, chat, icon, modal_backdrop, modal_card, modal_title},
+use super::{
+    super::{
+        RoomiaApp, hsla,
+        widgets::{
+            Icon, button, chat, chat_prose::Prose, icon, modal_backdrop, modal_card, modal_title,
+        },
+    },
+    spending,
 };
 use crate::{
     state::{
@@ -96,6 +106,8 @@ struct Composer {
     /// Saved `(max_y, offset_y)` while prepending earlier rows so reading position stays put.
     anchor: Option<(f32, f32)>,
     opened_at_tail: bool,
+    /// The live minutes show in place of the discussion.
+    minutes: bool,
 }
 
 /// Message boxes by room and meeting ID, kept while the Planning view is closed.
@@ -133,8 +145,8 @@ struct Message<'a> {
     round: u32,
     speaker: Speaker,
     at: DateTime<Utc>,
-    text: &'a str,
-    tag: Option<&'static str>,
+    text: Cow<'a, str>,
+    tag: Option<String>,
 }
 
 impl<'a> From<&'a Turn> for Message<'a> {
@@ -143,8 +155,8 @@ impl<'a> From<&'a Turn> for Message<'a> {
             round: turn.round,
             speaker: turn.speaker,
             at: turn.at,
-            text: &turn.text,
-            tag: tag(turn.kind),
+            text: Cow::Borrowed(&turn.text),
+            tag: tag(turn.kind).map(str::to_owned),
         }
     }
 }
@@ -159,51 +171,162 @@ fn tag(kind: TurnKind) -> Option<&'static str> {
     })
 }
 
+fn guest_name(meeting: &Meeting, seat: u8) -> String {
+    meeting
+        .setup()
+        .guests
+        .iter()
+        .find(|guest| guest.seat == seat)
+        .map_or_else(
+            || {
+                t("meeting.setup_guest_default_role", "Guest {n}")
+                    .replace("{n}", &seat.to_string())
+            },
+            |guest| guest.role.clone(),
+        )
+}
+
+/// One guest's line in a hand review.
+fn verdict(meeting: &Meeting, seat: u8, action: HandAction, note: &str) -> String {
+    let line = match action {
+        HandAction::Admit => t("meeting.hand_admitted", "{name}: extra turn admitted"),
+        HandAction::Defer => t("meeting.hand_deferred", "{name}: deferred"),
+        _ => t("meeting.hand_declined", "{name}: declined"),
+    }
+    .replace("{name}", &guest_name(meeting, seat));
+    if note.trim().is_empty() {
+        line
+    } else {
+        format!("{line} · {}", note.trim())
+    }
+}
+
+fn check_tag(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(0) => t("meeting.check_passed", "Check passed").to_owned(),
+        Some(code) => t("meeting.check_failed", "Check failed · exit {code}")
+            .replace("{code}", &code.to_string()),
+        None => t("meeting.check_no_exit", "Command result · no exit code").to_owned(),
+    }
+}
+
 // speak records both a turn and an event. Keep each utterance once, including repeated
 // identical messages, and interleave event-only input and checks with legacy turns.
 fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
-    let mut messages = Vec::new();
+    let mut messages: Vec<Message<'_>> = Vec::new();
     let mut turns = meeting.turns();
     let mut admitted = HashSet::new();
+    let mut commands = HashMap::new();
+    // The batch of the last hand review and its row, so one review reads as one entry.
+    let mut review: Option<(&str, usize)> = None;
     let mut priority = false;
     for event in meeting.events() {
-        let (speaker, text, mut label) = match &event.kind {
-            EventKind::Hand { seat, action, .. } => {
+        let mut batch = None;
+        let (speaker, text, mut label): (Speaker, Cow<'_, str>, Option<String>) = match &event.kind
+        {
+            EventKind::Hand {
+                seat,
+                action,
+                reason,
+            } => {
                 if *action == HandAction::Admit {
                     admitted.insert(*seat);
                 } else {
                     admitted.remove(seat);
                 }
-                continue;
+                match action {
+                    HandAction::Raise => (
+                        Speaker::Guest(*seat),
+                        Cow::Borrowed(reason.as_str()),
+                        Some(t("meeting.hand_raised", "Hand raised").to_owned()),
+                    ),
+                    HandAction::Withdraw => (
+                        Speaker::Guest(*seat),
+                        Cow::Borrowed(t("meeting.hand_lowered", "Hand lowered")),
+                        None,
+                    ),
+                    HandAction::Admit | HandAction::Defer | HandAction::Decline => {
+                        // `decide_hands` names the events of a batch `{id}#{seat}`.
+                        batch = event.id.rsplit_once('#').map(|(id, _)| id);
+                        (
+                            Speaker::Leader,
+                            Cow::Owned(verdict(meeting, *seat, *action, reason)),
+                            tag(TurnKind::HandsReviewed).map(str::to_owned),
+                        )
+                    }
+                }
             }
-            EventKind::Skip { seat, .. } => {
+            EventKind::Skip { seat, reason } => {
                 admitted.remove(seat);
-                continue;
+                (
+                    Speaker::Roomia,
+                    Cow::Owned(format!("{}: {reason}", guest_name(meeting, *seat))),
+                    Some(t("meeting.turn_skipped", "Turn skipped").to_owned()),
+                )
+            }
+            EventKind::Finish { seat, action } => {
+                let (speaker, text) = match action {
+                    FinishAction::Request => (
+                        Speaker::Guest(*seat),
+                        t("meeting.finish_request", "{name} asks to go on."),
+                    ),
+                    FinishAction::Allow => (
+                        Speaker::Leader,
+                        t("meeting.finish_allowed", "{name} may go on."),
+                    ),
+                    FinishAction::Decline => (
+                        Speaker::Leader,
+                        t("meeting.finish_declined", "The floor passes on from {name}."),
+                    ),
+                };
+                (
+                    speaker,
+                    Cow::Owned(text.replace("{name}", &guest_name(meeting, *seat))),
+                    None,
+                )
             }
             EventKind::Speaker { speaker, text } => {
                 let extra = matches!(speaker, Speaker::Guest(n) if admitted.remove(n));
                 (
                     *speaker,
-                    text,
-                    extra.then(|| t("meeting.chat_extra", "Extra turn")),
+                    Cow::Borrowed(text.as_str()),
+                    extra.then(|| t("meeting.chat_extra", "Extra turn").to_owned()),
                 )
             }
             EventKind::Priority { text } => {
                 priority = true;
                 (
                     Speaker::Person,
-                    text,
-                    Some(t("meeting.chat_priority", "Priority")),
+                    Cow::Borrowed(text.as_str()),
+                    Some(t("meeting.chat_priority", "Priority").to_owned()),
                 )
             }
             EventKind::CheckRequest { speaker, command } => {
-                (*speaker, command, tag(TurnKind::CheckRequest))
+                commands.insert(event.id.as_str(), command.as_str());
+                (
+                    *speaker,
+                    Cow::Borrowed(command.as_str()),
+                    tag(TurnKind::CheckRequest).map(str::to_owned),
+                )
             }
-            EventKind::CheckResult { output, .. } => {
-                (Speaker::Leader, output, tag(TurnKind::CommandResult))
+            EventKind::CheckResult {
+                request_id,
+                output,
+                exit_code,
+            } => {
+                let text = match commands.get(request_id.as_str()) {
+                    Some(command) if output.is_empty() => Cow::Owned(format!("$ {command}")),
+                    Some(command) => Cow::Owned(format!("$ {command}\n{output}")),
+                    None => Cow::Borrowed(output.as_str()),
+                };
+                (Speaker::Leader, text, Some(check_tag(*exit_code)))
             }
-            EventKind::Decision { speaker, text } => (*speaker, text, tag(TurnKind::Decision)),
-            _ => continue,
+            EventKind::Decision { speaker, text } => (
+                *speaker,
+                Cow::Borrowed(text.as_str()),
+                tag(TurnKind::Decision).map(str::to_owned),
+            ),
+            EventKind::Usage { .. } => continue,
         };
         if priority
             && speaker == Speaker::Leader
@@ -213,7 +336,7 @@ fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
             )
         {
             priority = false;
-            label = label.or_else(|| Some(t("meeting.chat_noted", "Priority noted")));
+            label = label.or_else(|| Some(t("meeting.chat_noted", "Priority noted").to_owned()));
         }
         let earlier = turns.iter().take_while(|turn| turn.at < event.at).count();
         messages.extend(turns[..earlier].iter().map(Message::from));
@@ -226,12 +349,23 @@ fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
                     turn.kind == TurnKind::Message
                         && turn.round == event.round
                         && turn.speaker == speaker
-                        && turn.text == *text
+                        && turn.text == text
                 })
         {
             messages.extend(turns[..index].iter().map(Message::from));
             turns = &turns[index + 1..];
         }
+        if let Some(id) = batch
+            && let Some((last, row)) = review
+            && last == id
+            && row + 1 == messages.len()
+        {
+            let lines = messages[row].text.to_mut();
+            lines.push('\n');
+            lines.push_str(&text);
+            continue;
+        }
+        review = batch.map(|id| (id, messages.len()));
         messages.push(Message {
             round: event.round,
             speaker,
@@ -252,6 +386,38 @@ impl RenderOnce for Column {
         let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
         self.0.w(relative(0.96)).max_w(px(width)).mx_auto()
     }
+}
+
+/// Who has the floor next; `None` unless the meeting is running.
+fn next_line(meeting: &Meeting) -> Option<String> {
+    let phase = match meeting.next_step()? {
+        NextAction::Priority(_) => {
+            return Some(t("meeting.next_priority", "Next: the leader answers you").to_owned());
+        }
+        NextAction::Planned(phase) => phase,
+    };
+    if meeting.has_pending_checks() {
+        return Some(t("meeting.next_check", "Next: the leader runs a requested check").to_owned());
+    }
+    Some(match phase {
+        Phase::Opening => t("meeting.next_opening", "Next: the leader opens round {n}")
+            .replace("{n}", &meeting.round().to_string()),
+        Phase::Guest(seat) => t("meeting.next_guest", "Next speaker: {name}")
+            .replace("{name}", &guest_name(meeting, seat)),
+        Phase::FinishRequested(seat) => t(
+            "meeting.next_finish",
+            "Next: the leader answers {name}’s request to go on",
+        )
+        .replace("{name}", &guest_name(meeting, seat)),
+        Phase::Complete if !meeting.hands_for_review().is_empty() => {
+            t("meeting.next_review", "Next: the leader reviews the raised hands").to_owned()
+        }
+        Phase::Complete => t(
+            "meeting.next_close",
+            "Next: the leader opens a round or concludes",
+        )
+        .to_owned(),
+    })
 }
 
 fn round_rule(theme: &Theme, round: u32) -> Div {
@@ -290,6 +456,7 @@ fn ensure_composer(key: &(PathBuf, String), cx: &mut Context<RoomiaApp>) {
             scroll: ScrollHandle::new(),
             anchor: None,
             opened_at_tail: false,
+            minutes: false,
         };
         cx.default_global::<Composers>()
             .0
@@ -398,6 +565,60 @@ impl RoomiaApp {
         if meeting.round() > 0 && round != Some(meeting.round()) {
             column = column.child(round_rule(&self.theme, meeting.round()));
         }
+        let running = meeting.status() == Status::Running;
+        let minutes = cx.global::<Composers>().0[&key].minutes;
+        let toggle_key = key.clone();
+        let toggle = button(
+            &self.theme,
+            "meeting-live-minutes",
+            if minutes {
+                t("meeting.live_discussion", "Discussion")
+            } else {
+                t("meeting.minutes", "Minutes")
+            },
+            false,
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&toggle_key) {
+                composer.minutes = !composer.minutes;
+                cx.notify();
+            }
+        }));
+        let mut header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(36.))
+            .py(px(4.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_color(hsla(c.text))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title.to_owned()),
+            )
+            .child(div().flex_none().child(toggle));
+        if running {
+            let end_key = key.clone();
+            let end = button(
+                &self.theme,
+                "meeting-end",
+                t("meeting.live_end", "End"),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.end_meeting(&end_key, cx);
+            }));
+            header = header.child(div().flex_none().child(end));
+        }
         let mut pane = div()
             .relative()
             .flex_1()
@@ -405,55 +626,68 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .min_h(px(36.))
-                    .py(px(4.))
-                    .border_b_1()
-                    .border_color(hsla(c.line))
-                    .text_color(hsla(c.text))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(title.to_owned()),
-                    ),
-            )
-            .child(
+            .child(header);
+        if minutes {
+            let document = div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .py(px(14.))
+                .px(px(3.))
+                .text_size(px(self.theme.sizes.text))
+                .text_color(hsla(c.text))
+                .child(Prose {
+                    key: format!("meeting-minutes-{}-{}", room.display(), meeting.id()).into(),
+                    text: meeting.generate_minutes(),
+                    theme: self.theme.clone(),
+                    fonts: self.fonts.clone(),
+                })
+                .child(spending::block(&self.theme, meeting));
+            pane = pane.child(
                 div()
                     .id(SharedString::from(format!(
-                        "discussion-{}-{}",
+                        "live-minutes-{}-{}",
                         room.display(),
                         meeting.id()
                     )))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .child(Column(column)),
-            )
-            .when(should_scroll_bottom, |el| {
-                let scroll = scroll.clone();
-                el.on_children_prepainted(move |_, _, _| {
-                    scroll.scroll_to_bottom();
+                    .child(Column(document)),
+            );
+        } else {
+            pane = pane
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "discussion-{}-{}",
+                            room.display(),
+                            meeting.id()
+                        )))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .child(Column(column)),
+                )
+                .when(should_scroll_bottom, |el| {
+                    let scroll = scroll.clone();
+                    el.on_children_prepainted(move |_, _, _| {
+                        scroll.scroll_to_bottom();
+                    })
                 })
-            })
-            .when_some(anchor, |el, (prev_max, prev_offset)| {
-                let scroll = scroll.clone();
-                el.on_children_prepainted(move |_, _, _| {
-                    let delta = (f32::from(scroll.max_offset().y) - prev_max).max(0.0);
-                    scroll.set_offset(point(px(0.), px(prev_offset - delta)));
-                })
-            });
-        if meeting.status() == Status::Running {
-            pane = pane.child(self.meeting_composer(room, meeting, cx));
+                .when_some(anchor, |el, (prev_max, prev_offset)| {
+                    let scroll = scroll.clone();
+                    el.on_children_prepainted(move |_, _, _| {
+                        let delta = (f32::from(scroll.max_offset().y) - prev_max).max(0.0);
+                        scroll.set_offset(point(px(0.), px(prev_offset - delta)));
+                    })
+                });
+        }
+        if running {
+            pane = pane
+                .child(self.meeting_floor(meeting))
+                .child(self.meeting_composer(room, meeting, cx));
         }
         if let Some((path, id, speaker)) = &self.meetings.role
             && path == room
@@ -463,6 +697,56 @@ impl RoomiaApp {
             pane = pane.child(self.role_dialog(meeting, *speaker, person, cx));
         }
         pane.into_any_element()
+    }
+
+    /// What the meeting does next and the hands that are up, for reading only.
+    fn meeting_floor(&self, meeting: &Meeting) -> Column {
+        let c = &self.theme.colors;
+        let mut floor = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .pt(px(6.))
+            .px(px(3.))
+            .text_size(px(12.));
+        if let Some(next) = next_line(meeting) {
+            floor = floor.child(div().text_color(hsla(c.muted)).child(next));
+        }
+        let hands = meeting.hands();
+        if !hands.is_empty() {
+            floor = floor.child(
+                div()
+                    .text_color(hsla(c.warn))
+                    .child(t("meeting.hands_up", "Hands up")),
+            );
+            for hand in hands {
+                let line = match hand.state {
+                    HandState::Raised => t("meeting.hand_waiting", "{name} · awaits review"),
+                    HandState::Deferred => t("meeting.hand_held", "{name} · deferred"),
+                    HandState::Admitted => t("meeting.hand_next", "{name} · extra turn admitted"),
+                }
+                .replace("{name}", &guest_name(meeting, hand.seat));
+                floor = floor.child(
+                    div()
+                        .text_color(hsla(c.text))
+                        .child(format!("{line}: {}", hand.reason)),
+                );
+            }
+        }
+        Column(floor)
+    }
+
+    /// Ends the meeting at its current position; the refresh then shows its minutes.
+    fn end_meeting(&mut self, key: &(PathBuf, String), cx: &mut Context<Self>) {
+        ensure_composer(key, cx);
+        self.change_meeting(key, false, cx, |meeting, now| {
+            // A second click finds the meeting already over.
+            if meeting.status() == Status::Running {
+                meeting.conclude_rounds(Actor::Person, now)?;
+            }
+            Ok(())
+        });
     }
 
     fn meeting_composer(&self, room: &Path, meeting: &Meeting, cx: &mut Context<Self>) -> Column {
@@ -756,7 +1040,7 @@ impl RoomiaApp {
             sender = sender.child(name.child(label));
         }
         sender = sender
-            .when_some(message.tag, |el, label| {
+            .when_some(message.tag.clone(), |el, label| {
                 el.child(
                     div()
                         .text_size(px(12.))
@@ -792,7 +1076,7 @@ impl RoomiaApp {
                     .rounded(px(9.))
                     .text_color(hsla(c.muted))
             })
-            .child(message.text.to_owned());
+            .child(message.text.to_string());
         chat::message_row(badge, sender, body, 11., 4.).flex_none()
     }
 
