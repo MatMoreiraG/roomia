@@ -29,7 +29,7 @@ use roomia_core::{
     adapter::Effort,
     instances::Agent,
     meeting::{
-        Actor, Guest, MAX_GUESTS, Meeting, Status, slots::RunningUpdate, validate::Participant,
+        Actor, Guest, MAX_GUESTS, Meeting, slots::RunningUpdate, validate::Participant,
     },
     roles,
     room::Room,
@@ -74,6 +74,7 @@ const SPINNER_PERIOD_S: f32 = 1.25;
 const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
 const MODEL_MENU_ROW_HEIGHT: f32 = 30.0;
+const TOPIC_MAX_CHARS: usize = 90;
 
 /// Which selector dropdown on a guest row is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,12 +167,7 @@ impl RoomiaApp {
         let start_error = self.meetings.operations.error(&start);
         let open_menu = ui.and_then(|state| state.open_menu);
 
-        // Header: "New meeting · slot" and the subtle draft/proposed status pill.
-        let status_badge = match draft.status {
-            Some(Status::Proposed) => Some(words::status_proposed()),
-            Some(Status::Draft) => Some(words::status_draft()),
-            _ => None,
-        };
+        // Header: "New meeting · slot".
         let header = div()
             .flex()
             .items_center()
@@ -192,20 +188,7 @@ impl RoomiaApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis(),
-            )
-            .when_some(status_badge, |el, label| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(s.pad_small * 0.75))
-                        .py(px(s.tiny * 0.5))
-                        .rounded(px(theme.radii.pill))
-                        .bg(hsla(c.quiet))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(label),
-                )
-            });
+            );
 
         // One card: the topic input over the fixed leader.
         let topic_focused = ui
@@ -432,6 +415,8 @@ impl RoomiaApp {
         if (m.control || m.platform) && key == "v" {
             if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
+                let mut remaining =
+                    TOPIC_MAX_CHARS.saturating_sub(ui.topic_input.text().chars().count());
                 for ch in pasted.chars() {
                     let mapped = if matches!(ch, '\n' | '\r' | '\t') {
                         ' '
@@ -440,9 +425,13 @@ impl RoomiaApp {
                     } else {
                         ch
                     };
+                    if remaining == 0 {
+                        break;
+                    }
                     let mut buf = [0u8; 4];
                     let text = mapped.encode_utf8(&mut buf);
                     ui.topic_input.key(text, Some(text));
+                    remaining -= 1;
                 }
                 let updated = ui.topic_input.text();
                 self.meetings.dismiss_start_error(room);
@@ -461,7 +450,26 @@ impl RoomiaApp {
 
         let typed = line_input::typed(event.keystroke.key_char.as_deref(), m.control, m.platform);
         let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
-        let outcome = ui.topic_input.key(key, typed);
+        let at_limit = ui.topic_input.text().chars().count() >= TOPIC_MAX_CHARS;
+        let inserts = key == "space"
+            || (typed.is_some()
+                && !matches!(
+                    key,
+                    "backspace"
+                        | "delete"
+                        | "left"
+                        | "right"
+                        | "home"
+                        | "end"
+                        | "enter"
+                        | "escape"
+                        | "tab"
+                ));
+        let outcome = if at_limit && inserts {
+            Outcome::Edited
+        } else {
+            ui.topic_input.key(key, typed)
+        };
         match outcome {
             Outcome::Edited => {
                 let updated = ui.topic_input.text();
@@ -1525,7 +1533,16 @@ impl RoomiaApp {
             return;
         };
         if let Some(draft) = self.meetings.tab_mut(room).and_then(|t| t.draft_mut(slot)) {
+            let previous = draft.guest(seat).map(|guest| guest.runs_on.clone());
+            let other = draft
+                .guests
+                .iter()
+                .find(|guest| guest.seat != seat && guest.runs_on.account.as_str() == account)
+                .map(|guest| guest.seat);
             draft.set_guest_runs_on(seat, runs_on);
+            if let (Some(previous), Some(other)) = (previous, other) {
+                draft.set_guest_runs_on(other, previous);
+            }
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
@@ -1912,7 +1929,7 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
         .rounded(px(theme.radii.button * 0.5))
         .border_1()
         .border_color(hsla(if checked { c.accent_2 } else { c.line }))
-        .bg(hsla(if checked { c.accent } else { c.raised }))
+        .bg(hsla(if checked { c.accent_2 } else { c.raised }))
         .text_size(px(s.text_small))
         .text_color(hsla(c.text))
         .when(checked, |el| el.child("✓"))
@@ -2641,12 +2658,6 @@ mod words {
     }
     pub fn starting() -> &'static str {
         t("meeting.setup_starting", "Starting…")
-    }
-    pub fn status_draft() -> &'static str {
-        t("meeting.setup_status_draft", "Draft")
-    }
-    pub fn status_proposed() -> &'static str {
-        t("meeting.setup_status_proposed", "Proposed")
     }
     pub fn topic() -> &'static str {
         t("meeting.setup_topic", "Topic")
