@@ -73,6 +73,9 @@ pub(super) fn routing_with(
 ) -> anyhow::Result<String> {
     let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
     roles::canonicalize_routing(document.as_table_mut());
+    if value.is_some() {
+        route::link_unlisted_account(&mut document, agent)?;
+    }
     let table = document
         .as_table_mut()
         .entry(agent)

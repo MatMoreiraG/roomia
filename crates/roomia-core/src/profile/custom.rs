@@ -498,6 +498,9 @@ fn edit_one(
     };
     let from = lookup(&current, &keys).cloned().or(legacy);
     if let Some(value) = &value {
+        if file == RoomFile::Routing {
+            crate::route::link_unlisted_account(&mut document, &keys[0])?;
+        }
         set_item(&mut document, &keys, edit_item(value)?)?;
         if file == RoomFile::Routing
             && keys.len() == 2
