@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`load`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`realtime`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -1770,6 +1770,121 @@ pub mod memory {
         #[cfg(not(unix))]
         {
             None
+        }
+    }
+}
+
+/// The CPU time a realtime thread may use without blocking (`RLIMIT_RTTIME`, issue 430).
+///
+/// With a soft limit of 0 the kernel sends SIGKILL to a process as soon as one of its threads
+/// runs with realtime scheduling. PipeWire sets such a limit when rtkit is missing, and child
+/// processes inherit it. Linux only: elsewhere the functions report `ErrorKind::Unsupported`.
+pub mod realtime {
+    use std::io;
+
+    /// A soft limit below this many microseconds is too small to run with. rtkit's own limit
+    /// (200 ms) and the kernel's default (none) are well above it.
+    pub const MIN_SOFT_US: u64 = 10_000;
+
+    /// The value of a limit that is not set.
+    pub const UNLIMITED: u64 = u64::MAX;
+
+    /// The soft and hard limits, in microseconds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Limit {
+        pub soft: u64,
+        pub hard: u64,
+    }
+
+    /// The limit this process inherited and the one it has after [`protect`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Protection {
+        pub inherited: Limit,
+        pub current: Limit,
+    }
+
+    impl Protection {
+        pub fn raised(self) -> bool {
+            self.current.soft != self.inherited.soft
+        }
+
+        /// Still too small: the hard limit did not allow more.
+        pub fn too_low(self) -> bool {
+            self.current.soft < MIN_SOFT_US
+        }
+    }
+
+    /// The soft limit to set in place of `limit.soft`: the hard limit, when the soft one is
+    /// too small and the hard one is not. `None` when there is nothing to do or no way.
+    pub fn raised_soft(limit: Limit) -> Option<u64> {
+        (limit.soft < MIN_SOFT_US && limit.hard >= MIN_SOFT_US).then_some(limit.hard)
+    }
+
+    /// This process's limit now.
+    pub fn limit() -> io::Result<Limit> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::realtime_limit()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RLIMIT_RTTIME is a Linux limit",
+            ))
+        }
+    }
+
+    /// Raise a soft limit that is too small, when the hard limit allows. What this process
+    /// starts afterwards inherits the result. A failed raise leaves the limit as it was.
+    pub fn protect() -> io::Result<Protection> {
+        let inherited = limit()?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut current = inherited;
+        #[cfg(target_os = "linux")]
+        if let Some(soft) = raised_soft(inherited) {
+            let raised = Limit { soft, ..inherited };
+            if crate::linux::set_realtime_limit(raised).is_ok() {
+                current = raised;
+            }
+        }
+        Ok(Protection { inherited, current })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_a_small_soft_limit_under_a_large_enough_hard_one_is_raised() {
+            for (soft, hard, raised) in [
+                (0, UNLIMITED, Some(UNLIMITED)),
+                (1, 200_000, Some(200_000)),
+                (0, 0, None),
+                (500, MIN_SOFT_US - 1, None),
+                (MIN_SOFT_US, UNLIMITED, None),
+                (200_000, 200_000, None),
+                (UNLIMITED, UNLIMITED, None),
+            ] {
+                assert_eq!(raised_soft(Limit { soft, hard }), raised, "{soft} {hard}");
+            }
+        }
+
+        /// The limit counts only for realtime threads, and no test has one, so lowering it
+        /// for a moment is harmless.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_zero_soft_limit_is_raised_to_the_hard_limit() {
+            let before = limit().unwrap();
+            crate::linux::set_realtime_limit(Limit { soft: 0, ..before }).unwrap();
+            let found = protect();
+            let after = limit();
+            crate::linux::set_realtime_limit(before).unwrap();
+            let found = found.unwrap();
+            assert_eq!(found.inherited.soft, 0);
+            assert_eq!(after.unwrap(), found.current);
+            assert_eq!(found.too_low(), before.hard < MIN_SOFT_US);
+            assert_eq!(found.raised(), before.hard >= MIN_SOFT_US);
         }
     }
 }

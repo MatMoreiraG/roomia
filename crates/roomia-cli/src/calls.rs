@@ -174,7 +174,13 @@ fn dispatch(
                 let by = cx.settings.conversation_round_trips(&limited.agent);
                 cx.jobs.raise_conversation_limit(&selector, by)?;
             }
-            return roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict);
+            // As any continuation: MCP waits only for `background: false`, the CLI waits
+            // unless `--background`.
+            return if options.background.unwrap_or(options.mcp) {
+                roomia_core::adapter::start_conversation_turn(room, &selector, task, cx.strict)
+            } else {
+                roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict)
+            };
         }
     }
     let (kind, row) = match menu_step(&cx, name, &options)? {

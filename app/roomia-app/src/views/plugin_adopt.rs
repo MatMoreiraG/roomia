@@ -5,8 +5,9 @@
 use gpui::{Context, Div, FocusHandle, FontWeight, KeyDownEvent, Stateful, div, prelude::*, px};
 
 use super::{
+    plugin_install::review_switch,
     plugins::PluginsWindow,
-    widgets::{button, hsla, modal_backdrop, toggle},
+    widgets::{button, hsla, modal_backdrop},
 };
 use crate::{
     state::plugins::{AdoptionPermission, AdoptionReview},
@@ -201,12 +202,7 @@ fn permission(
                 ),
         )
         .child(
-            toggle(theme, ("adopt-permission", index), row.granted)
-                .when(!switchable, |el| {
-                    el.cursor_default()
-                        .opacity(theme.opacity.stopped)
-                        .hover(|style| style.border_color(hsla(c.line)))
-                })
+            review_switch(theme, ("adopt-permission", index), row.granted, switchable)
                 .when(switchable, |el| {
                     el.on_click(
                         cx.listener(move |this, _, _, cx| {

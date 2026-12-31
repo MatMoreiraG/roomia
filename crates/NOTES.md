@@ -1606,7 +1606,7 @@ first two levels, so silent builds can still register activity.
 When a job fails by idle timeout or by a role's hard token cap, the failure text lists up to 10 files
 from the workspace tracking report and deliverables modified since the job started (`activity.rs`).
 
-In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. MCP `call_agent` and `job_continue` default to background when no `calls.mode` or routing `mode` is set; `background: false` opts back into the foreground wait. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
+In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. MCP `call_agent` and `job_continue` default to background when no `calls.mode` or routing `mode` is set; `background: false` opts back into the foreground wait. An MCP continuation (`job_continue`, or `continue` set to a job ID or `true`), conversation turns included, runs in the background even with a sync mode; only `background: false` waits (#400). Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
 ### Conversation mode (#249)
 
@@ -1617,7 +1617,9 @@ settings; the agent needs `conversation = true`). A turn that ends any other way
 conversation in `finish_run`. A follow-up is the same call with `continue` naming the job: it
 re-runs the agent on the same record with the job's session (`adapter::conversation_turn` →
 `Jobs::submit_conversation_turn`, which saves the turn as the job's plan; `roomia job-run` claims it
-once and runs it with `adapter::run_conversation_turn`), refuses a job holding no conversation,
+once and runs it with `adapter::run_conversation_turn`; `adapter::start_conversation_turn` returns the
+receipt without waiting, for MCP unless `background: false` and for `--background`, and `job_cancel`
+stops the turn), refuses a job holding no conversation,
 a write job or one at its limit, and increments `round_trips`. At the limit, `on_limit = "cancel"`
 refuses the turn and ends the conversation in `prepare_conversation_turn` (chair freed). `on_limit = "ask"`
 files a `Kind::ConversationLimit` card (`calls/approvals.rs` `approve_conversation_limit`, through

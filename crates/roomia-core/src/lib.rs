@@ -50,6 +50,7 @@ pub mod profile;
 pub mod project_git;
 pub mod prompt_checks;
 pub mod quota;
+pub mod realtime;
 pub mod registry;
 pub mod roles;
 pub mod room;

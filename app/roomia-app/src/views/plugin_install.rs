@@ -5,7 +5,7 @@ use roomia_plugin::manifest::Manifest;
 
 use super::{
     plugins::PluginsWindow,
-    widgets::{button, hsla, toggle},
+    widgets::{button, hsla, toggle_enabled},
 };
 use crate::{
     state::plugins::{InstallReview, PermissionRow, scope_text},
@@ -199,12 +199,7 @@ fn permission(
                 ),
         )
         .child(
-            toggle(theme, ("install-permission", index), row.granted)
-                .when(disabled, |el| {
-                    el.cursor_default()
-                        .opacity(theme.opacity.stopped)
-                        .hover(|style| style.border_color(hsla(c.line)))
-                })
+            review_switch(theme, ("install-permission", index), row.granted, !disabled)
                 .when(!disabled, |el| {
                     el.on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -213,6 +208,33 @@ fn permission(
                     )
                 }),
         )
+}
+
+/// The permission switch of the install and adoption reviews.
+pub(super) fn review_switch(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    toggle_enabled(theme, id, on, enabled)
+        .when(!enabled, |el| el.opacity(theme.opacity.stopped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_switch_builds_with_one_hover_style() {
+        // A second hover style trips a GPUI debug assertion while the element is built.
+        let theme = Theme::default();
+        for on in [false, true] {
+            for enabled in [false, true] {
+                let _ = review_switch(&theme, "perm", on, enabled);
+            }
+        }
+    }
 }
 
 mod text {

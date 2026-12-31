@@ -135,6 +135,8 @@ pub struct Report {
     pub loadavg: String,
     pub rss_kib: Option<u64>,
     pub mem_available_kib: Option<u64>,
+    /// `RLIMIT_RTTIME`, as `roomia_core::realtime::describe` writes it.
+    pub realtime_limit: String,
     pub when: String,
     pub events: Vec<String>,
 }
@@ -156,6 +158,7 @@ pub fn render(report: &Report) -> String {
         "- Memory available: {}\n",
         kib(report.mem_available_kib)
     ));
+    out.push_str(&format!("- Realtime CPU limit: {}\n", report.realtime_limit));
     out.push_str("\n## Backtrace\n\n```\n");
     out.push_str(report.backtrace.trim_end());
     out.push_str("\n```\n");
@@ -426,6 +429,10 @@ pub fn check_stale_marker(
         pid.map_or("unknown".to_owned(), |p| p.to_string()),
         json_str(&run, "started").unwrap_or("unknown"),
         json_str(&run, "version").unwrap_or("unknown"),
+    ));
+    body.push_str(&format!(
+        "- Realtime CPU limit: {}\n",
+        json_str(&run, "realtime_limit").unwrap_or("unknown")
     ));
     body.push_str(&match beat_time {
         Some(t) => format!(
@@ -797,6 +804,10 @@ fn mem_available_kib() -> Option<u64> {
     parse_mem_available_kib(&platform_crash::system_memory_text()?)
 }
 
+fn realtime_limit() -> String {
+    roomia_core::realtime::describe(roomia_core::realtime::status())
+}
+
 fn read_trim(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
@@ -1146,6 +1157,7 @@ fn snapshot(global: &Global, title: &str, message: String, location: String) -> 
         loadavg: loadavg(),
         rss_kib: rss_kib(),
         mem_available_kib: mem_available_kib(),
+        realtime_limit: realtime_limit(),
         when: Local::now().to_rfc3339(),
         events,
     }
@@ -1489,6 +1501,7 @@ pub fn init() {
             "started": Utc::now().to_rfc3339(),
             "version": env!("CARGO_PKG_VERSION"),
             "boot_id": boot,
+            "realtime_limit": realtime_limit(),
             "signal_report": signal_file.to_string_lossy(),
             "exit_report": exit_file.to_string_lossy(),
         })
@@ -1685,7 +1698,7 @@ mod tests {
         let crashes = dir.path().join("crashes");
         fs::write(
             &marker,
-            r#"{"pid":4242,"started":"2026-12-12T10:00:00+00:00","version":"0.1","boot_id":"b1"}"#,
+            r#"{"pid":4242,"started":"2026-12-12T10:00:00+00:00","version":"0.1","boot_id":"b1","realtime_limit":"soft 0 us, hard 0 us"}"#,
         )
         .unwrap();
         fs::write(
@@ -1711,6 +1724,7 @@ mod tests {
         assert!(text.contains("- +5 ms: start"));
         assert!(text.contains("- Boot: same boot as now"));
         assert!(text.contains("got SIGKILL"));
+        assert!(text.contains("- Realtime CPU limit: soft 0 us, hard 0 us"));
         assert_eq!(stale.pid, Some(4242));
         assert_eq!(stale.since, parse_time("2026-12-12T10:05:00+00:00"));
         assert_eq!(stale.other_boot, None);
@@ -2184,6 +2198,7 @@ mod tests {
             loadavg: "0.1 0.2 0.3".into(),
             rss_kib: Some(2048),
             mem_available_kib: None,
+            realtime_limit: "soft unlimited, hard unlimited".into(),
             when: "now".into(),
             events: vec!["+5 ms: room reload".into()],
         };
@@ -2200,6 +2215,7 @@ mod tests {
             "- Load average: 0.1 0.2 0.3",
             "- RSS: 2048 KiB",
             "- Memory available: unknown",
+            "- Realtime CPU limit: soft unlimited, hard unlimited",
             "0: frame",
             "- +5 ms: room reload",
             "## Last 40 events",
