@@ -9,7 +9,7 @@
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::Path,
     rc::Rc,
@@ -27,6 +27,7 @@ use gpui::{
 };
 use roomia_core::{
     adapter::Effort,
+    call_policy::RoomPolicy,
     instances::Agent,
     meeting::{
         Actor, Guest, MAX_GUESTS, Meeting, slots::RunningUpdate, validate::Participant,
@@ -96,6 +97,55 @@ pub(super) struct SetupUiState {
     model_query: String,
     model_scroll: UniformListScrollHandle,
     pub instructions: Option<InstructionsEditor>,
+    /// What the room's files say about guest edits; `None` until first read.
+    edit_room: Option<Result<EditRoom, String>>,
+    /// The next render reads the room's files again.
+    edit_room_wanted: Cell<bool>,
+}
+
+/// The room's side of whether a guest may edit, read off the UI thread.
+struct EditRoom {
+    routing: route::Settings,
+    policy: roles::Policy,
+    /// Whether the room's jobs get their own checkout.
+    worktrees: bool,
+}
+
+impl EditRoom {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let room = Room::open(path)?;
+        Ok(Self {
+            routing: route::Settings::load(path)?,
+            policy: roles::Policy::load(&room)?,
+            worktrees: RoomPolicy::load(path)?.worktrees(),
+        })
+    }
+
+    /// Why `guest` cannot edit files, whether or not it is set to; `None` if it can.
+    fn block(&self, catalog: &ParticipantCatalog, guest: &Guest) -> Option<String> {
+        if !self.worktrees {
+            return Some(words::edit_no_checkout().to_owned());
+        }
+        let seat = &guest.runs_on;
+        let adapter = catalog
+            .find(&seat.account, seat.model.as_deref())
+            .or_else(|| catalog.for_account(&seat.account).next())
+            .and_then(|entry| Agent::parse(&entry.program).ok());
+        let Some(adapter) = adapter else {
+            return Some(words::reason_unknown_account().to_owned());
+        };
+        // The same check as at Start, first read-only to tell the two refusals apart.
+        let mut probe = guest.clone();
+        probe.can_edit = false;
+        if let Err(error) = probe.permissions(adapter, &self.routing, &self.policy) {
+            return Some(error.to_string());
+        }
+        probe.can_edit = true;
+        probe
+            .permissions(adapter, &self.routing, &self.policy)
+            .is_err()
+            .then(|| words::edit_role(&seat.account))
+    }
 }
 
 impl SetupUiState {
@@ -111,6 +161,8 @@ impl SetupUiState {
             model_query: String::new(),
             model_scroll: UniformListScrollHandle::new(),
             instructions: None,
+            edit_room: None,
+            edit_room_wanted: Cell::new(true),
         }
     }
 
@@ -118,6 +170,12 @@ impl SetupUiState {
         self.topic_focused = false;
         self.open_menu = None;
         self.instructions = None;
+        self.reload_edit_room();
+    }
+
+    /// The room's settings may have changed; the old answer shows until the new one arrives.
+    pub(super) fn reload_edit_room(&self) {
+        self.edit_room_wanted.set(true);
     }
 
     /// Returns whether the form moved to another slot.
@@ -151,6 +209,9 @@ impl RoomiaApp {
         let empty_catalog = ParticipantCatalog::default();
         let catalog = self.meetings.catalog(room).unwrap_or(&empty_catalog);
         let ui = self.meetings.setup_ui(room);
+        if ui.is_some_and(|state| state.edit_room_wanted.replace(false)) {
+            self.setup_load_edit_room(room, cx);
+        }
 
         let room_leader = match self.pane_details(room) {
             Some(Details::Ready(details)) => Some(&details.leader),
@@ -289,6 +350,40 @@ impl RoomiaApp {
             .child(page)
             .children(self.setup_instructions_dialog(room, slot, draft, cx))
             .into_any_element()
+    }
+
+    fn setup_load_edit_room(&self, room: &Path, cx: &mut Context<Self>) {
+        let room_path = room.to_owned();
+        let load_path = room_path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    EditRoom::load(&load_path).map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                    ui.edit_room = Some(loaded);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Why `guest` cannot be allowed to edit files now; `None` if it can. One rule for the
+    /// dialog and the guest row, and [`EditRoom::block`] is also what Start applies.
+    pub(super) fn setup_edit_block(&self, room: &Path, guest: &Guest) -> Option<String> {
+        let loaded = self
+            .meetings
+            .setup_ui(room)
+            .and_then(|ui| ui.edit_room.as_ref());
+        match (loaded, self.meetings.catalog(room)) {
+            (Some(Err(_)), _) => Some(words::edit_unreadable().to_owned()),
+            (Some(Ok(edit_room)), Some(catalog)) => edit_room.block(catalog, guest),
+            _ => Some(words::edit_checking().to_owned()),
+        }
     }
 
     fn setup_topic_field(
@@ -815,6 +910,20 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
                     .child(seat_rejection_reason(&rejection)),
+            );
+        } else if guest.can_edit
+            && self
+                .meetings
+                .setup_ui(room)
+                .is_some_and(|ui| ui.edit_room.is_some())
+            && let Some(reason) = self.setup_edit_block(room, guest)
+        {
+            // A saved permission that no longer works is said here, and Start leaves it out.
+            config = config.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.warn))
+                    .child(words::edit_off(&reason)),
             );
         }
 
@@ -1546,6 +1655,7 @@ impl RoomiaApp {
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
+            ui.reload_edit_room();
             self.meetings.dismiss_start_error(room);
         }
         cx.notify();
@@ -1671,14 +1781,17 @@ impl RoomiaApp {
                 .background_executor()
                 .spawn(async move {
                     let now = Utc::now();
-                    let room_handle =
-                        Room::open(&load_path).map_err(|e| (format!("{e:#}"), None, None))?;
-                    let route_settings = route::Settings::load(&load_path)
-                        .map_err(|e| (format!("{e:#}"), None, None))?;
-                    let policy = roles::Policy::load(&room_handle)
-                        .map_err(|e| (format!("{e:#}"), None, None))?;
+                    let edit_room =
+                        EditRoom::load(&load_path).map_err(|e| (format!("{e:#}"), None, None))?;
                     let catalog = meeting_catalog::load(Some(&load_path), &settings, now);
                     let participants = catalog_to_participants(&catalog);
+                    // Never send "can edit" for a guest that cannot.
+                    let mut setup = setup;
+                    for guest in &mut setup.guests {
+                        if guest.can_edit && edit_room.block(&catalog, guest).is_some() {
+                            guest.can_edit = false;
+                        }
+                    }
 
                     let id = match meeting_id {
                         Some(id) => id,
@@ -1698,8 +1811,8 @@ impl RoomiaApp {
                         meeting.start_checked(
                             Actor::Person,
                             &participants,
-                            &route_settings,
-                            &policy,
+                            &edit_room.routing,
+                            &edit_room.policy,
                             now,
                         )?;
                         Ok(())
@@ -2501,6 +2614,34 @@ mod words {
     }
     pub fn default_model() -> &'static str {
         t("meeting.setup_default_model", "Default")
+    }
+    pub fn edit_checking() -> &'static str {
+        t(
+            "meeting.setup_edit_checking",
+            "Checking whether this guest can edit…",
+        )
+    }
+    pub fn edit_no_checkout() -> &'static str {
+        t(
+            "meeting.setup_edit_no_checkout",
+            "This room does not give jobs their own checkout.",
+        )
+    }
+    pub fn edit_off(reason: &str) -> String {
+        t("meeting.setup_edit_off", "Editing is off: {reason}").replace("{reason}", reason)
+    }
+    pub fn edit_role(account: &str) -> String {
+        t(
+            "meeting.setup_edit_role",
+            "The role of {account} cannot edit files.",
+        )
+        .replace("{account}", account)
+    }
+    pub fn edit_unreadable() -> &'static str {
+        t(
+            "meeting.setup_edit_unreadable",
+            "The room settings could not be read.",
+        )
     }
     pub fn effort_name(effort: Effort) -> &'static str {
         match effort {
