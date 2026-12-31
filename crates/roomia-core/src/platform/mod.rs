@@ -74,6 +74,10 @@ const AGENT_VARS: &[&str] = &[
     "CODEX_THREAD_ID=",
 ];
 
+/// User configuration to protect even on a writable root. Only the selected account
+/// gets a writable bind, with its own inputs protected by `cli_input_mounts`.
+pub(crate) const CLI_CONFIG: [&str; 4] = [".claude", ".claude.json", ".codex", ".agents"];
+
 /// Paths below the home that a sandbox hides. Each agent's own state is here too: a call keeps
 /// the folders its adapter declares writable and sees no other agent's. A new adapter adds its
 /// state folders here, and to [`MOVED_STATE`] when its CLI follows the XDG variables.
