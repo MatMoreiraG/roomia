@@ -247,13 +247,23 @@ impl Manifest {
         root.check_unknown();
         if !problems.is_empty() {
             problems.sort_by_key(|issue| issue.at);
+            // Count on from the problem before: a file can have thousands of them.
+            let (mut line, mut seen) = (1, 0);
             return Err(problems
                 .into_iter()
-                .map(|issue| Problem {
-                    file: path.to_owned(),
-                    line: line_of(text, issue.at),
-                    message: issue.message,
-                    suggestion: issue.suggestion,
+                .map(|issue| {
+                    let at = issue.at.min(text.len());
+                    line += text.as_bytes()[seen..at]
+                        .iter()
+                        .filter(|b| **b == b'\n')
+                        .count();
+                    seen = at;
+                    Problem {
+                        file: path.to_owned(),
+                        line,
+                        message: issue.message,
+                        suggestion: issue.suggestion,
+                    }
                 })
                 .collect());
         }
@@ -1025,6 +1035,22 @@ impl<'a, 'p> Fields<'a, 'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_problem_carries_its_own_line() {
+        let text = "id = 1\n\nzz = 1\nyy = 1 # é\n[build]\nxx = 1\n";
+        let problems = Manifest::parse(Path::new("m"), text).unwrap_err();
+        let lines = |key: &str| {
+            let unknown = format!("unknown field `{key}`");
+            let found: Vec<_> = problems.iter().filter(|p| p.message == unknown).collect();
+            found.iter().map(|p| p.line).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (lines("zz"), lines("yy"), lines("build.xx")),
+            (vec![3], vec![4], vec![6])
+        );
+        assert!(problems.is_sorted_by_key(|problem| problem.line));
+    }
 
     fn manifest_with_hosts(hosts: &[&str]) -> Result<Manifest, Vec<Problem>> {
         let entries = hosts
