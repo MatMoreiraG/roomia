@@ -18,6 +18,7 @@ use crate::{
     grants::{self, By},
     install::{self, AdoptionInfo, InstallOutcome, OriginDisplay, Package, Paths},
     list_file,
+    manifest::Manifest,
     market::{
         Channel, Entry,
         client::{self, Config},
@@ -42,6 +43,13 @@ pub enum Action {
         #[arg(long)]
         yes: bool,
     },
+    /// Stop a plugin from running until it is enabled again. It keeps its grants.
+    Disable { id: String },
+    /// Let a disabled plugin run again.
+    Enable { id: String },
+    /// Go back to the version installed before the last update, asking for its permissions
+    /// again. The newer version is deleted.
+    Revert { id: String },
     /// Write ID.tar.gz in the current directory.
     Export { id: String },
     /// Print the settings path or the manifest defaults.
@@ -81,6 +89,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
         }
         Action::List => write_list(
             &install::list(paths)?,
+            &paths.plugins,
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
         )?,
@@ -99,6 +108,33 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 &mut io::stderr().lock(),
             )? {
                 println!("Removed plugin {id}.");
+            }
+        }
+        Action::Disable { id } => {
+            require_terminal()?;
+            if install::set_disabled(paths, &id, true)? {
+                println!("Disabled plugin {id}.");
+            } else {
+                println!("Plugin {id} is already disabled.");
+            }
+        }
+        Action::Enable { id } => {
+            require_terminal()?;
+            if install::set_disabled(paths, &id, false)? {
+                println!("Enabled plugin {id}.");
+            } else {
+                println!("Plugin {id} is already enabled.");
+            }
+        }
+        Action::Revert { id } => {
+            require_terminal()?;
+            if let Some(dir) = revert_interactive(
+                paths,
+                &id,
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )? {
+                println!("{}", dir.display());
             }
         }
         Action::Export { id } => {
@@ -122,13 +158,19 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
 /// so a script that reads the list never takes one for a plugin.
 fn write_list(
     listing: &install::Listing,
+    plugins: &Path,
     output: &mut impl Write,
     errors: &mut impl Write,
 ) -> Result<()> {
     for plugin in &listing.plugins {
+        let disabled = if install::is_disabled(plugins, &plugin.id) {
+            "\tdisabled"
+        } else {
+            ""
+        };
         writeln!(
             output,
-            "{}\t{}\t{:?}",
+            "{}\t{}\t{:?}{disabled}",
             plugin.id, plugin.version, plugin.name
         )?;
     }
@@ -505,8 +547,7 @@ fn write_package_header(package: &Package, output: &mut impl Write) -> Result<()
     Ok(())
 }
 
-fn write_permissions_summary(package: &Package, output: &mut impl Write) -> Result<()> {
-    let manifest = package.manifest();
+fn write_permissions_summary(manifest: &Manifest, output: &mut impl Write) -> Result<()> {
     if !manifest.permissions.common.is_empty() {
         writeln!(output, "Common permissions")?;
         for permission in &manifest.permissions.common {
@@ -649,7 +690,7 @@ fn adoption_consent(
         writeln!(output, "  Grants: none")?;
     }
 
-    write_permissions_summary(package, output)?;
+    write_permissions_summary(manifest, output)?;
     if !ask(
         input,
         output,
@@ -681,7 +722,7 @@ fn consent(
 ) -> Result<Option<Vec<String>>> {
     let manifest = package.manifest();
     write_package_header(package, output)?;
-    write_permissions_summary(package, output)?;
+    write_permissions_summary(manifest, output)?;
     if !ask(
         input,
         output,
@@ -689,6 +730,15 @@ fn consent(
     )? {
         return Ok(None);
     }
+    Ok(Some(ask_dangerous(manifest, input, output)?))
+}
+
+/// Ask for each available dangerous permission and return the granted ones.
+fn ask_dangerous(
+    manifest: &Manifest,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Vec<String>> {
     let mut dangerous = Vec::new();
     for permission in &manifest.permissions.dangerous {
         if grants::declared(manifest, permission)
@@ -701,7 +751,44 @@ fn consent(
             dangerous.push(permission.clone());
         }
     }
-    Ok(Some(dangerous))
+    Ok(dangerous)
+}
+
+/// Show the previous version of `id`, ask for its permissions as an install does, and go back to
+/// it. `Ok(None)` means the answer was no and nothing changed.
+fn revert_interactive(
+    paths: &Paths,
+    id: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Option<PathBuf>> {
+    let plan = install::revert_plan(paths, id)?;
+    let manifest = &plan.previous;
+    writeln!(
+        output,
+        "Reverting {:?} ({}) from version {} to {}.",
+        manifest.name, manifest.id, plan.current, manifest.version
+    )?;
+    writeln!(output, "Commit {}", plan.commit)?;
+    if let Some(hash) = &manifest.module_sha256 {
+        writeln!(output, "Module SHA-256 {hash}")?;
+    }
+    writeln!(
+        output,
+        "Version {} will be deleted. All grants are replaced by the ones you confirm now.",
+        plan.current
+    )?;
+    write_permissions_summary(manifest, output)?;
+    if !ask(
+        input,
+        output,
+        "Revert and grant the available common permissions?",
+    )? {
+        writeln!(output, "Cancelled; nothing was changed.")?;
+        return Ok(None);
+    }
+    let dangerous = ask_dangerous(manifest, input, output)?;
+    Ok(Some(install::revert(paths, &plan, By::Terminal, &dangerous)?))
 }
 
 fn scope_suffix(scope: &toml_edit::InlineTable) -> String {
@@ -836,6 +923,9 @@ mod tests {
             &["restore", "my_plugins.toml"],
             &["remove", "hello"],
             &["remove", "hello", "--yes"],
+            &["disable", "hello"],
+            &["enable", "hello"],
+            &["revert", "hello"],
             &["export", "hello"],
             &["settings", "hello", "--print-defaults"],
         ] {
@@ -1099,7 +1189,12 @@ mod tests {
         let (_temp, paths, _) = installed_hello()?;
         std::fs::create_dir_all(paths.plugins.join("gone/1.0.0"))?;
         let (mut output, mut errors) = (Vec::new(), Vec::new());
-        write_list(&install::list(&paths)?, &mut output, &mut errors)?;
+        write_list(
+            &install::list(&paths)?,
+            &paths.plugins,
+            &mut output,
+            &mut errors,
+        )?;
         assert_eq!(String::from_utf8(output)?, "hello\t0.1.0\t\"Hello\"\n");
         let errors = String::from_utf8(errors)?;
         assert!(
@@ -1191,6 +1286,94 @@ mod tests {
         assert!(shown.contains("not \"wrong\""), "{shown}");
         assert!(install::list(&paths)?.plugins.is_empty());
         assert!(!paths.grants().exists());
+        Ok(())
+    }
+
+    /// Install `version` from `source`, so it upgrades what is installed from that folder.
+    fn install_version(
+        source: &Path,
+        paths: &Paths,
+        version: &str,
+        dangerous: &[String],
+    ) -> Result<()> {
+        let next = crate::install::tests::folder_with(
+            version,
+            b"test component bytes",
+            COMMIT,
+            Some(&["Alice"]),
+        )?;
+        for name in ["plugin.wasm", crate::manifest::FILE_NAME] {
+            std::fs::copy(next.path().join(name), source.join(name))?;
+        }
+        Package::open(source.as_os_str())?
+            .install(paths, By::Terminal, dangerous)?
+            .installed_path()
+            .unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn disable_keeps_grants_and_survives_an_upgrade() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        assert!(install::set_disabled(&paths, "hello", true).is_err());
+        install_version(source.path(), &paths, "0.1.0", &["net".into()])?;
+        let grants = std::fs::read(paths.grants())?;
+
+        assert!(install::set_disabled(&paths, "hello", true)?);
+        assert!(!install::set_disabled(&paths, "hello", true)?);
+        assert_eq!(std::fs::read(paths.grants())?, grants);
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        write_list(
+            &install::list(&paths)?,
+            &paths.plugins,
+            &mut output,
+            &mut errors,
+        )?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            "hello\t0.1.0\t\"Hello\"\tdisabled\n"
+        );
+
+        install_version(source.path(), &paths, "0.2.0", &[])?;
+        assert!(install::is_disabled(&paths.plugins, "hello"));
+        assert!(install::set_disabled(&paths, "hello", false)?);
+        assert!(!install::is_disabled(&paths.plugins, "hello"));
+        Ok(())
+    }
+
+    #[test]
+    fn revert_goes_back_one_version_and_grants_only_what_is_confirmed() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        install_version(source.path(), &paths, "0.1.0", &[])?;
+        assert!(revert_interactive(&paths, "hello", &mut &b""[..], &mut Vec::new()).is_err());
+        install_version(source.path(), &paths, "0.2.0", &[])?;
+        install_version(source.path(), &paths, "0.3.0", &["net".into()])?;
+        // Only one previous version is kept.
+        assert!(!paths.plugins.join("hello/0.1.0").exists());
+        assert!(paths.plugins.join("hello/0.2.0").is_dir());
+
+        let grants = std::fs::read(paths.grants())?;
+        let mut output = Vec::new();
+        assert!(revert_interactive(&paths, "hello", &mut &b"n\n"[..], &mut output)?.is_none());
+        let shown = String::from_utf8(output)?;
+        assert!(shown.contains("from version 0.3.0 to 0.2.0"), "{shown}");
+        assert!(paths.plugins.join("hello/0.3.0").is_dir());
+        assert_eq!(std::fs::read(paths.grants())?, grants);
+
+        // Same module and scope, so the grant of `net` would carry over if it were kept.
+        let reverted = revert_interactive(&paths, "hello", &mut &b"y\nn\n"[..], &mut Vec::new())?;
+        assert_eq!(reverted, Some(paths.plugins.join("hello/0.2.0")));
+        assert!(!paths.plugins.join("hello/0.3.0").exists());
+        let (_, manifest) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(manifest.version, "0.2.0");
+        let grants = grants::Grants::read(&paths.grants())?;
+        assert!(grants.is_granted(&manifest, "settings", Utc::now()));
+        assert!(!grants.is_granted(&manifest, "net", Utc::now()));
+        assert!(revert_interactive(&paths, "hello", &mut &b"y\n"[..], &mut Vec::new()).is_err());
         Ok(())
     }
 
