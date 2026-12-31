@@ -6,7 +6,7 @@
 //! Discussion stays read-only. An explicit edit request gets its own isolated job.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -101,6 +101,20 @@ struct Trip {
 impl Trip {
     fn status(&self, jobs: &Jobs) -> Result<Value> {
         jobs.status(Some(&format!("id {}", self.job)))
+    }
+
+    /// Whether `error` says the job record is missing or damaged, which no later open can
+    /// repair. A record that cannot be read for now is not lost.
+    fn record_lost(&self, room: &Path, error: &anyhow::Error) -> bool {
+        // Jobs passes over a record it cannot read, whatever the cause.
+        if error.to_string() != format!("no job matches {}", self.job) {
+            return false;
+        }
+        let path = room.join("jobs").join(format!("{}.json", self.job));
+        match fs::symlink_metadata(&path) {
+            Ok(found) => !found.is_file() || fs::read(&path).is_ok(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     fn not_submitted(&self, status: &Value) -> bool {
@@ -268,12 +282,23 @@ impl<'a> Session<'a> {
                 let meeting = Meeting::load(room, id)?;
                 if action.current(&meeting) {
                     let jobs = Jobs::new(&Room::open(room)?);
-                    let status = trip.status(&jobs)?;
-                    if trip.not_submitted(&status) {
+                    let recovered = trip.status(&jobs).and_then(|status| {
+                        if trip.not_submitted(&status) {
+                            return Ok((false, None));
+                        }
+                        let reply = trip.collect(&jobs, remaining(&meeting, Utc::now()))?;
+                        Ok((true, reply))
+                    });
+                    match recovered {
+                        Ok((true, reply)) => action.reply = reply,
                         // The conductor stopped before dispatching the next trip.
-                        action.pending = None;
-                    } else {
-                        action.reply = trip.collect(&jobs, remaining(&meeting, Utc::now()))?;
+                        Ok((false, _)) => action.pending = None,
+                        // The trip stays pending without a reply, so its spending is unavailable.
+                        Err(error) if trip.record_lost(room, &error) => eprintln!(
+                            "Guest {}: the reply of job {} is lost: {error:#}",
+                            action.seat, trip.job
+                        ),
+                        Err(error) => return Err(error),
                     }
                     session.save(&action)?;
                 }
@@ -1203,6 +1228,40 @@ mod tests {
                 .input_tokens,
             7
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_trip_without_a_readable_job_record_is_skipped() -> Result<()> {
+        let _state = crate::temp_state();
+        // The record is missing, then damaged.
+        for record in [None, Some("{broken")] {
+            let dir = tempfile::tempdir()?;
+            let room = Room::init(dir.path().join("room"))?;
+            let path = room.path();
+            let id = started(path)?;
+            if let Some(record) = record {
+                fs::create_dir_all(path.join("jobs"))?;
+                fs::write(path.join("jobs/zzzzz.json"), record)?;
+            }
+            let mut action = Action::start(&Meeting::load(path, &id)?, 1);
+            action.pending = Some(Trip {
+                job: "zzzzz".into(),
+                round_trip: 2,
+            });
+            Session::open(path, &id)?.save(&action)?;
+            Session::open(path, &id)?.ensure_finished()?;
+            let meeting = Meeting::load(path, &id)?;
+            assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
+            assert!(
+                meeting
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::Skip { seat: 1, .. }))
+            );
+            let usage = meeting.token_usage();
+            assert_eq!(usage.of(Speaker::Guest(1)).unwrap().unavailable, 1);
+        }
         Ok(())
     }
 
