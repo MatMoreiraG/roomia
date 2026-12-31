@@ -1,5 +1,73 @@
 use super::*;
 
+pub(super) fn writable_home(policy: SandboxPolicy<'_>, mode: SandboxHome) -> bool {
+    native_workspace(policy) && policy.cli.is_some() && mode != SandboxHome::Private
+}
+
+/// Makes the user's own CLI folders and `~/.claude.json` that are missing in `home`, for a sandbox
+/// with a writable root. A mount needs something to cover, and bubblewrap would make it on the
+/// host itself, with an empty `.claude.json` that is not valid JSON. Existing ones never change.
+pub(super) fn reserve_cli_config(policy: SandboxPolicy<'_>, home: &HomeMounts<'_>) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    if !writable_home(policy, home.mode) {
+        return Ok(());
+    }
+    let home = home.home;
+    for name in crate::platform::CLI_CONFIG {
+        let path = home.join(name);
+        let made = if name == ".claude.json" {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            roomia_platform::fs::create_private(&mut options)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, b"{}\n"))
+        } else {
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        if let Err(error) = made
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error).with_context(|| format!("cannot create {}", path.display()));
+        }
+        // The agent could make what a broken link points to.
+        roomia_platform::fs::canonicalize(&path).with_context(|| {
+            format!(
+                "cannot keep {} read-only for the agent: it is a broken link",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// A read-only or masked account folder does not cover a linked input's target
+/// elsewhere on the writable root. Reuse the checks and pins of the active account.
+pub(super) fn protect_other_inputs(
+    home: &Path,
+    writable: &[PathBuf],
+    state: &mut StateMounts,
+) -> Result<()> {
+    let selected = writable.first().map(canonical_or_self);
+    for (cli, name) in [("claude", ".claude"), ("codex", ".codex")] {
+        let dir = roomia_platform::fs::canonicalize(home.join(name))?;
+        if selected.as_ref() == Some(&dir) {
+            continue;
+        }
+        let mut links = crate::platform::linked_state(Some(cli), &[dir])?;
+        // A shared instructions file can already be protected in the active account.
+        links.retain(|link| {
+            !state
+                .read_only
+                .iter()
+                .any(|path| link.target.starts_with(path))
+        });
+        crate::platform::ensure_inputs_protected(&links, writable)?;
+        state.linked.extend(links);
+    }
+    Ok(())
+}
+
 pub(in crate::platform) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
@@ -8,6 +76,8 @@ pub(in crate::platform) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     program: &Command,
     writable_dirs: W,
 ) -> Result<impl FnOnce(Command) -> Command + use<W>> {
+    // Reserve before discovering writable state: native_state omits missing accounts.
+    reserve_cli_config(policy, &home).map_err(super::refused)?;
     let mut writable = writable_dirs().map_err(|error| {
         let error = super::refused(error);
         program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
@@ -15,6 +85,9 @@ pub(in crate::platform) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     let mut state = state_mounts(policy, program, &writable).map_err(|error| {
         program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
     })?;
+    if writable_home(policy, home.mode) {
+        protect_other_inputs(home.home, &writable, &mut state).map_err(super::refused)?;
+    }
     let config = super::links::config_folders(policy.cli, home.home).map_err(|error| {
         program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
     })?;
