@@ -99,6 +99,7 @@ pub enum Icon {
     Plug,
     Person,
     Token,
+    Hand,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -284,6 +285,33 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
             p.line_to(o(12.25, 4.0833));
             p.move_to(o(1.75, 7.));
             p.cubic_bezier_to(o(12.25, 7.), o(1.75, 9.9167), o(12.25, 9.9167));
+        }
+        Icon::Hand => {
+            // The mockup's raised hand (meeting.js `hand`), drawn in its 24px viewBox
+            // scaled into the 14px icon space.
+            let k = 14. / 24.;
+            let radius = |r: f32| point(px(r * k * s / 14.), px(r * k * s / 14.));
+            p.move_to(o(6. * k, 13. * k));
+            p.line_to(o(6. * k, 5. * k));
+            p.arc_to(radius(1.5), px(0.), false, true, o(9. * k, 5. * k));
+            p.line_to(o(9. * k, 11. * k));
+            p.line_to(o(9. * k, 3. * k));
+            p.arc_to(radius(1.5), px(0.), false, true, o(12. * k, 3. * k));
+            p.line_to(o(12. * k, 11. * k));
+            p.line_to(o(12. * k, 4. * k));
+            p.arc_to(radius(1.5), px(0.), false, true, o(15. * k, 4. * k));
+            p.line_to(o(15. * k, 11. * k));
+            p.line_to(o(15. * k, 6. * k));
+            p.arc_to(radius(1.5), px(0.), false, true, o(18. * k, 6. * k));
+            p.line_to(o(18. * k, 14. * k));
+            p.arc_to(radius(7.), px(0.), false, true, o(6. * k, 19. * k));
+            p.line_to(o(2. * k, 13. * k));
+            p.cubic_bezier_to(
+                o(4. * k, 11. * k),
+                o(1. * k, 11. * k),
+                o(3. * k, 10. * k),
+            );
+            p.line_to(o(6. * k, 13. * k));
         }
     }
     if let Ok(path) = p.build() {
