@@ -208,10 +208,12 @@ pub(in crate::views) fn build_map_scene(
     budget: &Budget,
 ) -> Scene {
     let colors = region_colors(level, theme);
-    map_scene(level, &colors, view, hover, theme, budget)
+    let mut rings = LandRings::default();
+    map_scene(level, &colors, view, hover, theme, budget, &mut rings)
 }
 
-/// [`build_map_scene`] with the regions' colours (by region id) already worked out.
+/// [`build_map_scene`] with the regions' colours (by region id) already worked out, and the
+/// lands' rings kept from earlier frames of this `level`.
 pub(super) fn map_scene(
     level: &MapLevel,
     region_colors: &[Color],
@@ -219,6 +221,7 @@ pub(super) fn map_scene(
     hover: Option<u8>,
     theme: &crate::theme::Theme,
     budget: &Budget,
+    rings: &mut LandRings,
 ) -> Scene {
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -242,6 +245,7 @@ pub(super) fn map_scene(
     // The regions by id, then the empty continents, which have no region id of their own.
     let every: Vec<_> = map.regions.iter().chain(&map.blank).collect();
     let mut lands = Vec::new();
+    rings.view(camera, view.lens);
     for (id, region) in every.iter().enumerate() {
         if !box_shown(region.bbox) {
             continue;
@@ -275,11 +279,11 @@ pub(super) fn map_scene(
         let stroke = Some(color.alpha(coast_alpha * coast_strength));
         lands.push(LandDraw {
             region: id as u8,
-            contours: region
-                .contours
-                .iter()
-                .map(|ring| ring.iter().map(|&p| screen(p)).collect())
-                .collect(),
+            contours: rings.get(id, || {
+                (region.contours.iter())
+                    .map(|ring| ring.iter().map(|&p| screen(p)).collect())
+                    .collect()
+            }),
             fill,
             stroke,
             width: theme.graph.land_border * map_zoom_boost(camera.zoom),
