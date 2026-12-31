@@ -1473,6 +1473,7 @@ impl RoomiaApp {
             text: value,
             theme: theme.clone(),
             fonts: fonts.clone(),
+            wave: None,
         };
         let dash = || "–".to_owned();
         let agent = match &job.account {

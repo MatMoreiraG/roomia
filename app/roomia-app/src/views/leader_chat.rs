@@ -30,7 +30,8 @@ use super::{
     widgets::{
         button,
         chat::{
-            ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, load_earlier, report_scroll,
+            ChatCtx, ChatEvent, Emit, TaskRow, chat_body, hide_content_toggle, load_earlier,
+            report_scroll,
         },
         chat_links::{
             AttachPathError, list_workspace_files, validate_workspace_file,
@@ -42,7 +43,9 @@ use super::{
 };
 use crate::state::{
     Details,
-    chat::{ChatRow, ChatState, TranscriptStatus, row_id},
+    chat::{ChatRow, ChatState, MASK, TranscriptStatus, row_id},
+    jobs::state_colors,
+    room::JobState,
     chat_drafts::{ChatDrafts, DraftKey, SendId},
     leader_chat::{
         Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, capabilities, view_mode,
@@ -980,6 +983,44 @@ impl RoomiaApp {
         true
     }
 
+    /// What the task list of the leader's chat says about the jobs of `room`: those in a chair
+    /// and those not finished.
+    fn leader_tasks(&self, room: &Path, hide_content: bool) -> HashMap<String, TaskRow> {
+        let details = if self.shell.selected() == Some(room) {
+            self.shell.details()
+        } else {
+            self.center.last_details(room)
+        };
+        let Some(Details::Ready(details)) = details else {
+            return HashMap::new();
+        };
+        details
+            .chairs
+            .iter()
+            .filter_map(|chair| chair.job.as_ref())
+            .chain(&details.jobs)
+            .map(|job| {
+                let row = TaskRow {
+                    name: job.chair.map_or_else(
+                        || job.agent.clone(),
+                        words::chair,
+                    ),
+                    account: job.agent.clone(),
+                    program: job.program.clone(),
+                    title: if hide_content {
+                        MASK.to_owned()
+                    } else {
+                        job.title.clone()
+                    },
+                    status: job.state.label(),
+                    color: state_colors(&self.theme, job.state).0,
+                    working: matches!(job.state, JobState::Working),
+                };
+                (job.id.clone(), row)
+            })
+            .collect()
+    }
+
     /// The chat view of the pane of `room`, `None` while it shows the terminal.
     pub(super) fn leader_chat_body(
         &self,
@@ -1009,12 +1050,20 @@ impl RoomiaApp {
         let emit: Emit = Rc::new(move |event, _, app| {
             let _ = this.update(app, |app, cx| app.leader_chat_event(&key, event, cx));
         });
+        let model = pane
+            .status
+            .as_ref()
+            .and_then(|status| status.model.as_deref())
+            .map(display_name);
+        let tasks = Rc::new(self.leader_tasks(room, follow.visible().hide_content));
         let ctx = ChatCtx {
             theme,
             fonts: &self.fonts,
             usable_width: width.max(0.0),
             agent_name: &pane.launch.account,
             prompt_name: Some(words::you()),
+            model: model.as_deref(),
+            tasks,
             frame: self.motion_frame.clone(),
             emit,
         };
@@ -1429,6 +1478,10 @@ fn view_glyph(mode: LeaderViewMode) -> impl IntoElement {
 mod words {
     use roomia_core::chat::transcript::Unsupported;
     use roomia_i18n::t;
+
+    pub fn chair(n: usize) -> String {
+        t("chat.chair", "Chair {n}").replace("{n}", &n.to_string())
+    }
 
     pub fn fallback(reason: Unsupported) -> String {
         let reason = match reason {
