@@ -1704,7 +1704,12 @@ the test fixtures pass the variable through their cleared environment.
   "a test command failed".
 - An agent job takes a chair only when its memory fits (#431, `Jobs::memory_fits`,
   `admission::admit_job`): `MemAvailable` less `[admission] reserve_desktop_mb` and what is
-  reserved, and memory pressure under its limit; CPU pressure does not count. It reserves the
+  reserved but not used yet, and memory pressure under its limit; CPU pressure does not count.
+  What a running job or gate uses now (the resident memory of its process tree) is already missing
+  from `MemAvailable`, so it comes off its reservation, never below zero. Entries of one pid share
+  one tree, a process below two reserved pids counts for the nearest
+  (`platform::separate_trees_rss_mb`), and a tree that cannot be read takes nothing off. A job
+  reserves the
   peak its agent reached in the room (`job|AGENT` in `admission-costs.toml`, from three runs on)
   or 1536 MB. Until then it waits as `waiting for memory: needs N MB`, and later queued jobs wait
   behind it. The ledger `<state>/roomia/admission` is one for all rooms: it holds the jobs and a
