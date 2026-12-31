@@ -3,28 +3,19 @@ use crate::merge_queue::test_support::*;
 
 #[test]
 fn a_gate_is_held_only_for_low_memory_beside_another_gate() {
-    let max = MEM_HOLD_MAX;
-    // (free memory, other gates running, waited, held)
-    for (free, running, waited, held) in [
-        // Low memory and another gate running: hold.
-        (Some(FLOOR - 1), 1, SEC, true),
-        (Some(0), 3, SEC, true),
+    // (free memory, other gates running, held)
+    for (free, running, held) in [
+        // Low memory and another gate running: hold, with no time limit.
+        (Some(FLOOR - 1), 1, true),
+        (Some(0), 3, true),
         // Never the only running gate.
-        (Some(0), 0, SEC, false),
+        (Some(0), 0, false),
         // Enough memory, exactly the floor, or unknown memory never holds.
-        (Some(FLOOR), 2, SEC, false),
-        (Some(FLOOR * 4), 2, SEC, false),
-        (None, 2, SEC, false),
-        // A held gate starts anyway after the longest wait.
-        (Some(0), 1, max - SEC, true),
-        (Some(0), 1, max, false),
-        (Some(0), 1, max + SEC, false),
+        (Some(FLOOR), 2, false),
+        (Some(FLOOR * 4), 2, false),
+        (None, 2, false),
     ] {
-        assert_eq!(
-            hold_gate(free, FLOOR, running, waited, max),
-            held,
-            "{free:?} {running} {waited:?}"
-        );
+        assert_eq!(hold_gate(free, FLOOR, running), held, "{free:?} {running}");
     }
 }
 

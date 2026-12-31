@@ -62,8 +62,6 @@ const POLL: Duration = Duration::from_millis(50);
 const PARENT_POLL: Duration = Duration::from_secs(1);
 /// How long a gate held for low memory sleeps before it looks again (issue 245).
 const MEM_HOLD_SLEEP: Duration = Duration::from_secs(5);
-/// The longest a gate is held for low memory in total; after that it starts anyway.
-const MEM_HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 /// A dead holder's entry is run again this many times before it is blocked.
 const MAX_RECOVERIES: u32 = 1;
 

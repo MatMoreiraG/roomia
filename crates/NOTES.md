@@ -1717,8 +1717,9 @@ the test fixtures pass the variable through their cleared environment.
   integration checkout. A gate takes its slot atomically under the ledger lock (`<pid>.slot`,
   `admission::acquire_slot`) and keeps it for its whole run, so the cap counts gates, not
   commands (issue 268); at the cap it waits ("waiting for a gate slot") with no time limit, and a
-  dead holder's slot is freed by the ledger's pid checks. The `MEM_HOLD_MAX` bound applies to the
-  memory wait only. With no gate running it always starts.
+  dead holder's slot is freed by the ledger's pid checks. The wait for memory (free memory under
+  `GATE_MEM_FLOOR` beside another gate) has no time limit either (#431); a cancel ends it. With no
+  gate running it always starts.
 - A waiting merge gate goes before `roomia check` runs (#342, `admission.rs`). While it holds or is
   refused it keeps `<room>/admission/<pid>.waiting`, and a `roomia check` gate (`Gate::yields`)
   takes a slot only while the gates ahead of it still fit in slots; during the slot wait the

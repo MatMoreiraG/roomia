@@ -589,30 +589,28 @@ impl<'a> GateProgress<'a> {
     }
 
     /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
-    /// gate holds a slot (issue 245), for at most [`MEM_HOLD_MAX`] of memory waiting; then it
-    /// starts anyway. The parallel cap is not polled here: `admission::acquire_slot` takes the
-    /// slot under the ledger lock when the run starts, so gates cannot pass the count before
-    /// any of them registers (issue 268).
+    /// gate holds a slot (issue 245), with no time limit (#431); a cancel ends the wait. The
+    /// parallel cap is not polled here: `admission::acquire_slot` takes the slot under the
+    /// ledger lock when the run starts, so gates cannot pass the count before any of them
+    /// registers (issue 268).
     fn hold_gate_for_memory(&self, gate: &admission::Gate) {
-        let mut mem_waited = Duration::ZERO;
         let mut noted = false;
-        while !self.stopped() {
-            if hold_gate(
+        while !self.stopped()
+            && hold_gate(
                 roomia_platform::memory::available(),
                 test_runner::GATE_MEM_FLOOR,
                 admission::gate_slots(gate),
-                mem_waited,
-                MEM_HOLD_MAX,
-            ) {
-                mem_waited += MEM_HOLD_SLEEP;
-                if !noted {
-                    noted = true;
-                    self.line("holding the gate: low free memory while another gate runs");
-                }
-                self.phase("waiting for memory");
-            } else {
-                break;
+            )
+        {
+            if !noted {
+                noted = true;
+                self.line("holding the gate: low free memory while another gate runs");
             }
+            self.phase(&format!(
+                "{}: under {} MB free while another gate runs",
+                admission::MEMORY_WAIT,
+                test_runner::GATE_MEM_FLOOR >> 20
+            ));
             thread::sleep(MEM_HOLD_SLEEP);
         }
     }

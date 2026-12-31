@@ -1,16 +1,10 @@
 use super::*;
 
 /// Whether a gate about to start waits in the queue (issue 245): free memory is known and under
-/// `floor`, another gate holds a slot and the wait so far is under `max_wait`. The only running
-/// gate is never held, and an unknown amount of memory never holds.
-pub(super) fn hold_gate(
-    free: Option<u64>,
-    floor: u64,
-    held_slots: usize,
-    waited: Duration,
-    max_wait: Duration,
-) -> bool {
-    free.is_some_and(|free| free < floor) && held_slots > 0 && waited < max_wait
+/// `floor` and another gate holds a slot, however long that lasts (#431). The only running gate
+/// is never held, and an unknown amount of memory never holds.
+pub(super) fn hold_gate(free: Option<u64>, floor: u64, held_slots: usize) -> bool {
+    free.is_some_and(|free| free < floor) && held_slots > 0
 }
 
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
