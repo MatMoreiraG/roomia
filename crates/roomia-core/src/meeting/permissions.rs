@@ -1,0 +1,144 @@
+//! Meeting guests run with at most the junior role. The role on the guest's card
+//! describes their part in the discussion and never grants permissions.
+
+use anyhow::{Result, bail, ensure};
+
+use super::Guest;
+use crate::{
+    agent_limits, contract,
+    instances::Agent,
+    roles::{Capabilities, EditScope, Policy, Role},
+    route::Settings,
+};
+
+#[derive(Clone, Debug)]
+pub struct Permissions {
+    /// Pass this role explicitly when launching the guest, even for read-only turns.
+    pub role: Role,
+    pub capabilities: Capabilities,
+}
+
+impl Guest {
+    /// Check the adapter resolved for this account against the room's role policy.
+    /// Permission to edit only allows preparing changes. [`super::Meeting::add_turn`]
+    /// keeps them pending until the person answers.
+    pub fn permissions(
+        &self,
+        adapter: Agent,
+        settings: &Settings,
+        policy: &Policy,
+    ) -> Result<Permissions> {
+        let account = &self.runs_on.account;
+        let contract = contract::of(adapter);
+        ensure!(
+            settings
+                .adapter(account)
+                .is_none_or(|name| name == contract.adapter),
+            "{account} does not use the {} adapter",
+            contract.adapter
+        );
+        ensure!(
+            contract.shell_off,
+            "{account} cannot be a meeting guest: {} cannot turn its shell off",
+            contract.adapter
+        );
+        let grant = settings.authorize_role(policy, account, contract.adapter, None)?;
+        let role = grant.role.min(Role::Contributor);
+        if let Some(limit) = agent_limits::role_lock(contract.adapter, role) {
+            bail!("{account} cannot run as {role}: {}", limit.reason);
+        }
+
+        let mut capabilities = policy.of(role).clone();
+        capabilities.shell.clear();
+        capabilities.room_writes = false;
+        if self.can_edit {
+            ensure!(
+                capabilities.scope() == EditScope::Workspace,
+                "{account} cannot edit workspace files as {role}"
+            );
+        } else {
+            capabilities.restrict_to_read_only();
+        }
+        Ok(Permissions { role, capabilities })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::meeting::Seat;
+
+    fn guest(account: &str, can_edit: bool) -> Guest {
+        Guest {
+            seat: 1,
+            runs_on: Seat {
+                account: account.into(),
+                model: None,
+                effort: None,
+            },
+            role: "Critic".into(),
+            instructions: String::new(),
+            can_edit,
+        }
+    }
+
+    #[test]
+    fn senior_account_runs_as_junior_without_shell_or_room_writes() -> Result<()> {
+        let settings = Settings::parse_at("[codex]\nrole = 'senior'", Path::new("."))?;
+        let policy = Policy::from_table(toml::from_str("[roles]\nsenior = true")?, true)?;
+        for can_edit in [false, true] {
+            let permissions =
+                guest("codex", can_edit).permissions(Agent::Codex, &settings, &policy)?;
+            assert_eq!(permissions.role, Role::Contributor);
+            let caps = permissions.capabilities;
+            assert!(caps.shell.is_empty());
+            assert!(!caps.room_writes);
+            if can_edit {
+                assert_eq!(caps.scope(), EditScope::Workspace);
+            } else {
+                assert_eq!(caps.scope(), EditScope::ReadOnly);
+                assert!(caps.can.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn card_role_and_edit_toggle_cannot_raise_an_interns_permissions() -> Result<()> {
+        let settings = Settings::parse_at(
+            "[review]\nadapter = 'claude'\nrole = 'intern'",
+            Path::new("."),
+        )?;
+        let policy = Policy::from_table(Default::default(), true)?;
+        let mut guest = guest("review", false);
+        guest.role = "senior".into();
+        let permissions = guest.permissions(Agent::Claude, &settings, &policy)?;
+        assert_eq!(permissions.role, Role::Viewer);
+        assert_eq!(permissions.capabilities.scope(), EditScope::ReadOnly);
+        guest.can_edit = true;
+        assert!(
+            guest
+                .permissions(Agent::Claude, &settings, &policy)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_turn_still_requires_shell_enforcement_and_an_unlocked_role() -> Result<()> {
+        let settings = Settings::parse_at("[agy]\nrole = 'junior'", Path::new("."))?;
+        let policy = Policy::from_table(Default::default(), true)?;
+        for adapter in [Agent::Cursor, Agent::Devin, Agent::Agy] {
+            let guest = guest(adapter.name(), false);
+            assert!(guest.permissions(adapter, &settings, &policy).is_err());
+        }
+        assert!(
+            guest("cursor", false)
+                .permissions(Agent::Codex, &settings, &policy)
+                .is_err()
+        );
+        Ok(())
+    }
+}

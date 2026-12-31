@@ -88,44 +88,71 @@ pub(super) fn process_and_fix_with(
         if outcome.state.landed() {
             return settled(outcome, turn, jobs.passed_check(id));
         }
-        let Some(run) = run.filter(|_| failed) else {
-            return settled(outcome, turn, None);
+        // A job that only wrote under `deliverables/` gets one more turn before it stays blocked
+        // (#390), with or without `[check]`.
+        let send_back = outcome
+            .send_back
+            .take()
+            .filter(|_| (fixer.cannot_resume)(room, id).is_none())
+            .and_then(|reason| match jobs.send_back_rounds(id) {
+                Ok(rounds) => rounds.map(|rounds| (send_back_prompt(&reason), rounds)),
+                Err(error) => {
+                    log.line(format!("could not send the job back: {error:#}"));
+                    None
+                }
+            });
+        // What stands if the agent still changes nothing.
+        let blocked = send_back.is_some().then(|| outcome.clone());
+        let (prompt, rounds) = match send_back {
+            Some(send_back) => send_back,
+            None => {
+                let Some(run) = run.filter(|_| failed) else {
+                    return settled(outcome, turn, None);
+                };
+                let why = (fixer.cannot_resume)(room, id);
+                let next = RoomPolicy::load(room.path()).and_then(|policy| {
+                    jobs.after_queue_test(id, &policy.check, why.as_deref(), run)
+                });
+                match next {
+                    // The note stays out of the digest: the next failure is compared with that
+                    // one.
+                    Ok((Next::Resume(mut prompt), rounds)) => {
+                        if let Some(note) = outcome.batch_note.take() {
+                            prompt = format!("{prompt}\n\n{note}");
+                        }
+                        if let Some(dropped) = jobs.dropped_note(id) {
+                            prompt.push_str(&format!(
+                                "\n\nThe reviewer left part of your change out on purpose. Do not \
+                                 bring it back; make what was kept work without it. In short: \
+                                 {dropped}."
+                            ));
+                        }
+                        (prompt, rounds)
+                    }
+                    Ok((Next::Ended(check), _)) => {
+                        if check.state == GateState::Blocked {
+                            outcome.reason =
+                                Some(blocked_reason(id, outcome.reason.as_deref(), &check));
+                            record_again(jobs, id, &outcome, &log);
+                        }
+                        let check = Some(check).filter(|check| check.state != GateState::Skipped);
+                        return settled(outcome, turn, check);
+                    }
+                    // What the queue decided stands: the work landed, or the job stays blocked.
+                    Err(error) => {
+                        log.line(format!("could not count the test run: {error:#}"));
+                        return settled(outcome, turn, None);
+                    }
+                }
+            }
         };
-        let why = (fixer.cannot_resume)(room, id);
-        let next = RoomPolicy::load(room.path())
-            .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
-        let (prompt, rounds) = match next {
-            // The note stays out of the digest: the next failure is compared with that one.
-            Ok((Next::Resume(mut prompt), rounds)) => {
-                if let Some(note) = outcome.batch_note.take() {
-                    prompt = format!("{prompt}\n\n{note}");
-                }
-                if let Some(dropped) = jobs.dropped_note(id) {
-                    prompt.push_str(&format!(
-                        "\n\nThe reviewer left part of your change out on purpose. Do not bring \
-                         it back; make what was kept work without it. In short: {dropped}."
-                    ));
-                }
-                (prompt, rounds)
-            }
-            Ok((Next::Ended(check), _)) => {
-                if check.state == GateState::Blocked {
-                    outcome.reason = Some(blocked_reason(id, outcome.reason.as_deref(), &check));
-                    record_again(jobs, id, &outcome, &log);
-                }
-                let check = Some(check).filter(|check| check.state != GateState::Skipped);
-                return settled(outcome, turn, check);
-            }
-            // What the queue decided stands: the work landed, or the job stays blocked.
-            Err(error) => {
-                log.line(format!("could not count the test run: {error:#}"));
-                return settled(outcome, turn, None);
-            }
-        };
-        log.line(format!(
-            "discarded the merge; resuming the agent for fix round {}",
-            rounds.resumes
-        ));
+        log.line(match blocked {
+            Some(_) => "discarded the merge; sending the job back to the agent".to_owned(),
+            None => format!(
+                "discarded the merge; resuming the agent for fix round {}",
+                rounds.resumes
+            ),
+        });
         if let Err(error) = jobs.begin_fix(id, rounds) {
             if jobs::cancelled_record(room.path(), id) {
                 outcome.state = MergeState::Cancelled;
@@ -154,7 +181,27 @@ pub(super) fn process_and_fix_with(
             return settled(outcome, turn, None);
         }
         jobs.note_fix_head(id, &pending.head)?;
+        // Checked here and not by the queue: an agent that only removed its file under
+        // `deliverables/` would pass there as a report-only job.
+        if let Some(mut outcome) = blocked
+            && pending.worktree.sealed_paths(&pending.head)?.is_empty()
+        {
+            let paths = jobs.declared_paths(id);
+            let files = pending.worktree.deliverable_paths(&paths)?;
+            if let Some(note) = keep_deliverables(room, &pending.worktree, id, &log, &files)? {
+                outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
+            }
+            record_again(jobs, id, &outcome, &log);
+            return settled(outcome, turn, None);
+        }
     }
+}
+
+fn send_back_prompt(reason: &str) -> String {
+    format!(
+        "The merge queue did not accept your work: {reason}.\nMake the change in the project files \
+         of this checkout. Only reports that the task asks for belong under `deliverables/`."
+    )
 }
 
 /// The blocked job's reason for the leader: why no fix round follows, the digest and what the
@@ -276,7 +323,7 @@ pub(super) fn asks_for_review(
     id: &str,
     worktree: &Worktree,
 ) -> Result<bool> {
-    if jobs.has_review(id) || !worktree.dropped_parents().is_empty() {
+    if jobs.has_review(id) || jobs.is_meeting_guest(id) || !worktree.dropped_parents().is_empty() {
         return Ok(true);
     }
     let merge = RoomPolicy::load(room.path())?.merge;
@@ -295,8 +342,8 @@ pub(super) fn review_outcome(jobs: &Jobs, id: &str, pending: &PendingMerge) -> M
     outcome
 }
 
-/// Parks the job of an agent that declared its work unfinished: nothing is queued or landed,
-/// the checkout stays for the leader (`roomia merge retry` lands it after review).
+/// Both the initial reply and a fix round can declare unfinished work. Only park a
+/// checkout with something to review, or one we cannot safely classify as empty.
 pub fn park_unfinished(
     room: &Room,
     jobs: &Jobs,
@@ -305,6 +352,30 @@ pub fn park_unfinished(
     left: &str,
 ) -> MergeOutcome {
     let log = MergeLog::new(room, id);
+    let worktree = &pending.worktree;
+    // A job with no sealed paths and no deliverables has nothing to land, so it ends as
+    // unfinished (Blocked), never Parked, even with untracked files such as build output (#412).
+    let no_sealed = worktree
+        .sealed_paths(&pending.head)
+        .is_ok_and(|paths| paths.is_empty());
+    let no_deliverables = worktree
+        .deliverable_paths(&jobs.declared_paths(id))
+        .is_ok_and(|files| files.is_empty());
+    if no_sealed && no_deliverables {
+        let mut outcome = MergeOutcome::new(MergeState::Blocked, format!("unfinished: {left}"));
+        outcome.log = Some(log.path.clone());
+        // Untracked files keep the checkout; it is also retained when cleanup fails.
+        if worktree.ensure_no_untracked_files(&[]).is_err()
+            || worktree
+                .cleanup_with_deliverables(&pending.head, &[])
+                .is_some()
+        {
+            outcome.recovery = Some(worktree.recovery());
+        }
+        record_again(jobs, id, &outcome, &log);
+        workspace::build_cache::release(room, id);
+        return outcome;
+    }
     let cancel = Cancel {
         room: room.path(),
         id,

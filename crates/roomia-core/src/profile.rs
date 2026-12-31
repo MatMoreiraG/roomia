@@ -370,7 +370,7 @@ impl Profile {
                 ensure!(seen.insert(agent), "agents names {agent} twice");
             }
         }
-        let leader_may_change = field::<Vec<String>>(&mut root, LEADER_MAY_CHANGE)
+        let mut leader_may_change = field::<Vec<String>>(&mut root, LEADER_MAY_CHANGE)
             .with_context(|| {
                 format!("{LEADER_MAY_CHANGE} must be an array of settings such as \"room.chairs\"")
             })?
@@ -384,9 +384,17 @@ impl Profile {
                 "workspace must be a table; use [workspace] path = \"...\""
             );
         }
-        let routing: toml::Table = field(&mut root, "routing")
+        let mut routing: toml::Table = field(&mut root, "routing")
             .context("routing must hold one table per agent")?
             .unwrap_or_default();
+        // Older profiles give agents `tiers`; drop them and their marks so they still load.
+        for (_, value) in &mut routing {
+            if let Some(table) = value.as_table_mut() {
+                table.remove("tiers");
+            }
+        }
+        leader_may_change
+            .retain(|mark| !(mark.starts_with("routing.") && mark.ends_with(".tiers")));
         for (key, value) in &root {
             ensure!(
                 ROOM_TABLES.contains(&key.as_str()),
@@ -916,9 +924,9 @@ weight = 3
         assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.senior);
         assert_eq!(room_profile(&rendered.room)?.as_deref(), Some("test"));
         let settings = Settings::parse_at(&rendered.routing, dir.path())?;
-        assert_eq!(settings.ranking("claude").map(|(_, _, w)| w), Some(5));
+        assert_eq!(settings.ranking("claude").map(|(_, w)| w), Some(5));
         assert_eq!(settings.adapter("claude2"), Some("claude"));
-        assert_eq!(settings.ranking("claude2").map(|(_, _, w)| w), Some(3));
+        assert_eq!(settings.ranking("claude2").map(|(_, w)| w), Some(3));
         assert_eq!(
             settings.config_dir("claude2"),
             Some(roomia_platform::fs::canonicalize(&login)?.as_path())

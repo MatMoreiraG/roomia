@@ -1138,7 +1138,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         &[tool(
             2,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files","tier":"light","estimate":30,"background":false}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files","estimate":30,"background":false}),
         )],
         false,
     )?;

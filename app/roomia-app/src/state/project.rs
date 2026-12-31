@@ -1,18 +1,22 @@
-//! State of the Project tab, pure: folder shown, back/forward history keeping scroll and
-//! selection, open file, line cursor, blame state with generation counters, pinned job, key
+//! State of the Project tab, pure: the file tree (open folders, file name filter, scroll and
+//! selection), open file, line cursor, blame state with generation counters, pinned job, key
 //! table. No I/O: a key returns an [`Action`] for the view (read file, start git, save layout,
 //! spawn editor).
 //!
 //! **Blame generations:** every change of what blame is about (file opened, closed, edited,
 //! started or cancelled) bumps `blame_gen`; a result carrying another generation is dropped, so
 //! a slow git for an old file never paints on a new one. **Esc order** (file view): blame card,
-//! else pinned job, else back to folder; in the listing Esc does nothing.
+//! else pinned job, else back to the tree; in the tree Esc clears the filter.
 
 #[cfg(test)]
 use roomia_core::blame::BlameEvent;
 use roomia_core::blame::BlameMap;
+use std::collections::BTreeSet;
 
-use super::project_tree::{Child, PathIndex};
+use super::{
+    line_input::LineInput,
+    project_tree::{Child, PathIndex, Row},
+};
 
 /// What the file view shows. Binary, image and too-large files have no line cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,17 +86,8 @@ impl BlameState {
     }
 }
 
-/// A folder position that Back returns to as it was.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Place {
-    pub dir: String,
-    /// First visible row.
-    pub scroll: usize,
-    pub selected: usize,
-}
-
-/// A key the tab understands. The view maps GPUI keystrokes to these, and only while no text
-/// input has focus.
+/// A key the tab understands. The view maps GPUI keystrokes to these; the filter box takes its
+/// own and passes on Up, Down and Enter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Up,
@@ -104,9 +99,10 @@ pub enum Key {
     Enter,
     Backspace,
     Esc,
+    Left,
+    Right,
     AltUp,
     AltLeft,
-    AltRight,
     Char(char),
 }
 
@@ -114,7 +110,7 @@ pub enum Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// The folder or the listing changed: redraw.
+    /// The tree or the file view changed: redraw.
     Redraw,
     /// A file was chosen: read it off-thread, then call [`ProjectTab::show_file`].
     LoadFile(String),
@@ -136,20 +132,27 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 pub struct ProjectTab {
-    dir: String,
-    rows: Vec<Child>,
+    /// The folders shown open, by path.
+    open: BTreeSet<String>,
+    /// The "Find a file" box.
+    find: LineInput,
+    rows: Vec<Row>,
     scroll: usize,
     selected: usize,
     /// Visible rows, set by the view; used by Page keys and to keep the selection visible.
     page: usize,
-    back: Vec<Place>,
-    forward: Vec<Place>,
 
     file: Option<OpenFile>,
+    /// The open file is shown for the tree's selection: the tree keeps the keys.
+    tree_keys: bool,
     /// The open file is gone from disk: "This file was removed outside Roomia" + Back.
     removed: bool,
     /// 1-based line cursor, and the first visible line.
     cursor: u32,
+    /// The other end of the line selection, which runs to the cursor; `None` selects nothing.
+    anchor: Option<u32>,
+    /// The left button went down on a line and is still held.
+    dragging: bool,
     file_scroll: u32,
 
     blame_on: bool,
@@ -164,16 +167,18 @@ impl ProjectTab {
     /// `blame_on` is the saved `layout.project_blame`.
     pub fn new(blame_on: bool) -> Self {
         Self {
-            dir: String::new(),
+            open: BTreeSet::new(),
+            find: LineInput::default(),
             rows: Vec::new(),
             scroll: 0,
             selected: 0,
             page: 20,
-            back: Vec::new(),
-            forward: Vec::new(),
             file: None,
+            tree_keys: false,
             removed: false,
             cursor: 1,
+            anchor: None,
+            dragging: false,
             file_scroll: 0,
             blame_on,
             blame: BlameState::Off,
@@ -185,11 +190,14 @@ impl ProjectTab {
 
     // ---- reads ----
 
-    pub fn dir(&self) -> &str {
-        &self.dir
-    }
-    pub fn rows(&self) -> &[Child] {
+    pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+    pub fn open_dirs(&self) -> impl Iterator<Item = &str> {
+        self.open.iter().map(String::as_str)
+    }
+    pub fn find(&self) -> &LineInput {
+        &self.find
     }
     pub fn scroll(&self) -> usize {
         self.scroll
@@ -202,6 +210,14 @@ impl ProjectTab {
     }
     pub fn removed(&self) -> bool {
         self.removed
+    }
+    /// Whether a file is open and the keys act on its lines, not on the tree.
+    pub fn keys_in_file(&self) -> bool {
+        self.file.is_some() && !self.tree_keys
+    }
+    /// Who takes the keys while a file is open.
+    pub fn set_tree_keys(&mut self, tree: bool) {
+        self.tree_keys = tree;
     }
     pub fn cursor(&self) -> u32 {
         self.cursor
@@ -222,7 +238,7 @@ impl ProjectTab {
         self.pinned_job.as_deref()
     }
     pub fn selected_child(&self) -> Option<&Child> {
-        self.rows.get(self.selected)
+        self.rows.get(self.selected).map(|row| &row.child)
     }
 
     pub fn select(&mut self, row: usize) {
@@ -244,124 +260,115 @@ impl ProjectTab {
         self.file_scroll = scroll;
     }
 
-    // ---- folders and history ----
+    // ---- the tree ----
 
-    fn here(&self) -> Place {
-        Place {
-            dir: self.dir.clone(),
-            scroll: self.scroll,
-            selected: self.selected,
-        }
+    /// Lists the rows again, keeping the selected path when it is still shown.
+    fn rebuild(&mut self, index: &PathIndex) {
+        let rows = index.tree(&self.open, &self.find.text());
+        let last = rows.len().saturating_sub(1);
+        self.selected = self
+            .selected_child()
+            .and_then(|child| rows.iter().position(|row| row.child.path == child.path))
+            .unwrap_or(self.selected.min(last));
+        self.scroll = self.scroll.min(last);
+        self.rows = rows;
     }
 
-    fn load_rows(&mut self, index: &PathIndex) {
-        self.rows = index.children(&self.dir);
+    /// The index changed (a commit, a new file): the folders that are gone close.
+    pub fn refresh(&mut self, index: &PathIndex) {
+        self.open.retain(|dir| index.contains_dir(dir));
+        self.rebuild(index);
     }
 
-    fn restore(&mut self, place: Place, index: &PathIndex) {
-        self.dir = place.dir;
-        self.load_rows(index);
-        let last = self.rows.len().saturating_sub(1);
-        self.selected = place.selected.min(last);
-        self.scroll = place.scroll.min(last);
-    }
-
-    /// Goes into `dir` (Enter, a breadcrumb part), closing an open file. The place left is kept
-    /// for Back, and Forward is cleared, as a browser does.
-    pub fn open_dir(&mut self, dir: &str, index: &PathIndex) {
-        if dir == self.dir && self.file.is_none() {
+    /// Opens or closes the folder at `row`. While a filter is typed every folder stays open.
+    pub fn toggle(&mut self, row: usize, index: &PathIndex) {
+        self.select(row);
+        if !self.find.text().is_empty() {
             return;
         }
-        self.close_file_state();
-        self.enter_dir(dir, index);
-    }
-
-    /// A folder row clicked in the listing: the listing goes into `dir` and an open file stays
-    /// open beside it. History works as in [`Self::open_dir`].
-    pub fn browse_dir(&mut self, dir: &str, index: &PathIndex) {
-        if self.file.is_none() {
-            self.open_dir(dir, index);
-        } else if dir != self.dir {
-            self.enter_dir(dir, index);
+        let Some(child) = self.selected_child().filter(|child| child.is_dir) else {
+            return;
+        };
+        let path = child.path.clone();
+        if !self.open.remove(&path) {
+            self.open.insert(path);
         }
+        self.rebuild(index);
     }
 
-    fn enter_dir(&mut self, dir: &str, index: &PathIndex) {
-        let place = self.here();
-        self.back.push(place);
-        self.forward.clear();
-        self.dir = dir.to_owned();
-        self.load_rows(index);
-        self.scroll = 0;
-        self.selected = 0;
-    }
-
-    /// The index changed (a commit, a new file): list the same folder again. A folder that no
-    /// longer exists moves up to the nearest one that does.
-    /// Returns whether the folder changed.
-    pub fn refresh(&mut self, index: &PathIndex) -> bool {
-        let mut dir = self.dir.as_str();
-        while !index.contains_dir(dir) {
+    /// Opens the folders over `path`, so its row is listed.
+    pub fn reveal(&mut self, path: &str, index: &PathIndex) {
+        let mut dir = parent(path);
+        while !dir.is_empty() {
+            self.open.insert(dir.to_owned());
             dir = parent(dir);
         }
-        let rows = index.children(dir);
-        let moved = dir != self.dir;
-        if moved {
-            self.dir = dir.to_owned();
-            self.selected = 0;
-            self.scroll = 0;
-        } else {
-            let last = rows.len().saturating_sub(1);
+        self.rebuild(index);
+    }
+
+    /// A key typed in the filter box. A new filter selects its first file.
+    pub fn find_key(&mut self, key: &str, typed: Option<&str>, index: &PathIndex) {
+        let before = self.find.text();
+        self.find.key(key, typed);
+        if self.find.text() == before {
+            return;
+        }
+        self.scroll = 0;
+        self.rebuild(index);
+        if !self.find.text().is_empty() {
             self.selected = self
-                .selected_child()
-                .and_then(|child| rows.iter().position(|row| row.path == child.path))
-                .unwrap_or(self.selected.min(last));
-            self.scroll = self.scroll.min(last);
+                .rows
+                .iter()
+                .position(|row| !row.child.is_dir)
+                .unwrap_or(0);
         }
-        self.rows = rows;
-        moved
     }
 
-    /// Back: from a file to the folder, else one step back in history.
-    pub fn back(&mut self, index: &PathIndex) -> Action {
-        if self.file.is_some() {
-            self.close_file();
-            return Action::Redraw;
+    /// Empties the filter box. Returns whether it held anything.
+    pub fn clear_find(&mut self, index: &PathIndex) -> bool {
+        if self.find.text().is_empty() {
+            return false;
         }
-        let Some(place) = self.back.pop() else {
+        self.find = LineInput::default();
+        self.rebuild(index);
+        true
+    }
+
+    /// Right: opens the selected folder, or steps into an open one.
+    fn expand(&mut self, index: &PathIndex) -> Action {
+        match self.rows.get(self.selected) {
+            Some(row) if row.child.is_dir && !row.open => self.toggle(self.selected, index),
+            Some(row) if row.open => self.select(self.selected + 1),
+            _ => return Action::None,
+        }
+        self.keep_selected_visible();
+        Action::Redraw
+    }
+
+    /// Left, Backspace, Alt+Up: closes the selected open folder, else selects its parent.
+    fn collapse(&mut self, index: &PathIndex) -> Action {
+        let Some(row) = self.rows.get(self.selected) else {
             return Action::None;
         };
-        let now = self.here();
-        self.forward.push(now);
-        self.restore(place, index);
+        if row.open && self.find.text().is_empty() {
+            self.toggle(self.selected, index);
+        } else {
+            let dir = parent(&row.child.path);
+            let Some(to) = self.rows.iter().position(|row| row.child.path == dir) else {
+                return Action::None;
+            };
+            self.selected = to;
+        }
+        self.keep_selected_visible();
         Action::Redraw
     }
 
-    pub fn forward(&mut self, index: &PathIndex) -> Action {
-        if self.file.is_some() {
-            return Action::None;
+    fn keep_selected_visible(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + self.page {
+            self.scroll = self.selected + 1 - self.page;
         }
-        let Some(place) = self.forward.pop() else {
-            return Action::None;
-        };
-        let now = self.here();
-        self.back.push(now);
-        self.restore(place, index);
-        Action::Redraw
-    }
-
-    /// The parent folder (Backspace, Alt+Up). Counts as a step in history.
-    pub fn up(&mut self, index: &PathIndex) -> Action {
-        if self.file.is_some() {
-            self.close_file();
-            return Action::Redraw;
-        }
-        if self.dir.is_empty() {
-            return Action::None;
-        }
-        let parent = parent(&self.dir).to_owned();
-        self.open_dir(&parent, index);
-        Action::Redraw
     }
 
     // ---- the open file ----
@@ -369,12 +376,17 @@ impl ProjectTab {
     /// A file was read and classified. Folder scroll stays; the selection moves to the file's row
     /// when the listing shows it, so closing the file lands on it.
     pub fn show_file(&mut self, file: OpenFile) {
-        if let Some(row) = self.rows.iter().position(|row| row.path == file.path()) {
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| row.child.path == file.path())
+        {
             self.selected = row;
         }
         self.bump_blame();
         self.removed = false;
         self.cursor = 1;
+        self.clear_selection();
         self.file_scroll = 0;
         self.card = None;
         self.file = Some(file);
@@ -383,11 +395,12 @@ impl ProjectTab {
     fn close_file_state(&mut self) {
         self.bump_blame();
         self.file = None;
+        self.clear_selection();
         self.removed = false;
         self.card = None;
     }
 
-    /// Back to the folder, with its scroll and selection as they were.
+    /// Back to the tree, with its scroll and selection as they were.
     pub fn close_file(&mut self) {
         self.close_file_state();
     }
@@ -411,13 +424,63 @@ impl ProjectTab {
         self.bump_blame();
         self.removed = false;
         let lines = file.line_count();
+        // The same line numbers may hold other text now.
+        self.clear_selection();
         self.cursor = self.cursor.clamp(1, lines.max(1));
         self.file_scroll = self.file_scroll.min(lines.saturating_sub(1));
         self.card = self.card.filter(|line| *line <= lines);
         self.file = Some(file);
     }
 
+    /// Moves the cursor and drops the line selection.
     pub fn set_cursor(&mut self, line: u32) {
+        self.anchor = None;
+        self.move_cursor(line);
+    }
+
+    /// Selects from where the selection began (else the cursor) to `line`.
+    pub fn extend_selection(&mut self, line: u32) {
+        self.anchor.get_or_insert(self.cursor);
+        self.move_cursor(line);
+    }
+
+    /// The first and last selected line (1-based).
+    pub fn selection(&self) -> Option<(u32, u32)> {
+        let anchor = self.anchor?;
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    /// `false` when nothing was selected.
+    pub fn clear_selection(&mut self) -> bool {
+        self.dragging = false;
+        self.anchor.take().is_some()
+    }
+
+    /// The left button went down on `line`; with `extend` (Shift) the selection grows to it.
+    pub fn press_line(&mut self, line: u32, extend: bool) {
+        if extend {
+            self.extend_selection(line);
+        } else {
+            self.set_cursor(line);
+        }
+        self.dragging = true;
+    }
+
+    /// The pointer is over `line`, the left button held or not.
+    pub fn drag_to(&mut self, line: u32, held: bool) -> bool {
+        self.dragging &= held;
+        if !self.dragging || line == self.cursor {
+            return false;
+        }
+        self.extend_selection(line);
+        true
+    }
+
+    pub fn release_line(&mut self) {
+        self.dragging = false;
+    }
+
+    fn move_cursor(&mut self, line: u32) {
         let lines = self.file.as_ref().map_or(0, OpenFile::line_count);
         self.cursor = line.clamp(1, lines.max(1));
         self.keep_cursor_visible();
@@ -525,28 +588,51 @@ impl ProjectTab {
 
     pub fn key(&mut self, key: Key, index: &PathIndex) -> Action {
         match key {
-            Key::Esc => return self.esc(),
-            Key::AltLeft => return self.back(index),
-            Key::AltRight => return self.forward(index),
-            Key::Backspace | Key::AltUp => return self.up(index),
+            Key::Esc => return self.esc(index),
+            Key::AltLeft if self.file.is_some() => {
+                self.close_file();
+                return Action::Redraw;
+            }
+            // In the tree they go up a folder, even with a file shown beside it.
+            Key::Backspace | Key::AltUp if self.keys_in_file() => {
+                self.close_file();
+                return Action::Redraw;
+            }
+            Key::Backspace | Key::AltUp => return self.collapse(index),
             Key::Char('t') => return Action::GoToFile,
             Key::Char('b') => return self.set_blame(!self.blame_on),
             _ => {}
         }
-        if self.file.is_some() {
-            self.file_key(key)
-        } else {
-            self.list_key(key, index)
+        if self.keys_in_file() {
+            return self.file_key(key);
         }
+        if self.file.is_some() {
+            // Beside the tree, the file's own letters still work, and Enter on its row steps in.
+            match key {
+                Key::Char(_) => return self.file_key(key),
+                Key::Enter
+                    if self.file.as_ref().map(OpenFile::path)
+                        == self.selected_child().map(|child| child.path.as_str()) =>
+                {
+                    self.tree_keys = false;
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
+        self.list_key(key, index)
     }
 
-    /// Card, else pinned job, else back to the folder. In the listing: nothing.
-    fn esc(&mut self) -> Action {
+    /// Card, else pinned job, else back to the tree. In the tree: clears the filter.
+    fn esc(&mut self, index: &PathIndex) -> Action {
         if self.card.take().is_some() || self.pinned_job.take().is_some() {
             return Action::Redraw;
         }
         if self.file.is_some() {
             self.close_file();
+            return Action::Redraw;
+        }
+        if self.clear_find(index) {
             return Action::Redraw;
         }
         Action::None
@@ -562,6 +648,8 @@ impl ProjectTab {
             Key::Home => 0,
             Key::End => last,
             Key::Enter => return self.enter_selected(index),
+            Key::Left => return self.collapse(index),
+            Key::Right => return self.expand(index),
             Key::Char('o') => {
                 return match self.selected_child() {
                     Some(child) if !child.is_dir => Action::OpenInEditor {
@@ -574,11 +662,7 @@ impl ProjectTab {
             _ => return Action::None,
         };
         self.selected = to;
-        if to < self.scroll {
-            self.scroll = to;
-        } else if to >= self.scroll + self.page {
-            self.scroll = to + 1 - self.page;
-        }
+        self.keep_selected_visible();
         Action::Redraw
     }
 
@@ -587,7 +671,7 @@ impl ProjectTab {
             return Action::None;
         };
         if child.is_dir {
-            self.open_dir(&child.path, index);
+            self.toggle(self.selected, index);
             Action::Redraw
         } else {
             Action::LoadFile(child.path)
@@ -665,110 +749,85 @@ mod tests {
         })
     }
 
+    fn paths(tab: &ProjectTab) -> Vec<&str> {
+        tab.rows()
+            .iter()
+            .map(|row| row.child.path.as_str())
+            .collect()
+    }
+
     #[test]
-    fn back_keeps_scroll_and_selection() {
+    fn a_file_shown_for_the_selection_leaves_the_keys_in_the_tree() {
+        let index = index();
+        let mut tab = ProjectTab::new(false);
+        tab.refresh(&index);
+        tab.key(Key::End, &index);
+        let selected = tab.selected();
+        let path = tab.selected_child().unwrap().path.clone();
+        tab.show_file(text(&path, 9));
+        tab.set_tree_keys(true);
+        tab.key(Key::Up, &index);
+        assert_eq!((tab.selected(), tab.cursor()), (selected - 1, 1));
+        tab.key(Key::Down, &index);
+        // Enter on the shown file's row steps into the code.
+        assert_eq!(tab.key(Key::Enter, &index), Action::Redraw);
+        assert!(tab.keys_in_file());
+        tab.key(Key::Down, &index);
+        assert_eq!((tab.selected(), tab.cursor()), (selected, 2));
+    }
+
+    #[test]
+    fn folders_open_and_close_in_the_same_list() {
         let idx = index();
         let mut tab = ProjectTab::new(true);
         tab.refresh(&idx);
-        tab.set_page(1);
-        // root rows: src, README.md, z.txt (folders first)
-        tab.key(Key::Down, &idx);
-        tab.key(Key::Down, &idx);
-        assert_eq!((tab.selected(), tab.scroll()), (2, 2));
-        tab.open_dir("src", &idx);
-        assert_eq!((tab.selected(), tab.scroll()), (0, 0));
-        tab.key(Key::Down, &idx);
-        assert_eq!(tab.back(&idx), Action::Redraw);
-        assert_eq!(tab.dir(), "");
-        assert_eq!((tab.selected(), tab.scroll()), (2, 2));
-        // Forward returns to src with its own selection.
-        tab.forward(&idx);
-        assert_eq!((tab.dir(), tab.selected()), ("src", 1));
+        assert_eq!(paths(&tab), ["src", "README.md", "z.txt"]);
+        assert_eq!(tab.key(Key::Enter, &idx), Action::Redraw);
+        assert_eq!(
+            paths(&tab),
+            [
+                "src",
+                "src/sub",
+                "src/a.rs",
+                "src/b.rs",
+                "README.md",
+                "z.txt"
+            ]
+        );
+        tab.key(Key::Right, &idx);
+        assert_eq!(tab.selected(), 1);
+        tab.key(Key::Left, &idx);
+        assert_eq!(tab.selected(), 0);
+        tab.key(Key::Left, &idx);
+        assert_eq!(paths(&tab), ["src", "README.md", "z.txt"]);
     }
 
     #[test]
-    fn refresh_keeps_an_indexed_folder_with_no_children() {
-        let idx = PathIndex::from_ls_files(b"src/nested/\0src/nested-other/file\0", 100);
+    fn refresh_closes_gone_folders_and_keeps_the_selected_path() {
         let mut tab = ProjectTab::new(true);
-        tab.open_dir("src/nested", &idx);
-        assert!(!tab.refresh(&idx));
-        assert_eq!(tab.dir(), "src/nested");
-        assert!(tab.rows().is_empty());
-
-        let idx = PathIndex::from_ls_files(b"src/nested-other/file\0", 100);
-        assert!(tab.refresh(&idx));
-        assert_eq!(tab.dir(), "src");
+        tab.reveal("src/sub/c.rs", &index());
+        tab.select(2);
+        assert_eq!(tab.selected_child().unwrap().path, "src/sub/c.rs");
+        let idx = PathIndex::from_ls_files(b"aaa\0src/sub/c.rs\0", 100);
+        tab.refresh(&idx);
+        assert_eq!(tab.selected_child().unwrap().path, "src/sub/c.rs");
+        tab.refresh(&PathIndex::from_ls_files(b"aaa\0", 100));
+        assert_eq!(paths(&tab), ["aaa"]);
+        assert_eq!(tab.open_dirs().count(), 0);
+        assert_eq!(tab.selected(), 0);
     }
 
     #[test]
-    fn refresh_resets_selection_and_scroll_when_the_folder_disappears() {
-        let idx = PathIndex::from_ls_files(b"src/deep/sub/a\0src/deep/sub/b\0src/a\0src/b\0", 100);
-        let mut tab = ProjectTab::new(true);
-        tab.open_dir("src/deep/sub", &idx);
-        tab.set_page(1);
-        tab.key(Key::End, &idx);
-        assert_eq!((tab.selected(), tab.scroll()), (1, 1));
-
-        let idx = PathIndex::from_ls_files(b"src/a\0src/b\0", 100);
-        assert!(tab.refresh(&idx));
-        assert_eq!(tab.dir(), "src");
-        assert_eq!((tab.selected(), tab.scroll()), (0, 0));
-    }
-
-    #[test]
-    fn refresh_keeps_the_selected_path_when_rows_move() {
-        let idx = PathIndex::from_ls_files(b"src/b\0src/d\0", 100);
-        let mut tab = ProjectTab::new(true);
-        tab.open_dir("src", &idx);
-        tab.set_page(1);
-        tab.key(Key::End, &idx);
-
-        let idx = PathIndex::from_ls_files(b"src/a\0src/b\0src/d\0", 100);
-        assert!(!tab.refresh(&idx));
-        assert_eq!((tab.selected(), tab.scroll()), (2, 1));
-        assert_eq!(tab.selected_child().unwrap().path, "src/d");
-
-        let idx = PathIndex::from_ls_files(b"src/d\0", 100);
-        assert!(!tab.refresh(&idx));
-        assert_eq!((tab.selected(), tab.scroll()), (0, 0));
-        assert_eq!(tab.selected_child().unwrap().path, "src/d");
-    }
-
-    #[test]
-    fn back_from_a_file_keeps_the_folder_place() {
+    fn the_filter_selects_a_file_and_esc_clears_it() {
         let idx = index();
         let mut tab = ProjectTab::new(true);
         tab.refresh(&idx);
-        tab.key(Key::Down, &idx);
-        tab.key(Key::Down, &idx);
-        tab.show_file(text("z.txt", 10));
-        tab.key(Key::Down, &idx);
-        assert_eq!(tab.cursor(), 2);
-        tab.back(&idx);
-        assert!(tab.file().is_none());
-        assert_eq!(tab.selected(), 2);
-    }
-
-    #[test]
-    fn folder_clicks_beside_an_open_file_keep_it_open() {
-        let idx = index();
-        let mut tab = ProjectTab::new(true);
-        tab.refresh(&idx);
-        // A clicked file becomes the selected row.
-        tab.show_file(text("z.txt", 10));
-        assert_eq!(tab.selected(), 2);
-        tab.browse_dir("src", &idx);
-        assert_eq!(tab.dir(), "src");
-        assert_eq!(tab.file().map(OpenFile::path), Some("z.txt"));
-        // Esc closes the file and leaves the listing where it is.
-        tab.key(Key::Esc, &idx);
-        assert!(tab.file().is_none());
-        assert_eq!(tab.dir(), "src");
-        assert_eq!(tab.back(&idx), Action::Redraw);
-        assert_eq!((tab.dir(), tab.selected()), ("", 2));
-        // Without a file it is a plain open_dir.
-        tab.browse_dir("src", &idx);
-        assert_eq!(tab.dir(), "src");
+        tab.find_key("c", Some("c"), &idx);
+        assert_eq!(paths(&tab), ["src", "src/sub", "src/sub/c.rs"]);
+        assert_eq!(tab.selected_child().unwrap().path, "src/sub/c.rs");
+        assert_eq!(tab.key(Key::Esc, &idx), Action::Redraw);
+        assert_eq!(paths(&tab), ["src", "README.md", "z.txt"]);
+        assert_eq!(tab.key(Key::Esc, &idx), Action::None);
     }
 
     #[test]
@@ -867,7 +926,7 @@ mod tests {
         // Selection 0 is the folder `src`: `o` does nothing on a folder, Enter goes in.
         assert_eq!(tab.key(Key::Char('o'), &idx), Action::None);
         tab.key(Key::Enter, &idx);
-        assert_eq!(tab.dir(), "src");
+        tab.key(Key::Down, &idx);
         tab.key(Key::Down, &idx);
         assert_eq!(
             tab.key(Key::Char('o'), &idx),
@@ -890,11 +949,37 @@ mod tests {
             }
         );
         assert_eq!(tab.key(Key::Char('l'), &idx), Action::GoToLine);
-        // Backspace in a file goes back to the folder; again goes to the parent.
+        // Backspace in a file goes back to the tree; again selects the parent folder.
         tab.key(Key::Backspace, &idx);
         assert!(tab.file().is_none());
         tab.key(Key::Backspace, &idx);
-        assert_eq!(tab.dir(), "");
+        assert_eq!(tab.selected(), 0);
+    }
+
+    #[test]
+    fn drag_and_shift_select_a_line_range_until_the_cursor_moves() {
+        let mut tab = ProjectTab::new(false);
+        tab.show_file(text("z.txt", 10));
+        assert_eq!(tab.selection(), None);
+        tab.press_line(5, false);
+        assert_eq!(tab.selection(), None);
+        assert!(tab.drag_to(2, true));
+        assert_eq!(tab.selection(), Some((2, 5)));
+        assert!(!tab.drag_to(8, false));
+        assert!(!tab.drag_to(8, true));
+        assert_eq!(tab.selection(), Some((2, 5)));
+        tab.press_line(9, true);
+        assert_eq!(tab.selection(), Some((5, 9)));
+        tab.extend_selection(99);
+        assert_eq!(tab.selection(), Some((5, 10)));
+        tab.set_cursor(3);
+        assert_eq!(tab.selection(), None);
+        tab.extend_selection(4);
+        tab.file_changed(text("z.txt", 10));
+        assert_eq!(tab.selection(), None);
+        tab.extend_selection(6);
+        tab.close_file();
+        assert_eq!(tab.selection(), None);
     }
 
     #[test]

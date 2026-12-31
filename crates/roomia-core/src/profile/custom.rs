@@ -138,6 +138,8 @@ fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
         | ["leader", "view"]
         | ["routing", _, "config_dir"]
         | ["routing", _, "pinned"]
+        // Nothing reads it any more; rooms made before still hold it.
+        | ["routing", _, "tiers"]
         | ["routing", _, "limits", ..] => true,
         ["routing", agent, "adapter" | "label"] => linked.contains(*agent),
         _ => false,

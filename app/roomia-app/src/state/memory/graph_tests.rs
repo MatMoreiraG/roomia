@@ -1,5 +1,6 @@
 use super::tests::*;
 use super::*;
+use crate::state::graph_camera::GraphCamera;
 
 #[test]
 fn auto_density_follows_measured_frames_and_a_chosen_level_ignores_them() {
@@ -547,4 +548,183 @@ fn the_position_index_of_a_big_moving_graph_is_rebuilt_ten_times_a_second_at_mos
         now,
         SPACE_INTERVAL
     ));
+}
+
+#[test]
+fn graph_state_swaps_shape_buffers_and_keeps_adjacency_and_filtering_on_switch() {
+    let notes = vec![
+        note("decisions/a.md", "[[modules/b]]", ""),
+        note("modules/b.md", "[[decisions/a]] [[sessions/s1]]", ""),
+        note("sessions/s1.md", "[[decisions/a]]", ""),
+    ];
+    let mut graph = GraphState::default();
+    assert_eq!(graph.shape(), GraphShape::Brain);
+    assert!(graph.shape_buffer().is_none());
+
+    graph.set_notes(&notes, &[]);
+    assert_eq!(graph.shape(), GraphShape::Brain);
+    let brain_buf = Arc::clone(graph.shape_buffer().expect("shape buffer applied"));
+    assert_eq!(brain_buf.shape, GraphShape::Brain);
+    assert_eq!(brain_buf.notes.len(), 3);
+    assert!(graph.shape_switch_job(GraphShape::Brain).is_none());
+
+    // Toggling visibility updates visible_mask and scene_stamp without rebuilding shape_buffer.
+    let stamp_before_filter = graph.scene_stamp();
+    graph.set_visible_mask(vec![true, true, false]);
+    assert_ne!(graph.scene_stamp(), stamp_before_filter);
+    assert!(Arc::ptr_eq(
+        &brain_buf,
+        graph.shape_buffer().expect("buffer kept across filter")
+    ));
+
+    let edges_before = graph.edges.clone();
+    let neighbours_before = graph.neighbours.clone();
+    let mask_before = graph.visible_mask.clone();
+    let stamp_before_switch = graph.scene_stamp();
+
+    // Re-projecting onto Galaxy off-thread swaps the buffer in O(1) and retires the old Arc.
+    let job = graph
+        .shape_switch_job(GraphShape::Galaxy)
+        .expect("switch job created");
+    let built = job.run();
+    let retired = graph
+        .apply_shape_switch(built)
+        .expect("old buffer returned for off-thread drop");
+    assert!(Arc::ptr_eq(&retired, &brain_buf));
+    assert_eq!(graph.shape(), GraphShape::Galaxy);
+    assert_ne!(graph.scene_stamp(), stamp_before_switch);
+    assert_eq!(graph.edges, edges_before);
+    assert_eq!(graph.neighbours, neighbours_before);
+    assert_eq!(graph.visible_mask, mask_before);
+    assert!(graph.shape_switch_job(GraphShape::Galaxy).is_none());
+
+    // A stale switch job from an older graph build is ignored after a new vault apply.
+    let stale_job = graph
+        .shape_switch_job(GraphShape::World)
+        .expect("world switch job");
+    graph.set_notes(&notes[..2], &[]);
+    let applied_after_rebuild = Arc::clone(graph.shape_buffer().expect("rebuilt buffer"));
+    assert!(graph.apply_shape_switch(stale_job.run()).is_none());
+    assert!(Arc::ptr_eq(
+        &applied_after_rebuild,
+        graph.shape_buffer().expect("stale switch ignored")
+    ));
+}
+
+#[test]
+fn graph_state_keeps_camera_state_per_shape_and_preserves_viewport() {
+    let mut graph = GraphState::default();
+    graph.camera.viewport = [1000.0, 600.0];
+    graph.camera.center = [120.0, -45.0];
+    graph.camera.zoom = 2.5;
+    graph.camera.follow = false;
+
+    assert!(graph.set_shape(GraphShape::World));
+    assert_eq!(graph.shape(), GraphShape::World);
+    assert_eq!(graph.camera.center, [0.0, 0.0]);
+    assert_eq!(graph.camera.zoom, 1.0);
+    assert_eq!(graph.camera.viewport, [1000.0, 600.0]);
+
+    graph.camera.center = [-30.0, 80.0];
+    graph.camera.zoom = 1.75;
+    graph.camera.viewport = [1280.0, 720.0];
+
+    assert!(graph.set_shape(GraphShape::Galaxy));
+    assert_eq!(graph.camera.center, [0.0, 0.0]);
+    assert_eq!(graph.camera.zoom, 1.0);
+    assert_eq!(graph.camera.viewport, [1280.0, 720.0]);
+
+    assert!(graph.set_shape(GraphShape::Brain));
+    assert_eq!(graph.camera.center, [120.0, -45.0]);
+    assert_eq!(graph.camera.zoom, 2.5);
+    assert_eq!(graph.camera.viewport, [1280.0, 720.0]);
+
+    assert!(graph.set_shape(GraphShape::World));
+    assert_eq!(graph.camera.center, [-30.0, 80.0]);
+    assert_eq!(graph.camera.zoom, 1.75);
+    assert_eq!(
+        graph.camera_for_shape(GraphShape::Brain).center,
+        [120.0, -45.0]
+    );
+    assert!(!graph.set_shape(GraphShape::World));
+}
+
+fn shape_frame(
+    graph: &mut GraphState,
+    pose: &mut GraphCamera,
+    at: Instant,
+) -> Option<ShapeEffects> {
+    graph.begin_shape_frame(pose, Some(ShapeStyle::Kinetic), at);
+    graph.end_shape_frame(*pose)
+}
+
+fn shape_graph(count: usize) -> GraphState {
+    let notes: Vec<MemoryNote> = (0..count)
+        .map(|i| note(&format!("modules/n{i}.md"), "", ""))
+        .collect();
+    let mut graph = GraphState::default();
+    graph.camera.viewport = [1000.0, 600.0];
+    graph.set_notes(&notes, &[]);
+    graph
+}
+
+#[test]
+fn a_note_that_missed_a_frame_leaves_no_trail_back_to_its_old_place() {
+    let mut graph = shape_graph(30);
+    let mut pose = GraphCamera::overview(GraphShape::Brain);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+
+    let first = shape_frame(&mut graph, &mut pose, at(0)).expect("entry journey");
+    assert!(first.trails.is_empty());
+    let moving = shape_frame(&mut graph, &mut pose, at(200)).expect("entry journey");
+    assert!(!moving.trails.is_empty());
+
+    graph.set_visible_mask(vec![false; 30]);
+    let hidden = shape_frame(&mut graph, &mut pose, at(400)).expect("entry journey");
+    assert!(hidden.trails.is_empty());
+
+    graph.set_visible_mask(vec![true; 30]);
+    let shown = shape_frame(&mut graph, &mut pose, at(600)).expect("entry journey");
+    assert!(shown.trails.is_empty());
+    let next = shape_frame(&mut graph, &mut pose, at(800)).expect("entry journey");
+    assert!(!next.trails.is_empty());
+}
+
+#[test]
+fn repeated_shape_changes_settle_without_effects_or_transition_geometry() {
+    let mut graph = shape_graph(30);
+    let mut pose = GraphCamera::overview(GraphShape::Brain);
+    let mut now = Instant::now();
+    shape_frame(&mut graph, &mut pose, now);
+
+    // Each pair interrupts the first morph with the second, then lets it settle.
+    for targets in [
+        [GraphShape::Galaxy, GraphShape::Brain],
+        [GraphShape::World, GraphShape::Galaxy],
+        [GraphShape::World, GraphShape::Brain],
+    ] {
+        for target in targets {
+            let job = graph.shape_switch_job(target).expect("switch job");
+            graph.apply_shape_switch(job.run());
+            pose = GraphCamera::overview(target);
+            now += Duration::from_millis(16);
+            let first = shape_frame(&mut graph, &mut pose, now).expect("switch journey");
+            assert!(first.trails.is_empty());
+            now += Duration::from_millis(200);
+            shape_frame(&mut graph, &mut pose, now).expect("switch journey");
+        }
+        for _ in 0..2 {
+            now += Duration::from_secs(3);
+            assert!(shape_frame(&mut graph, &mut pose, now).is_none());
+            // Outside and inside a draw pass the settled shape is the only geometry.
+            let settled = Arc::clone(graph.shape_buffer().expect("settled buffer"));
+            graph.begin_shape_frame(&mut pose, Some(ShapeStyle::Kinetic), now);
+            assert!(Arc::ptr_eq(
+                &settled,
+                graph.shape_buffer().expect("drawn buffer")
+            ));
+            graph.end_shape_frame(pose);
+        }
+    }
 }

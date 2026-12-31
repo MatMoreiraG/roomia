@@ -44,11 +44,12 @@ mod words {
     pub fn testing() -> &'static str {
         t("room_state.testing", "testing")
     }
+    pub fn provider_tokens(tokens: u64) -> String {
+        t("room_state.provider_tokens", "{tokens} tokens today")
+            .replace("{tokens}", &tokens.to_string())
+    }
     pub fn quota_unavailable() -> &'static str {
         t("room_state.quota_unavailable", "Quota unavailable")
-    }
-    pub fn free_tier() -> &'static str {
-        t("room_state.free_tier", "Free tier")
     }
     pub fn not_available_until(time: &str) -> String {
         t(
@@ -364,6 +365,9 @@ fn busy_chairs(chairs: &[Chair]) -> usize {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaRow {
+    /// The account ID used by the refresh command, before display names are applied.
+    pub account_id: String,
+    pub detail: Option<String>,
     /// The name shown, which a `[names]` entry may have changed (`copilot` shown as `work`).
     pub account: String,
     /// The program, from the account's real agent name: what the rows are grouped by.
@@ -392,6 +396,8 @@ pub struct QuotaWindow {
     pub used_percent: Option<f32>,
     pub label: String,
     pub reset: Option<String>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub stale: bool,
     pub credits: Option<String>,
     pub age: Option<String>,
     /// From this usage a leader's call waits for the user's approval in this app.
@@ -444,6 +450,17 @@ impl QuotaRow {
         let quota = &account.quota;
         if let Some(allowance) = &account.free_allowance {
             return Some(Self {
+                account_id: quota.agent.clone(),
+                detail: match allowance {
+                    FreeAllowance::Until(until) if *until > now.to_utc() => Some(
+                        until
+                            .with_timezone(&now.timezone())
+                            .format("%Y-%m-%d %H:%M %:z")
+                            .to_string(),
+                    ),
+                    FreeAllowance::Unreadable(error) => Some(error.clone()),
+                    _ => None,
+                },
                 account: "Zen".into(),
                 program: "opencode".into(),
                 status: QuotaStatus::opencode(allowance, now),
@@ -487,14 +504,17 @@ impl QuotaRow {
             .providers
             .iter()
             .map(|provider| {
-                Self::provider(
+                let mut row = Self::provider(
                     &provider.name,
                     provider.class,
                     &provider.state,
                     provider.tokens,
                     provider.last_try_failed,
                     now,
-                )
+                );
+                row.account_id = account.quota.agent.clone();
+                row.detail = Some(words::provider_tokens(provider.tokens));
+                row
             })
             .collect()
     }
@@ -507,9 +527,15 @@ impl QuotaRow {
         last_try_failed: bool,
         now: &DateTime<impl TimeZone<Offset: Display>>,
     ) -> Self {
+        // Display only: the tile is narrow, so a free tier reads as free.
         let class = match class {
-            ProviderClass::FreeTier => words::free_tier(),
-            _ => class.label(),
+            ProviderClass::FreeTier => ProviderClass::Free,
+            _ => class,
+        }
+        .label();
+        let shown = match name {
+            "cloudflare-workers-ai" => "Cloudflare AI".to_owned(),
+            _ => capitalize(name),
         };
         let (available, text) = match state {
             ProviderState::Until(until) if *until > now.to_utc() => {
@@ -525,7 +551,9 @@ impl QuotaRow {
             }
         };
         Self {
-            account: format!("{} · {class}", capitalize(name)),
+            account_id: "opencode".into(),
+            detail: None,
+            account: format!("{shown} · {class}"),
             program: "opencode".into(),
             status: QuotaStatus::Availability(Availability { available, text }),
         }
@@ -533,6 +561,8 @@ impl QuotaRow {
 
     fn of(account: &AccountQuota, status: QuotaStatus) -> Self {
         Self {
+            account_id: account.quota.agent.clone(),
+            detail: account.quota.error.clone(),
             account: account.account.clone(),
             program: program_of(&account.quota.agent).to_owned(),
             status,
@@ -681,6 +711,8 @@ impl QuotaWindow {
             used_percent,
             label,
             reset,
+            resets_at: window.resets_at,
+            stale: window.display_stale(now.to_utc()),
             credits: window
                 .credits
                 .map(|credits| words::quota_credits(credits.used, credits.cap)),
@@ -726,9 +758,17 @@ pub struct QuotaProgram {
     pub blocks: Vec<QuotaBlock>,
 }
 
-/// An account, or one model family of an account, with its windows or its error.
+/// An account, or one model pool of an account, with its windows or its error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaBlock {
+    pub account_id: String,
+    pub detail: Option<String>,
+    /// The provider behind this account (`agy`, `claude`, `codex`, `opencode`...).
+    pub provider: String,
+    /// The account name, without any model pool suffix (`agy`, `claude2`, `work`, `Zen`...).
+    pub account: String,
+    /// The model family/pool inside the account (`Claude`, `Gemini`), when windows split by pool.
+    pub pool: Option<String>,
     pub title: String,
     pub status: QuotaStatus,
 }
@@ -758,6 +798,15 @@ fn split_family(name: &str) -> (&str, Option<&str>) {
     (name, None)
 }
 
+/// Display title for one quota block: `account · pool` when the block is a model pool inside an
+/// account, else the account name as it is.
+fn block_title(account: &str, pool: Option<&str>) -> String {
+    match pool {
+        Some(pool) => format!("{account} · {pool}"),
+        None => account.to_owned(),
+    }
+}
+
 /// Groups the rows by program, then by account, then by model family. Programs and accounts come
 /// out alphabetically; inside an account, windows without a family come first, then the families
 /// alphabetically. OpenCode puts Zen first and is always boxed.
@@ -765,18 +814,31 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     let mut sorted: Vec<&QuotaRow> = rows.iter().collect();
     sorted.sort_by(|a, b| {
         let follows_zen = |row: &QuotaRow| row.program == "opencode" && row.account != "Zen";
-        (&a.program, follows_zen(a), &a.account).cmp(&(&b.program, follows_zen(b), &b.account))
+        fn owner(row: &QuotaRow) -> &str {
+            if row.program == "opencode" {
+                row.account_id.as_str()
+            } else {
+                ""
+            }
+        }
+        (&a.program, owner(a), follows_zen(a), &a.account).cmp(&(
+            &b.program,
+            owner(b),
+            follows_zen(b),
+            &b.account,
+        ))
     });
     let mut programs: Vec<QuotaProgram> = Vec::new();
     for row in &sorted {
         let program = row.program.as_str();
-        let accounts_in_program = sorted
-            .iter()
-            .filter(|other| other.program == program)
-            .count();
-        let blocks = row_blocks(row, accounts_in_program > 1);
+        let blocks = row_blocks(row);
         match programs.last_mut() {
-            Some(last) if last.name == program => last.blocks.extend(blocks),
+            Some(last)
+                if last.name == program
+                    && (program != "opencode" || last.blocks[0].account_id == row.account_id) =>
+            {
+                last.blocks.extend(blocks)
+            }
             _ => programs.push(QuotaProgram {
                 name: program.to_owned(),
                 boxed: false,
@@ -790,11 +852,17 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     programs
 }
 
-/// The blocks of one account: one when it has at most one family, else one per family. `named`
-/// puts the account in a family title (`agy2 Claude`) when its program has other accounts.
-fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
+/// The blocks of one account: one when its windows carry no model pool (or it has an error or
+/// availability line), else one per pool. Each block keeps its provider, account and pool
+/// separate and formats pooled titles as `account · pool`.
+fn row_blocks(row: &QuotaRow) -> Vec<QuotaBlock> {
     let QuotaStatus::Windows(windows) = &row.status else {
         return vec![QuotaBlock {
+            account_id: row.account_id.clone(),
+            detail: row.detail.clone(),
+            provider: row.program.clone(),
+            account: row.account.clone(),
+            pool: None,
             title: row.account.clone(),
             status: row.status.clone(),
         }];
@@ -810,23 +878,31 @@ fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
             None => families.push((family, vec![window])),
         }
     }
-    if families.len() <= 1 {
-        let group = families.pop().map(|(_, group)| group).unwrap_or_default();
+    if families.is_empty() {
         return vec![QuotaBlock {
+            account_id: row.account_id.clone(),
+            detail: row.detail.clone(),
+            provider: row.program.clone(),
+            account: row.account.clone(),
+            pool: None,
             title: row.account.clone(),
-            status: QuotaStatus::Windows(group),
+            status: QuotaStatus::Windows(Vec::new()),
         }];
     }
     families.sort_by(|a, b| a.0.cmp(&b.0));
     families
         .into_iter()
-        .map(|(family, group)| QuotaBlock {
-            title: match family {
-                Some(family) if named => format!("{} {family}", row.account),
-                Some(family) => family,
-                None => row.account.clone(),
-            },
-            status: QuotaStatus::Windows(group),
+        .map(|(pool, group)| {
+            let title = block_title(&row.account, pool.as_deref());
+            QuotaBlock {
+                account_id: row.account_id.clone(),
+                detail: row.detail.clone(),
+                provider: row.program.clone(),
+                account: row.account.clone(),
+                pool,
+                title,
+                status: QuotaStatus::Windows(group),
+            }
         })
         .collect()
 }
@@ -933,8 +1009,9 @@ impl RoomDetails {
                 return None;
             }
             merge
-                .head()
-                .filter(|entry| entry.id == job.id)
+                .entries
+                .iter()
+                .find(|entry| entry.state.is_head() && entry.id == job.id)
                 .and_then(|entry| entry.since)
         };
         // Core's visible list keeps a finished job while it is its chair's latest assignment;
@@ -994,6 +1071,17 @@ impl RoomDetails {
             leader_view: None,
             load_error: None,
         }
+    }
+
+    /// Whether this read shows job `id` in another state than `status`, read from its record. A
+    /// job it does not show, as one another job replaced on its chair, is never behind.
+    pub fn shows_other_state(&self, id: &str, status: Status) -> bool {
+        let state = JobState::of(status).unwrap_or(JobState::Finished(status));
+        self.chairs
+            .iter()
+            .filter_map(|chair| chair.job.as_ref())
+            .chain(&self.jobs)
+            .any(|job| job.id == id && job.state != state)
     }
 
     /// Whether two reads show the same state. The fields that only move with the clock — a job
@@ -1222,6 +1310,8 @@ mod tests {
             used_percent: Some(40.0),
             label: "40%".into(),
             reset: None,
+            resets_at: None,
+            stale: false,
             credits: None,
             age: Some(age.into()),
             ask: None,
@@ -1229,12 +1319,16 @@ mod tests {
             level: QuotaLevel::Good,
         };
         a.quotas.push(QuotaRow {
+            account_id: "work".into(),
+            detail: None,
             account: "work".into(),
             program: "codex".into(),
             status: QuotaStatus::Windows(vec![window("1m ago")]),
         });
         a.quota_age_seconds = Some(60);
         b.quotas.push(QuotaRow {
+            account_id: "work".into(),
+            detail: None,
             account: "work".into(),
             program: "codex".into(),
             status: QuotaStatus::Windows(vec![window("2m ago")]),
@@ -1286,6 +1380,32 @@ mod tests {
             .iter()
             .map(|chair| (chair.number, chair.job.as_ref().map(|job| job.id.as_str())))
             .collect()
+    }
+
+    #[test]
+    fn a_job_record_ahead_of_the_room_read_shows_by_job_id() {
+        let now = Utc::now();
+        let running = details(2, &[job("a", Status::Running, Some(1), 2, now)], now);
+        assert!(!running.shows_other_state("a", Status::Running));
+        assert!(running.shows_other_state("a", Status::Done));
+        assert!(running.shows_other_state("a", Status::Merging));
+        assert!(!running.shows_other_state("b", Status::Done));
+
+        let done = details(2, &[finished("a", Status::Done, 1, 1, now)], now);
+        assert!(!done.shows_other_state("a", Status::Done));
+        assert!(done.shows_other_state("a", Status::Running));
+
+        // Once another job takes the chair, the old one's end changes nothing shown.
+        let replaced = details(
+            2,
+            &[
+                finished("a", Status::Done, 1, 1, now),
+                job("b", Status::Running, Some(1), 0, now),
+            ],
+            now,
+        );
+        assert!(!replaced.shows_other_state("a", Status::Failed));
+        assert!(replaced.shows_other_state("b", Status::Done));
     }
 
     #[test]
@@ -1671,6 +1791,19 @@ mod tests {
     }
 
     #[test]
+    fn quota_details_retain_the_reset_and_use_the_display_stale_threshold() {
+        let now = Utc::now();
+        let mut window = quota_window(Reading::Estimate(42.0));
+        window.resets_at = Some(now + TimeDelta::days(7));
+        window.read_at = Some(now - roomia_core::quota::DISPLAY_STALE);
+        let view = QuotaWindow::from_window(&window, None, &now);
+        assert_eq!(view.resets_at, window.resets_at);
+        assert!(!view.stale);
+        let later = QuotaWindow::from_window(&window, None, &(now + TimeDelta::seconds(1)));
+        assert!(later.stale);
+    }
+
+    #[test]
     fn quota_resets_use_the_local_day_and_clock() {
         let now = DateTime::parse_from_rfc3339("2026-12-02T20:00:00-05:00").unwrap();
         let mut window = quota_window(Reading::Exact(42.0));
@@ -1995,6 +2128,8 @@ mod tests {
         let mut rows: Vec<QuotaRow> = ["local", "devin", "cursor", "copilot"]
             .into_iter()
             .map(|account| QuotaRow {
+                account_id: account.into(),
+                detail: None,
                 account: account.into(),
                 program: account.into(),
                 status: status("Available"),
@@ -2010,6 +2145,8 @@ mod tests {
         let error = QuotaStatus::Error("No login".into());
         let with_error = vec![
             QuotaRow {
+                account_id: "codex".into(),
+                detail: None,
                 account: "codex".into(),
                 program: "codex".into(),
                 status: error.clone(),
@@ -2048,6 +2185,18 @@ mod tests {
                 assert_eq!(block.status, status);
             }
         }
+    }
+
+    #[test]
+    fn opencode_keeps_each_accounts_providers_together() {
+        let now = Utc::now();
+        let zen = QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now).unwrap();
+        let mut second = zen.clone();
+        second.account_id = "opencode2".into();
+        let groups = group_quotas(&[zen, second]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].blocks[0].account_id, "opencode");
+        assert_eq!(groups[1].blocks[0].account_id, "opencode2");
     }
 
     #[test]
@@ -2099,13 +2248,9 @@ mod tests {
             blocks,
             [
                 ("Zen", true, "Available"),
-                (
-                    "Cloudflare-workers-ai · Free tier",
-                    false,
-                    "Not available until 14:00"
-                ),
-                ("Google · Free tier", false, "Not available"),
-                ("Groq · Free tier", true, "Available · 4.2M tokens today"),
+                ("Cloudflare AI · Free", false, "Not available until 14:00"),
+                ("Google · Free", false, "Not available"),
+                ("Groq · Free", true, "Available · 4.2M tokens today"),
             ]
         );
     }
@@ -2219,6 +2364,8 @@ mod tests {
 
     fn windows_row(account: &str, names: &[&str]) -> QuotaRow {
         QuotaRow {
+            account_id: account.into(),
+            detail: None,
             account: account.into(),
             program: program_of(account).to_owned(),
             status: QuotaStatus::Windows(
@@ -2287,7 +2434,7 @@ mod tests {
                     ("claude3", both.to_vec()),
                 ],
             ),
-            // Families become blocks with short window names.
+            // Families become blocks with short window names, keeping the account name.
             (
                 vec![windows_row(
                     "agy",
@@ -2295,7 +2442,10 @@ mod tests {
                 )],
                 "agy",
                 true,
-                vec![("Claude", both.to_vec()), ("Gemini", both.to_vec())],
+                vec![
+                    ("agy · Claude", both.to_vec()),
+                    ("agy · Gemini", both.to_vec()),
+                ],
             ),
             // Names without a family suffix are unchanged.
             (
@@ -2304,7 +2454,7 @@ mod tests {
                 false,
                 vec![("copilot", unchanged.to_vec())],
             ),
-            // With other accounts, a family title names its account.
+            // With other accounts, pooled titles use the same `account · pool` form.
             (
                 vec![
                     windows_row("agy2", &["5 h Claude", "5 h Gemini"]),
@@ -2314,8 +2464,8 @@ mod tests {
                 true,
                 vec![
                     ("agy", vec!["5 h"]),
-                    ("agy2 Claude", vec!["5 h"]),
-                    ("agy2 Gemini", vec!["5 h"]),
+                    ("agy2 · Claude", vec!["5 h"]),
+                    ("agy2 · Gemini", vec!["5 h"]),
                 ],
             ),
         ] {
@@ -2327,5 +2477,56 @@ mod tests {
         }
         assert_eq!(split_family("5 h Gemini"), ("5 h", Some("Gemini")));
         assert_eq!(split_family("Premium requests"), ("Premium requests", None));
+    }
+
+    #[test]
+    fn standalone_agy_pools_keep_provider_account_and_pool_distinct_from_native_claude() {
+        let rows = [
+            windows_row("claude", &["5 h", "Weekly"]),
+            windows_row("claude2", &["5 h", "Weekly"]),
+            windows_row(
+                "agy",
+                &["5 h Gemini", "Weekly Gemini", "5 h Claude", "Weekly Claude"],
+            ),
+        ];
+        let tree = group_quotas(&rows);
+        let identities: Vec<_> = tree
+            .iter()
+            .flat_map(|program| &program.blocks)
+            .map(|block| {
+                (
+                    block.provider.as_str(),
+                    block.account.as_str(),
+                    block.pool.as_deref(),
+                    block.title.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("agy", "agy", Some("Claude"), "agy · Claude"),
+                ("agy", "agy", Some("Gemini"), "agy · Gemini"),
+                ("claude", "claude", None, "claude"),
+                ("claude", "claude2", None, "claude2"),
+            ]
+        );
+
+        // Even a single-pool agy reading or a renamed agy account keeps provider, account and pool.
+        let mut renamed = windows_row("agy", &["5 h Gemini", "Weekly Gemini"]);
+        renamed.account = "work".into();
+        let single_pool = group_quotas(&[renamed]);
+        assert_eq!(single_pool.len(), 1);
+        assert_eq!(single_pool[0].blocks.len(), 1);
+        let block = &single_pool[0].blocks[0];
+        assert_eq!(
+            (
+                block.provider.as_str(),
+                block.account.as_str(),
+                block.pool.as_deref(),
+                block.title.as_str(),
+            ),
+            ("agy", "work", Some("Gemini"), "work · Gemini")
+        );
     }
 }

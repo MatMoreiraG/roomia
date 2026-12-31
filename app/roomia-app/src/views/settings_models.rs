@@ -12,14 +12,15 @@ use gpui::{
 use roomia_core::settings::{ModelPermission, SaveError};
 
 use super::{
+    memory::model_picker::{ModelOption, ModelPicker},
     settings::{FILE_PAGE_INSET, SettingsWindow},
     settings_controls::{self, GroupEvent},
     widgets::{button, hsla, wrapped_tip},
 };
 use crate::state::{
     settings_models::{
-        self, AccountCatalog, AccountModelsBlock, ModelAction, PermissionRow, PinAction, PinState,
-        build_page_from_catalogs, text,
+        self, AccountCatalog, AccountModelsBlock, LISTED_MODELS, ModelAction, PermissionRow,
+        PinAction, PinState, build_page_from_catalogs, text,
     },
     settings_view::{Page, Status, room_folder},
 };
@@ -480,8 +481,22 @@ impl SettingsWindow {
                         .child(text::no_models()),
                 );
             } else {
-                for row in &block.models {
+                let picked = self.models_ui.picked.get(&block.account);
+                let picked = picked.map(String::as_str);
+                if block.models.len() > LISTED_MODELS {
+                    body = body.child(self.model_selector(block, picked, cx));
+                }
+                let (shown, hidden) = settings_models::shown_models(&block.models, picked);
+                for row in shown {
                     body = body.child(self.permission_row(&block.account, false, row, cx));
+                }
+                if hidden > 0 {
+                    body = body.child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(text::more_marked(hidden)),
+                    );
                 }
             }
 
@@ -500,6 +515,40 @@ impl SettingsWindow {
         }
 
         container.into_any_element()
+    }
+
+    /// The bounded, filtered selector of one account's models. Every model can be chosen,
+    /// unavailable ones too, since their marks stay editable.
+    fn model_selector(
+        &self,
+        block: &AccountModelsBlock,
+        picked: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> ModelPicker {
+        let options = block
+            .models
+            .iter()
+            .map(|row| ModelOption {
+                id: row.id.clone(),
+                available: true,
+            })
+            .collect();
+        let entity = cx.entity().downgrade();
+        let account = block.account.clone();
+        ModelPicker::new(
+            SharedString::from(format!("models-picker-{account}")),
+            self.theme.clone(),
+            block.program.clone(),
+            options,
+            picked,
+            text::choose_model(),
+            move |model, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.models_ui.pick(&account, model);
+                    cx.notify();
+                });
+            },
+        )
     }
 
     fn sub_heading(&self, label: &'static str) -> gpui::Div {

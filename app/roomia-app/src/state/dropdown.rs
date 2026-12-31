@@ -1,5 +1,7 @@
 //! Shared dropdown state and the Leader tab's merge rows. At most one dropdown is open at a time.
 
+use chrono::{DateTime, Utc};
+
 use super::{
     jobs::Facet,
     merge::{Diff, MergeDiffs, MergeSummary, QueueState},
@@ -69,8 +71,13 @@ pub struct MenuRow {
     pub lead: String,
     pub title: String,
     pub who: String,
+    /// The agent and its program, for the mark before `who`; empty without a job record.
+    pub agent: String,
+    pub program: String,
     pub label: &'static str,
-    /// A second line: why a merge is parked, or a merging job's phase text.
+    /// When the entry joined the queue, for its elapsed time; `None` once it left.
+    pub since: Option<DateTime<Utc>>,
+    /// A second line: why the entry waits or is parked, or what is being done with it.
     pub note: Option<String>,
     /// A line about the job's changes (`3 files · +120 -8`) and one line per file after it.
     pub changes: Option<String>,
@@ -99,13 +106,13 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                     }
                     (agent, _) => agent.clone(),
                 },
+                agent: entry.agent.clone(),
+                program: entry.program.clone(),
                 label: entry.state.label(),
-                note: match &entry.state {
-                    QueueState::Parked(reason) | QueueState::LandedOutside(reason, _) => {
-                        Some(reason.clone())
-                    }
-                    _ => entry.phase.clone(),
-                },
+                since: entry
+                    .since
+                    .filter(|_| !matches!(entry.state, QueueState::LandedOutside(..))),
+                note: Some(queue.why(entry)),
                 changes: match (diff, &entry.head) {
                     (Some(diff), _) => Some(diff.summary()),
                     (None, Some(_)) => None,
@@ -260,7 +267,10 @@ mod tests {
         assert_eq!(rows[0].label, "testing");
         assert_eq!(rows[0].who, "work · GPT 9");
         assert!(rows[0].pulse);
-        assert_eq!(rows[0].note, None);
+        assert_eq!(
+            rows[0].note.as_deref(),
+            Some("running the room's checks before merging into main")
+        );
         assert_eq!(rows[0].changes.as_deref(), Some("1 file · +4 -1"));
         assert_eq!(rows[0].files, ["+4 -1  src/a.rs"]);
         assert_eq!(rows[0].paths, ["src/a.rs"]);

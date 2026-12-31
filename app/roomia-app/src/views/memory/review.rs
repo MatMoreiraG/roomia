@@ -1,41 +1,11 @@
+use roomia_core::vault::garden::ReviewSelection;
+
+use super::refresh::leader_words;
 use super::*;
+use crate::state::memory_read::{self, LeaderPickKind};
 
 impl RoomiaApp {
-    /// The review card's click-outside and Escape layer, as the refresh card's.
-    pub(in crate::views) fn note_review_backdrop(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let state = &self.memory.note_review;
-        if !state.card_open() || state.is_running() {
-            return None;
-        }
-        Some(
-            div()
-                .id("memory-review-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.note_review_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.close_note_review(cx);
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_note_review(cx)),
-                )
-                .occlude()
-                .into_any_element(),
-        )
-    }
-
-    fn close_note_review(&mut self, cx: &mut Context<Self>) {
-        self.memory.rebuild_choice = false;
-        self.memory.note_review.close();
-        cx.notify();
-    }
-
+    /// The progress card while the run goes on, otherwise the "Verify notes" dialog.
     pub(super) fn note_review_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -43,65 +13,87 @@ impl RoomiaApp {
         let state = &self.memory.note_review;
         let line = |text: String| div().text_size(px(s.text_small)).child(text);
         let faint = |text: String| line(text).text_color(hsla(c.faint));
-        let cancel = |cx: &mut Context<Self>| {
-            button(&theme, "memory-review-cancel", words::cancel(), false)
-                .on_click(cx.listener(|this, _, _, cx| this.close_note_review(cx)))
-        };
-        let mut card = self.note_card("memory-review-card");
-        if self.memory.rebuild_choice
-            && let Some((section, count)) = self
-                .memory
-                .snapshot()
-                .and_then(|snapshot| snapshot.as_ref().ok())
-                .and_then(|snapshot| memory::stale_section(&snapshot.notes))
+        if let NoteReview::Running {
+            count,
+            done,
+            tokens,
+        } = state
         {
-            card = card
-                .child(line(words::stale_section(
-                    &section,
-                    &thousands(count as u64),
+            return self
+                .note_card("memory-review-card")
+                .child(line(words::reviewing_progress(
+                    &thousands(*done as u64),
+                    &thousands(*count as u64),
                 )))
-                .child(
-                    button(
-                        &theme,
-                        "memory-rebuild-local",
-                        words::rebuild_local(),
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_note_review(cx);
-                        this.rebuild_memory_pages(cx);
-                    })),
-                )
-                .child(faint(words::redo_with_agent().into()));
+                .child(faint(words::tokens_spent(&thousands(*tokens))))
+                .into_any_element();
         }
+        let mut card = self.vault_dialog_card(
+            "memory-review-dialog",
+            words::verify_notes(),
+            words::about_verify_notes(),
+        );
         match state {
             NoteReview::Planning => {
-                card = card.child(faint(words::computing_plan().into()));
-            }
-            NoteReview::Running {
-                count,
-                done,
-                tokens,
-            } => {
                 card = card
-                    .child(line(words::reviewing_progress(
-                        &thousands(*done as u64),
-                        &thousands(*count as u64),
-                    )))
-                    .child(faint(words::tokens_spent(&thousands(*tokens))));
+                    .child(faint(words::computing_plan().into()))
+                    .child(self.vault_buttons(None, cx));
             }
-            NoteReview::Planned { plan, .. } => {
-                let counts = faint(words::review_counts(
-                    &thousands(plan.current as u64),
-                    &thousands(plan.never as u64),
-                    &thousands(plan.changed as u64),
-                ));
+            NoteReview::Planned {
+                plan, selection, ..
+            } => {
+                let selection = *selection;
+                let empty_selection = !selection.never && !selection.changed;
+                card = card
+                    .child(
+                        self.vault_category(
+                            "memory-review-never",
+                            words::never_checked(),
+                            plan.never,
+                            selection.never,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
+                            this.memory.note_review.set_selection(ReviewSelection {
+                                never: !selection.never,
+                                ..selection
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.vault_category(
+                            "memory-review-changed",
+                            words::changed_since_check(),
+                            plan.changed,
+                            selection.changed,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
+                            this.memory.note_review.set_selection(ReviewSelection {
+                                changed: !selection.changed,
+                                ..selection
+                            });
+                            cx.notify();
+                        })),
+                    );
+                if empty_selection {
+                    let start = button(&theme, "memory-review-run", words::start_checking(), false)
+                        .text_color(hsla(c.faint));
+                    return card
+                        .child(faint(words::select_category().into()))
+                        .child(self.vault_buttons(Some(start), cx))
+                        .into_any_element();
+                }
                 if state.nothing_to_review() {
-                    card = card
+                    return card
                         .child(line(words::nothing_to_review().into()))
-                        .child(counts)
-                        .child(div().flex().justify_end().child(cancel(cx)));
-                    return card.into_any_element();
+                        .child(self.vault_buttons(None, cx))
+                        .into_any_element();
                 }
                 let count = state.count().unwrap_or_default();
                 let summary = state.summary().unwrap_or_default();
@@ -117,8 +109,40 @@ impl RoomiaApp {
                 );
                 let chosen = state.reviewer();
                 let picked_agent = chosen.map(|(agent, _)| agent.agent.clone());
-                let agents = div().flex().flex_wrap().gap(px(s.tiny)).children(
-                    plan.agents.iter().enumerate().map(|(index, agent)| {
+                let leader_pick = self
+                    .shell
+                    .selected()
+                    .map(|room| memory_read::leader_pick_state(room, LeaderPickKind::Review))
+                    .unwrap_or_default();
+                let automatic = button(
+                    &theme,
+                    "memory-review-agent-routed",
+                    words::writer_routed(),
+                    state.is_automatic() && !leader_pick.is_active(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(room) = this.shell.selected() {
+                        memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                    }
+                    this.memory.note_review.set_automatic();
+                    cx.notify();
+                }));
+                let leader_choose = button(
+                    &theme,
+                    "memory-review-agent-leader",
+                    leader_words::choose(),
+                    leader_pick.is_active(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.request_leader_worker(LeaderPickKind::Review, cx);
+                }));
+                let agents = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(s.tiny))
+                    .child(automatic)
+                    .child(leader_choose)
+                    .children(plan.agents.iter().enumerate().map(|(index, agent)| {
                         let mut label = if agent.quota_left {
                             agent.agent.clone()
                         } else {
@@ -127,72 +151,59 @@ impl RoomiaApp {
                         if agent.leader {
                             label.push_str(words::agent_leader_suffix());
                         }
-                        // The estimate counts packet tokens, the same for every agent.
-                        label.push_str(&words::agent_tokens_suffix(&thousands(summary.tokens)));
                         button(
                             &theme,
                             ElementId::NamedInteger("memory-review-agent".into(), index as u64),
                             label,
-                            picked_agent.as_deref() == Some(agent.agent.as_str()),
+                            picked_agent.as_deref() == Some(agent.agent.as_str())
+                                && !leader_pick.blocks_start(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(room) = this.shell.selected() {
+                                memory_read::clear_leader_pick(room, LeaderPickKind::Review);
+                            }
                             this.memory.note_review.set_reviewer(index);
                             cx.notify();
                         }))
-                    }),
-                );
-                let models = chosen.map(|(agent, model)| {
-                    let mut listed: Vec<Option<String>> = vec![None];
-                    for model in agent.model.iter().chain(&agent.models) {
-                        if !listed.iter().flatten().any(|seen| seen == model) {
-                            listed.push(Some(model.clone()));
-                        }
-                    }
-                    let current = model.map(str::to_owned);
-                    div().flex().flex_wrap().gap(px(s.tiny)).children(
-                        listed.into_iter().enumerate().map(|(index, choice)| {
-                            let label = choice
-                                .clone()
-                                .unwrap_or_else(|| words::model_default().to_owned());
-                            let picked = choice == current;
-                            button(
-                                &theme,
-                                ElementId::NamedInteger("memory-review-model".into(), index as u64),
-                                label,
-                                picked,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.memory.note_review.set_model(choice.clone());
+                    }));
+                let leader_panel = self.leader_pick_panel(LeaderPickKind::Review, &leader_pick, cx);
+                let models =
+                    chosen
+                        .filter(|_| !leader_pick.blocks_start())
+                        .map(|(agent, model)| {
+                            self.model_picks(
+                                "memory-review-model",
+                                agent,
+                                model,
+                                |this, model, cx| {
+                                    this.memory.note_review.set_model(model);
                                     cx.notify();
                                 },
-                            ))
-                        }),
-                    )
-                });
-                let estimate = if summary.over_budget {
-                    words::review_estimate_over_budget(
-                        &thousands(summary.notes as u64),
-                        &thousands(summary.batches as u64),
-                        &thousands(summary.tokens),
-                    )
+                                cx,
+                            )
+                        });
+                let tokens = thousands(summary.tokens);
+                let calls = thousands(summary.batches as u64);
+                let checked = thousands(summary.notes as u64);
+                let cost = if summary.over_budget {
+                    words::review_estimate_over_budget(&checked, &calls, &tokens)
                 } else {
-                    words::review_estimate(
-                        &thousands(summary.notes as u64),
-                        &thousands(summary.batches as u64),
-                        &thousands(summary.tokens),
-                    )
+                    words::review_estimate(&checked, &calls, &tokens)
                 };
-                let run = button(&theme, "memory-review-run", words::run(), state.can_run());
-                let run = if state.can_run() {
-                    run.on_click(cx.listener(|this, _, _, cx| this.run_note_review(cx)))
+                let can_start = state.can_run() && !leader_pick.blocks_start();
+                let start = button(
+                    &theme,
+                    "memory-review-run",
+                    words::start_checking(),
+                    can_start,
+                );
+                let start = if can_start {
+                    start.on_click(cx.listener(|this, _, _, cx| this.run_note_review(cx)))
                 } else {
-                    run.text_color(hsla(c.faint))
+                    start.text_color(hsla(c.faint))
                 };
                 card = card
-                    .child(line(words::notes_pending(&thousands(notes as u64))))
-                    .child(counts)
-                    .child(faint(words::how_many_review().into()))
+                    .child(faint(words::how_many_refresh().into()))
                     .child(stepper)
                     .child(choices)
                     .child(faint(words::reviewer().into()))
@@ -205,32 +216,28 @@ impl RoomiaApp {
                             el.child(agents)
                         }
                     })
-                    .when_some(models, |el, models| {
-                        el.child(faint(words::model().into())).child(models)
-                    })
+                    .when_some(leader_panel, |el, panel| el.child(panel))
+                    .when_some(models, |el, models| el.child(models))
                     .child(
-                        line(estimate).when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
+                        self.vault_cost(cost)
+                            .when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
                     )
                     .child(faint(words::today_budget(
                         &thousands(plan.spent),
                         &thousands(plan.limit),
                         &thousands(summary.budget_left),
                     )))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(s.small))
-                            .child(cancel(cx))
-                            .child(run),
-                    );
+                    .child(self.vault_buttons(Some(start), cx));
             }
-            NoteReview::Idle | NoteReview::Done { .. } | NoteReview::Failed(_) => {}
+            NoteReview::Running { .. }
+            | NoteReview::Idle
+            | NoteReview::Done { .. }
+            | NoteReview::Failed(_) => {}
         }
         card.into_any_element()
     }
 
-    /// A click on "Review pending notes": opens the card and computes the review plan on a
+    /// A click on "Verify notes": opens the dialog and computes the review plan on a
     /// background thread. No agent is called.
     pub(super) fn open_note_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
@@ -240,7 +247,8 @@ impl RoomiaApp {
         if self.memory.note_refresh.card_open() || !self.memory.note_review.open() {
             return;
         }
-        self.note_review_focus.focus(window, cx);
+        memory_read::clear_leader_pick(&room, LeaderPickKind::Review);
+        self.vault_dialog_focus.focus(window, cx);
         let plan_room = room.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -268,10 +276,13 @@ impl RoomiaApp {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
+        if memory_read::leader_pick_state(&room, LeaderPickKind::Review).blocks_start() {
+            return;
+        }
         let Some(run) = self.memory.note_review.run() else {
             return;
         };
-        self.memory.rebuild_choice = false;
+        memory_read::clear_leader_pick(&room, LeaderPickKind::Review);
         let binary = self.roomia.clone();
         cx.spawn(async move |this, cx| {
             let log_room = room.clone();

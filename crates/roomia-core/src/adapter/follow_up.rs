@@ -27,6 +27,187 @@ thread_local! {
     pub(super) static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// Why a follow-up cannot use the recorded session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    SessionGone,
+    OtherAccount,
+    OtherWorkerLogin,
+    OtherRole,
+    UnsupportedAdapter,
+    ContextOverLimit(super::MaxContextFresh),
+}
+
+impl ResumeRefusal {
+    pub fn session_gone(self) -> bool {
+        self == Self::SessionGone
+    }
+
+    pub fn other_account(self) -> bool {
+        self == Self::OtherAccount
+    }
+
+    pub fn other_worker_login(self) -> bool {
+        self == Self::OtherWorkerLogin
+    }
+
+    pub fn other_role(self) -> bool {
+        self == Self::OtherRole
+    }
+
+    pub fn unsupported_adapter(self) -> bool {
+        self == Self::UnsupportedAdapter
+    }
+
+    pub fn context_limit(self) -> Option<super::MaxContextFresh> {
+        match self {
+            Self::ContextOverLimit(limit) => Some(limit),
+            _ => None,
+        }
+    }
+}
+
+impl Config {
+    /// A finished job supplies a session to a new call. A job holding a conversation
+    /// must instead go through the turn queue and its round-trip checks.
+    pub fn finished_session(
+        &self,
+        room: &Room,
+        adapter: &str,
+        job: &str,
+        expected: Option<&str>,
+        fresh: bool,
+    ) -> Result<String> {
+        let jobs = Jobs::new(room);
+        // `resume_eligibility` refuses another account, in the words of the other refusals.
+        let saved = jobs.session_job_with_costs(job, Some(self.agent(adapter)), &room.costs()?)?;
+        let record = jobs.status(Some(&format!("id {}", saved.id)))?;
+        let status: crate::jobs::Status = serde_json::from_value(record["status"].clone())?;
+        anyhow::ensure!(!status.pending(), "{} is still pending", saved.label);
+        anyhow::ensure!(
+            record["conversation"].is_null(),
+            "{} holds an open conversation; use --conversation --continue {}",
+            saved.label,
+            saved.id
+        );
+        anyhow::ensure!(
+            record["session"].as_str() == Some(&saved.session)
+                && expected.is_none_or(|target| target == saved.session),
+            "the session of job {} changed since the reply was planned",
+            saved.id
+        );
+        // Session IDs can coincide across logins. Check the selected job itself as
+        // well as the latest use of the session in resume_eligibility.
+        let (_, original) = jobs.conflict_author(&saved.id)?;
+        let recorded_role = original
+            .role
+            .as_deref()
+            .context("the job has no recorded role")?;
+        // A reply that names no expected shell runs a senior job as junior. A job that was cut
+        // off may go on with that lesser access; a finished one keeps its exact role.
+        let lowered = status != crate::jobs::Status::Done
+            && roles::current_name(recorded_role) == roles::Role::Operator.name()
+            && self.role.as_deref() == Some(roles::Role::Contributor.name());
+        let required_role = (!lowered).then_some(recorded_role);
+        let refusal = if original.worker_login() != self.worker_login() {
+            ResumeRefusal::OtherWorkerLogin
+        } else {
+            match self.resume_eligibility(room, adapter, Some(&saved), required_role)? {
+                Ok(()) => return Ok(saved.session),
+                Err(refusal) => refusal,
+            }
+        };
+        if let Some(limit) = refusal.context_limit() {
+            anyhow::ensure!(fresh, "{}", limit.refusal());
+            return Ok(saved.session);
+        }
+        if refusal.other_role() {
+            bail!(
+                "{} ran as {recorded_role}, and this reply would run as {}, or that role cannot \
+                 continue a session; name the job's role, and for senior pass expected_shell or shell_free",
+                saved.label,
+                self.role.as_deref().unwrap_or("the default role")
+            );
+        }
+        bail!("{}", session_refusal(refusal, &saved.id, adapter))
+    }
+
+    /// A cached worker login can expire or change while a turn waits for a chair.
+    pub fn recheck_worker_login(&self, room: &Room, instance: &Instance) -> Result<()> {
+        let adapter = instance.adapter().name();
+        if !crate::worker_folders::supports(adapter) {
+            return Ok(());
+        }
+        use crate::instances::{LoginCheck, LoginState};
+        let account = crate::worker_folders::login_account(adapter, self.config_dir.as_deref());
+        let current = if let Some(account) = account {
+            let dir = crate::worker_folders::login_dir(&account)?;
+            match instance.adapter().login_state_in(
+                &dir,
+                &room.workspace(),
+                LoginCheck::ForceRefresh,
+            ) {
+                LoginState::LoggedIn => Some(roomia_platform::fs::canonicalize(&dir)?),
+                LoginState::LoggedOut => None,
+                LoginState::Unknown => bail!("cannot verify the worker login of {account}"),
+            }
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            current.as_deref() == self.worker_login(),
+            "the worker login of {} changed since the turn was planned",
+            instance.name()
+        );
+        Ok(())
+    }
+
+    /// Read-only preflight for an exact recorded session. Pass None for a missing
+    /// session or an unrecorded legacy role. Storage and policy errors propagate
+    /// separately from a refusal. This cannot probe the provider's session store.
+    pub fn resume_eligibility(
+        &self,
+        room: &Room,
+        adapter: &str,
+        saved: Option<&SessionJob>,
+        recorded_role: Option<&str>,
+    ) -> Result<Result<(), ResumeRefusal>> {
+        use ResumeRefusal::*;
+        let Some(saved) = saved.filter(|job| !job.session.trim().is_empty()) else {
+            return Ok(Err(SessionGone));
+        };
+        if saved.agent != self.agent(adapter) || !self.matches_account(adapter, saved) {
+            return Ok(Err(OtherAccount));
+        }
+        let jobs = Jobs::new(room);
+        if super::session::login_changed(&jobs, adapter, self, &saved.session)? {
+            return Ok(Err(OtherWorkerLogin));
+        }
+        let role = call_role(room, adapter, self)?;
+        if recorded_role.is_some_and(|name| name != role.role.name())
+            || !role.capabilities.session_continue
+        {
+            return Ok(Err(OtherRole));
+        }
+        if crate::check::cannot_resume(adapter, &saved.session, true).is_some() {
+            return Ok(Err(UnsupportedAdapter));
+        }
+        if self.sessions.max_context != 0
+            && let Some(limit) = super::session::context_limit(
+                room,
+                &jobs,
+                adapter,
+                self,
+                &room.costs()?,
+                &saved.session,
+            )
+        {
+            return Ok(Err(ContextOverLimit(limit)));
+        }
+        Ok(Ok(()))
+    }
+}
+
 /// The session `job` continues, refused when `config` is on another account than the job's.
 fn previous_session(
     room: &Room,
@@ -175,26 +356,112 @@ fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
 /// `call_agent`/`roomia call` `conversation` turn (#249): a follow-up on a job holding an open
 /// conversation re-runs the agent on the same job record with the job's session, the way a
 /// review revision does. The record keeps its chair and the turn's reply becomes its new
-/// result. `task` is the leader's next message; the session carries the earlier turns.
-pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Value> {
+/// result. `task` is the leader's next message; the session carries the earlier turns. `strict`
+/// is the quota check the runner makes, as in the plan of a fresh call.
+pub fn conversation_turn(room: &Room, selector: &str, task: &str, strict: bool) -> Result<Value> {
     let jobs = Jobs::new(room);
-    jobs.run_conversation_turn(selector, |job| {
-        let (agent, mut config) = jobs.conflict_author(job)?;
-        config.read_only = true;
-        let (instance, config) =
-            checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
-        let adapter = instance.adapter().name();
-        previous_session(room, &jobs, job, &agent, adapter, &config)?;
-        instance
-            .adapter()
-            .adapter(config.clone())
-            .call(room, task)
-            .map(|turn| {
-                let mut result = turn.result(adapter, &config);
-                result["id"] = job.into();
-                result
-            })
+    let id = jobs.submit_conversation_turn(room, selector, task, strict)?;
+    jobs.wait(&format!("id {id}"), None)
+}
+
+/// A recorded conversation turn refused before anything was sent to the agent. The error under
+/// it says why.
+#[derive(Debug)]
+pub(crate) struct TurnRefused;
+
+impl std::fmt::Display for TurnRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("conversation turn refused, nothing was sent to the agent")
+    }
+}
+
+/// The runner's part of [`conversation_turn`]: claims the turn recorded on job `id` and runs it
+/// in the session it names. `check` makes the policy and quota checks of a fresh call on the
+/// instance, the call's configuration and the message, after the session checks. A refusal is
+/// the returned error, which `Jobs::run` records on the job.
+pub fn run_conversation_turn(
+    room: &Room,
+    id: &str,
+    check: impl FnOnce(&Instance, &mut Config, &str) -> Result<()>,
+) -> Result<Value> {
+    run_conversation_turn_with(room, id, check, |instance, config, message| {
+        instance.adapter().adapter(config).call(room, message)
     })
+}
+
+pub(crate) fn run_conversation_turn_with(
+    room: &Room,
+    id: &str,
+    check: impl FnOnce(&Instance, &mut Config, &str) -> Result<()>,
+    run: impl FnOnce(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let prepare = || -> Result<_> {
+        let turn = jobs.claim_conversation_turn(id)?;
+        let (instance, mut config) = conversation_call(room, &jobs, id, &turn.target_session)?;
+        check(&instance, &mut config, &turn.message)?;
+        Ok((instance, config, turn.message))
+    };
+    let (instance, config, message) = prepare().context(TurnRefused)?;
+    crate::jobs::check_cancelled()?;
+    let turn = run(&instance, config.clone(), &message)?;
+    let mut result = turn.result(instance.adapter().name(), &config);
+    result["id"] = id.into();
+    Ok(result)
+}
+
+/// The call that resumes `target_session` for a turn of the conversation on `job`, or why that
+/// session cannot take it.
+fn conversation_call(
+    room: &Room,
+    jobs: &Jobs,
+    job: &str,
+    target_session: &str,
+) -> Result<(Instance, Config)> {
+    let (agent, mut config) = jobs.conflict_author(job)?;
+    config.read_only = true;
+    let (instance, mut config) =
+        checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    // Unlike a round that finishes the job's own changes, a turn keeps to the agent's context
+    // limit, like any other call that continues a job (#375).
+    let limits = Settings::load(room.path())?
+        .call_sessions(instance.name(), &RoomPolicy::load(room.path())?);
+    config.sessions.max_context = limits.max_context;
+    config.sessions.on_max_context = limits.on_max_context;
+    let adapter = instance.adapter().name();
+    let saved = previous_session(room, jobs, job, &agent, adapter, &config)?;
+    anyhow::ensure!(
+        saved.session == target_session,
+        "the session of job {job} changed since the turn was recorded"
+    );
+    if let Err(refusal) =
+        config.resume_eligibility(room, adapter, Some(&saved), config.role.as_deref())?
+    {
+        bail!("{}", session_refusal(refusal, job, adapter));
+    }
+    if config.worker_login().is_some() {
+        config.recheck_worker_login(room, &instance)?;
+    }
+    Ok((instance, config))
+}
+
+fn session_refusal(refusal: ResumeRefusal, job: &str, adapter: &str) -> String {
+    match refusal {
+        ResumeRefusal::SessionGone => format!("job {job} has no session"),
+        ResumeRefusal::OtherAccount => format!("job {job} belongs to a different account"),
+        ResumeRefusal::OtherWorkerLogin => {
+            format!("the session of job {job} was saved under another login folder of its account")
+        }
+        ResumeRefusal::OtherRole => {
+            format!("the role of job {job} changed or cannot continue a session")
+        }
+        ResumeRefusal::UnsupportedAdapter => format!("{adapter} cannot resume a headless session"),
+        ResumeRefusal::ContextOverLimit(limit) => format!(
+            "the last context of the session of job {job} ({} tokens) exceeds max_context ({}); \
+             to go on, continue the job without conversation and pass max_context or fresh",
+            limit.fresh.last_context, limit.fresh.max_context
+        ),
+    }
 }
 
 pub(crate) fn resolve_merge_conflict(
@@ -336,6 +603,97 @@ mod tests {
     use std::env;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn a_newer_job_with_the_same_session_cannot_replace_the_selected_worker_login() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config {
+            role: Some("junior".into()),
+            ..Config::default()
+        };
+        let finish = |config: &Config| {
+            jobs.run_sync(
+                "codex",
+                config,
+                "First task",
+                |id| Ok(json!({"id": id, "text": "Done", "session_id": "same-id"})),
+                Value::clone,
+            )
+        };
+        let first = finish(&Config {
+            worker: Some(crate::worker_folders::WorkerCall::login_only(
+                temp.path().join("worker"),
+            )),
+            ..config.clone()
+        })?;
+        let second = finish(&config)?;
+        let id = first["id"].as_str().context("first job")?;
+        let error = config
+            .finished_session(&room, "codex", id, Some("same-id"), true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("another login folder"),
+            "{error}"
+        );
+        let id = second["id"].as_str().context("second job")?;
+        assert_eq!(
+            config.finished_session(&room, "codex", id, Some("same-id"), false)?,
+            "same-id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_checks_the_recorded_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let mut config = Config::default();
+        let mut saved = SessionJob {
+            id: "job".into(),
+            label: "job".into(),
+            agent: "codex".into(),
+            account: None,
+            config_dir: None,
+            session: " ".into(),
+        };
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", None, None)?,
+            Err(ResumeRefusal::SessionGone)
+        );
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::SessionGone)
+        );
+        saved.session = "session".into();
+        saved.account = Some("another".into());
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::OtherAccount)
+        );
+        saved.account = None;
+        config.worker = Some(crate::worker_folders::WorkerCall {
+            login: Some(temp.path().join("other")),
+            ..Default::default()
+        });
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::OtherWorkerLogin)
+        );
+        config.worker = None;
+        let role = call_role(&room, "codex", &config)?.role;
+        let other = if role.name() == "senior" {
+            "junior"
+        } else {
+            "senior"
+        };
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), Some(other))?,
+            Err(ResumeRefusal::OtherRole)
+        );
+        Ok(())
+    }
 
     /// #340: a follow-up on a job hands the CLI the key saved for its account, and a login account
     /// gets none, whether from a file left in its folder or from the caller's environment.
