@@ -602,7 +602,7 @@ impl<'a> Requests<'a> {
 mod tests {
     use roomia_core::{
         instances::Agent,
-        meeting::{Actor, Seat, Setup},
+        meeting::{Actor, Seat, Setup, hands::HandDecision},
     };
     use serde_json::json;
 
@@ -1001,8 +1001,15 @@ mod tests {
             Ok(reply("job-2", "Two.\nROOMIA_RAISE: Second")),
         )
         .1?;
-        Meeting::update(room, &id, Utc::now(), |meeting| {
-            meeting.open_round(Actor::Leader, 2, Utc::now())
+        let now = Utc::now();
+        Meeting::update(room, &id, now, |meeting| {
+            let deferred = [1, 2].map(|seat| HandDecision {
+                seat,
+                action: HandAction::Defer,
+                note: String::new(),
+            });
+            meeting.decide_hands(Actor::Leader, "review", &deferred, now)?;
+            meeting.open_round(Actor::Leader, 2, now)
         })?;
         leader_says(room, &id, "l2", "Go on.")?;
         let (ask, done) = turn(
