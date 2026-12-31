@@ -18,6 +18,31 @@ pub struct Permissions {
     pub capabilities: Capabilities,
 }
 
+/// Takes the shell and the room writes from the role of a guest's call, or refuses the call when
+/// the adapter cannot enforce that. Every attempt of a guest's job goes through here, also one
+/// that resumes it. Without room writes the call always gets the required sandbox.
+pub(crate) fn restrict(
+    account: &str,
+    adapter: Agent,
+    role: Role,
+    capabilities: &mut Capabilities,
+) -> Result<()> {
+    let contract = contract::of(adapter);
+    ensure!(
+        contract.shell_off,
+        "{account} cannot be a meeting guest: {} cannot turn its shell off",
+        contract.adapter
+    );
+    ensure!(
+        role <= Role::Contributor,
+        "{account} cannot be a meeting guest as {role}: a guest runs with at most the {} role",
+        Role::Contributor
+    );
+    capabilities.shell.clear();
+    capabilities.room_writes = false;
+    Ok(())
+}
+
 impl Guest {
     /// Check the adapter resolved for this account against the room's role policy.
     /// Permission to edit only allows preparing changes. [`super::Meeting::add_turn`]
@@ -37,20 +62,14 @@ impl Guest {
             "{account} does not use the {} adapter",
             contract.adapter
         );
-        ensure!(
-            contract.shell_off,
-            "{account} cannot be a meeting guest: {} cannot turn its shell off",
-            contract.adapter
-        );
         let grant = settings.authorize_role(policy, account, contract.adapter, None)?;
         let role = grant.role.min(Role::Contributor);
+        let mut capabilities = policy.of(role).clone();
+        restrict(account, adapter, role, &mut capabilities)?;
         if let Some(limit) = agent_limits::role_lock(contract.adapter, role) {
             bail!("{account} cannot run as {role}: {}", limit.reason);
         }
 
-        let mut capabilities = policy.of(role).clone();
-        capabilities.shell.clear();
-        capabilities.room_writes = false;
         if self.can_edit {
             ensure!(
                 capabilities.scope() == EditScope::Workspace,

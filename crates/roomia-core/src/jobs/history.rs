@@ -308,6 +308,9 @@ impl Jobs {
                 role: job.role,
                 model: job.model,
                 effort: job.effort,
+                // A call that starts from a guest's saved work is marked for review too, but it
+                // is not the guest's own.
+                meeting_guest: job.meeting_guest && job.from_saved.is_none(),
                 // The session is in the folder the job ran with, also when the worker login was
                 // signed in since.
                 worker: Some(job.worker.unwrap_or_default()),

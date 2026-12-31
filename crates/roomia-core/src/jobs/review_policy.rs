@@ -369,6 +369,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_the_guests_own_job_resumes_as_a_guest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // A call from a guest's saved work waits for review too, with the role it was given.
+        for (id, from_saved) in [("guest", None), ("later", Some("guest".to_owned()))] {
+            seated(&jobs, id, 1)?;
+            let mut job = jobs.read(id)?;
+            job.meeting_guest = true;
+            job.from_saved = from_saved;
+            jobs.save(&job)?;
+            let (_, config) = jobs.conflict_author(id)?;
+            assert_eq!(config.meeting_guest, id == "guest", "{id}");
+        }
+        Ok(())
+    }
+
     /// A running junior job that declared `seed.txt` and `own.txt`.
     fn declares_both(jobs: &Jobs, id: &str) -> Result<()> {
         seated(jobs, id, 2)?;

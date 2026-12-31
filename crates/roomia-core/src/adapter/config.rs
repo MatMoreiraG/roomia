@@ -40,6 +40,8 @@ pub struct Config {
     pub role: Option<String>,
     /// Forbid workspace and room writes for this call.
     pub read_only: bool,
+    /// The call is a meeting guest's: it gets no shell and no room writes, whatever its role has.
+    pub meeting_guest: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
     pub effort: Option<Effort>,
@@ -80,6 +82,7 @@ impl Default for Config {
             home: roomia_platform::dirs::home().unwrap_or_default(),
             role: None,
             read_only: false,
+            meeting_guest: false,
             model: None,
             args: Vec::new(),
             effort: None,
@@ -202,14 +205,17 @@ impl Config {
             let home = crate::call_policy::trusted_sandbox_home(room.path(), policy.trusted)?;
             crate::adapters::agy::check_tool_role(role, mode, home)?;
         }
-        // Read-only and deliverables calls force Required in effective_sandbox_mode.
+        // Read-only, meeting guest and deliverables calls force Required in effective_sandbox_mode.
         let cap = policy.of(role);
-        let effective =
-            if self.read_only || cap.scope() != roles::EditScope::Workspace || !cap.network {
-                SandboxMode::Required
-            } else {
-                mode
-            };
+        let effective = if self.read_only
+            || self.meeting_guest
+            || cap.scope() != roles::EditScope::Workspace
+            || !cap.network
+        {
+            SandboxMode::Required
+        } else {
+            mode
+        };
         if policy.trusted {
             check_routing_args(adapter, &self.args, effective)?;
         }
@@ -222,6 +228,23 @@ impl Config {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Takes from the resolved role what this call may not do. Every path that resolves the role
+    /// of a call uses it, so a resumed attempt is as restricted as the first one.
+    pub(super) fn restrict_role(&self, adapter: &str, role: &mut roles::Resolved) -> Result<()> {
+        if self.meeting_guest {
+            crate::meeting::permissions::restrict(
+                self.agent(adapter),
+                crate::instances::Agent::parse(adapter)?,
+                role.role,
+                &mut role.capabilities,
+            )?;
+        }
+        if self.read_only {
+            role.capabilities.restrict_to_read_only();
+        }
+        Ok(())
     }
 
     pub fn apply_role(
