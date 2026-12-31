@@ -1,4 +1,5 @@
 use super::*;
+use roomia_i18n::t;
 
 /// The first three of `total` items on one short line, and how many more there are.
 pub(super) fn first_few(items: impl Iterator<Item = String>, total: usize) -> String {
@@ -13,6 +14,11 @@ pub(super) fn first_few(items: impl Iterator<Item = String>, total: usize) -> St
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
     }
+}
+
+fn shown(files: &[PathBuf]) -> String {
+    let names = files.iter().map(|file| file.display().to_string());
+    first_few(names, files.len())
 }
 
 impl Jobs {
@@ -49,7 +55,30 @@ impl Jobs {
         pending: &PendingMerge,
         from: Option<&str>,
     ) -> Result<Option<String>> {
-        let held = self.rule_reason(job, pending, from)?;
+        let mut held = self.rule_reason(job, pending, from)?;
+        // A guest waits even with review off. Keep the file warning alongside the reason,
+        // including when a send-back or a changed commit already requires another review.
+        if job.meeting_guest
+            && let Some(reason) = &mut held
+        {
+            let worktree = &pending.worktree;
+            let base = from
+                .or(worktree.resolved_on(&pending.head)?)
+                .unwrap_or_else(|| worktree.review_base());
+            let changed = worktree.paths_between(base, &pending.head)?;
+            let mut outside = worktree.undeclared(&job.paths, changed);
+            outside.extend(worktree.left_out_files(&job.paths)?);
+            if !outside.is_empty() {
+                reason.push_str(". ");
+                reason.push_str(
+                    &t(
+                        "jobs.guest_outside_declaration",
+                        "Changed outside the declaration: {files}",
+                    )
+                    .replace("{files}", &shown(&outside)),
+                );
+            }
+        }
         self.with_auto_review(job, pending, from, held)
     }
 
@@ -65,10 +94,6 @@ impl Jobs {
         let room = self.0.parent().context("missing room")?;
         let mode = RoomPolicy::load(room)?.merge.review;
         let worktree = &pending.worktree;
-        let shown = |files: &[PathBuf]| {
-            let names = files.iter().map(|file| file.display().to_string());
-            first_few(names, files.len())
-        };
         if let Some(review) = job.reviews.last() {
             let approved = review
                 .verdict
@@ -386,6 +411,58 @@ mod tests {
     }
 
     #[test]
+    fn guest_review_names_undeclared_changes_even_with_review_off() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        set_review_mode(&room, "none")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let pending = sealed_job(
+            &room,
+            "guest",
+            &["seed.txt", ".gitignore", "extra.txt"],
+            |job| {
+                job.meeting_guest = true;
+            },
+        )?;
+        let why = waits(&jobs, "guest", &pending)?.context("a review")?;
+        assert!(why.contains("meeting guest"), "{why}");
+        assert!(
+            why.contains("outside the declaration: .gitignore, extra.txt"),
+            "{why}"
+        );
+        assert!(!why.contains("seed.txt"), "{why}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_guest_review_keeps_its_receipt_and_has_no_verdict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[merge]\nunanswered_review = 'land'\n",
+        )?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let pending = sealed_job(&room, "guest", &["seed.txt"], |job| {
+            job.meeting_guest = true
+        })?;
+        assert!(waits(&jobs, "guest", &pending)?.is_some());
+        let diff = jobs.review_diff(&room, "guest")?;
+        let receipt = diff["receipt"].as_str().context("receipt")?;
+        let answers = jobs.answer_unanswered(&room, Utc::now(), Some(Path::new("unused")))?;
+        assert!(answers.is_empty(), "{answers:?}");
+        let job = jobs.read("guest")?;
+        assert_eq!(job.status, Status::Review);
+        let review = job.reviews.last().context("a review")?;
+        assert!(review.verdict.is_none());
+        assert_eq!(review.receipt.as_deref(), Some(receipt));
+        Ok(())
+    }
+
+    #[test]
     fn a_guests_approval_counts_only_from_the_user_and_for_its_commit() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (room, _state) = review_room(&temp)?;
@@ -484,20 +561,25 @@ mod tests {
     }
 
     #[test]
-    fn only_the_guests_own_job_resumes_as_a_guest() -> Result<()> {
+    fn a_guest_keeps_its_restrictions_when_starting_from_saved_work() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (room, _state) = review_room(&temp)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
-        // A call from a guest's saved work waits for review too, with the role it was given.
-        for (id, from_saved) in [("guest", None), ("later", Some("guest".to_owned()))] {
+        seated(&jobs, "parent", 1)?;
+        jobs.record_stop(
+            "parent",
+            sample_stop(Utc::now()),
+            Some(sample_work(&room.workspace(), "parent", 1)),
+        )?;
+        for (id, guest) in [("guest", true), ("ordinary", false)] {
             seated(&jobs, id, 1)?;
             let mut job = jobs.read(id)?;
-            job.meeting_guest = true;
-            job.from_saved = from_saved;
+            job.meeting_guest = guest;
             jobs.save(&job)?;
+            jobs.record_from_saved(id, "parent")?;
             let (_, config) = jobs.conflict_author(id)?;
-            assert_eq!(config.meeting_guest, id == "guest", "{id}");
+            assert_eq!(config.meeting_guest, guest, "{id}");
         }
         Ok(())
     }

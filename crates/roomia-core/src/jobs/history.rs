@@ -300,6 +300,18 @@ impl Jobs {
         })
     }
 
+    /// Pin the same job for the session lookup and the guest restrictions. If the exact
+    /// record exists but cannot be read, do not interpret its ID as another job's prefix.
+    pub(crate) fn inherit_guest_restrictions(&self, config: &mut Config) -> Result<()> {
+        if let Continue::Job(id) = &mut config.sessions.continuation {
+            if !self.path(id, "json")?.try_exists()? {
+                *id = self.resolve_id(id)?;
+            }
+            config.meeting_guest |= self.read(id)?.meeting_guest;
+        }
+        Ok(())
+    }
+
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
         let job = self.read(id)?;
         Ok((
@@ -308,9 +320,8 @@ impl Jobs {
                 role: job.role,
                 model: job.model,
                 effort: job.effort,
-                // A call that starts from a guest's saved work is marked for review too, but it
-                // is not the guest's own.
-                meeting_guest: job.meeting_guest && job.from_saved.is_none(),
+                // The checkout's starting point does not lift the job's guest restrictions.
+                meeting_guest: job.meeting_guest,
                 // The session is in the folder the job ran with, also when the worker login was
                 // signed in since.
                 worker: Some(job.worker.unwrap_or_default()),
@@ -647,6 +658,7 @@ impl Jobs {
         }
         job.agent = agent.into();
         job.phase = None;
+        job.meeting_guest |= config.meeting_guest;
         job.account = Some(account.to_owned());
         job.config_dir = config_dir;
         job.role = config.role.clone().map(crate::roles::canonical_owned);
@@ -1110,6 +1122,29 @@ mod tests {
         assert!(record.get("shell_deviations").is_none(), "{record}");
         assert!(jobs.view(&job, 0)?.get("shell_deviations").is_none());
         assert!(job.warnings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_continued_guest_session_keeps_the_new_job_in_guest_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(&jobs.0)?;
+        let guest = Config {
+            meeting_guest: true,
+            ..Config::default()
+        };
+        jobs.save(&Job::running("guest".into(), "codex", &guest, "edit", 1))?;
+        seated(&jobs, "next", 1)?;
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Job("gue".into());
+        jobs.inherit_guest_restrictions(&mut config)?;
+        assert_eq!(config.sessions.continuation, Continue::Job("guest".into()));
+        assert!(config.meeting_guest);
+        jobs.attempt_with("next", "codex", &config, &BTreeMap::new())?;
+        assert!(jobs.read("next")?.meeting_guest);
+        fs::write(jobs.path("guest", "json")?, "{")?;
+        assert!(jobs.inherit_guest_restrictions(&mut config).is_err());
         Ok(())
     }
 

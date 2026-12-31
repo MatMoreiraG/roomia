@@ -461,6 +461,7 @@ fn run_call(
         bail!("{reason}");
     }
     let mut config = config.clone();
+    jobs.inherit_guest_restrictions(&mut config)?;
     if !role_policy.trusted {
         // A queued call may have been configured before trust or account state changed.
         if let Some(dir) = &config.config_dir {
@@ -526,11 +527,7 @@ fn run_call(
     let can_commit = capabilities.can.contains(&roles::Action::Commit);
     let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
     // A meeting guest edits only in a checkout of its own, also when a call resumes its job.
-    let guest_edit = writes_workspace
-        && (config.meeting_guest
-            || jobs.is_meeting_guest(&job)
-            || matches!(&config.sessions.continuation,
-                Continue::Job(parent) if jobs.is_meeting_guest(parent)));
+    let guest_edit = writes_workspace && (config.meeting_guest || jobs.is_meeting_guest(&job));
     let mut fallback_warning = None;
     // `from_saved` (C13): the checkout starts from another job's saved work, or the call is
     // refused; it never falls back to a clean checkout.

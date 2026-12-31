@@ -517,6 +517,7 @@ impl Jobs {
             .context("[merge] unanswered_after is too long")?;
         let due = |job: &Job| {
             job.status == Status::Review
+                && !(job.meeting_guest && choice == UnansweredReview::Land)
                 && job.reviews.last().is_some_and(|review| {
                     review.verdict.is_none() && now - review.requested >= after
                 })
