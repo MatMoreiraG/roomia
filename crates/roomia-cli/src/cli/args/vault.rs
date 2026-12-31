@@ -1,6 +1,33 @@
 use std::path::PathBuf;
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
+
+/// The pages `vault rebuild` writes.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PageCategory {
+    /// Day pages (`bulletin/`).
+    Days,
+    /// Agent pages (`agents/`).
+    Agents,
+}
+
+/// The notes `vault garden` writes.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GardenCategory {
+    /// Stubs, never written.
+    Empty,
+    /// Written notes queued again.
+    Stale,
+}
+
+/// The notes `vault review` reviews.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ReviewCategory {
+    /// Never reviewed.
+    Never,
+    /// Changed since their last review.
+    Changed,
+}
 
 #[derive(Subcommand)]
 pub(crate) enum VaultAction {
@@ -64,7 +91,11 @@ pub(crate) enum VaultAction {
         apply: bool,
     },
     /// Write the day pages (`bulletin/`) and agent pages (`agents/`) again from the sessions.
-    Rebuild,
+    Rebuild {
+        /// Only these pages (days, agents); both when omitted.
+        #[arg(long = "category", value_name = "KIND", value_delimiter = ',')]
+        categories: Vec<PageCategory>,
+    },
     /// Link mentions of note names into `[[wikilinks]]` with the vault's term table. Without
     /// `--apply` nothing is written.
     Link {
@@ -98,6 +129,9 @@ pub(crate) enum VaultAction {
         /// Only notes whose source is under PATH (a file or folder of the workspace).
         #[arg(long, value_name = "PATH")]
         only: Option<PathBuf>,
+        /// Only these notes (empty, stale); both when omitted. Applied before `--count`.
+        #[arg(long = "category", value_name = "KIND", value_delimiter = ',')]
+        categories: Vec<GardenCategory>,
         /// Print the prompt batch N (1 is the first listed) would send; nothing is sent.
         #[arg(long, value_name = "N", conflicts_with = "apply")]
         packet: Option<usize>,
@@ -118,7 +152,9 @@ pub(crate) enum VaultAction {
         /// Does nothing while `garden_daily_tokens` is 0.
         #[arg(
             long,
-            conflicts_with_all = ["plan", "apply", "only", "packet", "count", "agent", "model"]
+            conflicts_with_all = [
+                "plan", "apply", "only", "categories", "packet", "count", "agent", "model"
+            ]
         )]
         auto: bool,
     },
@@ -130,6 +166,9 @@ pub(crate) enum VaultAction {
         /// Call the reviewer and file the scores in vault-reviews.jsonl.
         #[arg(long)]
         apply: bool,
+        /// Only these notes (never, changed); both when omitted. Applied before `--count`.
+        #[arg(long = "category", value_name = "KIND", value_delimiter = ',')]
+        categories: Vec<ReviewCategory>,
         /// Only the first N pending notes (all when omitted).
         #[arg(long, value_name = "N")]
         count: Option<usize>,

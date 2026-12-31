@@ -1,9 +1,8 @@
-//! The Settings window, opened from the gear at the foot of the sidebar. It is its own GPUI
-//! window and entity; the main window keeps showing the room. One page per file. Saves go
-//! through roomia-core, which checks the content and refuses to overwrite edits made on disk
-//! since the read (`roomia_core::settings`; `roomia_core::profile::custom` for Room). The main
-//! window shares theme reloads with this window, which also watches settings.json and the Room
-//! page's files.
+//! The Settings overlay, opened from the gear at the foot of the sidebar. It renders as an in-app
+//! modal over the main window so the room stays behind it. One page per file. Saves go through
+//! roomia-core, which checks the content and refuses to overwrite edits made on disk since the
+//! read (`roomia_core::settings`; `roomia_core::profile::custom` for Room). The main window shares
+//! theme reloads with this view, which also watches settings.json and the Room page's files.
 
 use std::{
     collections::BTreeSet,
@@ -13,10 +12,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, deferred, div,
-    prelude::*, px, size,
+    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, SharedString, Styled, Task, Window, deferred, div,
+    prelude::*, px,
 };
 use roomia_core::{
     profile::{
@@ -36,7 +34,10 @@ use super::{
     settings_controls::{
         self, CheckboxEvent, DropdownEvent, GroupEvent, NumberEvent, OrderedListEvent, SwitchEvent,
     },
-    widgets::{Fonts, Icon, apply_appearance, button, hsla, icon, menu_card, toggle, wrapped_tip},
+    widgets::{
+        Fonts, Icon, button, card_shadow, hsla, icon, menu_card, modal_backdrop, toggle,
+        wrapped_tip,
+    },
 };
 use crate::{
     state::{
@@ -78,7 +79,9 @@ mod sources;
 mod trust;
 mod words;
 
-pub(super) const FILE_PAGE_INSET: f32 = 24.0;
+pub(super) use shell::{AppFocusTarget, resolve_app_focus};
+
+pub(super) const FILE_PAGE_INSET: f32 = 20.0;
 
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
@@ -197,7 +200,12 @@ pub struct SettingsWindow {
     /// An update check is running.
     checking_updates: bool,
     pub(super) fonts: Fonts,
-    applied_appearance: Option<WindowBackgroundAppearance>,
+    /// Root focus handle for the overlay; catches Escape before nested children when active.
+    root_focus: gpui::FocusHandle,
+    /// The overlay or a nested layer just settled and must take focus on the next render.
+    focus_root: bool,
+    /// True while another app-level overlay (such as Accounts or approvals) sits above Settings.
+    covered: bool,
     dropdown: Dropdown,
     /// Takes the keys while a setting's choice list is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
@@ -239,9 +247,13 @@ impl SettingsWindow {
         ];
         let main_rooms = start.main.upgrade().map(|main| {
             cx.observe(&main, |settings, main, cx| {
-                settings.hidden_rooms = main.read(cx).hidden_room_labels();
-                settings.known.rooms = main.read(cx).known_room_folders();
-                if settings.view.sub == SubTab::AppAndRooms
+                let main = main.read(cx);
+                settings.hidden_rooms = main.hidden_room_labels();
+                settings.known.rooms = main.known_room_folders();
+                let selected = main.shell.selected().map(Path::to_owned);
+                if settings.room != selected {
+                    settings.show_room(selected, cx);
+                } else if settings.view.sub == SubTab::AppAndRooms
                     || (settings.view.tab == Tab::Room && settings.room.is_none())
                 {
                     cx.notify();
@@ -285,7 +297,9 @@ impl SettingsWindow {
             update_check: None,
             checking_updates: false,
             fonts: start.fonts,
-            applied_appearance: None,
+            root_focus: cx.focus_handle(),
+            focus_root: true,
+            covered: false,
             dropdown: Dropdown::default(),
             menu_focus: cx.focus_handle(),
             settings_input_focus: cx.focus_handle(),
@@ -304,30 +318,32 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let transparent = self.theme.transparency.enabled;
-        apply_appearance(window, &mut self.applied_appearance, transparent);
-        if self.focus_senior {
-            self.focus_senior = false;
-            self.senior_focus.focus(window, cx);
-        }
-        if self.focus_untrust {
-            self.focus_untrust = false;
-            self.untrust_focus.focus(window, cx);
-        }
+        self.sync_inner_focus(window, cx);
         let theme = self.theme.clone();
         div()
+            .id("settings-window-root")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .bg(hsla(theme.colors.base))
             .font(self.fonts.ui.clone())
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
+            .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_capture_key_down(event, window, cx)
+            }))
             .child(self.page_view(window, cx))
             .children(self.menu_backdrop(cx))
-            .children(self.senior_modal(cx))
-            .children(self.untrust_modal(cx))
+            .children(
+                self.senior_modal(cx)
+                    .map(|dialog| super::widgets::dialog_layer(&theme, "senior-enter", dialog)),
+            )
+            .children(
+                self.untrust_modal(cx)
+                    .map(|dialog| super::widgets::dialog_layer(&theme, "untrust-enter", dialog)),
+            )
     }
 }
 

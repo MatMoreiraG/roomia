@@ -12,8 +12,9 @@ use std::{
 };
 
 use gpui::{
-    Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, PathBuilder,
-    PathStyle, Pixels, Point, SharedString, TextAlign, Window, fill, point, px, size,
+    Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, Image, ImageFormat,
+    PathBuilder, PathStyle, Pixels, Point, RenderImage, SharedString, TextAlign, Window, fill,
+    point, px, size,
 };
 
 use super::widgets::hsla;
@@ -61,9 +62,16 @@ pub(super) const GHOST_ALPHA: f32 = 0.3;
 
 mod build;
 mod cache;
+mod flight;
 mod map;
 mod paint;
 mod paths;
+mod shape_edges;
+mod shape_labels;
+mod shape_pick;
+mod shape_points;
+mod shape_scene;
+mod streets;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -87,7 +95,7 @@ pub(super) struct EdgeShape {
 }
 
 /// Links of one colour, painted as one path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EdgeBatch {
     pub(super) color: Color,
     edges: Vec<EdgeShape>,
@@ -118,7 +126,7 @@ impl CableDraw {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct NodeDraw {
     at: Vec2,
     radius: f32,
@@ -129,7 +137,7 @@ struct NodeDraw {
     shadow: Option<Color>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct LabelDraw {
     text: SharedString,
     /// Top centre.
@@ -140,12 +148,20 @@ struct LabelDraw {
     backing: Option<Color>,
 }
 
-/// A soft disc behind a folder's notes.
-#[derive(Debug)]
+/// A soft disc of light: behind a folder's notes, or one of the Galaxy's glows.
+#[derive(Clone, Debug)]
 struct Halo {
     at: Vec2,
     radius: f32,
     color: Color,
+}
+
+/// The backdrop of the 3D shape view: a radial gradient from the clear centre to `edge` in the
+/// corners, with faint stars over it.
+#[derive(Debug)]
+struct SkyDraw {
+    edge: Color,
+    star: Color,
 }
 
 /// One region's land at the Map level: its coast rings on screen, outlined (and softly tinted on
@@ -167,12 +183,19 @@ pub(super) struct LandDraw {
 /// Everything one frame of the graph draws, in pixels from the graph's top left, back to front.
 #[derive(Debug, Default)]
 pub(super) struct Scene {
+    /// Shape view only: the backdrop, under everything else.
+    sky: Option<SkyDraw>,
+    /// The Galaxy's two core glows, then the glows along its arms.
+    core_glows: Vec<Halo>,
+    arm_glows: Vec<Halo>,
     /// Map level only: the lands, under everything else.
     lands: Vec<LandDraw>,
     halos: Vec<Halo>,
     folders: Vec<LabelDraw>,
     edges: Vec<EdgeBatch>,
     cables: Vec<CableDraw>,
+    decorative: Rc<Vec<NodeDraw>>,
+    planes: Option<flight::PlaneLayer>,
     nodes: Vec<NodeDraw>,
     labels: Vec<LabelDraw>,
     /// Map level only: region names at their cores, never overlapping, on top.

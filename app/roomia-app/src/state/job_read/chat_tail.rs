@@ -203,7 +203,7 @@ impl ChatTail {
     }
 }
 
-fn text_bytes(item: &ChatItem) -> usize {
+pub(in crate::state) fn text_bytes(item: &ChatItem) -> usize {
     match &item.kind {
         ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => text.len(),
         ChatKind::Command { command, .. } => command.len(),
@@ -214,8 +214,15 @@ fn text_bytes(item: &ChatItem) -> usize {
 
 /// Adds `new` to `items`, replacing in place any item with the same `event_id`, then drops the
 /// oldest items until at most [`MAX_ITEMS`] items and [`MAX_TEXT_BYTES`] bytes of text remain.
-/// The newest item is always kept.
-pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
+/// The newest item is always kept. For a leader transcript, also keep the latest prompt and
+/// reply so a long run of activity cannot evict the conversation.
+/// Returns the exclusive byte limit for recovering evicted records.
+pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) -> Option<u64> {
+    merge_items(items, new);
+    trim_items(items, true)
+}
+
+pub(in crate::state) fn merge_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
     for item in new {
         let slot = item.event_id.as_ref().and_then(|id| {
             items
@@ -227,16 +234,44 @@ pub fn retain_items(items: &mut Vec<ChatItem>, new: Vec<ChatItem>) {
             None => items.push(item),
         }
     }
+}
+
+pub(in crate::state) fn trim_items(items: &mut Vec<ChatItem>, keep_speakers: bool) -> Option<u64> {
     let mut total: usize = items.iter().map(text_bytes).sum();
-    let mut drop = items.len().saturating_sub(MAX_ITEMS);
-    for item in &items[..drop] {
-        total -= text_bytes(item);
+    if items.len() <= MAX_ITEMS && total <= MAX_TEXT_BYTES {
+        return None;
     }
-    while total > MAX_TEXT_BYTES && drop + 1 < items.len() {
-        total -= text_bytes(&items[drop]);
-        drop += 1;
+    let mut prompt = None;
+    let mut reply = None;
+    if keep_speakers
+        && items
+            .last()
+            .is_some_and(|item| item.job_id == super::super::leader_chat::LEADER_JOB)
+    {
+        prompt = items
+            .iter()
+            .rposition(|item| matches!(item.kind, ChatKind::LeaderMessage { .. }));
+        reply = items
+            .iter()
+            .rposition(|item| matches!(item.kind, ChatKind::AgentMessage { .. }));
     }
-    items.drain(..drop);
+    let mut before = None;
+    let mut remaining = items.len();
+    let mut index = 0;
+    items.retain(|item| {
+        let keep = (remaining <= MAX_ITEMS && total <= MAX_TEXT_BYTES)
+            || remaining == 1
+            || Some(index) == prompt
+            || Some(index) == reply;
+        index += 1;
+        if !keep {
+            remaining -= 1;
+            total -= text_bytes(item);
+            before = before.max(Some(item.offset.saturating_add(1)));
+        }
+        keep
+    });
+    before
 }
 
 #[cfg(test)]

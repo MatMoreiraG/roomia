@@ -75,6 +75,59 @@ fn a_dead_holder_already_recovered_once_is_blocked_not_rerun() -> Result<()> {
 }
 
 #[test]
+fn recovery_quotes_the_recorded_end_and_when_the_entry_was_last_alive() -> Result<()> {
+    let fx = Fixture::new()?;
+    let a = fx.pending("a", "a", "a\n")?;
+    let b = fx.pending("b", "b", "b\n")?;
+    let entry = fx.dead_entry("a", EntryState::Testing, &a.head, MAX_RECOVERIES);
+    let path = fx.queue()?.append(&fx.room, &entry)?;
+    touch(
+        &path,
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400),
+    );
+    note_runner_end(fx.room.path(), "a", entry.pid, "ended with\nsignal: 9");
+    // Another runner of the job is not quoted.
+    note_runner_end(fx.room.path(), "a", entry.pid - 1, "returned an error");
+
+    fx.process("b", b);
+    let log = fx.log("a")?;
+    assert!(
+        log.contains(
+            "last seen alive 1970-01-02T00:00:00Z; recorded: ended with signal: 9; recovering"
+        ),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reboot_does_not_count_against_the_recovery_of_an_entry() -> Result<()> {
+    let fx = Fixture::new()?;
+    let a = fx.pending("a", "a", "a\n")?;
+    let b = fx.pending("b", "b", "b\n")?;
+    let queue = fx.queue()?;
+    let mut entry = fx.dead_entry("a", EntryState::Testing, &a.head, MAX_RECOVERIES);
+    entry.boot = jobs::current_boot().map(|boot| boot ^ 1);
+    queue.append(&fx.room, &entry)?;
+    let seen = fx.dir.join("seen");
+    fx.config(&format!(
+        "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'cat {} >> {} 2>/dev/null; true'\n",
+        queue.entries()?.remove(0).display(),
+        seen.display()
+    ))?;
+
+    let second = fx.process("b", b);
+    assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+    assert!(fx.landed(&a.head)?);
+    let log = fx.log("a")?;
+    assert!(log.contains("was stopped by a reboot"), "{log}");
+    // The entry as the rerun held it.
+    let rerun: Entry = serde_json::from_str(&fs::read_to_string(&seen)?)?;
+    assert_eq!(rerun.recovered, MAX_RECOVERIES);
+    Ok(())
+}
+
+#[test]
 fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()> {
     let fx = Fixture::new()?;
     let queue = fx.queue()?;
@@ -96,6 +149,41 @@ fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()>
         .open(&path)?
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
     assert!(!entry.holder_alive(fx.room.path()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_corrupt_or_abandoned_unreadable_entry_is_removed() -> Result<()> {
+    let fx = Fixture::new()?;
+    let queue = fx.queue()?;
+    let mut entry = fx.dead_entry("a", EntryState::Queued, &fx.base, 0);
+    let path = queue.append(&fx.room, &entry)?;
+    let keeps = || -> Result<bool> {
+        let error = read_entry(&path).err().context("the entry was read")?;
+        Ok(keep_unreadable(&path, &error))
+    };
+
+    fs::write(&path, "{")?;
+    assert!(!keeps()?, "corrupt JSON");
+
+    let newer = |entry: &Entry| -> Result<()> {
+        let mut record = serde_json::to_value(entry)?;
+        record["state"] = json!("a_newer_state");
+        Ok(fs::write(&path, serde_json::to_vec(&record)?)?)
+    };
+    newer(&entry)?;
+    assert!(!keeps()?, "a newer state with a dead holder");
+
+    entry.pid = process::id();
+    entry.birth = jobs::process_birth(entry.pid);
+    newer(&entry)?;
+    assert!(keeps()?, "a newer state with a live holder");
+
+    // A link to itself fails to read with an I/O error.
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&path, &path)?;
+    assert!(keeps()?, "an I/O error");
     Ok(())
 }
 
@@ -404,6 +492,37 @@ fn closing_a_job_during_its_recovery_stops_the_landing() -> Result<()> {
     let job = interrupted_job(&jobs)?;
     assert_eq!(job["status"], "done", "{job}");
     assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
+    Ok(())
+}
+
+#[test]
+fn a_refresh_after_a_recovery_landed_waits_for_the_queue_record() -> Result<()> {
+    let fx = Fixture::new()?;
+    interrupted_merge(&fx)?;
+    let jobs = Jobs::new(&fx.room);
+    let pending = PendingMerge::load(&fx.room, INTERRUPTED)?;
+    jobs.record_merge(
+        INTERRUPTED,
+        json!({"state": "blocked", "head": pending.head}),
+    )?;
+    assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+
+    let path = fx.queue()?.entries()?.remove(0);
+    let mut entry = read_entry(&path)?.expect("the dead entry");
+    let candidate = pending.worktree.candidate(&fx.base)?;
+    entry.recovered = 1;
+    entry.source = Some(pending.worktree.merge_source());
+    entry.mark(&path, EntryState::Landing, Some(&candidate), Some(&fx.base))?;
+    pending.worktree.land(&fx.room, &candidate)?;
+
+    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
+    assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+    recover_first(&fx)?;
+    let job = interrupted_job(&jobs)?;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["merge"]["state"], "accepted", "{job}");
+    assert_eq!(job["merge"]["recovered"], true);
+    assert_eq!(job["merge"]["to"], fx.head()?);
     Ok(())
 }
 

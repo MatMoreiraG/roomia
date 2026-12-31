@@ -298,20 +298,13 @@ impl SettingsWindow {
                 };
                 let picked = profile.clone();
                 let id = ElementId::NamedInteger("room-profile".into(), index as u64);
-                div()
-                    .id(id)
-                    .flex_none()
-                    .px(px(s.pad))
-                    .py(px(s.tiny))
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .when(!profile.valid, |el| el.text_color(hsla(c.muted)))
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .child(div().child(name))
+                let content = div()
+                    .child(name)
                     .when_some(profile.reason.clone(), |el, reason| {
                         el.child(div().text_size(px(s.text_small)).child(reason))
-                    })
+                    });
+                settings_controls::menu_row(&self.theme, id, content, chosen)
+                    .when(!profile.valid, |el| el.text_color(hsla(c.muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view.pick_profile(&picked, chosen);
                         this.close_dropdown(cx);
@@ -404,8 +397,7 @@ impl SettingsWindow {
             let rows: Vec<AnyElement> = page
                 .shown_rows()
                 .filter(|(_, row)| !fields::is_advanced(&row.key))
-                .enumerate()
-                .map(|(pos, (index, row))| self.room_setting_row(page, index, pos > 0, row, cx))
+                .map(|(index, row)| self.room_setting_row(page, index, row, cx))
                 .collect();
             return div()
                 .id("settings-rows-Room")
@@ -632,8 +624,8 @@ impl SettingsWindow {
                     .pt(px(s.tiny))
                     .border_t_1()
                     .border_color(hsla(c.line_soft));
-                for (pos, (index, row)) in section.rows.iter().enumerate() {
-                    body = body.child(self.room_setting_row(page, *index, pos > 0, row, cx));
+                for (index, row) in &section.rows {
+                    body = body.child(self.room_setting_row(page, *index, row, cx));
                 }
                 card = card.child(body);
             }
@@ -657,7 +649,6 @@ impl SettingsWindow {
         &self,
         page: &RoomPage,
         index: usize,
-        divider: bool,
         setting: &RoomFieldValue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -716,7 +707,7 @@ impl SettingsWindow {
                 .child(shown)
                 .into_any_element(),
         };
-        self.row_frame(divider, text, reset, control)
+        self.row_frame(text, reset, control)
     }
 }
 

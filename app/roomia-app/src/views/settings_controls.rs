@@ -11,9 +11,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, KeyDownEvent, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, deferred, div,
-    prelude::FluentBuilder, px,
+    App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, deferred,
+    div, prelude::FluentBuilder, px,
 };
 
 use super::widgets::{disclosure, hsla, menu_card, toggle};
@@ -219,23 +219,40 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
         .border_color(hsla(if checked { c.accent_2 } else { c.line }))
         .bg(hsla(if checked { c.accent } else { c.raised }))
         .text_size(px(s.text_small))
-        .text_color(hsla(c.text))
+        .text_color(hsla(c.button_text))
         .when(checked, |el| el.child("✓"))
 }
 
-/// One row of a dropdown menu, accent-colored when selected.
-fn menu_row(theme: &Theme, id: impl Into<ElementId>, label: &str, selected: bool) -> Stateful<Div> {
+/// One row of a dropdown menu around `content`, filled and ticked when selected.
+pub(super) fn menu_row(
+    theme: &Theme,
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    selected: bool,
+) -> Stateful<Div> {
     let c = &theme.colors;
     let s = &theme.sizes;
     div()
         .id(id)
-        .px(px(s.pad_small))
-        .py(px(s.tiny))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(s.icon_gap))
+        .px(px(9.))
+        .py(px(6.))
+        .rounded(px(theme.radii.button))
         .cursor_pointer()
-        .text_size(px(s.text_label))
-        .text_color(hsla(if selected { c.accent_2 } else { c.text }))
-        .hover(|style| style.bg(hsla(c.hover)))
-        .child(label.to_string())
+        .text_size(px(13.))
+        .map(|el| {
+            if selected {
+                el.bg(hsla(c.hover)).text_color(hsla(c.ink))
+            } else {
+                el.text_color(hsla(c.text))
+                    .hover(|style| style.bg(hsla(c.quiet)))
+            }
+        })
+        .child(div().flex_1().min_w_0().child(content))
+        .when(selected, |el| el.child(div().flex_none().child("✓")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -315,8 +332,9 @@ pub fn dropdown_other(
         .rounded(px(theme.radii.button))
         .border_1()
         .border_color(hsla(if open { c.accent } else { c.line }))
+        .bg(hsla(c.raised))
         .cursor_pointer()
-        .text_size(px(s.text_label))
+        .text_size(px(13.))
         .text_color(hsla(c.text))
         .hover(|style| style.bg(hsla(c.hover)))
         .child(shown)
@@ -332,7 +350,7 @@ pub fn dropdown_other(
         let row = menu_row(
             theme,
             SharedString::from(format!("{id}-choice-{index}")),
-            &choice.label,
+            choice.label.clone(),
             selected,
         );
         menu = menu.child(activatable(
