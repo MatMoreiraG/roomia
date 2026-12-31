@@ -2,19 +2,22 @@
 //! damaged file.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use roomia_i18n::t;
 use roomia_platform::fs::FileLock as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::{Meeting, Setup, Status};
 use crate::{
-    room::{atomic_write, warn_corrupt},
+    jobs::Jobs,
+    room::{Room, atomic_write, warn_corrupt},
     state::{UnlockOnDrop, digest},
 };
 
@@ -81,7 +84,7 @@ impl Meeting {
         now: DateTime<Utc>,
         change: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<(Self, R)> {
-        let _lock = lock(room)?;
+        let meeting_lock = lock(room)?;
         let (mut meeting, original) = read(room, id)?;
         let previous = meeting.status;
         let result = change(&mut meeting)?;
@@ -95,7 +98,39 @@ impl Meeting {
             atomic_write(&path.with_file_name(copy), &original)?;
         }
         atomic_write(&path, &serde_json::to_vec_pretty(&meeting)?)?;
+        // Guest edit submission locks jobs before meetings. Release this lock before
+        // touching jobs, and only close conversations after the conclusion is durable.
+        drop(meeting_lock);
+        if previous == Status::Running
+            && meeting.status != Status::Running
+            && let Err(error) = meeting.release_guests(room)
+        {
+            eprintln!(
+                "roomia: {}: {error:#}",
+                t(
+                    "meeting.guest_release_failed",
+                    "Could not end all guest conversations for meeting {id}"
+                )
+                .replace("{id}", id)
+            );
+        }
         Ok((meeting, result))
+    }
+
+    fn release_guests(&self, room: &Path) -> Result<()> {
+        let ids: BTreeSet<_> = self.guest_jobs().map(|(_, id)| id).collect();
+        if ids.is_empty() || !room.join("jobs").try_exists()? {
+            return Ok(());
+        }
+        let jobs = Jobs::new(&Room::open(room)?);
+        let mut failures = Vec::new();
+        for id in ids {
+            if let Err(error) = jobs.end_guest_conversation(id) {
+                failures.push(format!("{id}: {error:#}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join(", "));
+        Ok(())
     }
 
     /// Every meeting of the room. A room without meetings lists none.

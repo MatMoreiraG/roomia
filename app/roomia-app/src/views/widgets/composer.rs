@@ -51,6 +51,11 @@ pub enum AttachEvent {
     Browse,
 }
 
+/// Whether an edit changed the draft text, even when its byte length stayed the same.
+fn text_changed(previous: &str, current: &str) -> bool {
+    previous != current
+}
+
 /// Applies validated room-relative `@path` references at the current selection of `state`.
 /// Returns `false` without mutating `state` when disabled or when no valid paths remain.
 fn apply_attachment_to_state(state: &mut ComposerState, relative_paths: &[String]) -> bool {
@@ -403,12 +408,12 @@ impl Composer {
             alt: stroke.modifiers.alt,
             platform: stroke.modifiers.platform,
         };
-        let prev_text_len = self.state.text().len();
+        let prev_text = self.state.text().to_owned();
         match self.state.handle_key(&stroke.key, mods) {
             ComposerAction::Ignored => {}
             ComposerAction::Changed => {
                 self.keep_cursor_visible = true;
-                if self.state.text().len() != prev_text_len {
+                if text_changed(&prev_text, self.state.text()) {
                     window.notify_text_input_changed(&self.focus_handle);
                     cx.emit(ComposerEvent::Changed);
                 } else {
@@ -1570,6 +1575,25 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_enter_over_one_selected_character_changes_the_text() {
+        let mut state = ComposerState::with_text("a");
+        state.set_selected_range(0..1, false);
+        let previous = state.text().to_owned();
+        let action = state.handle_key(
+            "enter",
+            KeyModifiers {
+                shift: true,
+                control: false,
+                alt: false,
+                platform: false,
+            },
+        );
+        assert!(matches!(action, ComposerAction::Changed));
+        assert_eq!(state.text(), "\n");
+        assert!(text_changed(&previous, state.text()));
+    }
 
     #[test]
     fn context_counts_distinguish_zero_from_missing_data() {
