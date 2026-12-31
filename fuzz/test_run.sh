@@ -22,6 +22,8 @@ expect() {
 line='echo "#12: cov: 3 ft: 4 corp: 5 secret"'
 expect 0 'no crash, hang or memory over the limit, but under the 8' "$line"
 expect 1 FAILED "$line; echo secret >&2; exit 77"
+expect 1 FAILED "$line; echo secret > $tmp/fuzz/timeout-abc; exit 70"
+[[ $said == *"exit code 70"*"1 timeout"* ]]
 expect 1 FAILED "$line; kill -SEGV \$\$"
 expect 1 FAILED 'echo secret'
 echo ok
