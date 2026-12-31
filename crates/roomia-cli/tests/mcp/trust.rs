@@ -97,13 +97,9 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     let alias = dir.path().join("room-alias");
     std::os::unix::fs::symlink(room.path(), &alias)?;
-    let trusted = cli(&room, dir.path()).arg("trust").arg(alias).output()?;
-    assert!(
-        trusted.status.success(),
-        "{}: {}",
-        trusted.status,
-        String::from_utf8_lossy(&trusted.stderr)
-    );
+    // `roomia trust` needs the user's own terminal, which a test does not have.
+    let _state = TestStateHome::set(dir.path().join("state"));
+    roomia_core::trust::set(&alias, true)?;
     let listed = cli(&room, dir.path()).args(["trust", "--list"]).output()?;
     assert_eq!(
         String::from_utf8(listed.stdout)?.trim(),

@@ -196,7 +196,7 @@ pub(crate) enum Action {
         #[arg(long)]
         yes: bool,
     },
-    /// Trust a workspace or list trusted workspaces.
+    /// Trust a workspace (only from your own terminal) or list trusted workspaces.
     Trust {
         /// Workspace to trust; defaults to the room workspace or the current folder.
         #[arg(conflicts_with = "list")]

@@ -566,7 +566,7 @@ fn run_capped(
         .open(backlog.join(".worker.lock"))?;
     let _worker_lock = lock_worker(lock)?;
     if !trust::is_trusted(room)? {
-        eprintln!("{}; ignoring backlog.verify", trust::notice(room));
+        eprintln!("{}; ignoring backlog.verify", trust::user_notice(room));
     }
     let started = Instant::now();
     let stopping = || stop() || max_duration.is_some_and(|limit| started.elapsed() >= limit);

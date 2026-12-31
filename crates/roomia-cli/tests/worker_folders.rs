@@ -119,7 +119,8 @@ impl Fixture {
             fs::write(&path, script)?;
             roomia_core::make_test_program(&path)?;
         }
-        fixture.ok(&["trust"])?;
+        // `roomia trust` needs the user's own terminal, which a test does not have.
+        roomia_core::trust::set(&fixture.room.workspace(), true)?;
         Ok(fixture)
     }
 
