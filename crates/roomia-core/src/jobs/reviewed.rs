@@ -149,7 +149,7 @@ impl NextStep {
                  from_saved = \"{id}\""
             ),
             Self::Effort => format!(
-                "raise the effort: call {agent} with a higher effort (and model_reason if it is marked ask), the same \
+                "raise the effort: call {agent} with a higher effort (an ask mark needs user approval), the same \
                  task, summary and notes, with from_saved = \"{id}\""
             ),
             Self::Later => format!(

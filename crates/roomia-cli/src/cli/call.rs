@@ -344,6 +344,9 @@ pub(crate) fn call_command(
     } else if dry_run {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else if let Some(text) = result["text"].as_str() {
+        if let Some(quota) = result["quota"].as_str() {
+            eprintln!("Quota at call: {quota}");
+        }
         if let Some(role) = result["role"].as_str() {
             eprintln!("Role: {role}");
         }

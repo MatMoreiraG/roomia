@@ -1,44 +1,21 @@
 use super::*;
 
-fn answer_caps_request(
+fn answer_request(
     room: &Path,
+    kind: call_approval::Kind,
     answer: call_approval::Answer,
 ) -> std::thread::JoinHandle<Result<call_approval::Request>> {
     let room = room.to_owned();
     std::thread::spawn(move || {
         for _ in 0..3000 {
             let pending = call_approval::pending(&room, Utc::now());
-            if let Some(request) = pending
-                .into_iter()
-                .find(|request| request.kind == call_approval::Kind::Caps)
-            {
+            if let Some(request) = pending.into_iter().find(|request| request.kind == kind) {
                 call_approval::answer(&room, &request.id, answer, "test")?;
                 return Ok(request);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        anyhow::bail!("no caps request was filed")
-    })
-}
-
-fn answer_conversation_request(
-    room: &Path,
-    answer: call_approval::Answer,
-) -> std::thread::JoinHandle<Result<call_approval::Request>> {
-    let room = room.to_owned();
-    std::thread::spawn(move || {
-        for _ in 0..3000 {
-            let pending = call_approval::pending(&room, Utc::now());
-            if let Some(request) = pending
-                .into_iter()
-                .find(|request| request.kind == call_approval::Kind::ConversationLimit)
-            {
-                call_approval::answer(&room, &request.id, answer, "test")?;
-                return Ok(request);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        anyhow::bail!("no conversation request was filed")
+        anyhow::bail!("no {} request was filed", kind.name())
     })
 }
 
@@ -122,7 +99,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
 
     // Denied: refused, naming the limit; the conversation stays open at it.
-    let user = answer_conversation_request(room.path(), call_approval::Answer::Deny);
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::ConversationLimit,
+        call_approval::Answer::Deny,
+    );
     let denied = turn(&first, Some(reason))?;
     let asked = user.join().unwrap()?;
     assert_eq!(asked.kind, call_approval::Kind::ConversationLimit);
@@ -137,7 +118,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     );
 
     // Approved: the limit goes up by the original 1 once, and the turn runs.
-    let user = answer_conversation_request(room.path(), call_approval::Answer::Approve);
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::ConversationLimit,
+        call_approval::Answer::Approve,
+    );
     let approved = turn(&first, Some(reason))?;
     user.join().unwrap()?;
     assert_ne!(approved["result"]["isError"], true, "{approved}");
@@ -291,28 +276,25 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         Ok(content(&refusal).to_owned())
     };
 
-    // A value marked ask needs the written reason. `reason`, about the delegation, is not it.
+    // Denial stops either path, even when the leader supplied a reason.
     for agent in ["codex", "auto"] {
-        let text = refused(agent, json!({"model": "ask-model"}))?;
-        assert!(
-            text.contains(
-                "The model ask-model needs a written reason for codex. Add `model_reason`"
-            ),
-            "{text}"
+        let user = answer_request(
+            room.path(),
+            call_approval::Kind::Model,
+            call_approval::Answer::Deny,
         );
-        let direct = text
-            .lines()
-            .find(|line| line.starts_with("Models of codex marked direct:"));
+        let text = refused(
+            agent,
+            json!({"model": "ask-model", "model_reason": "For context."}),
+        )?;
+        let request = user.join().unwrap()?;
+        assert!(request.detail.contains("ask-model"), "{request:?}");
+        assert_eq!(request.reason.as_deref(), Some("For context."));
         assert!(
-            direct.is_some_and(|line| line.contains("direct-model")),
+            text.contains("DENIED") && text.contains("Pick another row"),
             "{text}"
         );
     }
-    let text = refused("codex", json!({"model": "direct-model", "effort": "low"}))?;
-    assert!(
-        text.contains("The effort low needs a written reason for codex."),
-        "{text}"
-    );
 
     // A blocked value is refused even with a reason and a direct value beside it.
     for (extra, expected) in [
@@ -338,15 +320,20 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         data(&call("codex", extra)?);
     }
 
-    // With a reason the call starts at once and the job keeps the reason. A filed card would
-    // hold the call for 60 s and then refuse it.
+    // The job starts only after approval and keeps the explanation.
     let reason = "The patch crosses two crates.\nUse the model with more context.";
     for mut extra in [
         json!({"model": "ask-model"}),
         json!({"model": "direct-model", "effort": "low"}),
     ] {
         extra["model_reason"] = reason.into();
+        let user = answer_request(
+            room.path(),
+            call_approval::Kind::Model,
+            call_approval::Answer::Approve,
+        );
         let started = data(&call("codex", extra)?);
+        assert_eq!(user.join().unwrap()?.reason.as_deref(), Some(reason));
         let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
         assert_eq!(status["model_reason"], reason, "{status}");
     }
@@ -385,6 +372,12 @@ fn menu_fixture(home: &Path) -> Result<Room> {
         &home.join("codex"),
         &format!(
             r#"#!/bin/sh
+if [ "$1" = app-server ]; then
+    read -r request
+    : > "$HOME/refreshed"
+    echo '{{"id":2,"result":{{"rateLimits":{{"primary":{{"usedPercent":25}}}}}}}}'
+    exit 0
+fi
 : > '{}'
 echo '{{"type":"thread.started","thread_id":"fixture"}}'
 echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Finished."}}}}'
@@ -429,36 +422,42 @@ fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result
     };
 
     // A named agent gets its own rows: the model marked ask says so, the blocked one is left out
-    // and the unmarked one is only counted.
+    // and the unmarked one also gets an unrated row.
+    menu(json!({"agent": "codex", "dry_run": true}))?;
+    assert!(!home.join("refreshed").exists());
     let named = menu(json!({"agent": "codex"}))?;
     assert_eq!(agents(&named), BTreeSet::from(["codex".to_owned()]));
     let rows = named["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{named}");
+    assert_eq!(rows.len(), 3, "{named}");
     let direct = &rows[menu_row(&named, "direct-model")? as usize - 1];
     assert_eq!(direct["effort"], "high");
-    assert_eq!(direct["note"], "not tested");
+    assert_eq!(direct["score"], "unrated");
+    assert!(
+        direct["left"].as_str().unwrap().starts_with("75%"),
+        "{direct}"
+    );
     assert!(direct.get("ask").is_none(), "{direct}");
     let ask = &rows[menu_row(&named, "ask-model")? as usize - 1];
     assert_eq!(ask["ask"], true, "{ask}");
     let text = named.to_string();
     assert!(!text.contains("blocked-model"), "{text}");
-    assert!(!text.contains("other-model"), "{text}");
-    assert!(
-        named["more"]
-            .as_str()
-            .is_some_and(|more| more.contains("1 more model of codex needs a reason")),
-        "{named}"
-    );
-
-    // The kind is guessed from the task. Without results nothing is recommended.
+    assert!(text.contains("other-model"), "{text}");
+    assert!(home.join("refreshed").exists());
+    // Without test results price and quota decide the recommendation.
     assert_eq!(named["category"], "analyze");
     assert_eq!(named["level"], 2);
     assert_eq!(named["guessed"], true);
-    assert_eq!(named["note"], "no test results yet for analyze level 2");
-    assert!(rows.iter().all(|row| row.get("rec").is_none()), "{named}");
-    let told = menu(json!({"agent": "codex", "category": "plan", "level": 3}))?;
+    assert_eq!(named["note"], "no rated choices for analyze");
+    assert_eq!(
+        rows.iter().filter(|row| row["rec"] == true).count(),
+        1,
+        "{named}"
+    );
+    let told = menu(json!({"agent": "codex", "category": "plan", "level": 3, "score": 8}))?;
     assert_eq!(told["category"], "plan");
     assert_eq!(told["level"], 3);
+    assert_eq!(told["score"], 8);
+    assert_eq!(told["rows"].as_array().unwrap().len(), 3);
     assert_eq!(told["guessed"], false);
 
     // `auto`, or no agent, gets the rows of every agent.
@@ -469,7 +468,7 @@ fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result
     // The command line prints the same rows as a table.
     let output = cli(&room, home)
         .args(UNNAMED_CALL)
-        .args(["codex", "Review the patch"])
+        .args(["codex", "Review the patch", "--score", "8"])
         .output()?;
     let table = String::from_utf8(output.stdout)?;
     assert!(
@@ -477,6 +476,7 @@ fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(table.contains("minimum 8/10"), "{table}");
     assert!(
         table.contains("category analyze, level 2 (guessed; pass category and level to change)"),
         "{table}"
@@ -484,7 +484,7 @@ fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result
     assert!(
         table
             .lines()
-            .any(|line| line.contains("ask-model") && line.ends_with("needs a reason")),
+            .any(|line| line.contains("ask-model") && line.ends_with("needs user approval")),
         "{table}"
     );
 
@@ -528,19 +528,28 @@ fn a_pick_starts_its_row_and_a_row_that_no_longer_holds_returns_a_new_menu() -> 
         ("codex".to_owned(), model.to_owned(), effort)
     };
 
-    // A row marked ask needs a written reason, and then starts as it stands.
+    // A picked row uses the same approval path as a named choice.
     let menu = data(&call(json!({"model": null}))?);
     let ask = menu_row(&menu, "ask-model")?;
-    let refused = call(json!({"menu": menu["menu"], "pick": ask}))?;
-    assert_eq!(refused["result"]["isError"], true, "{refused}");
-    assert!(
-        content(&refused).contains("The model ask-model needs a written reason for codex."),
-        "{refused}"
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::Model,
+        call_approval::Answer::Deny,
     );
+    let refused =
+        call(json!({"menu": menu["menu"], "pick": ask, "model_reason": "It needs more context."}))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(content(&refused).contains("DENIED"), "{refused}");
+    assert!(user.join().unwrap()?.detail.contains("effort high"));
     assert_eq!(job_records(&room)?, 0);
-    let picked = data(&call(json!({
-        "menu": menu["menu"], "pick": ask, "model_reason": "It needs more context.",
-    }))?);
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::Model,
+        call_approval::Answer::Approve,
+    );
+    let picked = data(&call(json!({"menu": menu["menu"], "pick": ask}))?);
+    assert!(user.join().unwrap()?.reason.is_none());
+    assert_eq!(picked["quota"], "5 h 10%, weekly 20% used");
     assert_eq!(model_of(&picked)?, row("ask-model"));
 
     // A direct row needs none.
@@ -589,14 +598,7 @@ fn a_pick_starts_its_row_and_a_row_that_no_longer_holds_returns_a_new_menu() -> 
         "{why}"
     );
     let rows = fresh["rows"].as_array().context("rows")?;
-    let last = rows.last().context("a row")?;
-    assert_eq!(last["agent"], "codex", "{fresh}");
-    assert!(
-        last["left"]
-            .as_str()
-            .is_some_and(|left| left.starts_with("out of quota")),
-        "{fresh}"
-    );
+    assert!(rows.iter().all(|row| row["agent"] != "codex"), "{fresh}");
     assert_eq!(job_records(&room)?, 3);
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
 
@@ -690,7 +692,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     // With the reason, an explicit Deny cancels the call without creating a job.
     let caps_reason = "The log is large.\nInspection takes longer than 15m.";
     args["caps_reason"] = caps_reason.into();
-    let user = answer_caps_request(room.path(), call_approval::Answer::Deny);
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::Caps,
+        call_approval::Answer::Deny,
+    );
     let denied = mcp("call_agent", args.clone())?;
     let asked = user.join().unwrap()?;
     assert_eq!(asked.account, "codex");
@@ -719,7 +725,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     );
 
     args["caps_reason"] = caps_reason.into();
-    let user = answer_caps_request(room.path(), call_approval::Answer::Approve);
+    let user = answer_request(
+        room.path(),
+        call_approval::Kind::Caps,
+        call_approval::Answer::Approve,
+    );
     let started = data(&mcp("call_agent", args.clone())?);
     let asked = user.join().unwrap()?;
     assert_eq!(asked.role.as_deref(), Some("junior"));
@@ -760,7 +770,9 @@ fn above_default_modes_deny_or_take_the_written_reason() -> Result<()> {
         fs::create_dir_all(&config)?;
         fs::write(
             config.join("settings.json"),
-            json!({"above_default": {"codex": mode}}).to_string(),
+            json!({"above_default": {"codex": mode}, "model_permissions": {"accounts": {
+              "codex": {"models": {"default-model":"direct","other-model":"direct"}, "efforts":{"medium":"direct"}}
+            }}}).to_string(),
         )?;
         Ok(())
     };

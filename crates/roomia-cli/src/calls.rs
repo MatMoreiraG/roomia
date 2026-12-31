@@ -8,7 +8,7 @@ use roomia_core::{
     call_approval,
     call_policy::{
         CallPreset, CallVerdict, CapsAbove, Continue, Mode, Notes, PresetOverrides, RoomPolicy,
-        Runner, direct_models, model_verdict, timeout_above_role_limit,
+        Runner, model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance, LoginCheck},
     jobs::{self, Brief, Conversation, Jobs, ReviewWork, Submission},
@@ -183,7 +183,7 @@ fn dispatch(
             };
         }
     }
-    let (kind, row) = match menu_step(&cx, name, &options)? {
+    let (kind, row) = match menu_step(&cx, name, &mut options)? {
         MenuStep::Reply(menu) => return Ok(menu),
         MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started, None),
         MenuStep::Start(kind, row) => (kind, row),
@@ -195,11 +195,14 @@ fn dispatch(
     options.effort.clone_from(&row.effort);
     options.exact = true;
     let error = match run_call(&mut cx, &row.agent, &mut options, &mut started, None) {
+        // A denial or timeout returns control immediately. The leader still has
+        // the menu and can pick another row without another quota refresh.
+        Err(error) if error.is::<call_approval::Refused>() => return Err(error),
         Err(error) if !started => error,
         result => return result,
     };
     // Nothing started. When the row itself is gone, the leader gets the rows there are now;
-    // any other refusal (a missing reason, a role) is the call's own.
+    // any other refusal (a denied approval, a role) is the call's own.
     cx.auto = auto;
     match new_menu(&cx, name, &options, kind) {
         Ok(Some(menu)) if !menu.still_offers(&row) => {
@@ -272,7 +275,7 @@ fn run_call(
         quota_warnings,
         background,
         total,
-        primary_quota: _,
+        primary_quota,
         shell,
         above_reasons,
     } = planned;
@@ -316,6 +319,13 @@ fn run_call(
             });
         return Ok(dry.result(&attempts, preflight, contract, background, warnings));
     }
+    let usage = primary_quota
+        .filter(|_| options.leader.is_some())
+        .map(|quota| {
+            quota
+                .for_model(first.config.model.as_deref())
+                .call_usage(Utc::now())
+        });
     *started = true;
     let result = start_job(
         cx,
@@ -329,6 +339,12 @@ fn run_call(
         &displayed_warnings,
         edit,
     );
+    let result = result.map(|mut reply| {
+        if let Some(usage) = usage {
+            reply["quota"] = usage.into();
+        }
+        reply
+    });
     match (result, read_cards) {
         (Ok(mut result), Some(cards)) => {
             if let Some(object) = result.as_object_mut() {

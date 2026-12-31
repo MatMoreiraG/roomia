@@ -96,7 +96,7 @@ pub fn timeout_above_role_limit(
 pub enum CallVerdict {
     /// Every value the call names is marked Direct: it may run without a reason.
     Direct,
-    /// The call needs a written reason; `reason` names the values that need it.
+    /// The user must approve the values named in `reason`.
     Ask { reason: String },
     /// The call must not run; `reason` says what is blocked.
     Refuse { reason: String },
@@ -146,7 +146,7 @@ pub fn model_verdict(
     let verb = if ask.len() == 1 { "needs" } else { "need" };
     CallVerdict::Ask {
         reason: format!(
-            "The {} {verb} a written reason for {account}.",
+            "The {} {verb} user approval for {account}.",
             ask.join(" and the ")
         ),
     }
@@ -1039,7 +1039,6 @@ pub fn parse_memory(value: &str) -> Result<u64> {
 }
 
 pub struct LeaderPolicy {
-    pub require_model_reason: bool,
     pub max_unread: usize,
     /// `[leader] card_read_minutes`: a leader call to an agent is refused when the leader last
     /// read that agent's card longer ago than this. 0 turns the check off.
@@ -1049,7 +1048,6 @@ pub struct LeaderPolicy {
 impl Default for LeaderPolicy {
     fn default() -> Self {
         Self {
-            require_model_reason: true,
             max_unread: 0,
             card_read_minutes: DEFAULT_CARD_READ_MINUTES,
         }
@@ -1250,10 +1248,9 @@ impl RoomPolicy {
         policy.admission = AdmissionPolicy::take(&mut admission).context("[admission]")?;
         known_fields(&admission, "admission")?;
         policy.admission.max_parallel = policy.merge.max_parallel_gates;
-        let mut leader = field(&mut root, "leader")?.unwrap_or_default();
-        policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
-            .context("[leader]")?
-            .unwrap_or(policy.leader.require_model_reason);
+        let mut leader: toml::Table = field(&mut root, "leader")?.unwrap_or_default();
+        // Older rooms used a written reason. Only model_permissions decides now.
+        leader.remove("require_model_reason");
         policy.leader.max_unread = field(&mut leader, "max_unread")
             .context("[leader]")?
             .unwrap_or(policy.leader.max_unread);
@@ -1554,14 +1551,13 @@ mod tests {
         assert_eq!(
             verdict(&both, Some("Opus"), Some("HIGH")),
             CallVerdict::Ask {
-                reason: "The model Opus and the effort HIGH need a written reason for claude2."
-                    .into()
+                reason: "The model Opus and the effort HIGH need user approval for claude2.".into()
             }
         );
         assert_eq!(
             verdict(&both, Some("opus"), Some("low")),
             CallVerdict::Ask {
-                reason: "The effort low needs a written reason for claude2.".into()
+                reason: "The effort low needs user approval for claude2.".into()
             }
         );
     }

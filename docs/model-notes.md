@@ -1,6 +1,6 @@
 # Model notes
 
-Roomia ships no results. Until you have some, the menu says "not tested" on every row.
+Roomia ships no results. Until you have some, the menu says "unrated" on every row.
 
 Run `roomia scores test --agent NAME --model MODEL` to see the plan. Add `--yes` to spend
 quota and run it, or `--resume --yes` to continue. Results stay on this computer unless you send
@@ -46,19 +46,21 @@ your e-mail.
 
 ## The menu
 
-When a leader calls an agent without naming a model, roomia starts nothing. It answers with a
-menu: the models that could do the task, each with its note, its cost and what is left of its
-quota. The leader picks one. `roomia call` prints the same menu as a table.
+A leader can call without a model to see the available choices. For example,
+`roomia call auto "Fix the parser" --category build --score 8` requests a score of at
+least 8 out of 10. The menu shows the provider, CLI, effort, score, predicted cost and
+remaining quota for each choice. No job starts until the leader picks.
 
-- **What is listed.** Models you marked direct or ask, and models with test results. Blocked ones
-  never show. Models without a mark are only counted.
-- **"needs a reason"** means the call must also say why it wants that model (`model_reason`).
-- **"(recommended)"** marks one row, and only when at least one row has test results for that kind
-  of task. The leader can pick any other.
-- **Cost** is the share of the account's tightest limit the task should use, or "free". It says
-  "unknown" when there are too few earlier jobs to tell.
-- **Order.** The recommended row first, then the cheapest. Accounts out of quota come last, with
-  the time they reset.
+Roomia refreshes stale quota readings automatically. Claude's refresh uses a small paid
+Haiku call. A dry run reads cached quotas only. Blocked models and choices without enough
+quota are left out. Models below the required score in the category are also left out.
+The score uses all measured levels in the category, on a scale from 0 to 10.
+Unrated choices stay visible. If no choices remain, there is nobody to call.
+
+A direct choice needs no model approval. An ask mark on either the model or effort opens
+an approval request. The user has 60 seconds to approve. A denial or timeout lets the
+leader pick another row. An optional `model_reason` appears on the request and stays
+with the job. The reply that starts a job shows the 5 h and weekly usage at call time.
 
 The leader can say what kind of task it is, with `category` and `level` (both explained below).
 If it does not, roomia guesses from the words of the task and says so.
@@ -134,19 +136,14 @@ Writing style, design taste, images and personal advice. A note says nothing abo
 
 ## How the recommended one is chosen
 
-Roomia estimates what giving the task to each model would use up, and recommends the lowest:
+Roomia recommends one qualifying rated choice when possible. Free models come first.
+For paid models, roomia uses measurements from previous jobs to predict the share of
+the remaining quota a call will use. The smallest share wins. Unknown costs come last.
+More remaining quota breaks a tie, followed by name. If all eligible models are unrated,
+roomia applies the same cost and quota rules to them.
 
-- the share of your remaining quota the task should take (nothing for a free model), plus
-- the chance that the delivery is not usable, times the cost of putting that right.
-
-That last cost is set to 3% of the remaining quota. It is a starting guess, not a measurement.
-
-With few tests, the estimate stays closer to one half, and also looks at the same model's results
-one level up or down. A model with no tests at that level is given an even chance, and is marked
-as not tested. It can still be recommended if it is cheap enough.
-
-Models with no quota left are never recommended. Models whose cost is unknown come after all the
-others. When two are equal, the one with more quota left comes first.
+The leader may pick any row. When the user names a model, the leader uses that model
+and the usual permission and quota checks still apply.
 
 ## Where the files are
 

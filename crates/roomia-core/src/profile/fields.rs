@@ -565,15 +565,6 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "A call to an agent is refused when the leader last read its card more than this many minutes ago; 0 turns the check off.",
     },
     RoomField {
-        key: "leader.require_model_reason",
-        section: "leader",
-        label: "Require model override reason",
-        kind: FieldKind::Bool,
-        applies: Applies::Live,
-        default: DefaultValue::Bool(true),
-        help: "Require a reason when calling an agent with a model not marked direct.",
-    },
-    RoomField {
         key: "leader.view",
         section: "leader",
         label: "Leader view",
