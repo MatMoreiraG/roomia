@@ -63,8 +63,7 @@ impl CostBy {
 /// The tokens of `rooms` (name and folder), jobs and ended leader sessions together, over the
 /// last 24 hours and all time.
 pub fn all_rooms_table(rooms: &[(String, PathBuf)], by: GroupBy) -> String {
-    let sessions = leader_usage::sessions_dir().ok();
-    let report = usage::build(rooms, Utc::now(), sessions.as_deref(), &Owners::load());
+    let report = usage::read(rooms, Utc::now(), &Owners::load());
     report_table(&report, by)
 }
 

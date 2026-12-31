@@ -11,7 +11,14 @@ use std::{
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::{
-    accounts, jobs::Status, leader_usage, names::Names, quota, registry::RoomPaths, room::Room,
+    accounts,
+    jobs::Status,
+    leader_usage::{self, LogDirs},
+    leaders,
+    names::Names,
+    quota,
+    registry::RoomPaths,
+    room::Room,
     view,
 };
 
@@ -266,6 +273,36 @@ fn leader_accounts(names: &Names, registered: &[accounts::Account]) -> HashMap<S
         .collect()
 }
 
+/// The report of `rooms` once the sessions that ended in their workspaces are counted, so that
+/// those no `roomia lead` run has recorded are in it too. Writes the rooms' sessions files.
+pub fn read(rooms: &[(String, PathBuf)], now: DateTime<Utc>, owners: &Owners) -> Report {
+    let store = leader_usage::sessions_dir().ok();
+    let uncounted = match (&store, leader_usage::running_leaders()) {
+        (Some(store), Ok(running)) => catch_up(rooms, store, &LogDirs::registered(), &running),
+        _ => rooms.iter().map(|(_, path)| path.clone()).collect(),
+    };
+    assemble(rooms, now, store.as_deref(), owners, &uncounted)
+}
+
+/// Records the ended leader sessions of `rooms` in `store`. Returns the folders of the rooms
+/// whose sessions could not be kept; a room that cannot be opened is left to the report.
+fn catch_up(
+    rooms: &[(String, PathBuf)],
+    store: &Path,
+    dirs: &LogDirs,
+    running: &[leaders::Record],
+) -> HashSet<PathBuf> {
+    let paths = RoomPaths::read();
+    let (folders, opened): (Vec<&PathBuf>, Vec<Room>) = rooms
+        .iter()
+        .filter_map(|(_, path)| Some((path, open_room(path, &paths)?)))
+        .unzip();
+    leader_usage::catch_up_all(store, &opened, dirs, running)
+        .into_iter()
+        .map(|ix| folders[ix].clone())
+        .collect()
+}
+
 /// The report of `rooms` (name and folder) at `now`, with the leader sessions kept in
 /// `sessions`.
 pub fn build(
@@ -274,6 +311,17 @@ pub fn build(
     sessions: Option<&Path>,
     owners: &Owners,
 ) -> Report {
+    assemble(rooms, now, sessions, owners, &HashSet::new())
+}
+
+/// [`build`], with the leader of each room in `uncounted` not known in full.
+fn assemble(
+    rooms: &[(String, PathBuf)],
+    now: DateTime<Utc>,
+    sessions: Option<&Path>,
+    owners: &Owners,
+    uncounted: &HashSet<PathBuf>,
+) -> Report {
     let paths = RoomPaths::read();
     let day = now - TimeDelta::hours(24);
     let mut report = Report::default();
@@ -281,7 +329,8 @@ pub fn build(
     // Rooms of one workspace list the same leader sessions: the totals count each once.
     let mut seen = HashSet::new();
     for (name, path) in rooms {
-        let found = records_of(path, now, day, &paths, sessions, owners);
+        let mut found = records_of(path, now, day, &paths, sessions, owners);
+        found.leader_lost |= uncounted.contains(path);
         let mut usage = Split::default();
         usage.lose(&found);
         report.total.lose(&found);
@@ -563,6 +612,60 @@ mod tests {
         assert_eq!(report.accounts[0].account.as_deref(), Some("work"));
         assert_eq!(report.accounts[0].usage.total().all.tokens, 307);
         assert_eq!(report.unread_rooms, 0);
+    }
+
+    #[test]
+    fn counts_past_sessions_no_leader_run_recorded_and_says_what_is_known() {
+        let dir = crate::canonical_tempdir().unwrap();
+        let a = room(dir.path(), "a");
+        let b = room(dir.path(), "b");
+        let project = dir.path().join("claude/projects/p");
+        fs::create_dir_all(&project).unwrap();
+        for (path, id, tokens) in [(&a, "l1", 7), (&b, "l2", 20)] {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "cwd": Room::open(path).unwrap().workspace(),
+                "timestamp": now().to_rfc3339(),
+                "message": {"id": id, "usage": {"input_tokens": tokens, "output_tokens": 0}}
+            });
+            fs::write(project.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let logs = LogDirs {
+            claude: [dir.path().join("claude")].into(),
+            ..LogDirs::default()
+        };
+        let store = dir.path().join("sessions");
+        let rooms = [
+            ("a".into(), a),
+            ("b".into(), b),
+            ("gone".into(), dir.path().join("gone")),
+        ];
+
+        let uncounted = catch_up(&rooms, &store, &logs, &[]);
+        let report = assemble(&rooms, now(), Some(&store), &Owners::default(), &uncounted);
+
+        assert!(uncounted.is_empty());
+        assert_eq!(report.rooms[0].usage.leader.all.tokens, 7);
+        assert_eq!(report.rooms[1].usage.leader.all.tokens, 20);
+        // The room that is gone leaves the total short, not without a figure.
+        assert_eq!(report.total.leader.all.tokens, 27);
+        assert!(report.total.leader.all.recorded);
+        assert!(report.total.leader.all.unknown);
+        assert_eq!(report.unread_rooms, 1);
+
+        // A store that cannot be written leaves the leader unknown.
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, "").unwrap();
+        let uncounted = catch_up(&rooms[..1], &blocked, &logs, &[]);
+        let report = assemble(
+            &rooms[..1],
+            now(),
+            Some(&blocked),
+            &Owners::default(),
+            &uncounted,
+        );
+        assert!(report.total.leader.all.unknown);
+        assert!(!report.total.leader.all.recorded);
     }
 
     #[test]

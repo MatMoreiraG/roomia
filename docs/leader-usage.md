@@ -82,8 +82,10 @@ sessions named by the room's job records or `costs.log`, `claude -p` and SDK ses
 
 ### When they are counted
 
-`roomia lead` reads the logs before it starts a leader and after the leader exits. A crashed
-leader's session is therefore counted at the latest when the next leader starts in the room.
+`roomia lead` reads the logs before it starts a leader and after the leader exits. The app's
+Usage screen and `roomia cost --all-rooms` read them too, for every room they list, so past
+sessions count without a new leader. A crashed leader's session is therefore counted at the
+latest at the next of these.
 Nothing is added while a session of a running leader is open. When a running leader's session id
 is unknown (Codex), every log of its program in the workspace written since it started waits.
 

@@ -578,13 +578,18 @@ pub fn ended_sessions(file: &Path, room: &Room) -> Vec<EndedSession> {
 /// Count the sessions that ended in the room's workspace since the last time, those of crashed
 /// leaders and of CLIs started without `roomia lead` included.
 pub fn catch_up(room: &Room) -> anyhow::Result<()> {
-    let running: Vec<_> = leaders::running_in(&leaders::directory()?)
+    let running = running_leaders()?;
+    let file = sessions_file(&sessions_dir()?, room);
+    catch_up_from(&file, room, &LogDirs::registered(), &running)
+}
+
+/// The leaders whose sessions have not ended.
+pub fn running_leaders() -> anyhow::Result<Vec<leaders::Record>> {
+    Ok(leaders::running_in(&leaders::directory()?)
         .into_values()
         .flatten()
         .map(|found| found.record)
-        .collect();
-    let file = sessions_file(&sessions_dir()?, room);
-    catch_up_from(&file, room, &LogDirs::registered(), &running)
+        .collect())
 }
 
 /// [`catch_up`] over the logs in `dirs`, into `file`, leaving out what the `running` leaders
@@ -596,21 +601,62 @@ pub fn catch_up_from(
     running: &[leaders::Record],
 ) -> anyhow::Result<()> {
     let workspace = accounts::canonical(&room.workspace());
+    let logs = session_logs(dirs, &BTreeSet::from([workspace.clone()]));
+    count_logs(file, room, &workspace, &logs, running)
+}
+
+/// [`catch_up_from`] for several rooms, listing the logs once, into their files in `dir`.
+/// Returns the positions in `rooms` of those whose sessions could not be kept.
+pub fn catch_up_all(
+    dir: &Path,
+    rooms: &[Room],
+    dirs: &LogDirs,
+    running: &[leaders::Record],
+) -> Vec<usize> {
+    let workspaces: Vec<_> = rooms
+        .iter()
+        .map(|room| accounts::canonical(&room.workspace()))
+        .collect();
+    let logs = session_logs(dirs, &workspaces.iter().cloned().collect());
+    rooms
+        .iter()
+        .zip(&workspaces)
+        .enumerate()
+        .filter_map(|(ix, (room, workspace))| {
+            let file = sessions_file(dir, room);
+            count_logs(&file, room, workspace, &logs, running)
+                .is_err()
+                .then_some(ix)
+        })
+        .collect()
+}
+
+/// Keeps in `file` the new or longer ones of `logs`, each with the folder it started in, that
+/// are sessions of `room`.
+fn count_logs(
+    file: &Path,
+    room: &Room,
+    workspace: &Path,
+    logs: &[(PathBuf, SessionLog)],
+    running: &[leaders::Record],
+) -> anyhow::Result<()> {
     let stored: BTreeMap<String, u64> = crate::state::read_json_lines::<EndedSession>(file)
         .into_iter()
         .map(|session| (session.session_id, session.log_bytes))
         .collect();
     let jobs = job_sessions(room);
-    let found: Vec<_> = session_logs(dirs, &workspace)
-        .into_iter()
+    let found: Vec<_> = logs
+        .iter()
+        .filter(|(cwd, _)| cwd == workspace)
+        .map(|(_, log)| log)
         .filter(|log| !jobs.contains(&log.session_id))
         .filter(|log| {
             stored
                 .get(&log.session_id)
                 .is_none_or(|&bytes| bytes < log.bytes)
         })
-        .filter(|log| !running.iter().any(|leader| holds(leader, log, &workspace)))
-        .filter_map(|log| log.read())
+        .filter(|log| !running.iter().any(|leader| holds(leader, log, workspace)))
+        .filter_map(SessionLog::read)
         .collect();
     if found.is_empty() {
         return Ok(());
@@ -740,14 +786,14 @@ fn children(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
         .map(|entry| entry.path())
 }
 
-/// The logs of the sessions a person ran in `workspace`.
-fn session_logs(dirs: &LogDirs, workspace: &Path) -> Vec<SessionLog> {
+/// The logs of the sessions a person ran in one of `workspaces`, each with that folder.
+fn session_logs(dirs: &LogDirs, workspaces: &BTreeSet<PathBuf>) -> Vec<(PathBuf, SessionLog)> {
     let mut logs: Vec<_> = dirs
         .claude
         .iter()
         .flat_map(|dir| children(&dir.join("projects")))
         .flat_map(|project| children(&project))
-        .filter_map(|path| claude_log(&path, workspace))
+        .filter_map(|path| claude_log(&path, workspaces))
         .collect();
     for dir in &dirs.codex {
         let mut files = Vec::new();
@@ -755,35 +801,34 @@ fn session_logs(dirs: &LogDirs, workspace: &Path) -> Vec<SessionLog> {
         logs.extend(
             files
                 .into_iter()
-                .filter_map(|(_, path)| codex_log(path, workspace)),
+                .filter_map(|(_, path)| codex_log(path, workspaces)),
         );
     }
     logs
 }
 
 /// `projects/PROJECT/SESSION.jsonl`, with the logs in `SESSION/subagents/`.
-fn claude_log(path: &Path, workspace: &Path) -> Option<SessionLog> {
+fn claude_log(path: &Path, workspaces: &BTreeSet<PathBuf>) -> Option<(PathBuf, SessionLog)> {
     if path.extension()? != "jsonl" {
         return None;
     }
     let id = path.file_stem()?.to_str()?;
     // A subagent's log beside the sessions is not a session.
-    if id.starts_with("agent-") || !claude_started_in(path, workspace) {
+    if id.starts_with("agent-") {
         return None;
     }
+    let cwd = claude_started_in(path).filter(|cwd| workspaces.contains(cwd))?;
     let mut files = vec![path.to_owned()];
     files.extend(
         children(&path.with_extension("").join("subagents"))
             .filter(|file| file.extension().is_some_and(|ext| ext == "jsonl")),
     );
-    SessionLog::new("claude", id.to_owned(), files)
+    Some((cwd, SessionLog::new("claude", id.to_owned(), files)?))
 }
 
-/// Whether the session started in `workspace`, and not through the SDK (`claude -p`).
-fn claude_started_in(path: &Path, workspace: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
+/// The folder the session started in; `None` for one started through the SDK (`claude -p`).
+fn claude_started_in(path: &Path) -> Option<PathBuf> {
+    let file = File::open(path).ok()?;
     for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
@@ -794,26 +839,28 @@ fn claude_started_in(path: &Path, workspace: &Path) -> bool {
         let sdk = event["entrypoint"]
             .as_str()
             .is_some_and(|entrypoint| entrypoint.starts_with("sdk"));
-        return !sdk && accounts::canonical(Path::new(cwd)) == workspace;
+        return (!sdk).then(|| accounts::canonical(Path::new(cwd)));
     }
-    false
+    None
 }
 
-/// An interactive rollout whose `session_meta`, its first line, names `workspace`.
-fn codex_log(path: PathBuf, workspace: &Path) -> Option<SessionLog> {
+/// An interactive rollout whose `session_meta`, its first line, names one of `workspaces`.
+fn codex_log(path: PathBuf, workspaces: &BTreeSet<PathBuf>) -> Option<(PathBuf, SessionLog)> {
     let mut line = String::new();
     BufReader::new(File::open(&path).ok()?)
         .read_line(&mut line)
         .ok()?;
     let meta: Value = serde_json::from_str(line.trim()).ok()?;
     let payload = &meta["payload"];
-    if meta["type"] != "session_meta"
-        || !crate::wake_codex::is_interactive(payload)
-        || accounts::canonical(Path::new(payload["cwd"].as_str()?)) != workspace
-    {
+    if meta["type"] != "session_meta" || !crate::wake_codex::is_interactive(payload) {
         return None;
     }
-    SessionLog::new("codex", payload["id"].as_str()?.to_owned(), vec![path])
+    let cwd = accounts::canonical(Path::new(payload["cwd"].as_str()?));
+    if !workspaces.contains(&cwd) {
+        return None;
+    }
+    let log = SessionLog::new("codex", payload["id"].as_str()?.to_owned(), vec![path])?;
+    Some((cwd, log))
 }
 
 #[cfg(test)]

@@ -7,10 +7,7 @@
 use std::{fmt::Display, path::PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
-use roomia_core::leader_usage;
-pub use roomia_core::usage::{
-    AccountFigures, Owners, Report, RoomFigures, Spans, Split, Tally, build,
-};
+pub use roomia_core::usage::{Owners, Report, Spans, Split, Tally};
 
 use super::{room::QuotaStatus, rooms::RoomList};
 
@@ -59,13 +56,7 @@ pub fn read(include_temporary: bool) -> Result<Report, String> {
             (name, row.path)
         })
         .collect();
-    let sessions = leader_usage::sessions_dir().ok();
-    Ok(build(
-        &rooms,
-        Utc::now(),
-        sessions.as_deref(),
-        &Owners::load(),
-    ))
+    Ok(roomia_core::usage::read(&rooms, Utc::now(), &Owners::load()))
 }
 
 /// Whether a quota block's account can be used, as far as its reading says.
@@ -120,7 +111,12 @@ mod tests {
     use std::{collections::HashMap, fs, io::Write, path::Path};
 
     use chrono::TimeDelta;
-    use roomia_core::{adapter::Usage, leader_usage::EndedSession, room::Room};
+    use roomia_core::{
+        adapter::Usage,
+        leader_usage::{self, EndedSession},
+        room::Room,
+        usage::build,
+    };
 
     use super::*;
     use crate::state::room::{QuotaLevel, QuotaWindow};
