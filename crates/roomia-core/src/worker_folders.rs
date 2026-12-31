@@ -161,6 +161,23 @@ pub fn login_dir(account: &str) -> Result<PathBuf> {
     Ok(config_root()?.join(LOGINS).join(account))
 }
 
+/// A private sibling of the worker logins, hidden by the sandbox even when a separate
+/// account directory is writable. A leading dot keeps it out of the account namespace.
+pub fn stage_login() -> Result<tempfile::TempDir> {
+    let root = config_root()?.join(LOGINS);
+    roomia_platform::fs::create_private_dir(&root)?;
+    ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "unsafe worker login directory"
+    );
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".login-");
+    if let Some(private) = roomia_platform::fs::private_dir_permissions() {
+        builder.permissions(private);
+    }
+    Ok(builder.tempdir_in(roomia_platform::fs::canonicalize(&root)?)?)
+}
+
 /// The account whose worker login a call from the config folder `dir` uses (`None` is the
 /// primary one): the registered account, else the built-in agent's name for the primary folder.
 /// A folder that belongs to no account has none.

@@ -550,7 +550,7 @@ fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
 }
 
 /// The files and folders of configuration `cli` obeys in its account folder.
-fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
+pub(crate) fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
     match cli {
         Some("claude") => (
             &[
