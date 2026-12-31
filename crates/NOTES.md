@@ -695,7 +695,9 @@ warning. The app uses the same threshold for the crash folder's volume (#224). S
 App end record (#224, `app/roomia-app/src/crash.rs`): `crash::supervise` runs the window in a
 child of `roomia-app` (marked by `ROOMIA_APP_SUPERVISED`) and the parent writes `-end.md` with the
 signal or code and the stderr tail, using `process::install_forwarding`. It must be called before
-any thread starts. The pid in `app-run.json` is the child's.
+any thread starts. The pid in `app-run.json` is the child's. After a crash or SIGKILL that follows
+an NVRM out-of-memory line in the kernel log, the parent restarts the child once on the integrated
+card (`ROOMIA_APP_GPU_FALLBACK`).
 
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact

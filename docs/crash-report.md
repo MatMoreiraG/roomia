@@ -38,6 +38,12 @@ processes show. The parent only copies stderr through and waits; it records the 
 SIGKILL, then exits with the child's code (128 + the signal for a signal). It passes SIGHUP and
 SIGTERM on to the child and ignores SIGINT and SIGQUIT, which a terminal sends to both.
 
+When the child panics or dies with SIGABRT, SIGBUS, SIGKILL or SIGSEGV, and the kernel logged an
+NVIDIA out-of-memory (`NVRM` with `NV_ERR_NO_MEMORY` or `Out of memory`) during its last 60 s,
+the parent starts it once more with `render.gpu` taken as `integrated` for that run only. The
+settings file is not changed, and `app.log` names the kernel line. There is no restart when
+`journalctl -k` cannot be read.
+
 It records nothing when it dies with the child (a session or cgroup teardown that kills both, a
 power loss); the `-stale.md` report still covers that. Killing only the parent with SIGKILL
 leaves the app running and unwatched. Text written to stderr in the instant before death may be

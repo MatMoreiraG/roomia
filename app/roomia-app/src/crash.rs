@@ -585,10 +585,35 @@ pub fn render_probe(
 /// The first kernel log line that reports a GPU out-of-memory or an Xid, trimmed to 300 chars.
 pub fn gpu_cause_line(log: &str) -> Option<String> {
     log.lines().map(str::trim).find_map(|line| {
-        let nvrm_oom = line.contains("NVRM")
-            && (line.contains("Out of memory") || line.contains("NV_ERR_NO_MEMORY"));
-        (nvrm_oom || line.contains("Xid")).then(|| line.chars().take(300).collect())
+        (is_gpu_oom(line) || line.contains("Xid")).then(|| line.chars().take(300).collect())
     })
+}
+
+/// Whether a kernel log line is the NVIDIA driver reporting that GPU memory ran out.
+fn is_gpu_oom(line: &str) -> bool {
+    line.contains("NVRM")
+        && (line.contains("Out of memory") || line.contains("NV_ERR_NO_MEMORY"))
+}
+
+/// Whether an exit code from [`watch`] is a crash or a kill, not a clean end, a usual error or a
+/// stop the user asked for: a panic (101), or 128 + SIGABRT, SIGBUS, SIGKILL or SIGSEGV.
+fn crashed(code: i32) -> bool {
+    matches!(code, 101 | 134 | 135 | 137 | 139)
+}
+
+/// The GPU out-of-memory line the kernel logged in the last minute of a run begun at `started`.
+/// `None` also when the journal cannot be read.
+fn recent_gpu_oom(started: DateTime<Utc>) -> Option<String> {
+    let since = started.max(Utc::now() - chrono::Duration::seconds(60));
+    let mut args = ["-k", "--no-pager", "-q", "--since"]
+        .map(str::to_owned)
+        .to_vec();
+    args.push(format!("@{}", since.timestamp()));
+    let log = run_capped("journalctl", &args, PROBE_TIMEOUT).ok()?;
+    log.lines()
+        .map(str::trim)
+        .find(|line| is_gpu_oom(line))
+        .map(|line| line.chars().take(300).collect())
 }
 
 /// Runs a command with a timeout and returns its stdout, or one line saying what went wrong.
@@ -1293,6 +1318,8 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Set by the parent on the child it starts, so the child runs the app.
 const SUPERVISED: &str = "ROOMIA_APP_SUPERVISED";
+/// Set by the parent on a child it restarts after a GPU out-of-memory, to the kernel's line.
+const GPU_FALLBACK: &str = "ROOMIA_APP_GPU_FALLBACK";
 /// How much of the child's stderr the parent keeps.
 const STDERR_TAIL: usize = 8 * 1024;
 /// How long the parent waits for the rest of stderr after the child ended. A process the app
@@ -1304,26 +1331,49 @@ const STDERR_DRAIN: Duration = Duration::from_millis(500);
 /// returns, and exits as the child did (128 + the signal for a signal). If the child cannot be
 /// started, this returns and the app runs unwatched.
 ///
+/// A child that crashed or was killed right after the GPU ran out of memory is started once
+/// more; in that second child this returns the kernel's line, and the app must use the
+/// integrated card. Otherwise it returns `None`.
+///
 /// Call from `main` before anything starts a thread.
-pub fn supervise() {
+pub fn supervise() -> Option<String> {
     if std::env::var_os(SUPERVISED).is_some() {
+        let fallback = std::env::var(GPU_FALLBACK).ok();
         // SAFETY: `main` calls this before any thread starts. Removed, so that a roomia-app
-        // started by this one is watched too.
-        unsafe { std::env::remove_var(SUPERVISED) };
-        return;
+        // started by this one is watched too, on its own choice of card.
+        unsafe {
+            std::env::remove_var(SUPERVISED);
+            std::env::remove_var(GPU_FALLBACK);
+        }
+        return fallback;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return None;
     };
-    let mut command = Command::new(exe);
-    command
-        .args(std::env::args_os().skip(1))
-        .env(SUPERVISED, "1");
+    let command = || {
+        let mut command = Command::new(&exe);
+        command
+            .args(std::env::args_os().skip(1))
+            .env(SUPERVISED, "1");
+        command
+    };
     // A stop sent to this process alone must reach the app, not orphan it.
     if let Err(error) = roomia_platform::process::install_forwarding() {
         eprintln!("Could not forward stop signals to the app: {error}");
     }
-    match watch(command, state_dir().as_deref()) {
+    let dir = state_dir();
+    let started = Utc::now();
+    let mut ended = watch(command(), dir.as_deref());
+    if let Ok(code) = ended
+        && crashed(code)
+        && let Some(line) = recent_gpu_oom(started)
+    {
+        eprintln!("gpu: out of memory, restarting once on the integrated card");
+        let mut again = command();
+        again.env(GPU_FALLBACK, line);
+        ended = watch(again, dir.as_deref());
+    }
+    match ended {
         Ok(code) => std::process::exit(code),
         // With the handlers above still installed, SIGTERM would be swallowed: give up.
         Err(error) => {
@@ -1997,6 +2047,19 @@ mod tests {
                 .len(),
             300
         );
+    }
+
+    #[test]
+    fn only_a_crash_or_a_kill_can_restart_the_app() {
+        // A panic, SIGABRT, SIGBUS, SIGKILL and SIGSEGV.
+        for code in [101, 134, 135, 137, 139] {
+            assert!(crashed(code), "{code}");
+        }
+        // A clean end, usual errors, SIGHUP, SIGINT and SIGTERM.
+        for code in [0, 1, 2, 129, 130, 143] {
+            assert!(!crashed(code), "{code}");
+        }
+        assert!(!is_gpu_oom("kernel: NVRM: Xid (PCI:0000:01:00): 79"));
     }
 
     #[test]

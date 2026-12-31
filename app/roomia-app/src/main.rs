@@ -219,7 +219,7 @@ fn main() -> ExitCode {
     }
     // Only the window runs under a waiting parent. In the parent this never returns; keep it
     // ahead of everything that starts a thread or prints.
-    crash::supervise();
+    let gpu_oom = crash::supervise();
 
     // The first hardware read happens here too; parsing is lenient, so warnings ride along
     // for the Performance page instead of refusing the file.
@@ -258,13 +258,22 @@ fn main() -> ExitCode {
     if let Some(problem) = &problem {
         eprintln!("theme: {}", problem.notice());
     }
-    let preference = settings
+    let mut preference = settings
         .as_ref()
         .map(|file| file.settings().render.gpu.clone())
         .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
+    // Restarted after the GPU ran out of memory: this run stays off the discrete card.
+    if gpu_oom.is_some() {
+        preference = "integrated".into();
+    }
     let gpu_choice = gpu::prepare(&preference, Some(&gpu::run_probe));
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
+    // After `crash::init`, so the line reaches `app.log`.
+    if let Some(line) = &gpu_oom {
+        eprintln!("gpu: restarted on the integrated card after: {line}");
+        crash::event("restarted after GPU out of memory");
+    }
     let options = views::Options {
         room: args.room,
         exit_after: args.exit_after,
