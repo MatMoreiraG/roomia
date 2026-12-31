@@ -58,7 +58,7 @@ pub(crate) use job_log::{
     CliProgress, active, cancellable, cancelled_record, cli_progress, closed_record, current_id,
     observe_cli_output, output, progress_tail, take_log_error, update_cli,
 };
-pub use job_log::{check_cancelled, fallback_allowed};
+pub use job_log::{check_cancelled, fallback_allowed, redact_secrets};
 pub(crate) use landing::MERGE_INTERRUPTED_ERROR;
 use landing::*;
 use record::*;

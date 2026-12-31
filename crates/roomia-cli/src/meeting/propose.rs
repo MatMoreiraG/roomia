@@ -308,7 +308,7 @@ fn seats(reply: &str) -> Vec<(String, Option<String>)> {
 }
 
 /// The catalog entry of one account and model; `None` for an account the room cannot resolve.
-fn participant(
+pub(super) fn participant(
     room: &Room,
     routing: &Routing,
     file: &SettingsFile,

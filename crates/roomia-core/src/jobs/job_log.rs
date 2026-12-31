@@ -259,8 +259,8 @@ pub(crate) fn output(bytes: &[u8]) {
 }
 
 /// Hides obvious credentials (Authorization headers, bearer tokens, `sk-` keys) before provider
-/// output reaches a job log.
-pub(crate) fn redact_secrets(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+/// output reaches a job log, and from the record text `roomia job log` shows beside it.
+pub fn redact_secrets(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     use regex::bytes::Regex;
     static PATTERNS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
         [

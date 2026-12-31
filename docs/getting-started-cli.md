@@ -166,7 +166,7 @@ Options:
 - **List rooms**: `roomia rooms` (add `--json` for machine output, `--all` to include temporary rooms)
 - **Show room status**: `roomia status` (add `--json --all` for full JSON including the room index)
 - **List jobs**: `roomia jobs` (add `--json` for machine output; `--wait-finish ID` to wait for a job)
-- **Show job log**: `roomia job log JOB_ID`
+- **Show job log**: `roomia job log JOB_ID` (add `--follow` to keep printing until the job ends; `--raw` for the log file as it is)
 - **Show job details**: `roomia job JOB_ID` (add `--json` for machine output)
 - **Set quota limits**: `roomia limits set ACCOUNT --five-hour 60 --weekly 70` (add `--room` for a room override, `--until` for an expiry)
 - **Show quota limits**: `roomia limits` (add `--room DIR` for a specific room)

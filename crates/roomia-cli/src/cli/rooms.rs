@@ -570,7 +570,7 @@ pub(crate) fn rooms_list(json: bool, all: bool) -> Result<()> {
 
 /// The room's name for the listing: its project, or the folder around a bare `.roomia`/`room`
 /// directory (which `project_name` would report as `.roomia` or `room`).
-fn room_name(entry: &RoomEntry) -> String {
+pub(super) fn room_name(entry: &RoomEntry) -> String {
     if let Some(project) = &entry.project
         && !matches!(project.as_str(), ".roomia" | "room")
     {

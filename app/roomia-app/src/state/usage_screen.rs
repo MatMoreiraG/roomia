@@ -1,25 +1,18 @@
 //! The Usage screen's figures: every room's recorded tokens over the last 24 hours, 7 days and
 //! all time, in total, per room and per agent and account, with the leader and the jobs apart.
-//! The records are those the sidebar's room lines read (`room_usage`): job history, the cost log
-//! and the ended leader sessions. What is not recorded or cannot be read is unknown, never zero.
+//! `roomia_core::usage` totals them, as for the sidebar's room lines (`room_usage`) and
+//! `roomia cost --all-rooms`. What is not recorded or cannot be read is unknown, never zero.
 //! Pure state — no GPUI. [`read`] blocks, so views run it on a background thread.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Display,
-    path::{Path, PathBuf},
+use std::{fmt::Display, path::PathBuf};
+
+use chrono::{DateTime, TimeZone, Utc};
+use roomia_core::leader_usage;
+pub use roomia_core::usage::{
+    AccountFigures, Owners, Report, RoomFigures, Spans, Split, Tally, build,
 };
 
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
-use roomia_core::{
-    accounts, jobs::Status, leader_usage, names::Names, quota, registry::RoomPaths, view,
-};
-
-use super::{
-    room::{QuotaStatus, program_of},
-    room_usage::{abbreviate_tokens, in_window},
-    rooms::RoomList,
-};
+use super::{room::QuotaStatus, rooms::RoomList};
 
 mod words {
     use roomia_i18n::t;
@@ -41,222 +34,21 @@ mod words {
     }
 }
 
-/// One figure: what was recorded, and whether that is all of it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tally {
-    /// `input + output` tokens.
-    pub tokens: u64,
-    /// A record went into `tokens`.
-    pub recorded: bool,
-    /// Something ran whose tokens are not recorded, or a source could not be read.
-    pub unknown: bool,
+/// A figure in the screen's words.
+pub trait TallyText {
+    fn text(&self) -> String;
 }
 
-impl Tally {
-    /// A recorded count. No call spends zero tokens, so zero means none were reported.
-    fn of(tokens: u64) -> Self {
-        Self {
-            tokens,
-            recorded: tokens > 0,
-            unknown: tokens == 0,
-        }
+impl TallyText for Tally {
+    fn text(&self) -> String {
+        self.render(words::unknown(), words::none(), words::and_unknown)
     }
-
-    fn add(&mut self, other: Self) {
-        self.tokens = self.tokens.saturating_add(other.tokens);
-        self.recorded |= other.recorded;
-        self.unknown |= other.unknown;
-    }
-
-    pub fn text(&self) -> String {
-        match (self.recorded, self.unknown) {
-            (true, false) => abbreviate_tokens(self.tokens),
-            (true, true) => words::and_unknown(&abbreviate_tokens(self.tokens)),
-            (false, true) => words::unknown().to_owned(),
-            (false, false) => words::none().to_owned(),
-        }
-    }
-}
-
-/// One figure over the last 24 hours, the last 7 days and all time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Spans {
-    pub day: Tally,
-    pub week: Tally,
-    pub all: Tally,
-}
-
-impl Spans {
-    fn of(figure: Tally, in_day: bool, in_week: bool) -> Self {
-        let within = |yes: bool| if yes { figure } else { Tally::default() };
-        Self {
-            day: within(in_day),
-            week: within(in_week),
-            all: figure,
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        self.day.add(other.day);
-        self.week.add(other.week);
-        self.all.add(other.all);
-    }
-
-    /// Marks every span unknown: its source could not be read.
-    fn lose(&mut self) {
-        self.day.unknown = true;
-        self.week.unknown = true;
-        self.all.unknown = true;
-    }
-
-    /// Marks the spans in which `loose`, records of no known account, may belong here.
-    fn doubt(&mut self, loose: &Self) {
-        self.day.unknown |= loose.day.recorded;
-        self.week.unknown |= loose.week.recorded;
-        self.all.unknown |= loose.all.recorded;
-    }
-}
-
-/// The leader's tokens and the jobs' tokens, apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Split {
-    pub leader: Spans,
-    pub jobs: Spans,
-}
-
-impl Split {
-    /// The leader and the jobs together.
-    pub fn total(&self) -> Spans {
-        let mut total = self.leader;
-        total.add(self.jobs);
-        total
-    }
-
-    fn side(&mut self, leader: bool) -> &mut Spans {
-        if leader {
-            &mut self.leader
-        } else {
-            &mut self.jobs
-        }
-    }
-
-    fn lose(&mut self, records: &RoomRecords) {
-        if records.leader_lost {
-            self.leader.lose();
-        }
-        if records.jobs_lost {
-            self.jobs.lose();
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoomFigures {
-    pub name: String,
-    pub path: PathBuf,
-    pub usage: Split,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccountFigures {
-    /// The account's shown name; `None` when the record does not say which account ran.
-    pub account: Option<String>,
-    /// The program that ran: `claude`, `codex`...
-    pub agent: String,
-    pub usage: Split,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Report {
-    pub total: Split,
-    /// By name.
-    pub rooms: Vec<RoomFigures>,
-    /// By account name, then agent; records of an unknown account last.
-    pub accounts: Vec<AccountFigures>,
-    /// Rooms of which some record could not be read.
-    pub unread_rooms: usize,
-}
-
-/// Who the records belong to, read once per report.
-#[derive(Default)]
-struct Owners {
-    names: Names,
-    /// A registered account, by id and by shown name, to its service.
-    services: HashMap<String, String>,
-    /// Leader session id to the shown name of its account.
-    sessions: HashMap<String, String>,
-}
-
-impl Owners {
-    fn load() -> Self {
-        let names = Names::load();
-        let registered = accounts::all();
-        let mut services = HashMap::new();
-        for account in &registered {
-            services.insert(account.name.clone(), account.service.clone());
-            services.insert(
-                names.show(&account.name).to_owned(),
-                account.service.clone(),
-            );
-        }
-        let sessions = leader_accounts(&names, &registered);
-        Self {
-            names,
-            services,
-            sessions,
-        }
-    }
-
-    /// The program and account of a job's record. A record without an account is its agent's.
-    fn job(&self, agent: &str, account: Option<&str>) -> (String, String) {
-        let account = account.unwrap_or(agent);
-        let program = self
-            .services
-            .get(account)
-            .map_or_else(|| program_of(agent), String::as_str);
-        (program.to_owned(), self.names.show(account).to_owned())
-    }
-}
-
-/// The account of each leader session the Claude status line recorded, found by the key of its
-/// config folder. Sessions it did not record have no known account.
-fn leader_accounts(names: &Names, registered: &[accounts::Account]) -> HashMap<String, String> {
-    let Some(home) = roomia_platform::dirs::home() else {
-        return HashMap::new();
-    };
-    let file = leader_usage::path(&home);
-    if !file.is_absolute() {
-        return HashMap::new();
-    }
-    // The main login runs with no config folder of its own, or in the CLI's.
-    let mut keys = HashMap::from([(leader_usage::account_key(None), "claude".to_owned())]);
-    for dir in [quota::primary_dir("claude"), quota::default_dir("claude")]
-        .into_iter()
-        .flatten()
-    {
-        keys.insert(leader_usage::account_key(Some(&dir)), "claude".to_owned());
-    }
-    for account in registered {
-        if account.service == "claude" {
-            for dir in account.session_dirs() {
-                keys.insert(leader_usage::account_key(Some(&dir)), account.name.clone());
-            }
-        }
-    }
-    leader_usage::load(&file)
-        .into_iter()
-        .filter(|entry| entry.adapter == "claude")
-        .filter_map(|entry| {
-            let account = keys.get(&entry.account_key)?;
-            Some((entry.session_id, names.show(account).to_owned()))
-        })
-        .collect()
 }
 
 /// Every room in the registry, those hidden from the sidebar included.
 pub fn read(include_temporary: bool) -> Result<Report, String> {
     let (entries, _) = super::read::rooms(include_temporary);
-    let rooms: Vec<_> = RoomList::build(&entries?, true)
+    let rooms: Vec<(String, PathBuf)> = RoomList::build(&entries?, true)
         .rows
         .into_iter()
         .map(|row| {
@@ -269,184 +61,6 @@ pub fn read(include_temporary: bool) -> Result<Report, String> {
         .collect();
     let sessions = leader_usage::sessions_dir().ok();
     Ok(build(&rooms, Utc::now(), sessions.as_deref(), &Owners::load()))
-}
-
-/// The report of `rooms` (name and folder) at `now`, with the leader sessions kept in
-/// `sessions`.
-fn build(
-    rooms: &[(String, PathBuf)],
-    now: DateTime<Utc>,
-    sessions: Option<&Path>,
-    owners: &Owners,
-) -> Report {
-    let paths = RoomPaths::read();
-    let mut report = Report::default();
-    let mut accounts = HashMap::<(String, Option<String>), Split>::new();
-    // Rooms of one workspace list the same leader sessions: the totals count each once.
-    let mut seen = HashSet::new();
-    for (name, path) in rooms {
-        let found = records_of(path, now, &paths, sessions, owners);
-        let mut usage = Split::default();
-        usage.lose(&found);
-        report.total.lose(&found);
-        report.unread_rooms += usize::from(found.jobs_lost || found.leader_lost);
-        for record in found.records {
-            let leader = record.session.is_some();
-            usage.side(leader).add(record.spans);
-            if record.session.is_some_and(|id| !seen.insert(id)) {
-                continue;
-            }
-            report.total.side(leader).add(record.spans);
-            accounts
-                .entry((record.agent, record.account))
-                .or_default()
-                .side(leader)
-                .add(record.spans);
-        }
-        report.rooms.push(RoomFigures {
-            name: name.clone(),
-            path: path.clone(),
-            usage,
-        });
-    }
-    report
-        .rooms
-        .sort_by_cached_key(|room| (room.name.to_lowercase(), room.path.clone()));
-    report.accounts = accounts
-        .into_iter()
-        .map(|((agent, account), usage)| AccountFigures {
-            account,
-            agent,
-            usage,
-        })
-        .collect();
-    report.accounts.sort_by_cached_key(|row| {
-        (
-            row.account.is_none(),
-            row.account.as_deref().map(str::to_lowercase),
-            row.account.clone(),
-            row.agent.clone(),
-        )
-    });
-    // A leader session of no known account may be any account's of its agent.
-    let loose: Vec<_> = report
-        .accounts
-        .iter()
-        .filter(|row| row.account.is_none())
-        .map(|row| (row.agent.clone(), row.usage.leader))
-        .collect();
-    for row in report
-        .accounts
-        .iter_mut()
-        .filter(|row| row.account.is_some())
-    {
-        for (agent, spans) in &loose {
-            if *agent == row.agent {
-                row.usage.leader.doubt(spans);
-            }
-        }
-    }
-    report
-}
-
-/// One job call, job without a token record, or ended leader session.
-struct Record {
-    agent: String,
-    account: Option<String>,
-    /// The session id of a leader's record; `None` for a job's.
-    session: Option<String>,
-    spans: Spans,
-}
-
-#[derive(Default)]
-struct RoomRecords {
-    records: Vec<Record>,
-    jobs_lost: bool,
-    leader_lost: bool,
-}
-
-fn records_of(
-    room_path: &Path,
-    now: DateTime<Utc>,
-    paths: &RoomPaths,
-    sessions: Option<&Path>,
-    owners: &Owners,
-) -> RoomRecords {
-    let mut found = RoomRecords::default();
-    let Ok(room) = super::read::open_room(room_path, paths) else {
-        found.jobs_lost = true;
-        found.leader_lost = true;
-        return found;
-    };
-    let day = now - TimeDelta::hours(24);
-    let week = now - TimeDelta::days(7);
-    match sessions {
-        None => found.leader_lost = true,
-        Some(dir) => {
-            let file = leader_usage::sessions_file(dir, &room);
-            for session in leader_usage::ended_sessions(&file, &room) {
-                let tokens = session
-                    .usage
-                    .input_tokens
-                    .saturating_add(session.usage.output_tokens);
-                found.records.push(Record {
-                    agent: session.adapter,
-                    account: owners.sessions.get(&session.session_id).cloned(),
-                    session: Some(session.session_id),
-                    spans: Spans::of(
-                        Tally::of(tokens),
-                        session.ended_at >= day,
-                        session.ended_at >= week,
-                    ),
-                });
-            }
-        }
-    }
-    let Ok(jobs) = view::job_history(&room, now) else {
-        found.jobs_lost = true;
-        return found;
-    };
-    // A room that never logged a cost has no file, which is not a failed read.
-    let costs = if room.path().join("costs.log").exists() {
-        room.cost_history()
-    } else {
-        Ok(Vec::new())
-    };
-    let Ok(costs) = costs else {
-        found.jobs_lost = true;
-        return found;
-    };
-    let by_id: HashMap<&str, &view::JobView> =
-        jobs.iter().map(|job| (job.id.as_str(), job)).collect();
-    let job_record = |job: &view::JobView, owner: (String, String), figure: Tally| Record {
-        agent: owner.0,
-        account: Some(owner.1),
-        session: None,
-        spans: Spans::of(figure, in_window(job, day), in_window(job, week)),
-    };
-    let mut priced = HashSet::new();
-    for entry in &costs {
-        let Some(job) = entry.job.as_deref().and_then(|id| by_id.get(id)) else {
-            continue;
-        };
-        priced.insert(job.id.as_str());
-        let owner = owners.job(&entry.agent, entry.account.as_deref());
-        let tokens = entry.input_tokens.saturating_add(entry.output_tokens);
-        found
-            .records
-            .push(job_record(job, owner, Tally::of(tokens)));
-    }
-    for job in &jobs {
-        // A queued job has not run yet, so it has nothing to record.
-        if job.status == Status::Queued || priced.contains(job.id.as_str()) {
-            continue;
-        }
-        // The view shows the account's name; the cost log and `job` go by id.
-        let account = job.account.as_deref().map(|name| owners.names.id(name));
-        let owner = owners.job(&job.agent, account);
-        found.records.push(job_record(job, owner, Tally::of(0)));
-    }
-    found
 }
 
 /// Whether a quota block's account can be used, as far as its reading says.
@@ -498,8 +112,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{collections::HashMap, fs, io::Write, path::Path};
 
+    use chrono::TimeDelta;
     use roomia_core::{adapter::Usage, leader_usage::EndedSession, room::Room};
 
     use super::*;
