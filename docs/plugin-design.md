@@ -1157,11 +1157,11 @@ Answers to section 12 and changes that follow from them.
 
 ## 14. Proposal: local API and steps 4 to 6
 
-Status: PROPOSAL, 2026-12-30. Nothing here is built, and the owner has not approved this text. Lines
-marked **Owner** are the direction he gave on 2026-12-30, passed on by the Roomia leader. The rest
-is how it could work, and the open choices are at the end. Sections 1 to 13 stay in force and win
-wherever this section disagrees with them. Each part still opens only after the gate before it
-closes (section 10).
+Status: PROPOSAL, 2026-12-31. Nothing here is built, and the owner has not approved this text or its
+merge. Lines marked **Owner** are the answers he gave on 2026-12-30 and 2026-12-31, passed on by the
+Roomia leader. The rest is how it could work, and what is still to confirm is at the end. Sections 1
+to 13 stay in force and win wherever this section disagrees with them. Each part still opens only
+after the gate before it closes (section 10).
 
 **Owner, the principle:** Roomia does not limit how a developer builds. A dangerous thing becomes a
 switch with a clear warning. Roomia reviews whether the plugin is safe. (Leader's reading, not the
@@ -1169,31 +1169,47 @@ owner's words: the review shows what it found beside the switch and does not blo
 
 ### The three locks, if this is approved
 
-1. **A plugin never reads a login or a key.** Would change. Roomia never hands one over, and no
-   plugin gets keys typed in a login, an approval or the leader's terminal. But the user could turn
-   on a local program that holds logins, or type a key into a plugin that may read typing. The
-   warnings say so.
-2. **A plugin never draws a permission, approval or login screen.** Would change. It never draws
-   over, moves or hides Roomia's. But a plugin allowed to answer for the user may ask in its own
-   way, and any drawing can imitate a Roomia screen (choice 6).
-3. **A plugin never raises its own permission.** Stays for everything that goes through Roomia:
-   switches, "always allow", installs and updates change only by the user's hand at this machine.
-   One limit is new: a local program that can control the computer can change those files too, and
-   its warning says so.
+1. **A plugin never reads a login or a key.** Would narrow to what goes through Roomia: no call of
+   the API hands over a login or token of Roomia or of the agents, and no switch adds one. A plugin
+   could read a credential the user types for it. And the two switches in lock 3 can lead to
+   anything on the computer, logins included.
+2. **A plugin never draws a permission, approval or login screen.** Would narrow to Roomia's own
+   screens: a plugin never draws over, moves or hides them. A plugin allowed to answer for the user
+   asks in its own way, and any drawing can imitate Roomia. The seal below is how to tell.
+3. **A plugin never raises its own permission.** Stays for everything that goes through Roomia: a
+   plugin never turns on a switch or changes its own level. Two switches can reach around all three
+   locks, because they can end up running programs as the user: writing files that agents or Git
+   obey, and a local program that controls the computer. Their warning is the strongest: "this can
+   run anything as you, read your logins and change Roomia's permissions".
 
-### Before an install ends
+**Owner, no switch, ever:** reading logins and tokens; installing a file different from the one that
+was checked; banned plugins; Roomia's internal ports; changing trust, roles, protected paths or
+budgets. Writing files that agents or Git obey becomes a switch with a strong warning.
 
-**Owner:** a required screen lists every permission as a switch and names the feature that uses it.
-The necessary ones are on and locked, in grey. Then a final confirmation. Roomia reviews whether the
-plugin uses only what it declares.
+The first list is about what Roomia itself does for a plugin. Protected paths stay refused with that
+switch on.
 
-- The manifest gives each permission its feature and says whether it is necessary. That text is
-  shown as the developer's words.
-- These are always off at first and can never be marked necessary: answering for the user, reading
-  typing, and each local program.
+### Installing and updating
+
+**Owner:** before an install ends, a required screen lists every permission as a switch, explains it
+and names the feature that uses it. The necessary ones are on and locked, in grey. Then a final
+confirmation. Roomia reviews whether the plugin uses only what it declares. A plugin never installs
+an update by itself. It may only download it, if the user set that. Installing is the user's act,
+and the screen says whether the permissions stay the same.
+
+- The manifest gives each permission its feature and says whether it is necessary, shown as the
+  developer's words. Answering for the user, reading typing, files that agents or Git obey,
+  credentials and each local program start off and can never be marked necessary.
 - Turning off a necessary permission later stops the plugin until it is on again.
-- Cancelling, also at the last step, writes nothing. The terminal asks the same questions one by
-  one.
+- Cancelling, also at the last step, writes nothing, and the old version stays. The terminal asks
+  the same questions one by one.
+- A downloaded update is not run, and it is checked again when the user installs it. "The same"
+  means the same permissions, scopes, features and necessary marks. Then installing keeps the
+  switches and every "always" and "never". Whatever is new or wider is shown first: optional ones
+  start off, and a necessary one needs its own yes.
+- Install, update, removal and erasing leave a marker before they change anything. The plugin does
+  not run until they finish, and the next start finishes or undoes them. A plugin that is running is
+  stopped before its update. A download is dropped if the plugin is removed or banned.
 - **What the review can say**, once the import check of section 9 also runs at install: the module
   imports only what it declares, which declared permissions it never imports, and that each call is
   checked against the switches when it runs. **What it cannot say:** what the plugin does with a
@@ -1206,8 +1222,7 @@ plugin uses only what it declares.
 
 - The API is the `roomia:plugin` interfaces over the pipe the broker already holds. The pipe is the
   identity: plugin key and module hash, no token. Web pages and other programs have nothing to
-  connect to. The user's own scripts use the `roomia` CLI. A phone, site or bot reaches the room
-  through a plugin with `net`. It is part of Roomia, not a paid key.
+  connect to. The user's own scripts use the `roomia` CLI. It is part of Roomia, not a paid key.
 - **Read** is `room-status`, live today. With `net`, room and account names, job ids and quota
   numbers can leave the machine, and the switch says so.
 - **Act** is `room-act`: stop a queued or running job, or send the leader a message, delivered as
@@ -1215,74 +1230,124 @@ plugin uses only what it declares.
 - `jobs.result` is a switch of its own, because an agent can write anything it can read in a report.
 - A run works on the one room the user started it for. With the app and terminal closed, nothing
   runs. When either closes or the plugin stops, its open questions become a no.
-- Every call is logged as in section 7, with the room, and with who said yes: the user here, a named
-  device, "always allow", or plugin X.
+- Every call is logged as in section 7, with the room and with who said yes: the user, an "always",
+  or plugin X and its level.
 
-### Asking, and always allow
+### Asking
 
-**Owner:** every action asks, and the question has "yes, and always allow". Always means always,
-with no ceiling. It covers what the install screen shows and what the plugin creates later, such as
-a schedule or a script.
+**Owner:** every action asks. The buttons are "Yes, just now", "Yes, always", "No" and "No, never".
+Always means always, with no ceiling. It covers what the install screen shows and what the plugin
+creates later, such as a schedule or a script. After a "no", a plugin may ask at most twice in 5
+minutes, counted from that first "no". Then the count starts over, as it does when the app is closed
+and opened. Everything can be undone in the permissions screen.
 
-- The question shows the plugin's id and origin and the whole text, and silence is a no. The call
-  returns a request id at once, so the plugin keeps running.
-- An "always" is for one plugin and one kind of action, with the agents and hosts it showed. A
-  schedule or script has its own, can do no more than the plugin that made it, and counts as new
-  when it changes.
-- The button says what it opens. For messages: "the leader can start jobs because of one".
-- The Plugins window lists every "always", each with a switch. Turning one off counts from the next
-  call. It is deleted wherever a grant is: removal, adoption and quarantine.
+- The question shows the plugin's id and origin and the whole text. One question per plugin is open
+  at a time. Past the limit, a request is refused without a question, also after the plugin
+  restarts. No answer refuses the request, but does not count as a "no". The call returns a request
+  id at once, so the plugin keeps running.
+- An "always" or a "never" is for one plugin and one kind of action, with the agents and hosts it
+  showed. A schedule or script has its own, can do no more than the plugin that made it, and counts
+  as new when it changes. Each is deleted wherever a grant is: removal, adoption and quarantine. A
+  "no, never" and a permission that is off win over everything else, levels included.
+- The "always" button says what it opens. For messages: "the leader can start jobs because of one".
+- What still stops an "always": the user turning it off, the banned list, and the user's own quota
+  caps and ask levels. No plugin changes those. Only level 3 below answers at an ask level.
 
-### Answering from another device
+**Owner, scripts:** a script made by a plugin is TOML, a recipe of Roomia commands, or Rhai when it
+needs a condition or a loop. It has only the plugin's permissions.
 
-**Owner:** any plugin can carry a request and its answer. The default is a signature by a device or
-key registered at this computer, on the official page or one the user changes by hand. There is also
-a switch, "this plugin can answer for you", off, logged as "approved by plugin X". It never gives
-itself permission or installs another plugin.
+- In both, a command is a call of the plugin API, never the `roomia` CLI.
+- Each script runs in a sandboxed process and pipe of its own, with limits on steps, memory and
+  time, never in the broker. Sharing the plugin's would let the plugin use a script's "always".
 
-- **Registering or removing** a device happens in the app, registering with a one-time secret in a
-  code. Removing one cancels its open requests. Roomia keeps the device's public keys and a signing
-  key of its own, which opens no account.
-- **A request** holds the plugin, room, action, full text, agent, account, expiry and a random
-  number. Roomia signs it and encrypts it for the device, so the carrier can delay or drop it, never
-  read or change it. The device signs it together with the answer. Roomia checks the signature, the
-  page's address, and that the request is its own, still open and unused.
-- **Another page:** the user types its address in the app and registers the device again, since a
-  passkey belongs to one address. The warning: "this page can show you one thing and have you sign
-  another". That is also true of the official page, which is why its address must be Roomia's.
-- **"This plugin can answer for you"** needs no signature. The plugin gets the plain text of the
-  requests it can answer, other plugins' included, and can say yes to job starts without having
-  `jobs`. The switch says both. Roomia only knows that the plugin said yes, and tells the leader and
-  the log exactly that.
+### Answering for the user
+
+**Owner:** each permission is an on and off switch explained at install. The one for answering has
+levels, and each level says what the person gives up. At the level of the heavy ones the leader does
+not check, because it is an interested party. A plugin never changes its own level or turns on a
+permission of its own. The phone is a plugin, not a feature of the app, and follows these rules.
+
+| Level | The plugin can say yes to | What you give up |
+|---|---|---|
+| off | nothing | nothing |
+| 1 | messages and stops, asked by any plugin | "it can speak to your leader, who can start work because of it, and stop jobs, without you seeing" |
+| 2 | level 1 and job starts, asked by any plugin | "it can spend your quota and have agents change files, without you seeing" |
+| 3, heavy | level 2 and the leader's own requests, for one call each: past the ask level, above the agent's highest role, more time, a longer conversation | "it decides in your place what your leader may do, also when it was the one who asked the leader" |
+
+- "Any plugin" includes itself and those installed later. For its own requests this is the same as
+  "always", and the switch says so. What is not in the table waits for the user.
+- The plugin gets the plain text of every request at its level. Roomia knows only that the plugin
+  said yes, not that the user did, and the log and the leader are told exactly that.
+- No level covers a permission, install, update, "always", another level, the user's quota caps, or
+  a change to a role or budget setting.
+- A phone plugin asks on the phone in its own way. Whether it checks a fingerprint is its
+  developer's work, and Roomia does not vouch for it.
 
 ### Step 4: draw over the app
 
 **Owner:** a plugin never changes the app. It draws on a layer above it. Above that layer Roomia
 keeps the user's decisions and a shortcut that clears the plugin. A panel is a portal: Roomia paints
 the real panel where the plugin asks, at the size it asks, and if the plugin covers or alters it, it
-loses its mark as authentic. The seal, a picture and a word, is in the approval window. In panels it
-is off and can be turned on in the debug options. Open to any plugin, not only verified ones.
+loses its mark as authentic. Any plugin can draw, not only verified ones. The seal, a picture and a
+word, is on every screen. Showing it all the time is a debug option. With that off, a small eye in
+the corner always shows it on a click. A click on a Roomia button inside a plugin counts at once,
+with no second confirmation.
 
 - **Always above the plugin:** install and permission screens, approvals, logins, the Plugins
-  window, device registration and page address, the seal, and a sign of which plugin has the
-  keyboard. Their colors come from no theme or plugin, and a new one takes no answer until one
-  second passes without a click or key. This layer ships before step 2, the first that draws.
+  window, the eye, the credential field and a sign of which plugin has the keyboard. Their colors
+  come from no theme or plugin, and a new one takes no answer until one second passes without a
+  click or key. This layer would ship before step 2, the first that draws.
 - **The shortcut** goes to Roomia before anything else. It stops every plugin that is drawing and
-  clears the layer. It uninstalls nothing. A start option opens the app with no plugin drawing.
+  clears the layer. It uninstalls nothing and changes no permission. A start option opens the app
+  with no plugin drawing.
+- **The seal** is chosen by the user, and no plugin gets it. The eye's answer opens above every
+  plugin, with the name and outline of the one screen or panel it vouches for, so a real panel
+  inside a fake window vouches only for itself. A plugin can draw an eye, but not the right picture
+  and word.
+- **Portal:** clicks and keys inside it go to the real panel, and the plugin gets no picture, text
+  or keys from it. Roomia draws the layer from the plugin's list of shapes, so it knows by geometry
+  when any plugin draws over a portal, or the portal is cut, faded, stretched or too small to read.
+  Then the eye says "altered". A click on a shape over a portal goes to the shape, never through it,
+  and a portal that just appeared, moved, changed size or was uncovered takes no click or key for
+  half a second.
+- **Not solved:** a plugin can draw a lie beside a real button, or a number pad of its own. The eye
+  helps only whoever clicks it.
 - Two plugins may draw at once, and the user picks which is on top. When a plugin stops, its
   drawing, portals and typing close.
-- **The seal** is chosen by the user, and no plugin gets it.
-- **Portal:** clicks and keys inside it go to the real panel. The plugin gets no picture, text or
-  keys from it. Roomia draws the whole layer from the plugin's list of shapes, so it knows by
-  geometry, not by looking at pixels, when any plugin draws over a portal, or the portal is cut,
-  faded, stretched or too small to read.
-- **Typing**, three ways (**Owner**):
-  1. A text box of Roomia's, placed by the plugin. The text goes to a Roomia destination, such as a
-     message to the leader. The box names it. The plugin sees neither the keys nor the text, unless
-     another switch lets it read that destination.
-  2. A locked WASM instance that reads the keyboard and has no way out.
-  3. "Read what I type", with a way out: a switch, off, with a strong warning, and a sign on screen
-     while it reads. It gets only what is typed in the plugin's own drawing.
+
+**Owner, typing**, three ways, besides the credential field below:
+
+1. A text box of Roomia's. The plugin never sees the keys.
+2. A locked WASM instance that reads the keyboard and has no way out. It may have its own database,
+   locked too: only it reads and writes there, and the part with network does not see it. It is
+   encrypted, the user can see and erase it, and uninstalling removes it.
+3. "Read what I type", with a way out: a switch, off, with a strong warning.
+
+- The box is placed by the plugin and names where the text goes, such as a message to the leader.
+  The plugin sees that text only if another switch lets it read that place.
+- "Read what I type" gets only what is typed in the plugin's own drawing, with a sign on screen
+  while it reads.
+
+- What "no way out" promises: the locked instance runs in its own process, gets data when it opens
+  and gives nothing back. No network, shared storage, log, error text or other call. Its drawing,
+  clicks, focus, size, database, crash or closing reach no other plugin or part of its own, and
+  neither its frames nor its keys are logged. An update never gives the database to another part,
+  adoption by another origin erases it, and erasing destroys its key first. What is left: it can
+  draw a lie, another process can guess a little from how busy the machine is, and the encryption
+  does not stop a program that runs as the user, since Roomia keeps that key on the same computer.
+
+### Credentials
+
+**Owner:** a plugin may ask for, read and keep the credentials the user authorizes, in a field
+marked as a credential. The promise is Roomia's: the app does not read or keep a login. There is no
+Roomia vault.
+
+- `credentials` is a switch, and the field names the plugin that receives what is typed. Roomia
+  hands it to that plugin and does not log, copy or use it. The log also leaves out the hash of what
+  a plugin with this switch stores, since a short password can be guessed from it.
+- The plugin keeps it in its own storage, a plain file on this computer that Roomia writes on its
+  request. The field says so: "PLUGIN will get this, not Roomia. It can keep it in a plain file and
+  send it to the sites it may reach".
 
 ### Step 5: talk to local programs
 
@@ -1291,7 +1356,7 @@ off at first. Dangerous ones carry a warning and are not forbidden. If the progr
 changes, Roomia asks again.
 
 - `net` keeps refusing local addresses. `local` is separate, goes through the broker, and reaches
-  only `127.0.0.1`, HTTP first.
+  only `127.0.0.1`, HTTP first. Roomia's own ports are always refused.
 - The switch names the program found on the port, by its path and file hash. A launcher or
   forwarder, such as `node`, `java` or a container's proxy, counts as not identified, and the switch
   says so. The broker checks on each connection. A change, or a program running in an agent's
@@ -1308,53 +1373,42 @@ changes, Roomia asks again.
 
 | Rule today | Proposal | If approved |
 |---|---|---|
-| 1, 5: plugins never approve calls or answer dialogs | "this plugin can answer for you" | allowed by a switch, for the requests in choice 2 |
+| 1, 5: plugins never approve calls or answer dialogs | levels of answering | allowed up to the level the user picked |
+| 1, 5: logins are never readable, whatever the manifest says | lock 1 | narrows to the logins of Roomia and the agents |
+| 1: no scripts or code outside WASM | Rhai and TOML | scripts run in the plugin's sandboxed process; native code stays refused |
 | 1, 5: raw renderer, never | step 4 | stays; Roomia draws the layer |
-| 1: goals say logins are never readable, whatever the manifest says | locks 1 and 2 changed | reworded to what Roomia itself hands over |
-| 3: plugins cannot ask the user for a key | "read what I type" | see choice 7 |
+| 3: no plugin secrets; plugins cannot ask the user for a key | `credentials` | plugins may ask; Roomia still offers no vault |
+| 3: Roomia keeps no key | the locked database is encrypted | stays for the user's keys; this one is Roomia's own and opens no account |
 | 4: `net` refuses local addresses | `local` | stays for `net` |
-| 3: Roomia never keeps a key | its signing key for devices | stays for the user's keys; this one is Roomia's own |
-| 4: `jobs.start` returns the job id and asks once a day; one `jobs` permission; `max_per_day` | ask or always allow; `jobs.result` apart | it returns a request id; the number is choice 1 |
-| 9: a leader's call request keeps 200 characters of the task, in a room file, for 60 seconds | answering it from outside | the broker holds the whole request itself; the 60 seconds stay |
+| 4: `files.write` always refuses `.git/`; 5: plugins never start programs | files that agents or Git obey | a switch of its own; protected paths stay refused (point 4 below) |
+| 2, 3, 9: one module and one process per plugin | locked instance, scripts | each gets a sandboxed process of its own |
+| 3: what removal and adoption move or delete | locked database, levels, "always", scripts | removal deletes them; adoption keeps only the scripts |
+| 4: `jobs.start` returns the job id and asks once a day; one `jobs` permission; `max_per_day` | asking; `jobs.result` apart | it returns a request id; the number is only shown, as the developer's estimate |
 | 5: every dangerous permission can be left off; common ones are one group | necessary ones locked on | the user's other option is not to install |
-| 5, 13 Q6: dangerous grants expire and reset with new code | "always" | see choice 1 |
-| 7, 13 Q3: record fields; a hash of every call and frame | room, who said yes, typing | new fields; for typing only "opened" and "closed" |
-| 9: ask-each-time only for unverified plugins; "allow for this session" | every plugin asks | "always allow" joins the buttons |
+| 5: an update with the same permissions keeps grants only if verified; new code resets the others | the user installs each update | the install screen is the consent, for every plugin |
+| 9: no answer in 60 seconds is a no | the ask limit | still refused, but not counted |
+| 5, 13 Q6: dangerous grants expire | "always" | an "always" does not expire, offline included |
+| 7, 13 Q3: record fields; a hash of every call and frame | room, who said yes, typing, credentials | new fields; for typing and credentials only that it happened |
+| 9: a leader's call request keeps 200 characters of the task, in a room file, for 60 seconds | level 3 | the broker holds the whole request itself; the 60 seconds stay |
+| 9: ask-each-time only for unverified plugins; "allow for this session" | asking | every plugin asks, with the four buttons |
 | 10: held capabilities open in any order; steps end at 3 | read, act, spend; steps 4 and 5; the layer above before step 2 | section 10 gains them |
-| Issue 144: a plugin that changes the whole screen needs a strong review and a signature | any plugin | dropped; the layer above and the shortcut take its place |
+| Issue 144: the app checks a passkey from the phone; a plugin that changes the whole screen needs a strong review and a signature | the phone is a plugin; any plugin draws | dropped; levels, the layer above and the seal take their place |
 
-### Open choices for the owner
+### Still to confirm with the owner
 
-1. **What still stops an "always"?** Recommended: your quota caps and ask levels, because they are
-   your rule and not the plugin's; turning it off; and the signed list of banned plugins. The
-   manifest's `max_per_day` would only be shown, as the developer's estimate. It does not expire,
-   offline included. A new version of the code asks once, on one screen, whether to keep them,
-   because it is other code. It counts for every room the user starts the plugin in.
-2. **What can "this plugin can answer for you" answer?** Recommended: messages, stops and job starts
-   asked by any plugin, itself included, and two of the leader's requests: past your ask level and
-   past a conversation's limit. For its own requests it is the same as "always allow", and the
-   switch says so. Never the leader's requests for a higher role or more time, and never a
-   permission, install, update, "always", device, page or this switch. A registered device answers
-   the same list.
-3. **Can a registered device also say "always"?** Recommended: no, only yes or no. "Always" stays at
-   this computer (lock 3).
-4. **What does "no way out" promise?** Recommended to state only this: the locked instance runs in
-   its own process, gets data when it opens and gives nothing back. No network, storage, log, error
-   text or other call, only drawing. Its drawing, clicks, focus and size reach no other plugin, and
-   its frames are not logged. What it knows is gone when it closes. What is left: it can draw a lie,
-   and another process can guess a little from how busy the machine is.
-5. **Which refusals stay?** Recommended to keep: logins (lock 1); trust, roles, protected paths and
-   budgets, and writing files that agents or Git obey (lock 3); Roomia's own ports; a module that
-   does not match its hash or imports what it did not declare; and plugins on the banned list, which
-   are known to be bad. Native code and starting programs wait with step 6.
-6. **Is the seal enough?** It is only in the approval window, and off in panels, where nobody would
-   see a lost mark. Recommended: put it on login, install and permission screens too. Give panels a
-   different picture, so a real panel inside a fake window does not look like an approval. And ask
-   again, above the plugin, for any click in a portal that decides something, such as a merge, a
-   stop or a setting, marked or not: a plugin can also mislead with what it draws beside the portal.
-7. **Can a plugin keep a key the user typed into it?** Its storage is a plain file that Roomia
-   writes. Recommended: do not offer it and do not pretend to stop it. The warning says "never type
-   a password here", and the public promise stays about Roomia itself, not about plugins.
-8. **What is a "script" a plugin creates?** Recommended: a saved list of API calls that the broker
-   runs with that plugin's permissions. A script that runs a program on the computer waits with step
-   6.
+1. **The levels.** The table is a first cut. Below the heavy level, the text reads his answer as:
+   the leader may question a plugin's yes before it counts. How it does that is not designed.
+2. **No signature from the phone.** With the phone as a plugin, Roomia no longer checks that a yes
+   came from the user's own device. A hostile or broken phone plugin can say yes up to its level.
+3. **The public promise.** The app itself keeps no login, but a typed credential passes through
+   Roomia on its way to the plugin, and Roomia writes the file it lands in. Recommended wording:
+   "Roomia never reads or keeps your logins. What you give a plugin is between you and the plugin".
+4. **Files that Git obeys can run programs.** A Git hook is a program, and a plugin's own programs
+   are postponed with step 6. Recommended: the switch covers instructions, settings and ignore
+   rules, and Git hooks and Git config wait with step 6.
+5. **"Always" after an update.** Recommended, as written: it is kept when nothing in the permissions
+   changed, because the user installed the update by hand.
+6. **"No, never" after removal.** Recommended: removal and quarantine forget it, and a new install
+   asks again.
+7. **Questions left unanswered** do not count as a "no", so a plugin can keep one open all the time.
+   Recommended: after two in a row without an answer, wait 5 minutes too.
