@@ -41,7 +41,7 @@ fn queue_and_run(
         {
             return Ok(review_outcome(jobs, id, pending));
         }
-        let queue = Queue::open(room)?;
+        let queue = Queue::locate(room)?;
         // A job that changed nothing has nothing to wait for or test (#350). One that left a
         // queue entry behind goes through the queue, so that its recovery cannot overwrite this
         // outcome.
@@ -74,6 +74,17 @@ fn queue_and_run(
             }
         }
     };
+    let policy = RoomPolicy::load(room.path())?;
+    // A retained entry goes through recovery first. Also leave an outside landing to the queue,
+    // which knows how to record it and keep the job's deliverables.
+    if !policy.tests.quick.is_empty() && !queue.has_entry(room, id)? {
+        let source = pending.worktree.merge_source();
+        if landed_outside::detect(room, id, &pending.head, Some(&source), None).is_none()
+            && let Some(outcome) = quick_before_queue(room, pending, log, cancel, &policy)?
+        {
+            return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+        }
+    }
     let pid = process::id();
     let mut entry = Entry {
         room: EntryRoom::for_room(room)?,

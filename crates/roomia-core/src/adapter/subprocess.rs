@@ -190,7 +190,7 @@ pub(crate) fn missing_program_error(program: &str) -> anyhow::Error {
         "git" | "git.exe" => "git was not found in the system's program folders (roomia never takes it from PATH). Install the git package, or set ROOMIA_GIT to the full path of git.".to_owned(),
         _ => format!("{name} is not installed. Install it and ensure it is on PATH."),
     };
-    anyhow::anyhow!(message)
+    std::io::Error::new(std::io::ErrorKind::NotFound, message).into()
 }
 
 /// Run a provider command without terminal input or job logging.
