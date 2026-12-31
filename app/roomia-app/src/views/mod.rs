@@ -999,7 +999,7 @@ impl RoomiaApp {
         }) else {
             return;
         };
-        let (read, leader_status) = cx
+        let (read, leader_status, activity) = cx
             .background_executor()
             .spawn(async move {
                 let now = Instant::now();
@@ -1008,7 +1008,11 @@ impl RoomiaApp {
                     let status = read::leader_status(&path, started);
                     (path, started, status)
                 });
-                (read, status)
+                let activity = read
+                    .as_ref()
+                    .and_then(|(details, _)| details.as_ref().ok())
+                    .map(crate::crash::Activity::from_room);
+                (read, status, activity)
             })
             .await;
         let _ = this.update(cx, |app, cx| {
@@ -1024,6 +1028,7 @@ impl RoomiaApp {
                     None => app.reloads.remove(&(path.clone(), selected)),
                 };
                 let change = if selected {
+                    crate::crash::set_activity(activity);
                     if details.is_err()
                         && let Some(last) = app.center.last_details(&path)
                     {

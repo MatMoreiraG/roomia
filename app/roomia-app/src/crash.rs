@@ -28,8 +28,12 @@ use roomia_core::workspace;
 use roomia_platform::crash as platform_crash;
 use serde_json::Value;
 
-use crate::state::last_crash::{self, LastCrash};
+use crate::state::{
+    last_crash::{self, LastCrash},
+    room::{JobState, RoomDetails},
+};
 
+const RSS_SAMPLES: usize = 60; // Five minutes at the normal heartbeat interval.
 const RING_EVENTS: usize = 40;
 const KEEP_CRASHES: usize = 20;
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
@@ -53,7 +57,15 @@ const NVIDIA_VENDOR: &str = "0x10de";
 #[derive(Debug)]
 pub struct Ring {
     cap: usize,
-    items: VecDeque<(u64, String)>,
+    items: VecDeque<Event>,
+}
+
+#[derive(Debug)]
+struct Event {
+    first: u64,
+    last: u64,
+    count: u64,
+    text: String,
 }
 
 impl Ring {
@@ -65,18 +77,46 @@ impl Ring {
     }
 
     pub fn push(&mut self, at_ms: u64, text: &str) {
+        if let Some(last) = self.items.back_mut()
+            && last.text == text
+        {
+            last.last = at_ms;
+            last.count += 1;
+            return;
+        }
         if self.items.len() == self.cap {
             self.items.pop_front();
         }
-        self.items.push_back((at_ms, text.to_owned()));
+        self.items.push_back(Event {
+            first: at_ms,
+            last: at_ms,
+            count: 1,
+            text: text.to_owned(),
+        });
     }
 
     pub fn last(&self) -> Option<&str> {
-        self.items.back().map(|(_, text)| text.as_str())
+        self.items.back().map(|event| event.text.as_str())
     }
 
-    pub fn snapshot(&self) -> Vec<(u64, String)> {
-        self.items.iter().cloned().collect()
+    pub fn snapshot(&self) -> Vec<String> {
+        // Keep the " ms: " delimiter used by last_crash to recover the event name.
+        self.items
+            .iter()
+            .map(|event| {
+                let Event {
+                    first,
+                    last,
+                    count,
+                    text,
+                } = event;
+                if *count == 1 {
+                    format!("+{first} ms: {text}")
+                } else {
+                    format!("+{first} ms ({count} times) through +{last} ms: {text}")
+                }
+            })
+            .collect()
     }
 }
 
@@ -96,7 +136,7 @@ pub struct Report {
     pub rss_kib: Option<u64>,
     pub mem_available_kib: Option<u64>,
     pub when: String,
-    pub events: Vec<(u64, String)>,
+    pub events: Vec<String>,
 }
 
 pub fn render(report: &Report) -> String {
@@ -124,8 +164,8 @@ pub fn render(report: &Report) -> String {
         out.push_str("(none)\n");
     }
     let skip = report.events.len().saturating_sub(RING_EVENTS);
-    for (at, text) in &report.events[skip..] {
-        out.push_str(&format!("- +{at} ms: {text}\n"));
+    for text in &report.events[skip..] {
+        out.push_str(&format!("- {text}\n"));
     }
     out
 }
@@ -220,7 +260,7 @@ pub fn verdict(
         );
     } else {
         lines.push(
-            "No signal, panic or exit report: the process got SIGKILL (OOM killer, kill -9, a session or compositor teardown) or called _exit. The kernel and journal lines below may name the killer."
+            "No signal, panic or exit report: the process got SIGKILL (OOM killer, kill -9, a session or compositor teardown) or called _exit."
                 .to_owned(),
         );
     }
@@ -275,6 +315,41 @@ pub fn render_heartbeat(beat: &Value) -> String {
         let unit = if value == "unknown" { "" } else { unit };
         out.push_str(&format!("- {label}: {value}{unit}\n"));
     }
+    if let Some(jobs) = beat.get("running_jobs").and_then(Value::as_array) {
+        let ids = jobs
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| job_id(id))
+            .collect::<Vec<_>>();
+        let jobs = if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(", ")
+        };
+        out.push_str(&format!("- Running jobs (selected room): {jobs}\n"));
+    } else if beat.get("running_jobs").is_some() {
+        out.push_str("- Running jobs (selected room): unknown\n");
+    }
+    if let Some(active) = beat.get("merge_active") {
+        let state = match active.as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        out.push_str(&format!("- Merge queue active: {state}\n"));
+    }
+    if let Some(history) = beat
+        .get("rss_history")
+        .and_then(Value::as_array)
+        .filter(|h| !h.is_empty())
+    {
+        out.push_str("\n## RSS history by uptime\n\n");
+        for sample in &history[history.len().saturating_sub(RSS_SAMPLES)..] {
+            if let (Some(at), Some(rss)) = (sample[0].as_u64(), sample[1].as_u64()) {
+                out.push_str(&format!("- +{at} s: {rss} KiB\n"));
+            }
+        }
+    }
     if let Some(events) = beat.get("events").and_then(Value::as_array) {
         out.push_str(&format!(
             "\n## Last {RING_EVENTS} events (from the last heartbeat)\n\n"
@@ -317,16 +392,15 @@ pub fn check_stale_marker(
     if pid.is_some_and(&alive) {
         return None;
     }
-    let beat_text = fs::read_to_string(heartbeat).ok();
-    let beat: Option<Value> = beat_text
-        .as_deref()
-        .and_then(|t| serde_json::from_str(t).ok());
+    // Never copy a malformed heartbeat or attribute another run's work to this one.
+    let beat: Option<Value> = fs::read_to_string(heartbeat)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(|beat| pid.is_some() && marker_pid(beat) == pid);
     let beat_time = beat
         .as_ref()
         .and_then(|b| json_str(b, "time"))
-        .and_then(parse_time)
-        // A heartbeat left by an older run does not count.
-        .filter(|_| beat.as_ref().and_then(marker_pid) == pid);
+        .and_then(parse_time);
     let since = beat_time.or_else(|| json_str(&run, "started").and_then(parse_time));
     let boot_then = json_str(&run, "boot_id");
     let rebooted = boot_then.zip(boot_now).map(|(a, b)| a != b);
@@ -386,18 +460,15 @@ pub fn check_stale_marker(
         && rebooted != Some(true)
         && let Some(first) = causes.first_mut()
     {
-        *first = format!(
-            "No signal, panic or exit report. The run ended with {ended}. The kernel and journal lines below may name the killer."
-        );
+        *first = format!("No signal, panic or exit report. The run ended with {ended}.");
     }
     for line in causes {
         body.push_str(&format!("- {line}\n"));
     }
     body.push_str("\n## Last heartbeat\n\n");
-    match (&beat, &beat_text) {
-        (Some(beat), _) => body.push_str(&render_heartbeat(beat)),
-        (None, Some(raw)) => body.push_str(&format!("```\n{}\n```\n", raw.trim())),
-        (None, None) => body.push_str("(no heartbeat file)\n"),
+    match &beat {
+        Some(beat) => body.push_str(&render_heartbeat(beat)),
+        None => body.push_str("(no valid heartbeat from this run)\n"),
     }
     if let Some(signal) = &signal_text {
         body.push_str("\n## Signal report of that run\n\n```markdown\n");
@@ -418,13 +489,25 @@ pub fn check_stale_marker(
     })
 }
 
+fn matches_probe_word(lower: &str, word: &str) -> bool {
+    // "roomia-app" contains "oom". Only count the acronym as a separate
+    // token, including in kernel labels like oom-kill and oom_reaper.
+    if word == "oom" {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|token| matches!(token, "oom" | "oomd"))
+    } else {
+        lower.contains(word)
+    }
+}
+
 /// Lines that contain any of `words` (case-insensitive), at most `cap`, and how many matched.
 pub fn filter_lines<'a>(text: &'a str, words: &[&str], cap: usize) -> (Vec<&'a str>, usize) {
     let mut kept = Vec::new();
     let mut total = 0;
     for line in text.lines() {
         let lower = line.to_lowercase();
-        if words.is_empty() || words.iter().any(|w| lower.contains(w)) {
+        if words.is_empty() || words.iter().any(|w| matches_probe_word(&lower, w)) {
             total += 1;
             if kept.len() < cap {
                 kept.push(line);
@@ -434,7 +517,7 @@ pub fn filter_lines<'a>(text: &'a str, words: &[&str], cap: usize) -> (Vec<&'a s
     (kept, total)
 }
 
-/// One probe's Markdown section: the command, then its matching lines or one line on failure.
+/// Filtered journal sections appear only with evidence. Core dump probes also show failures.
 pub fn render_probe(
     title: &str,
     command: &str,
@@ -448,15 +531,35 @@ pub fn render_probe(
     }
     out.push_str("\n\n");
     match result {
+        Err(_) if !words.is_empty() => return String::new(),
         Err(problem) => out.push_str(&format!("{problem}\n")),
         Ok(text) => {
             let (lines, total) = filter_lines(text, words, cap);
             if lines.is_empty() {
+                if !words.is_empty() {
+                    return String::new();
+                }
                 out.push_str("(no matching lines)\n");
             } else {
                 out.push_str("```\n");
                 for line in &lines {
-                    out.push_str(line);
+                    if words == USER_WORDS {
+                        // User processes can log arbitrary message text. Keep only the
+                        // short-iso timestamp and the fixed terms that matched.
+                        if let Some(time) = line.split_whitespace().next().and_then(|time| {
+                            DateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S%z").ok()
+                        }) {
+                            out.push_str(&format!("{} ", time.to_rfc3339()));
+                        }
+                        let lower = line.to_lowercase();
+                        let matches = USER_WORDS
+                            .into_iter()
+                            .filter(|word| matches_probe_word(&lower, word))
+                            .collect::<Vec<_>>();
+                        out.push_str(&matches.join(", "));
+                    } else {
+                        out.push_str(line);
+                    }
                     out.push('\n');
                 }
                 out.push_str("```\n");
@@ -538,58 +641,55 @@ pub(crate) fn run_capped(
 /// its own thread.
 fn append_journal(stale: &Stale, now: DateTime<Utc>) {
     let mut out = String::new();
-    match stale.since {
-        None => out.push_str("\n## Kernel log and journal\n\nNo heartbeat or start time in the run marker, so there is no time window.\n"),
-        Some(since) => {
-            // The death came after the last heartbeat; lines just before it may be the cause.
-            let from = since - chrono::Duration::from_std(HEARTBEAT).unwrap_or_default();
-            let window = [
-                "--since".to_owned(),
-                format!("@{}", from.timestamp()),
-                "--until".to_owned(),
-                format!("@{}", now.timestamp() + 1),
-            ];
-            let mut kernel: Vec<String> = ["-k", "--no-pager", "-q", "-o", "short-iso"]
-                .map(str::to_owned)
-                .to_vec();
-            if let Some(boot) = &stale.other_boot {
-                kernel.extend(["-b".to_owned(), boot.clone()]);
-            }
-            kernel.extend(window.iter().cloned());
-            // Only the 60 s before the last heartbeat can name the GPU cause.
-            let mut gpu: Vec<String> = ["-k", "--no-pager", "-q"].map(str::to_owned).to_vec();
-            if let Some(boot) = &stale.other_boot {
-                gpu.extend(["-b".to_owned(), boot.clone()]);
-            }
-            gpu.extend([
-                "--since".to_owned(),
-                format!("@{}", since.timestamp() - 60),
-                "--until".to_owned(),
-                format!("@{}", since.timestamp() + 1),
-            ]);
-            if let Some(line) = run_capped("journalctl", &gpu, PROBE_TIMEOUT)
-                .ok()
-                .and_then(|log| gpu_cause_line(&log))
-            {
-                out.push_str(&format!("\n- likely_cause: {line}\n"));
-            }
-            let mut user: Vec<String> = ["--user", "--no-pager", "-q", "-o", "short-iso"]
-                .map(str::to_owned)
-                .to_vec();
-            user.extend(window.iter().cloned());
-            for (title, args, words) in [
-                ("Kernel log", kernel, &KERNEL_WORDS[..]),
-                ("User journal", user, &USER_WORDS[..]),
-            ] {
-                let result = run_capped("journalctl", &args, PROBE_TIMEOUT);
-                out.push_str(&render_probe(
-                    title,
-                    &format!("journalctl {}", args.join(" ")),
-                    &result,
-                    words,
-                    PROBE_LINES,
-                ));
-            }
+    if let Some(since) = stale.since {
+        // The death came after the last heartbeat; lines just before it may be the cause.
+        let from = since - chrono::Duration::from_std(HEARTBEAT).unwrap_or_default();
+        let window = [
+            "--since".to_owned(),
+            format!("@{}", from.timestamp()),
+            "--until".to_owned(),
+            format!("@{}", now.timestamp() + 1),
+        ];
+        let mut kernel: Vec<String> = ["-k", "--no-pager", "-q", "-o", "short-iso"]
+            .map(str::to_owned)
+            .to_vec();
+        if let Some(boot) = &stale.other_boot {
+            kernel.extend(["-b".to_owned(), boot.clone()]);
+        }
+        kernel.extend(window.iter().cloned());
+        // Only the 60 s before the last heartbeat can name the GPU cause.
+        let mut gpu: Vec<String> = ["-k", "--no-pager", "-q"].map(str::to_owned).to_vec();
+        if let Some(boot) = &stale.other_boot {
+            gpu.extend(["-b".to_owned(), boot.clone()]);
+        }
+        gpu.extend([
+            "--since".to_owned(),
+            format!("@{}", since.timestamp() - 60),
+            "--until".to_owned(),
+            format!("@{}", since.timestamp() + 1),
+        ]);
+        if let Some(line) = run_capped("journalctl", &gpu, PROBE_TIMEOUT)
+            .ok()
+            .and_then(|log| gpu_cause_line(&log))
+        {
+            out.push_str(&format!("\n- likely_cause: {line}\n"));
+        }
+        let mut user: Vec<String> = ["--user", "--no-pager", "-q", "-o", "short-iso"]
+            .map(str::to_owned)
+            .to_vec();
+        user.extend(window.iter().cloned());
+        for (title, args, words) in [
+            ("Kernel log", kernel, &KERNEL_WORDS[..]),
+            ("User journal", user, &USER_WORDS[..]),
+        ] {
+            let result = run_capped("journalctl", &args, PROBE_TIMEOUT);
+            out.push_str(&render_probe(
+                title,
+                &format!("journalctl {}", args.join(" ")),
+                &result,
+                words,
+                PROBE_LINES,
+            ));
         }
     }
     match stale.pid {
@@ -795,7 +895,44 @@ pub fn power_changes(
     out
 }
 
+// Job records contain prompts and conversation text. Only carry generated IDs across
+// the boundary from the background room reader to the heartbeat.
+fn job_id(id: &str) -> bool {
+    id.len() == 5 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub(crate) struct Activity {
+    running_jobs: Vec<String>,
+    merge_active: Option<bool>,
+}
+
+impl Activity {
+    pub(crate) fn from_room(room: &RoomDetails) -> Arc<Self> {
+        let merge = &room.merge;
+        Arc::new(Self {
+            running_jobs: room
+                .jobs
+                .iter()
+                .filter(|job| job.state == JobState::Working && job_id(&job.id))
+                .map(|job| job.id.clone())
+                .collect(),
+            merge_active: merge.error.is_none().then(|| {
+                merge.head().is_some() || merge.testing_elsewhere > 0 || merge.batch_size > 0
+            }),
+        })
+    }
+}
+
+pub(crate) fn set_activity(activity: Option<Arc<Activity>>) {
+    if let Some(global) = GLOBAL.get()
+        && let Ok(mut slot) = global.activity.lock()
+    {
+        *slot = activity;
+    }
+}
+
 struct Global {
+    activity: Mutex<Option<Arc<Activity>>>,
     dir: PathBuf,
     start: Instant,
     ring: Mutex<Ring>,
@@ -868,7 +1005,11 @@ pub fn set_room(path: &Path) {
     if let Some(global) = GLOBAL.get()
         && let Ok(mut room) = global.room.lock()
     {
-        *room = path.display().to_string();
+        let selected = path.display().to_string();
+        if *room != selected {
+            set_activity(None);
+            *room = selected;
+        }
     }
 }
 
@@ -1032,11 +1173,23 @@ fn write_panic(global: &Global, info: &std::panic::PanicHookInfo<'_>) {
 
 /// What the heartbeat thread keeps between beats.
 struct Beat {
+    rss_history: VecDeque<(u64, u64)>,
     sensors: Sensors,
     cpu: Option<(u64, u64)>,
     process_cpu: Option<(Instant, ProcessCpuTimes)>,
     clock_ticks_per_second: f64,
     power: (Option<bool>, Vec<(String, String)>),
+}
+
+impl Beat {
+    fn record_rss(&mut self, uptime: u64, rss: Option<u64>) {
+        if let Some(rss) = rss {
+            if self.rss_history.len() == RSS_SAMPLES {
+                self.rss_history.pop_front();
+            }
+            self.rss_history.push_back((uptime, rss));
+        }
+    }
 }
 
 fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
@@ -1071,24 +1224,25 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         .map(|(name, status)| (name.clone(), Value::String(status.clone())))
         .collect();
     let (last_event, events) = match global.ring.try_lock() {
-        Ok(ring) => (
-            ring.last().map(str::to_owned),
-            ring.snapshot()
-                .into_iter()
-                .map(|(at, text)| format!("+{at} ms: {text}"))
-                .collect(),
-        ),
+        Ok(ring) => (ring.last().map(str::to_owned), ring.snapshot()),
         Err(_) => (None, Vec::new()),
     };
     let disk_free = roomia_platform::fs::available_space(&global.dir.join("crashes"));
     let off = workspace::disk_warning_off();
     let low = workspace::low_disk(disk_free).filter(|_| !off);
     LOW_DISK_FREE.store(low.unwrap_or(DISK_NOT_LOW), Ordering::Relaxed);
+    let uptime = global.start.elapsed().as_secs();
+    let rss = rss_kib();
+    beat.record_rss(uptime, rss);
+    let activity = global.activity.lock().ok().and_then(|slot| slot.clone());
     let json = serde_json::json!({
+        "running_jobs": activity.as_ref().map(|a| &a.running_jobs),
+        "merge_active": activity.as_ref().and_then(|a| a.merge_active),
+        "rss_history": beat.rss_history,
         "pid": std::process::id(),
         "time": Utc::now().to_rfc3339(),
-        "uptime_s": global.start.elapsed().as_secs(),
-        "rss_kib": rss_kib(),
+        "uptime_s": uptime,
+        "rss_kib": rss,
         "rss_anon_kb": rss_anon_kb,
         "rss_file_kb": rss_file_kb,
         "rss_shmem_kb": rss_shmem_kb,
@@ -1297,6 +1451,7 @@ pub fn init() {
     let crashes = dir.join("crashes");
     let _ = fs::create_dir_all(&crashes);
     let global = Global {
+        activity: Mutex::new(None),
         dir: dir.clone(),
         start: Instant::now(),
         ring: Mutex::new(Ring::new(RING_EVENTS)),
@@ -1359,6 +1514,7 @@ pub fn init() {
         .name("heartbeat".into())
         .spawn(move || {
             let mut beat = Beat {
+                rss_history: VecDeque::with_capacity(RSS_SAMPLES),
                 sensors: Sensors::find(
                     Path::new("/sys/class/power_supply"),
                     Path::new("/sys/bus/pci/devices"),
@@ -1464,10 +1620,28 @@ mod tests {
         for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
             ring.push(i as u64, name);
         }
-        let names: Vec<_> = ring.snapshot().into_iter().map(|(_, t)| t).collect();
-        assert_eq!(names, ["c", "d", "e"]);
+        assert_eq!(ring.snapshot(), ["+2 ms: c", "+3 ms: d", "+4 ms: e"]);
         assert_eq!(ring.last(), Some("e"));
         assert_eq!(Ring::new(2).last(), None);
+    }
+
+    #[test]
+    fn repeats_take_one_slot_and_leave_the_last_name_plain() {
+        let mut ring = Ring::new(3);
+        ring.push(0, "start");
+        for at in 1..=100 {
+            ring.push(at, "room reload");
+        }
+        assert_eq!(ring.last(), Some("room reload"));
+        ring.push(101, "start");
+        assert_eq!(
+            ring.snapshot(),
+            [
+                "+0 ms: start",
+                "+1 ms (100 times) through +100 ms: room reload",
+                "+101 ms: start"
+            ]
+        );
     }
 
     #[test]
@@ -1571,7 +1745,7 @@ mod tests {
         assert!(text.contains("The run got SIGTERM (15), sender pid 9 (systemd), uid 0"));
         assert!(text.contains("## Signal report of that run"));
         assert!(text.contains("- Boot: the machine booted again since that run"));
-        assert!(text.contains("(no heartbeat file)"));
+        assert!(text.contains("(no valid heartbeat from this run)"));
         assert_eq!(stale.other_boot.as_deref(), Some("old"));
         // Without a heartbeat the window starts at the run's start.
         assert_eq!(stale.since, parse_time("2026-12-12T10:00:00+00:00"));
@@ -1594,6 +1768,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale.since, parse_time("2026-12-12T10:00:00Z"));
+        assert!(
+            !fs::read_to_string(stale.path)
+                .unwrap()
+                .contains("2026-12-11")
+        );
     }
 
     #[test]
@@ -1616,6 +1795,7 @@ mod tests {
         let kill = verdict(None, false, Some(false), Some(3));
         assert_eq!(kill.len(), 1);
         assert!(kill[0].contains("SIGKILL"));
+        assert!(!kill[0].contains("journal"));
         let reboot = verdict(None, false, Some(true), Some(45));
         assert!(reboot[0].contains("power loss"));
         assert!(reboot[1].contains("45 s"));
@@ -1660,24 +1840,58 @@ mod tests {
     }
 
     #[test]
-    fn the_heartbeat_records_the_free_space_of_the_crash_folder() {
+    fn heartbeat_shows_only_job_ids_and_distinguishes_idle_from_unknown() {
+        let mut beat = serde_json::json!({
+            "running_jobs": ["private message", "s66ym"],
+            "merge_active": false,
+            "task": "private prompt",
+        });
+        let report = render_heartbeat(&beat);
+        assert!(!report.contains("private"));
+        assert!(report.contains("Running jobs (selected room): s66ym"));
+        assert!(report.contains("Merge queue active: no"));
+        beat["running_jobs"] = serde_json::json!([]);
+        beat["merge_active"] = Value::Null;
+        let report = render_heartbeat(&beat);
+        assert!(report.contains("Running jobs (selected room): none"));
+        assert!(report.contains("Merge queue active: unknown"));
+    }
+
+    #[test]
+    fn heartbeat_records_disk_space_activity_and_bounded_rss_history() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("crashes")).unwrap();
         let global = Global {
+            activity: Mutex::new(None),
             dir: dir.path().to_owned(),
             start: Instant::now(),
             ring: Mutex::new(Ring::new(1)),
             room: Mutex::new(String::new()),
         };
         let mut beat = Beat {
+            rss_history: VecDeque::with_capacity(RSS_SAMPLES),
             sensors: Sensors::default(),
             cpu: None,
             process_cpu: None,
             clock_ticks_per_second: 0.0,
             power: (None, Vec::new()),
         };
+        for at in 0..=RSS_SAMPLES as u64 {
+            beat.record_rss(at, Some(at * 10));
+        }
+        beat.record_rss(61, None);
+        assert_eq!(beat.rss_history.len(), RSS_SAMPLES);
+        assert_eq!(beat.rss_history.front(), Some(&(1, 10)));
+        *global.activity.lock().unwrap() = Some(Arc::new(Activity {
+            running_jobs: vec!["s66ym".into()],
+            merge_active: Some(true),
+        }));
         let text = heartbeat_json(&global, &mut beat);
         let json: Value = serde_json::from_str(&text).unwrap();
+        let report = render_heartbeat(&json);
+        assert!(report.contains("+60 s: 600 KiB"));
+        assert!(report.contains("Running jobs (selected room): s66ym"));
+        assert!(report.contains("Merge queue active: yes"));
         assert!(json["disk_free_kib"].as_u64().is_some(), "{json}");
     }
 
@@ -1696,6 +1910,17 @@ mod tests {
         assert!(!notice.update(None));
         assert!(notice.update(Some(gib)));
         assert_eq!(notice.shown().as_deref(), Some("1.0 GiB"));
+    }
+
+    #[test]
+    fn oom_matches_kernel_labels_without_matching_the_app_name() {
+        let (lines, total) = filter_lines(
+            "roomia-app\nOOM-kill\noom_reaper\nsystemd-oomd\n",
+            &KERNEL_WORDS,
+            5,
+        );
+        assert_eq!(lines, ["OOM-kill", "oom_reaper", "systemd-oomd"]);
+        assert_eq!(total, 3);
     }
 
     #[test]
@@ -1724,7 +1949,19 @@ mod tests {
         );
         assert!(failed.ends_with("`coredumpctl` failed (exit status: 1): No coredumps found.\n"));
         let empty = render_probe("User journal", "j", &Ok("x\n".into()), &USER_WORDS, 5);
-        assert!(empty.contains("(no matching lines)"));
+        assert!(empty.is_empty());
+        assert!(
+            render_probe("Kernel log", "j", &Err("failed".into()), &KERNEL_WORDS, 5).is_empty()
+        );
+        let user = render_probe(
+            "User journal",
+            "j",
+            &Ok("2026-12-12T10:00:00+0000 roomia-app: private text killed".into()),
+            &USER_WORDS,
+            5,
+        );
+        assert!(user.contains("2026-12-12T10:00:00+00:00 roomia-app, killed"));
+        assert!(!user.contains("private text"));
     }
 
     #[test]
@@ -1907,6 +2144,7 @@ mod tests {
         )
         .unwrap();
         let text = fs::read_to_string(stale.path).unwrap();
+        assert!(!text.contains("journal"));
         assert!(text.contains("- Ended: signal SIGKILL (9)"), "{text}");
         assert!(
             text.contains("The run ended with signal SIGKILL (9)"),
@@ -1947,7 +2185,7 @@ mod tests {
             rss_kib: Some(2048),
             mem_available_kib: None,
             when: "now".into(),
-            events: vec![(5, "room reload".into())],
+            events: vec!["+5 ms: room reload".into()],
         };
         let text = render(&report);
         for want in [
