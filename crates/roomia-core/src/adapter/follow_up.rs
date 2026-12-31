@@ -687,9 +687,22 @@ fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
 /// result. `task` is the leader's next message; the session carries the earlier turns. `strict`
 /// is the quota check the runner makes, as in the plan of a fresh call.
 pub fn conversation_turn(room: &Room, selector: &str, task: &str, strict: bool) -> Result<Value> {
-    let jobs = Jobs::new(room);
-    let id = jobs.submit_conversation_turn(room, selector, task, strict)?;
-    jobs.wait(&format!("id {id}"), None)
+    let receipt = start_conversation_turn(room, selector, task, strict)?;
+    let id = receipt["id"]
+        .as_str()
+        .context("conversation turn has no job ID")?;
+    Jobs::new(room).wait(&format!("id {id}"), None)
+}
+
+/// Like [`conversation_turn`], but returns the job's receipt once the turn's runner started.
+/// `job_cancel` stops the turn.
+pub fn start_conversation_turn(
+    room: &Room,
+    selector: &str,
+    task: &str,
+    strict: bool,
+) -> Result<Value> {
+    Jobs::new(room).submit_conversation_turn(room, selector, task, strict)
 }
 
 /// A recorded conversation turn refused before anything was sent to the agent. The error under

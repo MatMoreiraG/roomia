@@ -618,10 +618,13 @@ impl Jobs {
         selector: &str,
         message: &str,
         strict: bool,
-    ) -> Result<String> {
+    ) -> Result<Value> {
         let _lock = self.lock()?;
         let job = self.prepare_conversation_turn(selector, message, strict)?;
-        Ok(self.launch_turn(room, job)?.id)
+        let job = self.launch_turn(room, job)?;
+        let mut receipt = receipt(&job);
+        receipt["conversation"] = json!(job.conversation);
+        Ok(receipt)
     }
 
     /// Starts the runner of a prepared turn and saves `job` with it. Nothing is saved when the
@@ -799,15 +802,20 @@ impl Jobs {
             }
         };
         reap(child, room.path().to_owned(), job.id.clone());
-        let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
-        if let Some(access) = &job.access {
-            receipt["access"] = json!(access);
-        }
-        if let Some(phase) = job.phase() {
-            receipt["phase"] = phase.into();
-        }
-        Ok(receipt)
+        Ok(receipt(&job))
     }
+}
+
+/// What a call that does not wait for its job returns.
+fn receipt(job: &Job) -> Value {
+    let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
+    if let Some(access) = &job.access {
+        receipt["access"] = json!(access);
+    }
+    if let Some(phase) = job.phase() {
+        receipt["phase"] = phase.into();
+    }
+    receipt
 }
 
 #[cfg(test)]

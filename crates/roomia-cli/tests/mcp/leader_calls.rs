@@ -170,6 +170,77 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     Ok(())
 }
 
+/// #400: in a `sync` room a conversation turn without `background` still returns a receipt at
+/// once, and `job_cancel` stops the running turn.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
+fn an_mcp_conversation_turn_in_a_sync_room_returns_a_receipt_and_can_be_cancelled() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
+    let hold = dir.path().join("hold");
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+if [ -f '{}' ]; then exec /bin/sleep 30; fi
+echo '{{"type":"thread.started","thread_id":"fixture"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Finished."}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+            hold.display()
+        ),
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nmode = 'sync'\nmodels = ['default-model']\n\
+         conversation = true\nconversation_round_trips = 3\n",
+    )?;
+    // The rollout a resumed Codex turn needs, as in the round-trip limit test above.
+    let rollouts = dir.path().join(".codex/sessions/2026/12/22");
+    fs::create_dir_all(&rollouts)?;
+    fs::write(
+        rollouts.join("rollout-2026-12-22T10-00-00-fixture.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": "fixture"}})
+        ),
+    )?;
+    let mcp = |name: &str, args: Value| -> Result<Value> {
+        Ok(data(
+            &transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0),
+        ))
+    };
+    let opened = mcp(
+        "call_agent",
+        json!({"plan": "none", "reason": OUTSIDE_REASON, "task": "Review the module",
+            "agent": "codex", "model": "default-model", "model_reason": "Fixture.",
+            "conversation": true, "background": false}),
+    )?;
+    let id = opened["id"].as_str().context("job id")?;
+
+    fs::write(&hold, "")?;
+    let receipt = mcp(
+        "call_agent",
+        json!({"plan": "none", "reason": OUTSIDE_REASON, "task": "Check the second file",
+            "continue": id, "conversation": true, "background": null}),
+    )?;
+    assert_eq!(receipt["id"], id, "{receipt}");
+    assert_eq!(receipt["status"], "running", "{receipt}");
+    assert_eq!(receipt["conversation"]["round_trips"], 2, "{receipt}");
+
+    mcp("job_cancel", json!({"id": format!("id {id}")}))?;
+    let status = roomia_core::jobs::Jobs::new(&room).status(Some(id))?;
+    assert_eq!(status["status"], "failed", "{status}");
+    Ok(())
+}
+
 #[test]
 fn the_marks_of_model_and_effort_decide_a_call() -> Result<()> {
     let dir = fixture_dir()?;
