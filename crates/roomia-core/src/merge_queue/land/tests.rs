@@ -1119,7 +1119,8 @@ fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() 
                 .try_batch_repair_lock(id)?
                 .context("could not take the repair lock")?;
             assert!(jobs.begin_merge_retry(&fx.room, id).is_err());
-            drop(lock);
+            // Unlocks: a process another test is forking can still hold the descriptor.
+            drop(crate::state::UnlockOnDrop(lock));
         }
         if state == "queued" {
             let queue = fx.queue()?;

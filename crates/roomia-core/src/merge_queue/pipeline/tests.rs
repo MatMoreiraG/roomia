@@ -603,15 +603,19 @@ fn merge_queue_reports_waiting_and_testing_phase_text() -> Result<()> {
 fn two_entries_land_in_fifo_order_and_the_second_is_tested_on_the_first() -> Result<()> {
     let fx = Fixture::new()?;
     let record = fx.dir.join("record");
+    let queue = fx.queue()?;
+    // The first test run ends only once b is queued behind a, so a's entry is there to be seen
+    // and b cannot arrive after a has left. The second run finds b's own entry.
     fx.config(&format!(
         "[merge]\nsandbox_tests = false\n[tests]\n\
-             command = 'sleep 0.3; ls -1 | paste -sd, - >> {}'\n",
+             command = 'until ls {}/*-b.json >/dev/null 2>&1; do sleep 0.02; done; \
+             ls -1 | paste -sd, - >> {}'\n",
+        queue.dir.display(),
         record.display()
     ))?;
     let a = fx.pending("a", "a", "a\n")?;
     let b = fx.pending("b", "b", "b\n")?;
     let (a_head, b_head) = (a.head.clone(), b.head.clone());
-    let queue = fx.queue()?;
 
     let child = fork_merge(&fx, "a", a)?;
     wait_until("the first entry", || entry_of(&queue, "a").is_some())?;
