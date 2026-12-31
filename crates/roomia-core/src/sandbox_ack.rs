@@ -93,7 +93,7 @@ pub fn needs_confirmation(
 }
 
 /// Record the user's explicit confirmation from Settings or the user CLI. Never expose
-/// this operation through MCP or the profile settings the leader may change.
+/// this operation through MCP or anything else a leader or called agent can run.
 pub fn confirm(agent: &str, room: &Room, routing: &Settings, policy: &Policy) -> Result<()> {
     confirm_with(agent, room, routing, policy, |key| {
         env::var_os(key).is_some()

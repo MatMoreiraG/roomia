@@ -12,8 +12,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{
-    LEADER_MAY_CHANGE, Profile, STANDARD, Source, configured_default, dir,
-    leader::{self, RoomFile, never_offered, set_item, target},
+    Profile, STANDARD, Source, configured_default, dir,
+    leader::{self, RoomFile, set_item, target},
     valid_name,
 };
 use crate::{
@@ -26,16 +26,13 @@ use crate::{
 pub const DEFAULT_NAME: &str = "mine";
 pub const DEFAULT_DESCRIPTION: &str = "my rooms, from roomia setup";
 
-/// One question: a setting, its pre-selected value and whether it has the 'leader may change'
-/// checkbox (pre-selected off: a setting is fixed unless the user ticks it).
+/// One question: a setting and its pre-selected value.
 #[derive(Clone, Debug)]
 pub struct Question {
     pub setting: String,
     pub prompt: String,
     /// `None`: no value unless the user gives one (the provider's default model).
     pub default: Option<toml::Value>,
-    /// Whether the checkbox is offered; quota, trust and permissions never are.
-    pub offer: bool,
 }
 
 impl Question {
@@ -54,7 +51,6 @@ fn question(setting: &str, prompt: &str, default: Option<toml::Value>) -> Questi
         setting: setting.into(),
         prompt: prompt.into(),
         default,
-        offer: never_offered(setting).is_none(),
     }
 }
 
@@ -117,7 +113,6 @@ pub fn parse_agents(text: &str) -> Result<Option<Vec<String>>> {
 pub struct Answer {
     pub setting: String,
     pub value: toml::Value,
-    pub leader_may_change: bool,
 }
 
 /// The answers of the questionnaire.
@@ -143,13 +138,6 @@ impl Draft {
                     .collect::<toml_edit::Array>(),
             );
         }
-        let marked: toml_edit::Array = self
-            .answers
-            .iter()
-            .filter(|answer| answer.leader_may_change)
-            .map(|answer| answer.setting.as_str())
-            .collect();
-        document[LEADER_MAY_CHANGE] = toml_edit::value(marked);
         for answer in &self.answers {
             let (file, mut keys) = target(&answer.setting)?;
             if file == RoomFile::Routing {
@@ -158,9 +146,8 @@ impl Draft {
             set_item(&mut document, &keys, super::edit_item(&answer.value)?)?;
         }
         let text = format!(
-            "# Made by `roomia setup`. Every setting is fixed unless leader_may_change names it; \
-             a leader\n# change is logged in the room's {}. `roomia profile show standard` \
-             lists what a profile takes.\n{document}",
+            "# Made by `roomia setup`. A room logs setting changes in its {}.\n\
+             # `roomia profile show standard` lists what a profile takes.\n{document}",
             leader::LOG
         );
         Profile::parse("setup", Source::Builtin, &text)?;
@@ -174,7 +161,6 @@ pub fn check_answer(setting: &str, value: &toml::Value) -> Result<()> {
         answers: vec![Answer {
             setting: setting.into(),
             value: value.clone(),
-            leader_may_change: false,
         }],
         ..Draft::default()
     }
@@ -300,7 +286,6 @@ mod tests {
                 Some(Answer {
                     value: question.default?,
                     setting: question.setting,
-                    leader_may_change: false,
                 })
             })
             .collect();
@@ -310,8 +295,8 @@ mod tests {
             answers,
         }
         .text()?;
-        let profile = Profile::parse("mine", Source::Builtin, &text)?;
-        assert!(profile.leader_may_change.is_empty());
+        Profile::parse("mine", Source::Builtin, &text)?;
+        assert!(!text.contains("leader_may_change"), "{text}");
         let chairs = RoomPolicy::default().chairs;
         assert!(
             text.contains(&format!("[room]\nchairs = {chairs}\n")),
@@ -325,39 +310,10 @@ mod tests {
     }
 
     #[test]
-    fn marks_and_bad_answers() -> Result<()> {
-        let text = Draft {
-            description: None,
-            agents: Some(vec!["codex".into()]),
-            answers: vec![
-                Answer {
-                    setting: "room.chairs".into(),
-                    value: toml::Value::Integer(3),
-                    leader_may_change: true,
-                },
-                Answer {
-                    setting: "routing.codex.weight".into(),
-                    value: toml::Value::Integer(4),
-                    leader_may_change: true,
-                },
-            ],
-        }
-        .text()?;
-        let profile = Profile::parse("mine", Source::Builtin, &text)?;
-        assert_eq!(
-            profile.leader_may_change,
-            ["room.chairs", "routing.codex.weight"]
-        );
+    fn bad_answers_are_refused() {
         assert!(check_answer("room.chairs", &toml::Value::Integer(0)).is_err());
         assert!(check_answer("calls.timeout", &toml::Value::String("soon".into())).is_err());
         assert!(check_answer("calls.timeout", &toml::Value::String("5m".into())).is_ok());
-        assert!(
-            !room_questions()
-                .iter()
-                .find(|question| question.setting == "merge.sandbox_tests")
-                .is_some_and(|question| question.offer)
-        );
-        Ok(())
     }
 
     #[test]

@@ -126,8 +126,7 @@ pub(crate) enum Action {
         #[command(subcommand)]
         action: RoomSettingAction,
     },
-    /// List, show, compare and switch room profiles; change a setting the profile lets the
-    /// leader change.
+    /// List, show, compare and switch room profiles.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,

@@ -1,4 +1,4 @@
-//! `roomia profile list/show/set/diff/reset/keep/apply/save-as`, `roomia room get/set`,
+//! `roomia profile list/show/diff/reset/keep/apply/save-as`, `roomia room get/set`,
 //! `roomia setup`, `roomia init [NAME]`, and the pre-start room check. Profile format,
 //! configuration readers and agent checks live in `roomia_core::profile`.
 
@@ -95,32 +95,7 @@ pub fn diff(room: &Room) -> Result<()> {
             );
         }
     }
-    if !difference.leader.is_empty() {
-        let history = leader::history(room.path())?;
-        println!("Changed by the leader (the profile allows it; the room still follows it):");
-        for setting in &difference.leader {
-            let name = setting.name();
-            let last = history
-                .iter()
-                .rev()
-                .find(|change| change.setting == name)
-                .map(|change| {
-                    format!(
-                        " ({} by {}: {})",
-                        change.at.format("%Y-%m-%d %H:%M UTC"),
-                        change.by,
-                        change.reason
-                    )
-                })
-                .unwrap_or_default();
-            println!(
-                "  {name}: {} here, {} in the profile{last}",
-                shown(setting.room.as_ref()),
-                shown(setting.profile.as_ref())
-            );
-        }
-    }
-    if difference.is_custom() || !difference.leader.is_empty() {
+    if difference.is_custom() {
         println!("`roomia profile reset` puts the profile's values back.");
     } else {
         println!("The room matches its profile.");
@@ -155,29 +130,6 @@ pub fn reset(room: &Room) -> Result<()> {
             room.path().join(leader::LOG).display()
         );
     }
-    Ok(())
-}
-
-/// `roomia profile set`: a leader change to a setting the profile marks.
-pub fn set(room: &Room, setting: &str, value: &str, reason: &str, by: &str) -> Result<()> {
-    let change = leader::change(
-        room.path(),
-        setting,
-        leader::value_from_text(value),
-        reason,
-        by,
-    )?;
-    let from = change
-        .from
-        .map_or_else(|| "(not set)".to_owned(), |value| value.to_string());
-    let to = change
-        .to
-        .map_or_else(String::new, |value| value.to_string());
-    println!(
-        "{setting}: {from} -> {to} (profile {} lets the leader change it); logged in {}",
-        change.profile,
-        room.path().join(leader::LOG).display()
-    );
     Ok(())
 }
 
@@ -465,10 +417,9 @@ fn installed_agents(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The install questionnaire: asks each profile setting with its value pre-selected and the
-/// 'leader may change' checkbox off, writes `profiles/NAME.toml` and, when chosen, sets
-/// `profile.default` in `settings.json`. In noninteractive mode it accepts every pre-selected
-/// answer. Returns the profile name.
+/// The install questionnaire: asks each profile setting with its value pre-selected, writes
+/// `profiles/NAME.toml` and, when chosen, sets `profile.default` in `settings.json`. In
+/// noninteractive mode it accepts every pre-selected answer. Returns the profile name.
 pub fn setup(
     options: &SetupOptions,
     input: &mut impl BufRead,
@@ -486,8 +437,7 @@ pub fn setup(
         writeln!(
             asker.output,
             "roomia setup: the settings your rooms start with. Enter keeps the value in brackets; \
-             Ctrl-D keeps every remaining one.\nA setting marked 'leader may change' can be \
-             changed by the room's leader, and each change is logged; the others are fixed.\n\
+             Ctrl-D keeps every remaining one.\n\
              Quota, folder trust, commit or push permission, [tests] and the workspace path are \
              not asked: they stay with you and the project."
         )?;
@@ -549,12 +499,9 @@ pub fn setup(
         let Some(value) = value else {
             continue;
         };
-        let leader_may_change = question.offer
-            && asker.yes_no(&format!("  leader may change {}?", question.setting), false)?;
         answers.push(Answer {
             setting: question.setting,
             value,
-            leader_may_change,
         });
     }
     let text = Draft {
@@ -765,6 +712,34 @@ mod tests {
         assert_eq!(followed.name, profile::STANDARD);
         apply(&room, profile::STANDARD)?;
         assert_ne!(room_value(&room, "room.chairs")?, "7");
+        Ok(())
+    }
+
+    #[test]
+    fn reset_takes_the_profiles_values_and_never_another_profiles() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        keep(&room, profile::STANDARD)?;
+        room_set(&room, "room.chairs", "7")?;
+        let config = room.path().join("room.toml");
+        let text = std::fs::read_to_string(&config)?;
+        std::fs::write(&config, format!("{text}\n[tests]\ncommand = \"true\"\n"))?;
+
+        reset(&room)?;
+        assert_ne!(room_value(&room, "room.chairs")?, "7");
+        assert_eq!(room_value(&room, "tests.command")?, "true");
+        assert!(!room.path().join(custom::FILE).exists());
+        let history = leader::history(room.path())?;
+        let last = history.last().context("no log")?;
+        assert_eq!(last.reason, "back to profile standard");
+
+        let gone = "[profile]\nname = \"no-such-profile\"\n";
+        std::fs::write(&config, gone)?;
+        let error = reset(&room).err().context("should fail")?;
+        let error = format!("{error:#}");
+        assert!(error.contains("did not fall back"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config)?, gone);
         Ok(())
     }
 }
