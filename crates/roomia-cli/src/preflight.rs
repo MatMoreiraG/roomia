@@ -217,6 +217,11 @@ pub fn linked_config_check(room: &Room, agent: Agent, config: &Config) -> Option
 
 /// `roomia doctor`: the preflight checks of every agent of the room, without a call.
 pub fn doctor(room_path: &Path) -> Result<()> {
+    // Before the room opens: the limit is the process's, not the room's.
+    if let Some(found) = roomia_core::realtime::status() {
+        println!("system");
+        println!("{}", roomia_core::realtime::doctor_line(found));
+    }
     let room = Room::open(room_path)?;
     let settings = Settings::load(room.path())?;
     for name in settings.agents() {
