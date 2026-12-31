@@ -21,6 +21,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 impl Jobs {
+    /// Release snapshots from all rooms. Drop the records outside the lock.
+    pub fn clear_record_cache() {
+        let mut parsed = PARSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let records = std::mem::take(&mut *parsed);
+        drop(parsed);
+        drop(records);
+    }
+
     pub fn new(room: &Room) -> Self {
         Self(room.path().join("jobs"), room.fence())
     }
