@@ -6,3 +6,5 @@ summary: Local model served on this machine: no quota, slow, small context windo
 - Use: queue it in the backlog, one chair. Always attach a verify command (`backlog add --verify`): it can write the wrong output file.
 - Do not give it code edits unless a test verifies them.
 - It runs as intern only, so `expected_shell` does not apply.
+- Writes: only under `deliverables/` (intern).
+- Context: `docs/how-it-works.md` gives a 32k window for the llama.cpp setup; check your own server's.

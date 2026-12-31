@@ -10,3 +10,4 @@ summary: Best tokens-per-task in the bench; solid for multi-file implementation.
 - Check `quota` first. The 5 h window fills first on long jobs.
 - A senior call needs `expected_shell` (such as `cargo fmt*`) or `shell_free`, or it runs as junior. Shell commands outside the list are recorded as `shell_deviations`.
 - A read-only call has no room or workspace writes and no connected apps: Codex's `apps` and `browser_use_external` features are off unless the agent's routing.toml entry sets `allow_connected_apps = true` in a trusted room.
+- Writes: intern only under `deliverables/`, junior and senior in the job's checkout (the shared workspace with `worktrees = false`). Read-only calls use Codex's `read-only` sandbox.
