@@ -1228,6 +1228,102 @@ fn a_recovered_entry_of_a_guest_lands_only_the_commit_the_user_approved() -> Res
     Ok(())
 }
 
+fn waiting_repair(fx: &Fixture, jobs: &Jobs, id: &str) -> Result<(PendingMerge, CheckRun)> {
+    let pending = fx.pending(id, "a", "fixed\n")?;
+    fs::create_dir_all(fx.room.path().join("jobs"))?;
+    let pid = process::id();
+    fs::write(
+        jobs.path(id, "json")?,
+        serde_json::to_vec(&json!({
+            "id": id, "status": "merging", "agent": "codex", "task": "Fix a",
+            "started": Utc::now(), "pid": pid, "birth": jobs::process_birth(pid),
+            "leader_call": [pid, jobs::process_birth(pid)],
+            "result": {"input_tokens": 10, "output_tokens": 5},
+        }))?,
+    )?;
+    let run = CheckRun::Failed {
+        digest: "the batch gate failed".into(),
+    };
+    assert!(jobs.save_batch_repair(
+        id,
+        None,
+        jobs::Repair::new(&pending.head, run.clone(), "at a:1:1".into())
+    )?);
+    Ok((pending, run))
+}
+
+#[test]
+fn an_unsuccessful_batch_repair_only_sends_the_unchanged_job_to_its_own_gate() -> Result<()> {
+    for case in [
+        "quota",
+        "timeout",
+        "chair",
+        "dirty",
+        "committed",
+        "violation",
+        "cancelled",
+        "no tests",
+    ] {
+        let fx = Fixture::new()?;
+        let seen = fix_config(&fx, "enabled = true\n[room]\nchairs = 1")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = "repair";
+        let (pending, _) = waiting_repair(&fx, &jobs, id)?;
+        let head = pending.head.clone();
+        match case {
+            "chair" => {
+                // The foreground call cannot take a chair held for the leader.
+                fs::write(
+                    jobs.path("held", "json")?,
+                    serde_json::to_vec(&json!({
+                        "id": "held", "status": "blocked", "agent": "codex", "task": "edit",
+                        "started": Utc::now(), "pid": process::id(), "chair": 1, "session": "held"
+                    }))?,
+                )?;
+            }
+            "cancelled" => {
+                jobs.cancel(id)?;
+            }
+            "no tests" => fx.config("[check]\nenabled = true")?,
+            _ => {}
+        }
+        let result = settle(&fx, id, pending, None, &|room, id, _| {
+            assert!(!seen.exists());
+            match case {
+                "chair" | "cancelled" => panic!("no repair should start"),
+                "quota" => return Err(crate::quota::LimitReached("quota spent".into()).into()),
+                "dirty" => fs::write(Worktree::load(room, id)?.path.join("a"), "partial")?,
+                "committed" => {
+                    commit(&Worktree::load(room, id)?.path, "a", "partial")?;
+                }
+                "violation" => {
+                    jobs.record_call(id, None, None, None, Some("outside scope".into()))?;
+                    bail!("outside scope")
+                }
+                _ => {}
+            }
+            Err(adapter::CallTimeout::Idle(SEC).into())
+        });
+        if matches!(case, "cancelled" | "violation") {
+            assert!(result.is_err(), "{case}");
+        } else {
+            let outcome = result?.outcome;
+            if matches!(case, "quota" | "timeout" | "chair") {
+                assert_eq!(outcome.state, MergeState::Accepted, "{case}: {outcome:?}");
+                assert_eq!(fs::read_to_string(&seen)?, format!("{head}\n"));
+                assert_eq!(fx.head()?, head);
+                assert!(jobs.batch_repair(id).is_none());
+                continue;
+            }
+            assert_eq!(outcome.state, MergeState::Parked, "{case}: {outcome:?}");
+        }
+        assert!(!seen.exists(), "{case}");
+        assert_eq!(fx.head()?, fx.base);
+        assert!(Worktree::load(&fx.room, id).is_ok());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() -> Result<()> {
     for state in ["waiting", "running", "answered", "queued"] {
@@ -1235,10 +1331,8 @@ fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() 
         let seen = fix_config(&fx, "enabled = true")?;
         let jobs = Jobs::new(&fx.room);
         let id = "repair";
-        let pending = fx.pending(id, "a", "fixed\n")?;
-        let records = fx.room.path().join("jobs");
-        fs::create_dir_all(&records)?;
-        let path = records.join(format!("{id}.json"));
+        let (pending, run) = waiting_repair(&fx, &jobs, id)?;
+        let path = jobs.path(id, "json")?;
         let set_dead = |status: &str| -> Result<()> {
             let mut job: Value = serde_json::from_slice(&fs::read(&path)?)?;
             job["status"] = status.into();
@@ -1247,22 +1341,6 @@ fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() 
             fs::write(&path, serde_json::to_vec(&job)?)?;
             Ok(())
         };
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({
-                "id": id, "status": "merging", "agent": "codex", "task": "Fix a",
-                "started": Utc::now(), "pid": process::id(), "birth": jobs::process_birth(process::id()),
-                "result": {"input_tokens": 10, "output_tokens": 5},
-            }))?,
-        )?;
-        let run = CheckRun::Failed {
-            digest: "the batch gate failed".into(),
-        };
-        assert!(jobs.save_batch_repair(
-            id,
-            None,
-            jobs::Repair::new(&pending.head, run.clone(), "at a:1:1".into())
-        )?);
         let mut status = "merging";
         if state != "waiting" {
             let policy = RoomPolicy::load(fx.room.path())?;

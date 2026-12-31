@@ -78,17 +78,14 @@ pub(super) fn wait_turn(
         if let Some(turn) = queue.try_turn()? {
             queue.verify_room(room)?;
             // A dead owner's batch says what its entries mean, so it goes before any of them.
-            batch::recover(queue, &turn, room)?;
+            recover_batch(queue, &turn, room, cancel.id, !recovered_repairs)?;
+            recovered_repairs = true;
             if jobs
                 .batch_repair(cancel.id)
                 .is_some_and(|repair| repair.answer.is_none())
                 && !cancel.requested()
             {
                 return Ok(Waited::Repair);
-            }
-            if !recovered_repairs {
-                restart_repairs(queue, room, cancel.id);
-                recovered_repairs = true;
             }
             loop {
                 if !mine.try_exists()? {
@@ -199,11 +196,35 @@ pub(super) fn wait_turn(
     }
 }
 
-fn restart_repairs(queue: &Queue, room: &Room, waiting: &str) {
-    if let Err(error) = Jobs::new(room).recover_batch_repairs(room, |id| queue.has_entry(room, id))
+/// Scan the waiting job's room once, and the room of any newly recovered repair every time.
+/// Rooms sharing a queue have separate job records.
+fn recover_batch(
+    queue: &Queue,
+    turn: &Turn,
+    room: &Room,
+    waiting: &str,
+    scan_local: bool,
+) -> Result<()> {
+    let published = batch::recover(queue, turn, room)?;
+    let restart_repairs = |target: &Room| {
+        if let Err(error) =
+            Jobs::new(target).recover_batch_repairs(target, |id| queue.has_entry(target, id))
+        {
+            MergeLog::new(room, waiting)
+                .line(format!("could not recover pending repairs: {error:#}"));
+        }
+    };
+    if scan_local
+        && published
+            .as_ref()
+            .is_none_or(|target| target.path() != room.path())
     {
-        MergeLog::new(room, waiting).line(format!("could not recover pending repairs: {error:#}"));
+        restart_repairs(room);
     }
+    if let Some(target) = published {
+        restart_repairs(&target);
+    }
+    Ok(())
 }
 
 /// Whether the entry at `path`, which [`read_entry`] failed on with `error`, stays queued: after
@@ -612,11 +633,10 @@ fn recover_dead(
                 });
                 // The record says whether the job landed, so nothing else is recorded without
                 // it. The next look at the queue meets the same error and stops there.
-                if let Err(error) = batch::recover(queue, turn, room) {
+                if let Err(error) = recover_batch(queue, turn, room, &id, true) {
                     log.line(format!("could not finish the batch: {error:#}"));
                     return Ok(false);
                 }
-                restart_repairs(queue, room, &id);
                 restored?;
                 return Ok(false);
             }
