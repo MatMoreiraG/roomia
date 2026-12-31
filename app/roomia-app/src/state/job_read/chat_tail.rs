@@ -8,8 +8,9 @@ use std::{
     path::Path,
 };
 
-use roomia_core::chat::{ChatItem, ChatKind, ChatParseState, parse_line};
+use roomia_core::chat::{ChatFamily, ChatItem, ChatKind, ChatParseState, detect_family, parse_line};
 use roomia_platform::fs::{FileKey, handle_key, open_nofollow};
+use serde_json::Value;
 
 /// Bytes read from the end of the log on the first read.
 pub const INITIAL_TAIL_BYTES: u64 = 512 * 1024;
@@ -36,10 +37,131 @@ pub struct ReadOutcome {
     pub gap_before: bool,
 }
 
+/// Where a line stands to the turns around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnEdge {
+    /// A turn starts with this line.
+    Starts,
+    /// A turn ends with this line.
+    Ends,
+}
+
+/// Whether a turn starts or ends at `line`. It depends on the line alone, so reading a log
+/// forwards or page by page backwards counts the same edges.
+fn turn_edge(family: Option<ChatFamily>, line: &str) -> Option<TurnEdge> {
+    let family = family?;
+    let marks: &[&str] = match family {
+        ChatFamily::Codex => &["thread.started", "turn.completed", "turn.failed"],
+        ChatFamily::Claude | ChatFamily::Cursor => &["\"result\""],
+        ChatFamily::Agy => &["\"result\"", "conversation_id"],
+        ChatFamily::Copilot | ChatFamily::OpenCode | ChatFamily::Devin => return None,
+    };
+    // Only a line that can hold such an event is parsed a second time.
+    if !marks.iter().any(|mark| line.contains(*mark)) {
+        return None;
+    }
+    let event: Value = serde_json::from_str(line.trim()).ok()?;
+    match (family, event["type"].as_str()) {
+        (ChatFamily::Codex, Some("thread.started")) => Some(TurnEdge::Starts),
+        (ChatFamily::Codex, Some("turn.completed" | "turn.failed"))
+        | (ChatFamily::Claude | ChatFamily::Cursor, Some("result")) => Some(TurnEdge::Ends),
+        (ChatFamily::Agy, _)
+            if event["event"] == "result"
+                || (event["event"].is_null() && event["conversation_id"].is_string()) =>
+        {
+            Some(TurnEdge::Ends)
+        }
+        _ => None,
+    }
+}
+
+/// Parses the lines of one job log. Each turn of a conversation and each send-back goes on in
+/// the same log, where the provider starts its event ids over, so an id carries its turn:
+/// `@{turn}:{id}`. Turns count from where the reading began, which is turn 0 and keeps its ids
+/// as they are; what comes before it is negative.
+struct LogParser {
+    adapter: String,
+    family: Option<ChatFamily>,
+    job_id: String,
+    parse: ChatParseState,
+    turn: i64,
+}
+
+impl LogParser {
+    fn new(adapter: &str, job_id: &str, turn: i64) -> Self {
+        Self {
+            adapter: adapter.to_owned(),
+            family: detect_family(adapter),
+            job_id: job_id.to_owned(),
+            parse: ChatParseState::new(job_id),
+            turn,
+        }
+    }
+
+    fn next_turn(&mut self) {
+        self.turn += 1;
+        // An answer that repeats the one of the turn before is still a new message.
+        self.parse = ChatParseState::new(self.job_id.as_str());
+    }
+
+    fn line(&mut self, line: &str, offset: u64) -> Vec<ChatItem> {
+        let edge = turn_edge(self.family, line);
+        if edge == Some(TurnEdge::Starts) {
+            self.next_turn();
+        }
+        let mut items = parse_line(&self.adapter, &mut self.parse, line, offset);
+        if self.turn != 0 {
+            for id in items.iter_mut().filter_map(|item| item.event_id.as_mut()) {
+                *id = format!("@{}:{id}", self.turn);
+            }
+        }
+        if edge == Some(TurnEdge::Ends) {
+            self.next_turn();
+        }
+        items
+    }
+}
+
+/// The turn an event id of a job log carries.
+pub fn turn_of(event_id: &str) -> i64 {
+    event_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(turn, _)| turn.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Parses the whole lines `bytes`, which start at offset `start` of the log of `job_id` and are
+/// followed by turn `next`. Returns their items and the turn the page starts in.
+pub fn parse_page(
+    adapter: &str,
+    job_id: &str,
+    bytes: &[u8],
+    start: u64,
+    next: i64,
+) -> (Vec<ChatItem>, i64) {
+    let lines: Vec<_> = bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(|line| (line.len() as u64, String::from_utf8_lossy(line)))
+        .collect();
+    let family = detect_family(adapter);
+    let edges = lines
+        .iter()
+        .filter(|(_, line)| turn_edge(family, line).is_some())
+        .count();
+    let first = next - edges as i64;
+    let mut parser = LogParser::new(adapter, job_id, first);
+    let mut items = Vec::new();
+    let mut offset = start;
+    for (len, line) in &lines {
+        items.extend(parser.line(line, offset));
+        offset += len;
+    }
+    (items, first)
+}
+
 /// Reader state for one job log.
 pub struct ChatTail {
-    adapter: String,
-    job_id: String,
     tail_bytes: u64,
     started: bool,
     key: Option<FileKey>,
@@ -49,7 +171,7 @@ pub struct ChatTail {
     pending: Vec<u8>,
     /// Inside an oversized record: drop bytes up to the next newline.
     discarding: bool,
-    parse: ChatParseState,
+    parser: LogParser,
 }
 
 impl ChatTail {
@@ -65,16 +187,20 @@ impl ChatTail {
 
     fn with_tail(adapter: &str, job_id: &str, tail_bytes: u64) -> Self {
         Self {
-            adapter: adapter.to_owned(),
-            job_id: job_id.to_owned(),
             tail_bytes,
             started: false,
             key: None,
             offset: 0,
             pending: Vec::new(),
             discarding: false,
-            parse: ChatParseState::new(job_id),
+            parser: LogParser::new(adapter, job_id, 0),
         }
+    }
+
+    /// Offset of the first byte not read yet. A read that gives no items but moves it was inside
+    /// a long record, not at the end of the log.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     fn clear(&mut self) {
@@ -83,7 +209,7 @@ impl ChatTail {
         self.offset = 0;
         self.pending.clear();
         self.discarding = false;
-        self.parse = ChatParseState::new(self.job_id.clone());
+        self.parser = LogParser::new(&self.parser.adapter, &self.parser.job_id, 0);
     }
 
     /// Reads what was appended since the last call. A missing or unreadable file gives an empty
@@ -182,12 +308,7 @@ impl ChatTail {
     fn emit_pending(&mut self, line_start: u64, out: &mut ReadOutcome) {
         let line = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
-        out.items.extend(parse_line(
-            &self.adapter,
-            &mut self.parse,
-            &line,
-            line_start,
-        ));
+        out.items.extend(self.parser.line(&line, line_start));
     }
 
     /// Parses the last line when it has no newline. Call it once the job is finished.
@@ -344,6 +465,35 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(text(&drained[0]), "msg 3");
         assert!(tail.drain().is_empty());
+    }
+
+    #[test]
+    fn a_repeated_answer_of_a_later_turn_is_its_own_item() {
+        let dir = tempdir().unwrap();
+        let answers = [
+            (
+                "cursor",
+                r#"{"type":"result","subtype":"success","result":"ok"}"#,
+            ),
+            (
+                "agy",
+                r#"{"event":"result","result":{"conversation_id":"c","response":"ok"}}"#,
+            ),
+        ];
+        for (adapter, answer) in answers {
+            let path = dir.path().join(adapter);
+            let bytes = format!("{answer}\n{answer}\n");
+            fs::write(&path, &bytes).unwrap();
+            let live = ChatTail::new(adapter, "j").read_new(&path).items;
+            assert_eq!(live.len(), 2, "{adapter}");
+            assert_ne!(live[0].event_id, live[1].event_id, "{adapter}");
+            assert_eq!(live[1].offset, answer.len() as u64 + 1, "{adapter}");
+            // The page before the second answer names the first one as the live read does.
+            let turn = turn_of(live[1].event_id.as_deref().unwrap());
+            let page = &bytes.as_bytes()[..answer.len() + 1];
+            let (items, start) = parse_page(adapter, "j", page, 0, turn);
+            assert_eq!((items.as_slice(), start), (&live[..1], 0), "{adapter}");
+        }
     }
 
     #[test]

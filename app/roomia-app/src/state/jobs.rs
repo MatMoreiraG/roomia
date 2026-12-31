@@ -1775,6 +1775,11 @@ impl JobsTab {
         Some(id.to_owned())
     }
 
+    /// Whether a command on another job keeps one on `id` from starting.
+    pub fn busy_elsewhere(&self, id: &str) -> bool {
+        self.running.as_deref().is_some_and(|running| running != id)
+    }
+
     /// A failure stays visible for `visible_for` (`jobs.cancel_error_visible_s`).
     pub fn finish_command(
         &mut self,
@@ -2587,8 +2592,10 @@ mod tests {
         let mut tab = JobsTab::default();
         assert_eq!(tab.start_command("a1").as_deref(), Some("a1"));
         assert_eq!(tab.start_command("a2"), None);
+        assert!(tab.busy_elsewhere("a2") && !tab.busy_elsewhere("a1"));
         tab.finish_command("a1", Err("no longer running".into()), now, CANCEL_ERROR_FOR);
         assert_eq!(tab.running, None);
+        assert!(!tab.busy_elsewhere("a2"));
         assert_eq!(tab.command_error("a1", now), Some("no longer running"));
         assert_eq!(tab.command_error("a2", now), None);
         assert_eq!(tab.command_error("a1", now + CANCEL_ERROR_FOR), None);
