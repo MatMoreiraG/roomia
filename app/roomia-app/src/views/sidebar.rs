@@ -862,6 +862,29 @@ impl RoomiaApp {
                     })),
             );
 
+        // Above Quota, on a row of its own: the header has no room for another button.
+        let usage_link = div()
+            .id("open-usage")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(SIDE_HEAD))
+            .px(px(GAP))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(13.))
+            .map(|el| pressable(el, &theme, 0.0))
+            .child(icon(Icon::Token, 16.0, c.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(text::usage()),
+            )
+            .child(glyph(Glyph::Right, 12., 1.7, c.muted))
+            .on_click(cx.listener(|this, _, window, cx| this.open_usage(window, cx)));
         let quota = theme.layout.quota_card.then(|| {
             self.quota_section(viewport_height, cx)
                 .h(relative(quota_share))
@@ -929,6 +952,7 @@ impl RoomiaApp {
                     .child(rows)
                     .children(footer),
             )
+            .child(usage_link)
             .children(quota)
             .child(memory);
 
@@ -1332,6 +1356,10 @@ mod text {
 
     pub fn room_vault() -> &'static str {
         t("sidebar.room_vault", "Room vault")
+    }
+
+    pub fn usage() -> &'static str {
+        t("sidebar.usage", "Usage")
     }
 }
 
