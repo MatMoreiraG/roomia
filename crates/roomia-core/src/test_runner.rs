@@ -37,6 +37,7 @@ use detect::*;
 pub use detect::*;
 pub(crate) use exec::*;
 pub(crate) use nextest::{CASE_TIMED_OUT, CUT_OUTPUT};
+pub use nextest::{NEXTEST_INSTALL, nextest_hint_wanted};
 pub use plan::*;
 pub use run::*;
 

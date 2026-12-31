@@ -401,6 +401,8 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
 
    Pick a row and run the command the menu prints for it, which names the agent and the `--model` and keeps your task. Add `--plan none` and `--reason` as above. Writing jobs get their own git worktree by default; results go through a merge queue that runs your `[tests]` commands.
 
+For Rust projects, the merge gate runs a plain `cargo test` command through [cargo-nextest](https://nexte.st) when it is installed (optional, Linux and macOS; `cargo install --locked cargo-nextest`), so tests run side by side.
+
 Other commands worth knowing early: `roomia jobs` (chairs and queue), `roomia job 3` (one job), `roomia status`, `roomia route "task"`, `roomia agents` (roles), `roomia agents --manual claude` (what the leader is told about each agent), `roomia quota`, `roomia cost`, `roomia lead --help` for resume/fork.
 
 If a sandboxed call fails on Ubuntu with a bubblewrap error, roomia prints a hint when AppArmor is the cause. The fix is step 2 of Path B.

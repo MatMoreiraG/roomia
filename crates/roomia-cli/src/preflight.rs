@@ -13,7 +13,7 @@ use roomia_core::{
     roles,
     room::Room,
     route::Settings,
-    workspace,
+    test_runner, workspace,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -241,6 +241,13 @@ pub fn doctor(room_path: &Path) -> Result<()> {
             };
             println!("  {mark}  {}: {}", check.check, check.detail);
         }
+    }
+    if test_runner::nextest_hint_wanted(&room) {
+        println!(
+            "hint  cargo-nextest is missing or too old; it is optional and runs the merge \
+             gate's tests side by side. Install it with: {}",
+            test_runner::NEXTEST_INSTALL
+        );
     }
     Ok(())
 }

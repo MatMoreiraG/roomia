@@ -759,6 +759,15 @@ impl RoomiaApp {
                     .child(warning.to_owned()),
             );
         }
+        if self.meetings.nextest_hints.contains(room) {
+            content = content.child(
+                div()
+                    .pt(px(s.pad_small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(words::nextest_hint()),
+            );
+        }
 
         if loaded {
             content = content.child(in_progress).child(recent_section);
@@ -1196,6 +1205,13 @@ mod words {
 
     pub fn loading() -> &'static str {
         t("meeting.rooms_loading", "Loading meeting rooms…")
+    }
+    pub fn nextest_hint() -> String {
+        t(
+            "meeting.nextest_hint",
+            "Optional: cargo-nextest runs the merge gate's tests side by side. It is missing or too old. Install it with: {command}",
+        )
+        .replace("{command}", roomia_core::test_runner::NEXTEST_INSTALL)
     }
     pub fn damaged_records(count: usize) -> String {
         t("meeting.damaged_records", "Damaged records ({count})")

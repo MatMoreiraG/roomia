@@ -24,7 +24,11 @@ use gpui::{
     SharedString, StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div,
     point, px,
 };
-use roomia_core::meeting::{Seat, slots::Rooms};
+use roomia_core::{
+    meeting::{Seat, slots::Rooms},
+    room::Room,
+    test_runner::nextest_hint_wanted,
+};
 
 use super::{Details, RoomiaApp, Tab, widgets::wrapped_tip};
 use crate::state::{
@@ -63,6 +67,10 @@ pub(super) struct MeetingViews {
     name_focus: Option<gpui::FocusHandle>,
     /// Room list saves per workspace room. They outlive the view.
     name_tasks: HashMap<PathBuf, Task<()>>,
+    /// The one check per workspace room for the cargo-nextest hint. It outlives the view.
+    nextest_tasks: HashMap<PathBuf, Task<()>>,
+    /// Rooms that show the cargo-nextest hint, until the view that showed it is left.
+    nextest_hints: HashSet<PathBuf>,
 }
 
 impl MeetingViews {
@@ -100,6 +108,10 @@ impl MeetingViews {
             ui.clear_transient();
         }
         let was_open = self.open.remove(room);
+        // The hint shows once. One that arrives while the view is closed waits for the return.
+        if was_open {
+            self.nextest_hints.remove(room);
+        }
         // A failure that arrives while the view is closed waits for the return.
         if was_open {
             self.operations.dismiss_errors(room);
@@ -236,12 +248,37 @@ impl RoomiaApp {
             self.meetings.ensure_setup_ui(room, cx);
             self.sync_planning_leader(room);
             self.refresh_planning(room, cx);
+            self.check_nextest(room, cx);
             self.watch_planning(cx);
         }
         if self.shell.selected() == Some(room) {
             self.focus_leader_pane(window, cx);
         }
         cx.notify();
+    }
+
+    /// Looks once per room whether to recommend cargo-nextest, off the UI thread.
+    fn check_nextest(&mut self, room: &Path, cx: &mut Context<Self>) {
+        if self.meetings.nextest_tasks.contains_key(room) {
+            return;
+        }
+        let room_path = room.to_owned();
+        let load_path = room_path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let wanted = cx
+                .background_executor()
+                .spawn(async move {
+                    Room::open(&load_path).is_ok_and(|room| nextest_hint_wanted(&room))
+                })
+                .await;
+            if wanted {
+                let _ = this.update(cx, |this, cx| {
+                    this.meetings.nextest_hints.insert(room_path);
+                    cx.notify();
+                });
+            }
+        });
+        self.meetings.nextest_tasks.insert(room.to_owned(), task);
     }
 
     pub(super) fn sync_planning_leader(&mut self, room: &Path) {

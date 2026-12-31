@@ -112,6 +112,24 @@ pub(super) fn steps(
             manifest.strip_prefix(root).unwrap_or(&manifest).display()
         ));
     }
+    match installed(dir, opts, sandbox, cancelled).1 {
+        None => as_written("it is not installed".into()),
+        Some(found) if found < OLDEST => as_written(format!(
+            "version {} is older than {}",
+            found.map(|part| part.to_string()).join("."),
+            OLDEST.map(|part| part.to_string()).join(".")
+        )),
+        Some(_) => Choice::Nextest(steps),
+    }
+}
+
+/// The exit status of `cargo nextest --version` in `dir`, and the version when it gave one.
+fn installed(
+    dir: &Path,
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: &impl Fn() -> bool,
+) -> (Option<i32>, Option<[u64; 3]>) {
     let probe = RunOpts {
         timeout: PROBE_TIMEOUT,
         ..opts.clone()
@@ -124,15 +142,41 @@ pub(super) fn steps(
         cancelled,
         None,
     );
-    match asked.success.then(|| version(&asked.tail)).flatten() {
-        None => as_written("it is not installed".into()),
-        Some(found) if found < OLDEST => as_written(format!(
-            "version {} is older than {}",
-            found.map(|part| part.to_string()).join("."),
-            OLDEST.map(|part| part.to_string()).join(".")
-        )),
-        Some(_) => Choice::Nextest(steps),
+    let found = asked.success.then(|| version(&asked.tail)).flatten();
+    (asked.status, found)
+}
+
+/// The command that installs cargo-nextest, for the hint that recommends it.
+pub const NEXTEST_INSTALL: &str = "cargo install --locked cargo-nextest";
+
+/// Whether to recommend installing cargo-nextest to the room: a gate command of it runs
+/// `cargo test`, and nextest is missing or older than [`OLDEST`]. Never on Windows, where the
+/// gate does not use it. It is optional, so this is a hint and not a failure. It runs a program,
+/// so call it off the UI thread.
+pub fn nextest_hint_wanted(room: &Room) -> bool {
+    if cfg!(windows) {
+        return false;
     }
+    let Ok(policy) = crate::call_policy::RoomPolicy::load(room.path()) else {
+        return false;
+    };
+    let tests = policy.tests;
+    let cargo = std::iter::once(&tests.command)
+        .chain(tests.folders.values())
+        .chain(tests.quick.iter().map(|quick| &quick.command))
+        .any(|command| command.split(['\n', ';', '&', '|']).any(is_cargo_test));
+    if !cargo {
+        return false;
+    }
+    let opts = RunOpts {
+        env: tests.env,
+        ..RunOpts::default()
+    };
+    // Asked in `/`, so that no cargo configuration of the project takes part: opening a room
+    // must not run what the project set up.
+    let (status, found) = installed(Path::new("/"), &opts, None, &|| false);
+    // No status: the question did not end. 127: there is no cargo to install it with.
+    status.is_some_and(|status| status != 127) && found.is_none_or(|found| found < OLDEST)
 }
 
 /// `cargo-nextest 0.9.155 (2c82cc5b3 2026-12-29)`.

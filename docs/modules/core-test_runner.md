@@ -65,6 +65,10 @@ the difference. The command runs as written, and a `roomia: ran this command as 
 end of its excerpt says why, when nextest is missing or older than 0.9.155, on Windows, when a flag
 is not known, or when a test target sets `harness = false`.
 
+`nextest_hint_wanted` asks the same version question for `roomia doctor` and the app's Planning
+view, which recommend `NEXTEST_INSTALL` when a gate command of the room runs `cargo test`. It asks
+in `/`, so no cargo configuration of the project takes part.
+
 - Settings: the profile is `roomia-gate`, which a workspace can fill in `.config/nextest.toml` (test
   groups, for example). Retries, the default filter, ignored tests, fail-fast and the number of
   threads come from the command line and win over that file.
