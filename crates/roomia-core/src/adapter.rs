@@ -66,7 +66,8 @@ pub(crate) use follow_up::resolve_merge_conflict_with;
 pub(crate) use follow_up::run_conversation_turn_with;
 use follow_up::{CONFLICT_CHECKOUT, MERGE_FIX, REVIEW_REVISION};
 pub(crate) use follow_up::{
-    TurnRefused, call_reviewer_with, cannot_fix, fix_failed_merge, resolve_merge_conflict,
+    NoAccount, TurnRefused, call_reviewer_with, cannot_fix, fix_failed_merge,
+    resolve_merge_conflict,
 };
 pub use follow_up::{
     conversation_turn, hand_off_send_back, hand_off_send_back_by, run_conversation_turn,

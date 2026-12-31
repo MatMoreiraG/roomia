@@ -3,6 +3,7 @@ use super::{
     explain_timeout, mark_interrupted, provider_refusal, seal_turn, watch_share, worker_read_only,
 };
 use crate::activity;
+use crate::call_policy::Continue;
 use crate::jobs;
 use crate::jobs::Jobs;
 use crate::roles;
@@ -19,6 +20,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use chrono::Utc;
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Instant;
 
@@ -43,7 +45,8 @@ struct FixCall<'a> {
 
 /// The adapter call of [`fix_failed_merge`]: resumes the job's session with `prompt` alone,
 /// without the text, the vault notes and the quota check of a new call, then seals the checkout
-/// and saves the job's result.
+/// and saves the job's result. An account that took the job over (`Continue::Latest(false)`)
+/// starts a session of its own.
 pub(super) fn fix_call(
     adapter: &str,
     room: &Room,
@@ -71,18 +74,27 @@ pub(super) fn fix_call(
     // call that continues a stored session of this agent could pick this one.
     let _session_lock = call_lock(room, &format!(".{agent}.session.lock"), Access::Shared)?;
     let costs = room.costs()?;
-    let session = jobs
-        .session_job_with_costs(job, Some(agent), &costs)?
-        .session;
-    let totals = costs
-        .iter()
-        .rev()
-        .filter(|entry| config.cost_agent(adapter, entry) && entry.session == session)
-        .find_map(|entry| {
-            entry
-                .session_totals
-                .or_else(|| entry.job.is_none().then(|| entry.usage()))
-        });
+    let fresh = config.sessions.continuation == Continue::Latest(false);
+    let session = (!fresh)
+        .then(|| jobs.session_job_with_costs(job, Some(agent), &costs))
+        .transpose()?
+        .map(|saved| saved.session);
+    let totals = session.as_deref().and_then(|session| {
+        costs
+            .iter()
+            .rev()
+            .filter(|entry| config.cost_agent(adapter, entry) && entry.session == session)
+            .find_map(|entry| {
+                entry
+                    .session_totals
+                    .or_else(|| entry.job.is_none().then(|| entry.usage()))
+            })
+    });
+    let mut prompt = Cow::Borrowed(prompt);
+    // A resumed session has the role instructions already.
+    if fresh && let Some(text) = worker_folders::prompt_text(adapter, &config)? {
+        prompt.to_mut().push_str(&format!("\n\n{text}"));
+    }
     role.protection.use_worktree(&worktree);
     let read_only = worker_read_only(adapter, room, &config, &role)?;
     role.protection.keep_read_only(read_only);
@@ -105,7 +117,7 @@ pub(super) fn fix_call(
     };
     let before = jobs.saved_usage(job)?;
     let started = Instant::now();
-    let mut invoke = || fix_round(&call, run, &session, totals, prompt);
+    let mut invoke = || fix_round(&call, run, session.as_deref(), totals, &prompt);
     #[cfg(unix)]
     let result = if jobs.batch_repair(job).is_some() {
         let lock = jobs
@@ -144,12 +156,12 @@ pub(super) fn fix_call(
     Ok(turn)
 }
 
-/// One fix round: resumes the agent's session in its checkout with `prompt`, audited and
-/// logged like a call of its own.
+/// One fix round: resumes the agent's session in its checkout with `prompt`, or starts one
+/// without a `session_id`, audited and logged like a call of its own.
 fn fix_round(
     call: &FixCall<'_>,
     run: &mut impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
-    session_id: &str,
+    session_id: Option<&str>,
     totals: Option<Usage>,
     prompt: &str,
 ) -> Result<Turn> {
@@ -160,7 +172,7 @@ fn fix_round(
     let audit = Audit::capture(role)?;
     let snapshot = call.worktree.snapshot()?;
     let mut session = SessionRun {
-        resume: Some(session_id.to_owned()),
+        resume: session_id.map(str::to_owned),
         save_to: Some((Jobs::new(call.room), call.job.to_owned())),
         ..SessionRun::default()
     };
@@ -212,27 +224,30 @@ fn fix_round(
         .ok()
         .map(|turn| turn.session_id.clone())
         .or_else(|| session.observed.clone())
-        .unwrap_or_else(|| session_id.to_owned());
+        .or_else(|| session_id.map(str::to_owned));
     call.jobs.record_call(
         call.job,
-        Some(&id),
+        id.as_deref(),
         total.changes,
         total.warning.or_else(|| Some(call.worktree.recovery())),
         violation.clone(),
     )?;
-    if cancelled.is_err()
-        || hard_cap.is_some()
-        || result.as_ref().is_err_and(|error| {
-            error.is::<CallTimeout>()
-                || error.is::<crate::share_watch::ShareReached>()
-                || provider_refusal(error).is_some()
-                || error.is::<roles::HardCapReached>()
-        })
+    if let Some(id) = &id
+        && (cancelled.is_err()
+            || hard_cap.is_some()
+            || result.as_ref().is_err_and(|error| {
+                error.is::<CallTimeout>()
+                    || error.is::<crate::share_watch::ShareReached>()
+                    || provider_refusal(error).is_some()
+                    || error.is::<roles::HardCapReached>()
+            }))
     {
-        mark_interrupted(call.room, call.marker, &id, true)?;
+        mark_interrupted(call.room, call.marker, id, true)?;
     }
-    if result.is_ok() || session.observed.is_some() {
-        call.room.set_session(call.agent, &id)?;
+    if let Some(id) = &id
+        && (result.is_ok() || session.observed.is_some())
+    {
+        call.room.set_session(call.agent, id)?;
     }
     if let Some(measurement) = measurement {
         call.room.log_cost(CostEntry {
@@ -247,7 +262,7 @@ fn fix_round(
             cached_tokens: measurement.usage.cached_tokens,
             output_tokens: measurement.usage.output_tokens,
             seconds,
-            session: id.clone(),
+            session: id.unwrap_or_default(),
             job: Some(call.job.to_owned()),
             metrics: measurement.metrics,
             session_totals: measurement.totals,
@@ -334,7 +349,7 @@ mod tests {
                 watched_when_run = watches.get();
                 bail!("stop here");
             },
-            "sess-fix-2",
+            Some("sess-fix-2"),
             None,
             "fix it",
         );
@@ -404,7 +419,7 @@ mod tests {
                     crate::platform::linux::set_worker_stop(true);
                     bail!("job cancelled");
                 },
-                "sess-fix-1",
+                Some("sess-fix-1"),
                 None,
                 "fix it",
             )
