@@ -46,10 +46,10 @@ fn outstanding() -> io::Result<u64> {
         return Ok(0);
     };
     let _lock = super::lock_ledger(&dir)?;
-    let mut entries = super::live_reservations(&dir, super::birth)?;
-    entries.retain(|&(pid, _)| pid != std::process::id());
+    let mut held = super::live_reservations(&dir, super::birth)?;
+    held.retain(|entry| entry.pid != std::process::id());
     Ok(super::unused_mb(
-        &entries,
+        &super::pid_and_mb(&held),
         crate::platform::separate_trees_rss_mb,
     ))
 }
