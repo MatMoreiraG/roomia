@@ -168,7 +168,7 @@ On app start, `WakeHostHandle::reconcile_rooms` loads each room's persisted
 `wake/registry.json` and revokes any active registration whose `(program, session_id)` has no
 live leader in `leaders::running_for`.
 
-## OpenCode end to end is still open
+## OpenCode
 
 The wake watcher delivers to OpenCode by POSTing the fixed `WAKE_TEXT` to the launch's private
 `opencode serve` loopback endpoint `/api/session/{ses_...}/synthetic` with a stable
