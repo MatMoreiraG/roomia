@@ -49,7 +49,7 @@ pub(crate) use command::sandbox_command;
 pub(crate) use login::{
     CLAUDE_TOKEN_HOSTS, CODEX_TOKEN_HOSTS, LoginProbe, bind_login, block_login_refresh,
 };
-pub(crate) use resources::{process_tree_rss_mb, read_resource_counters};
+pub(crate) use resources::{process_tree_rss_mb, read_resource_counters, separate_trees_rss_mb};
 
 pub(super) use git::piped_option;
 pub(super) use mounts::{hidden_paths, valid_mount};

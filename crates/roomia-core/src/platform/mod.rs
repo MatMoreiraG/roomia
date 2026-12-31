@@ -326,6 +326,21 @@ pub fn process_tree_rss_mb(pid: u32) -> Option<u64> {
     }
 }
 
+/// Resident memory in MB of the process tree of each of `pids`; a process below several of them
+/// counts only for the nearest. A pid whose tree cannot be read is not in the map. Used to learn
+/// how much of its reservation a running job already uses (`admission`).
+pub fn separate_trees_rss_mb(pids: &[u32]) -> std::collections::BTreeMap<u32, u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::separate_trees_rss_mb(pids)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        std::collections::BTreeMap::new()
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mem_available(meminfo: &str) -> Option<u64> {
     let line = meminfo

@@ -27,6 +27,8 @@ impl Memory {
 pub(super) struct JobGate {
     pub(super) gate: Gate,
     pub(super) snapshot: io::Result<Snapshot>,
+    /// Reads the MB in use by the process tree of each pid that holds a reservation.
+    pub(super) used: fn(&[u32]) -> BTreeMap<u32, u64>,
 }
 
 impl JobGate {
@@ -35,8 +37,23 @@ impl JobGate {
         let snapshot = job_snapshot();
         let unsupported =
             matches!(&snapshot, Err(error) if error.kind() == io::ErrorKind::Unsupported);
-        (!unsupported).then_some(Self { gate, snapshot })
+        (!unsupported).then_some(Self {
+            gate,
+            snapshot,
+            used: job_memory,
+        })
     }
+}
+
+#[cfg(not(test))]
+fn job_memory(pids: &[u32]) -> BTreeMap<u32, u64> {
+    crate::platform::separate_trees_rss_mb(pids)
+}
+
+// Nor on what the test process uses.
+#[cfg(test)]
+fn job_memory(_: &[u32]) -> BTreeMap<u32, u64> {
+    BTreeMap::new()
 }
 
 #[cfg(not(test))]
@@ -159,11 +176,15 @@ impl Jobs {
         pid: u32,
         others_run: bool,
     ) -> bool {
-        let (Some(JobGate { gate, snapshot }), Some(entry)) = (gate, self.ledger_entry(&job.id))
-        else {
+        let (Some(check), Some(entry)) = (gate, self.ledger_entry(&job.id)) else {
             return true;
         };
-        match admission::admit_job(gate, snapshot, &entry, pid, &self.job_cost(job)) {
+        let JobGate {
+            gate,
+            snapshot,
+            used,
+        } = check;
+        match admission::admit_job(gate, snapshot, used, &entry, pid, &self.job_cost(job)) {
             Ok(decision) => decision == Decision::Admit,
             Err(_) => !others_run,
         }
@@ -881,6 +902,32 @@ mod tests {
         queue(&two, "third", "claude", &config)?;
         schedule(&two, Some(0))?;
         assert_eq!(two.read("third")?.status, Status::Running);
+        Ok(())
+    }
+
+    /// #431: what the first job already uses is missing from the available memory.
+    #[test]
+    fn a_job_starts_when_the_running_one_already_uses_its_reservation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        drop(jobs.lock()?);
+        let config = Config::default();
+        let schedule = |used: fn(&[u32]) -> BTreeMap<u32, u64>| {
+            let mut memory = admission_memory(Some(3072 + 1536 + 536));
+            if let Some(gate) = &mut memory.gate {
+                gate.used = used;
+            }
+            jobs.schedule_with(4, &Settings::default(), &BTreeMap::new(), memory)
+        };
+        queue(&jobs, "first", "codex", &config)?;
+        schedule(|_| BTreeMap::new())?;
+        assert_eq!(jobs.read("first")?.status, Status::Running);
+        queue(&jobs, "second", "codex", &config)?;
+        schedule(|pids| pids.iter().map(|pid| (*pid, 999)).collect())?;
+        assert_eq!(jobs.read("second")?.status, Status::Queued);
+        schedule(|pids| pids.iter().map(|pid| (*pid, 1000)).collect())?;
+        assert_eq!(jobs.read("second")?.status, Status::Running);
         Ok(())
     }
 

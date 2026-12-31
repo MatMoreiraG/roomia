@@ -2,6 +2,7 @@
 
 use roomia_platform::fs::FileLock as _;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -492,7 +493,17 @@ fn live_entries(
     dir: &Path,
     process_birth: impl Fn(u32) -> Option<u64>,
 ) -> io::Result<(u64, usize)> {
-    let (mut reserved_mb, mut running) = (0, 0);
+    let entries = live_reservations(dir, process_birth)?;
+    Ok((entries.iter().map(|(_, mb)| mb).sum(), entries.len()))
+}
+
+/// The pid and reserved MB of each live ledger entry; several can name one pid. Entries for dead
+/// or reused pids are deleted.
+fn live_reservations(
+    dir: &Path,
+    process_birth: impl Fn(u32) -> Option<u64>,
+) -> io::Result<Vec<(u32, u64)>> {
+    let mut entries = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         // Marks and slots are not running commands; `live_marks` and `live_slots` read them.
@@ -509,17 +520,37 @@ fn live_entries(
                 Some(_) => text.as_deref().and_then(job_pid),
                 None => name.parse::<u32>().ok(),
             });
-        let live = pid
-            .zip(text)
-            .and_then(|(pid, text)| live_record(pid, &text, &process_birth));
-        if let Some(mb) = live {
-            reserved_mb += mb;
-            running += 1;
+        let live = pid.zip(text).and_then(|(pid, text)| {
+            live_record(pid, &text, &process_birth).map(|mb| (pid, mb))
+        });
+        if let Some(entry) = live {
+            entries.push(entry);
         } else {
             let _ = fs::remove_file(&path);
         }
     }
-    Ok((reserved_mb, running))
+    Ok(entries)
+}
+
+/// The part of the reservations in `entries` that is not in use yet: what is in use is already
+/// missing from the available memory. `used` gives the MB each process tree uses now, with no
+/// process in two trees. The entries of one pid share its tree, so their sum is reduced once.
+/// A pid that `used` does not name counts with all it reserved.
+fn unused_mb(entries: &[(u32, u64)], used: impl Fn(&[u32]) -> BTreeMap<u32, u64>) -> u64 {
+    if entries.is_empty() {
+        return 0;
+    }
+    let mut reserved = BTreeMap::<u32, u64>::new();
+    for &(pid, mb) in entries {
+        let sum = reserved.entry(pid).or_default();
+        *sum = sum.saturating_add(mb);
+    }
+    let pids: Vec<u32> = reserved.keys().copied().collect();
+    let used = used(&pids);
+    reserved
+        .iter()
+        .map(|(pid, mb)| mb.saturating_sub(used.get(pid).copied().unwrap_or(0)))
+        .fold(0, u64::saturating_add)
 }
 
 /// How many gate slots are held now: live `<pid>.slot` files, the caller's own included.
@@ -605,10 +636,13 @@ fn write_job(dir: &Path, entry: &str, pid: u32, cost: &Cost) -> io::Result<()> {
 /// Decides whether an agent job may start and reserves its memory in the name of process `pid`,
 /// under the ledger lock, so two rooms cannot both take the last memory. With nothing of roomia
 /// running it always may. Memory that cannot be read is a doubt, so the job waits for the
-/// running ones. An error means the ledger could not be used; the caller decides.
+/// running ones. Of the running ones only what they reserved and do not use yet counts; `used`
+/// reads what they use ([`unused_mb`]). An error means the ledger could not be used; the caller
+/// decides.
 pub(crate) fn admit_job(
     gate: &Gate,
     snapshot: &io::Result<Snapshot>,
+    used: impl Fn(&[u32]) -> BTreeMap<u32, u64>,
     entry: &str,
     pid: u32,
     cost: &Cost,
@@ -616,9 +650,13 @@ pub(crate) fn admit_job(
     let _lock = lock_ledger(&gate.dir)?;
     // What the job itself still had there does not count against it.
     let _ = fs::remove_file(gate.dir.join(entry));
-    let (reserved_mb, running) = live_entries(&gate.dir, birth)?;
+    let entries = live_reservations(&gate.dir, birth)?;
+    let running = entries.len();
     let decision = match snapshot {
-        Ok(snapshot) => admit(snapshot, reserved_mb, cost, &gate.policy, running),
+        Ok(snapshot) => {
+            let held_mb = unused_mb(&entries, used);
+            admit(snapshot, held_mb, cost, &gate.policy, running)
+        }
         Err(_) if running == 0 => Decision::Admit,
         Err(error) => Decision::Wait {
             reason: format!("{MEMORY_WAIT}: it cannot be read: {error}"),
@@ -1762,6 +1800,67 @@ mod tests {
         }
     }
 
+    /// No process tree can be read.
+    fn unread(_: &[u32]) -> BTreeMap<u32, u64> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn only_the_unused_part_of_a_reservation_counts() {
+        type Mb = &'static [(u32, u64)];
+        // (entries, MB used by each pid, MB still held)
+        let cases: [(Mb, Mb, u64); 8] = [
+            (&[], &[], 0),
+            // Just started, half way, over its reservation, unreadable.
+            (&[(1, 2048)], &[(1, 10)], 2038),
+            (&[(1, 2048)], &[(1, 1024)], 1024),
+            (&[(1, 2048)], &[(1, 5000)], 0),
+            (&[(1, 2048)], &[], 2048),
+            // What one job uses over its reservation takes nothing off another one.
+            (&[(1, 2048), (2, 1000)], &[(1, 5000), (2, 100)], 900),
+            (&[(1, 2048), (2, 1000)], &[(1, 2000)], 1048),
+            // Two jobs of one process: its tree counts once.
+            (&[(1, 2048), (1, 2048)], &[(1, 1500)], 2596),
+        ];
+        for (entries, used, held) in cases {
+            let read = |pids: &[u32]| {
+                assert!(pids.is_sorted_by(|a, b| a < b), "a pid twice: {pids:?}");
+                used.iter().copied().collect::<BTreeMap<u32, u64>>()
+            };
+            assert_eq!(unused_mb(entries, read), held, "{entries:?} {used:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_admitted_beside_a_job_and_a_gate_that_already_use_their_memory() {
+        let gate = machine_gate();
+        fs::create_dir_all(&gate.dir).unwrap();
+        let mut job = Command::new("sleep").arg("30").spawn().unwrap();
+        let (mut check, _entry) = other_gate(&gate, 2048);
+        reserve_job(&gate, "job-a", job.id(), &agent_cost()).unwrap();
+        let (job_pid, check_pid) = (job.id(), check.id());
+        // 8192 less 3072 for the desktop leaves 5120, and 4096 is reserved.
+        let ask = |used: &[(u32, u64)]| {
+            let read = |_: &[u32]| used.iter().copied().collect::<BTreeMap<u32, u64>>();
+            let own = std::process::id();
+            let decision = admit_job(&gate, &roomy(), read, "job-b", own, &agent_cost()).unwrap();
+            release_job("job-b");
+            decision == Decision::Admit
+        };
+        let admitted = [
+            ask(&[]),
+            ask(&[(job_pid, 1023)]),
+            ask(&[(job_pid, 1024)]),
+            ask(&[(check_pid, 1024)]),
+            ask(&[(job_pid, 512), (check_pid, 512)]),
+        ];
+        for child in [&mut job, &mut check] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(admitted, [false, false, true, true, true]);
+    }
+
     #[test]
     fn jobs_of_two_rooms_share_one_ledger_and_dead_ones_are_dropped() {
         let gate = machine_gate();
@@ -1778,16 +1877,16 @@ mod tests {
         });
         let own = std::process::id();
         // Nothing runs, so the first job starts whatever the memory.
-        let first = admit_job(&gate, &none, &one, other.id(), &agent_cost()).unwrap();
+        let first = admit_job(&gate, &none, unread, &one, other.id(), &agent_cost()).unwrap();
         assert!(holds_job(&one, other.id()));
         // 8192 less 3072 for the desktop and 2048 of the other room leaves 3072.
-        let fits = admit_job(&gate, &roomy(), &two, own, &agent_cost()).unwrap();
+        let fits = admit_job(&gate, &roomy(), unread, &two, own, &agent_cost()).unwrap();
         release_job(&two);
         let big = Cost {
             peak_mb: 3073,
             learned_runs: 0,
         };
-        let refused = admit_job(&gate, &roomy(), &two, own, &big).unwrap();
+        let refused = admit_job(&gate, &roomy(), unread, &two, own, &big).unwrap();
         other.kill().unwrap();
         other.wait().unwrap();
         assert_eq!(first, Decision::Admit);
@@ -1796,7 +1895,7 @@ mod tests {
         assert!(!holds_job(&two, own));
 
         // The process of the first job is dead: its memory no longer counts.
-        let after = admit_job(&gate, &none, &two, own, &big).unwrap();
+        let after = admit_job(&gate, &none, unread, &two, own, &big).unwrap();
         assert_eq!(after, Decision::Admit);
         assert!(!gate.dir.join(&one).exists());
     }
@@ -1806,7 +1905,9 @@ mod tests {
         let gate = machine_gate();
         let unreadable = Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let pid = std::process::id();
-        let ask = |entry: &str| admit_job(&gate, &unreadable, entry, pid, &agent_cost()).unwrap();
+        let ask = |entry: &str| {
+            admit_job(&gate, &unreadable, unread, entry, pid, &agent_cost()).unwrap()
+        };
         assert_eq!(ask("job-a"), Decision::Admit);
         assert!(matches!(ask("job-b"), Decision::Wait { .. }));
         release_job("job-a");
