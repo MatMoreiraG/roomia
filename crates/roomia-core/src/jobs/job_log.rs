@@ -131,6 +131,8 @@ pub(crate) struct CliProgress {
     pub succeeded: bool,
     pub replied: bool,
     pub retry_safe: bool,
+    /// The most memory the CLI's process tree used in a run that ended well.
+    pub peak_mb: Option<u64>,
 }
 
 pub(crate) fn update_cli(update: impl FnOnce(&mut CliProgress)) {

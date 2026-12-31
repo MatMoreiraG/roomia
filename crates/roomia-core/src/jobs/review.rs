@@ -719,7 +719,12 @@ impl Jobs {
         let mut job = self.revisable_job(selector)?;
         job.wants_chair_since = None;
         job.uncapped = true;
-        let chair = self.free_chair_for(&job)?;
+        // Without memory for it the job joins the queue too.
+        let gate = self.memory_gate()?;
+        let others_run = self.others_run(&job.id)?;
+        let chair = self
+            .free_chair_for(&job)?
+            .filter(|_| self.memory_fits(gate.as_ref(), &job, process::id(), others_run));
         verdict.log_offset = fs::metadata(self.path(&job.id, "log")?)
             .ok()
             .map(|meta| meta.len());
@@ -745,10 +750,14 @@ impl Jobs {
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
         job.leader_call = None;
-        let runner = self.spawn_review_runner(room, &job.id, program)?;
+        let id = job.id.clone();
+        let release = |_: &anyhow::Error| self.release_memory(&id);
+        let runner = self
+            .spawn_review_runner(room, &job.id, program)
+            .inspect_err(release)?;
         job.pid = runner.id();
         job.stamp_process();
-        self.save(&job)?;
+        self.save(&job).inspect_err(release)?;
         runner.release();
         Ok(json!({
             "id": job.id,

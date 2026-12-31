@@ -976,6 +976,24 @@ impl AdmissionPolicy {
             yields: false,
         })
     }
+
+    /// The machine-wide ledger and the limits by which agent jobs take a chair; `None` when
+    /// `enabled = false`. CPU pressure does not count: an agent mostly waits for its provider.
+    pub(crate) fn job_gate(&self) -> Option<crate::admission::Gate> {
+        if !self.enabled {
+            return None;
+        }
+        let dir = crate::admission::machine_dir()?;
+        Some(crate::admission::Gate {
+            dir,
+            policy: crate::admission::Policy {
+                max_cpu_pressure: f64::INFINITY,
+                ..self.policy.clone()
+            },
+            max_parallel: 0,
+            yields: false,
+        })
+    }
 }
 
 fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
@@ -2003,6 +2021,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(gate.max_parallel, 3);
         let policy = RoomPolicy::parse("[admission]\nenabled = false\n")?;
         assert_eq!(policy.admission.gate(room), None);
+        assert_eq!(policy.admission.job_gate(), None);
         assert!(error("[admission]\nunknown = 1").contains("unknown setting admission.unknown"));
         Ok(())
     }

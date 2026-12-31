@@ -1702,6 +1702,17 @@ the test fixtures pass the variable through their cleared environment.
 - `[room] min_free_mem = "4G"`: a queued job takes a chair only while `MemAvailable` is at least that,
   unless no job runs. A gate command killed by SIGKILL reads `oom:` in the merge reason, not
   "a test command failed".
+- An agent job takes a chair only when its memory fits (#431, `Jobs::memory_fits`,
+  `admission::admit_job`): `MemAvailable` less `[admission] reserve_desktop_mb` and what is
+  reserved, and memory pressure under its limit; CPU pressure does not count. It reserves the
+  peak its agent reached in the room (`job|AGENT` in `admission-costs.toml`, from three runs on)
+  or 1536 MB. Until then it waits as `waiting for memory: needs N MB`, and later queued jobs wait
+  behind it. The ledger `<state>/roomia/admission` is one for all rooms: it holds the jobs and a
+  copy of each running gate command, and entries of dead processes are dropped. Gates still
+  decide by their room's own ledger, so a `roomia check` never waits for the job it runs in.
+  With nothing in the ledger the first job starts. Unreadable memory waits for the running ones;
+  an unusable ledger lets one job per room run at a time. `Jobs::save` gives the memory back.
+  `[admission] enabled = false` turns it off, and platforms without the readings have no check.
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
   integration checkout. A gate takes its slot atomically under the ledger lock (`<pid>.slot`,
   `admission::acquire_slot`) and keeps it for its whole run, so the cap counts gates, not

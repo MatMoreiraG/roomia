@@ -84,7 +84,7 @@ pub fn default_cost(language: &str) -> Cost {
         "python" => 1024,
         "go" => 2048,
         "java" => 3072,
-        _ => 1536, // Node and all other languages.
+        _ => 1536, // Node, agent CLIs and all other languages.
     };
     Cost {
         peak_mb,
@@ -219,11 +219,25 @@ const POLL: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 pub struct Reservation {
     path: PathBuf,
+    /// The copy of a running command's entry in the [`machine_dir`] ledger, for the agent jobs.
+    machine: Option<PathBuf>,
+}
+
+impl Reservation {
+    fn of(path: PathBuf) -> Self {
+        Self {
+            path,
+            machine: None,
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        if let Some(path) = &self.machine {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -286,8 +300,12 @@ fn unix_secs() -> u64 {
 /// The text of this process's ledger entry or waiting mark; a queue mark also says when it
 /// arrived. The boot comes last, where older versions do not look.
 fn own_record(mb: u64, arrived: Option<u64>) -> String {
-    let process_birth =
-        birth(std::process::id()).map_or_else(|| "-".to_owned(), |value| value.to_string());
+    record_of(std::process::id(), mb, arrived)
+}
+
+/// [`own_record`] for the process `pid`.
+fn record_of(pid: u32, mb: u64, arrived: Option<u64>) -> String {
+    let process_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
     let mut record = format!("{mb} {} {process_birth}", unix_secs());
     if let Some(arrived) = arrived {
         record.push_str(&format!(" {arrived}"));
@@ -483,11 +501,14 @@ fn live_entries(
         }) {
             continue;
         }
+        let text = fs::read_to_string(&path).ok();
         let pid = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.parse::<u32>().ok());
-        let text = fs::read_to_string(&path).ok();
+            .and_then(|name| match name.strip_prefix(JOB) {
+                Some(_) => text.as_deref().and_then(job_pid),
+                None => name.parse::<u32>().ok(),
+            });
         let live = pid
             .zip(text)
             .and_then(|(pid, text)| live_record(pid, &text, &process_birth));
@@ -525,6 +546,108 @@ fn live_slots(dir: &Path, process_birth: impl Fn(u32) -> Option<u64>) -> io::Res
         }
     }
     Ok(held)
+}
+
+/// What the phase of a job starts with while it waits for memory.
+pub const MEMORY_WAIT: &str = "waiting for memory";
+
+/// The name of an agent job's ledger entry starts with this. Its record also has `pid=PID`: one
+/// process can run several jobs, so the pid cannot name the file.
+const JOB: &str = "job-";
+const PID_FIELD: &str = "pid=";
+
+fn job_pid(text: &str) -> Option<u32> {
+    text.split_whitespace()
+        .find_map(|field| field.strip_prefix(PID_FIELD))?
+        .parse()
+        .ok()
+}
+
+/// The ledger of the whole machine (of this user): the memory reserved by the agent jobs of
+/// every room, and a copy of what each running gate command reserved, so that a job sees both.
+/// Gates still decide by the ledger of their own room: a `roomia check` inside a job must not
+/// wait for the memory of that same job. The leader is no job, so it is never held here.
+pub(crate) fn machine_dir() -> Option<PathBuf> {
+    Some(crate::state::base_path().ok()?.join("admission"))
+}
+
+/// Opens (creating it if needed) and locks the ledger `dir`.
+fn lock_ledger(dir: &Path) -> io::Result<UnlockOnDrop> {
+    fs::create_dir_all(dir)?;
+    let lock = roomia_platform::fs::open_dir_lock(dir)?;
+    lock.lock_file()?;
+    Ok(UnlockOnDrop(lock))
+}
+
+/// Copies this process's gate entry to the machine's ledger. Best effort: the gate has already
+/// been admitted.
+fn publish_gate(mb: u64) -> Option<PathBuf> {
+    let dir = machine_dir()?;
+    let _lock = lock_ledger(&dir).ok()?;
+    let path = dir.join(std::process::id().to_string());
+    fs::write(&path, own_record(mb, None)).ok()?;
+    Some(path)
+}
+
+/// The name of the ledger entry of job `id` of `room`.
+pub(crate) fn job_entry(room: &Path, id: &str) -> String {
+    format!("{JOB}{}-{id}", &crate::state::path_digest(room)[..16])
+}
+
+fn write_job(dir: &Path, entry: &str, pid: u32, cost: &Cost) -> io::Result<()> {
+    let record = record_of(pid, cost.peak_mb, None);
+    fs::write(
+        dir.join(entry),
+        format!("{} {PID_FIELD}{pid}\n", record.trim_end()),
+    )
+}
+
+/// Decides whether an agent job may start and reserves its memory in the name of process `pid`,
+/// under the ledger lock, so two rooms cannot both take the last memory. With nothing of roomia
+/// running it always may. Memory that cannot be read is a doubt, so the job waits for the
+/// running ones. An error means the ledger could not be used; the caller decides.
+pub(crate) fn admit_job(
+    gate: &Gate,
+    snapshot: &io::Result<Snapshot>,
+    entry: &str,
+    pid: u32,
+    cost: &Cost,
+) -> io::Result<Decision> {
+    let _lock = lock_ledger(&gate.dir)?;
+    // What the job itself still had there does not count against it.
+    let _ = fs::remove_file(gate.dir.join(entry));
+    let (reserved_mb, running) = live_entries(&gate.dir, birth)?;
+    let decision = match snapshot {
+        Ok(snapshot) => admit(snapshot, reserved_mb, cost, &gate.policy, running),
+        Err(_) if running == 0 => Decision::Admit,
+        Err(error) => Decision::Wait {
+            reason: format!("{MEMORY_WAIT}: it cannot be read: {error}"),
+        },
+    };
+    if decision == Decision::Admit {
+        write_job(&gate.dir, entry, pid, cost)?;
+    }
+    Ok(decision)
+}
+
+/// Reserves the memory of a job that already runs, without asking.
+pub(crate) fn reserve_job(gate: &Gate, entry: &str, pid: u32, cost: &Cost) -> io::Result<()> {
+    let _lock = lock_ledger(&gate.dir)?;
+    write_job(&gate.dir, entry, pid, cost)
+}
+
+/// Whether the machine's ledger holds `entry` in the name of process `pid`.
+pub(crate) fn holds_job(entry: &str, pid: u32) -> bool {
+    machine_dir()
+        .and_then(|dir| fs::read_to_string(dir.join(entry)).ok())
+        .is_some_and(|text| job_pid(&text) == Some(pid))
+}
+
+/// Gives back what `entry` reserved, if anything.
+pub(crate) fn release_job(entry: &str) {
+    if let Some(dir) = machine_dir() {
+        let _ = fs::remove_file(dir.join(entry));
+    }
 }
 
 /// How many gate commands run now under the room's ledger (dead entries are cleaned). A ledger
@@ -577,16 +700,13 @@ pub(crate) fn held_gate_slots(gate: &Gate) -> usize {
 
 /// Removes this process's waiting mark when dropped, for a gate that does not yield.
 pub(crate) fn waiting_guard(gate: &Gate) -> Option<Reservation> {
-    (!gate.yields).then(|| Reservation {
-        path: mark_path(&gate.dir, std::process::id()),
-    })
+    (!gate.yields).then(|| Reservation::of(mark_path(&gate.dir, std::process::id())))
 }
 
 /// Removes this process's queue mark when dropped, for a gate that yields.
 pub(crate) fn queued_guard(gate: &Gate) -> Option<Reservation> {
-    gate.yields.then(|| Reservation {
-        path: queued_path(&gate.dir, std::process::id()),
-    })
+    gate.yields
+        .then(|| Reservation::of(queued_path(&gate.dir, std::process::id())))
 }
 
 /// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
@@ -644,7 +764,10 @@ fn try_admit(
     } else {
         mark_path(dir, pid)
     });
-    Ok(Ok(Reservation { path }))
+    Ok(Ok(Reservation {
+        path,
+        machine: publish_gate(cost.peak_mb),
+    }))
 }
 
 /// Why a gate that yields must wait for its slot: taking it would leave none for a gate that
@@ -726,7 +849,7 @@ fn try_slot(gate: &Gate, arrived: u64) -> io::Result<Result<Reservation, String>
     } else {
         mark_path(dir, pid)
     });
-    Ok(Ok(Reservation { path }))
+    Ok(Ok(Reservation::of(path)))
 }
 
 /// Waits until a command that costs `cost` may start under the room's ledger, and reserves its memory. The caller
@@ -748,9 +871,7 @@ pub fn acquire(
 ) -> Admission {
     // Removes this gate's mark however the wait ends.
     let _mark = waiting_guard(gate);
-    let _place = gate.yields.then(|| Reservation {
-        path: queued_path(&gate.dir, std::process::id()),
-    });
+    let _place = queued_guard(gate);
     let mut delay = backoff.0;
     loop {
         if cancelled() {
@@ -1623,6 +1744,83 @@ mod tests {
         child.wait().unwrap();
         assert!(matches!(admission, Admission::Cancelled));
         assert!(!gate.dir.join(std::process::id().to_string()).exists());
+    }
+
+    fn machine_gate() -> Gate {
+        Gate {
+            dir: machine_dir().unwrap(),
+            policy: Policy::default(),
+            max_parallel: 0,
+            yields: false,
+        }
+    }
+
+    fn agent_cost() -> Cost {
+        Cost {
+            peak_mb: 2048,
+            learned_runs: 0,
+        }
+    }
+
+    #[test]
+    fn jobs_of_two_rooms_share_one_ledger_and_dead_ones_are_dropped() {
+        let gate = machine_gate();
+        let (one, two) = (
+            job_entry(Path::new("/one"), "a"),
+            job_entry(Path::new("/two"), "a"),
+        );
+        assert_ne!(one, two);
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let none = Ok(Snapshot {
+            mem_available_mb: 0,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        });
+        let own = std::process::id();
+        // Nothing runs, so the first job starts whatever the memory.
+        let first = admit_job(&gate, &none, &one, other.id(), &agent_cost()).unwrap();
+        assert!(holds_job(&one, other.id()));
+        // 8192 less 3072 for the desktop and 2048 of the other room leaves 3072.
+        let fits = admit_job(&gate, &roomy(), &two, own, &agent_cost()).unwrap();
+        release_job(&two);
+        let big = Cost {
+            peak_mb: 3073,
+            learned_runs: 0,
+        };
+        let refused = admit_job(&gate, &roomy(), &two, own, &big).unwrap();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(first, Decision::Admit);
+        assert_eq!(fits, Decision::Admit);
+        assert!(matches!(refused, Decision::Wait { .. }), "{refused:?}");
+        assert!(!holds_job(&two, own));
+
+        // The process of the first job is dead: its memory no longer counts.
+        let after = admit_job(&gate, &none, &two, own, &big).unwrap();
+        assert_eq!(after, Decision::Admit);
+        assert!(!gate.dir.join(&one).exists());
+    }
+
+    #[test]
+    fn a_job_waits_for_running_ones_when_memory_cannot_be_read() {
+        let gate = machine_gate();
+        let unreadable = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let pid = std::process::id();
+        let ask = |entry: &str| admit_job(&gate, &unreadable, entry, pid, &agent_cost()).unwrap();
+        assert_eq!(ask("job-a"), Decision::Admit);
+        assert!(matches!(ask("job-b"), Decision::Wait { .. }));
+        release_job("job-a");
+        assert_eq!(ask("job-b"), Decision::Admit);
+    }
+
+    #[test]
+    fn a_running_gate_counts_for_jobs_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let reservation = ask(&gate(dir.path()), 8192).unwrap();
+        let machine = machine_dir().unwrap();
+        assert_eq!(live_entries(&machine, birth).unwrap(), (4096, 1));
+        drop(reservation);
+        assert_eq!(live_entries(&machine, birth).unwrap(), (0, 0));
     }
 
     #[test]
