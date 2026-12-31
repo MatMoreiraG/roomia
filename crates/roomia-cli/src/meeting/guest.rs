@@ -2,7 +2,8 @@
 //!
 //! A guest's first turn opens a conversation (#249); its job is saved with the turn. The next
 //! turns are follow-ups on that job, so they resume the same session or fail: a guest never goes
-//! on in another session. Every turn here is read-only, also for a guest that may edit.
+//! on in another session during a run. Resuming a concluded meeting opens fresh conversations.
+//! Every turn here is read-only, also for a guest that may edit.
 
 use std::{
     fs,
@@ -300,25 +301,9 @@ fn take_turn(
         guest.runs_on.account
     );
 
-    // A reply with only requests has usage and a job but no spoken turn.
     let previous = meeting
-        .events()
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::Usage { speaker, job, .. } if *speaker == Speaker::Guest(seat) => {
-                job.clone()
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            meeting
-                .turns()
-                .iter()
-                .filter(|turn| turn.speaker == Speaker::Guest(seat))
-                .rev()
-                .find_map(|turn| turn.job.clone())
-        });
+        .guest_jobs()
+        .find_map(|(guest, job)| (guest == seat).then(|| job.to_owned()));
     let mut action = Action::start(&meeting, seat);
     let ask = Ask {
         role,
@@ -398,12 +383,16 @@ fn options(ask: &Ask, meeting: &str, access: Option<JobAccess>) -> Options<'stat
 fn prompt(meeting: &Meeting, guest: &Guest, first: bool) -> String {
     let own = Speaker::Guest(guest.seat);
     let events = meeting.events();
-    let heard = events
+    let heard = if first {
+        0
+    } else {
+        events
         .iter()
         .rposition(|event| matches!(event.kind,
             EventKind::Speaker { speaker, .. } | EventKind::Usage { speaker, .. } if speaker == own
         ))
-        .map_or(0, |last| last + 1);
+        .map_or(0, |last| last + 1)
+    };
     let said: String = events[heard..]
         .iter()
         .filter_map(|event| remark(meeting, Some(guest.seat), event))
@@ -840,6 +829,30 @@ mod tests {
         let usage = meeting.token_usage();
         let spent = usage.of(Speaker::Guest(1)).and_then(|spent| spent.exact());
         assert_eq!(spent.map(|spent| spent.input_tokens), Some(14));
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_opens_a_new_conversation_with_the_discussion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room)?;
+        turn(room, &id, 1, Ok(reply("first", "First opinion."))).1?;
+        turn(room, &id, 2, Ok(reply("second", "Second opinion."))).1?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.open_round(Actor::Leader, 2, Utc::now())?;
+            meeting.conclude(true, Utc::now())
+        })?;
+        Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.resume(Actor::Person, Default::default(), Utc::now())
+        })?;
+        leader_says(room, &id, "l2", "Go deeper.")?;
+        let (ask, done) = turn(room, &id, 1, Ok(reply("new", "Done.")));
+        done?;
+        let ask = ask.context("not asked")?;
+        assert_eq!(ask.job, None);
+        assert!(ask.prompt.contains("Open the round."));
+        assert!(ask.prompt.contains("Second opinion."));
         Ok(())
     }
 

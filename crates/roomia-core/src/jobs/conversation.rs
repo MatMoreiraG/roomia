@@ -599,6 +599,21 @@ impl Jobs {
         Ok(plan)
     }
 
+    /// A concluded meeting releases the conversation without marking the result read.
+    pub(crate) fn end_guest_conversation(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        if !self.path(id, "json")?.try_exists()? {
+            return Ok(());
+        }
+        let mut job = self.read(id)?;
+        if job.meeting_guest && job.conversation.is_some() {
+            job.end_conversation_because("meeting concluded");
+            self.save(&job)?;
+            self.settle_turns(&job, None);
+        }
+        Ok(())
+    }
+
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
     pub fn dismiss(&self, id: &str) -> Result<Value> {
         self.dismiss_as(id, Dismissal::Result)
@@ -670,6 +685,76 @@ mod tests {
 
     fn conversation_reply() -> Value {
         json!({"text": "next reply", "agent": "claude", "session_id": "session-1"})
+    }
+
+    #[test]
+    fn conclusion_releases_guest_turns_and_usage_only_jobs() -> Result<()> {
+        use crate::meeting::{
+            Actor, Guest, Meeting, NewTurn, Seat, Speaker, TurnKind, events::EventKind,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for id in ["spoken", "requests", "leader", "other"] {
+            conversation_job(&jobs, id)?;
+            let mut job = jobs.read(id)?;
+            job.meeting_guest = id != "leader";
+            jobs.save(&job)?;
+            jobs.hold_conversation(id, 3, ConversationOnLimit::Cancel)?;
+        }
+        let now = Utc::now();
+        let draft = Meeting::create(room.path(), "Atlas", "Ship?", now)?;
+        let seat = Seat {
+            account: "claude".into(),
+            model: None,
+            effort: None,
+        };
+        Meeting::update(room.path(), draft.id(), now, |m| {
+            m.set_leader(seat.clone())?;
+            m.propose(vec![Guest {
+                seat: 1,
+                runs_on: seat,
+                role: "Reviewer".into(),
+                instructions: "Review.".into(),
+                can_edit: false,
+            }])?;
+            m.start(Actor::Person, now)?;
+            m.add_turn(
+                NewTurn {
+                    speaker: Speaker::Guest(1),
+                    kind: TurnKind::Message,
+                    text: "Ship.".into(),
+                    job: Some("spoken".into()),
+                    edited: false,
+                },
+                now,
+            )?;
+            for (id, speaker) in [("requests", Speaker::Guest(1)), ("leader", Speaker::Leader)] {
+                m.add_event(
+                    id,
+                    EventKind::Usage {
+                        speaker,
+                        job: Some(id.into()),
+                        tokens: None,
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
+        })?;
+        assert!(jobs.read("spoken")?.holds_conversation_chair());
+        Meeting::update(room.path(), draft.id(), now, |m| m.conclude(true, now))?;
+        for id in ["spoken", "requests"] {
+            let job = jobs.read(id)?;
+            assert!(!job.holds_conversation_chair());
+            assert!(job.conversation.is_none() && job.dismissed.is_none());
+        }
+        for id in ["leader", "other"] {
+            assert!(jobs.read(id)?.holds_conversation_chair());
+        }
+        Ok(())
     }
 
     #[test]

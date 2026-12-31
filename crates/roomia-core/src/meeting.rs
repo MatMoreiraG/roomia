@@ -453,6 +453,35 @@ impl Meeting {
         Ok(())
     }
 
+    /// Newest usage first, including replies with requests alone. Older records
+    /// may only have a job on the spoken turn. A resume starts fresh conversations.
+    pub fn guest_jobs(&self) -> impl Iterator<Item = (u8, &str)> {
+        let since = self.running_since;
+        let usage = self
+            .events
+            .iter()
+            .rev()
+            .filter_map(move |event| match &event.kind {
+                events::EventKind::Usage {
+                    speaker: Speaker::Guest(seat),
+                    job: Some(job),
+                    ..
+                } if since.is_none_or(|start| event.at >= start) => Some((*seat, job.as_str())),
+                _ => None,
+            });
+        usage.chain(
+            self.turns
+                .iter()
+                .rev()
+                .filter_map(move |turn| match turn.speaker {
+                    Speaker::Guest(seat) if since.is_none_or(|start| turn.at >= start) => {
+                        Some((seat, turn.job.as_deref()?))
+                    }
+                    _ => None,
+                }),
+        )
+    }
+
     /// End the discussion, by the leader or the person. This approves nothing.
     pub fn conclude(&mut self, incomplete: bool, now: DateTime<Utc>) -> Result<()> {
         self.expect(&[Status::Running], "conclude")?;
