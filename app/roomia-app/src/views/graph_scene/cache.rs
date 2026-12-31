@@ -50,6 +50,13 @@ impl BaseKey {
 }
 
 impl SceneCache {
+    pub(in crate::views) fn release(&mut self, cx: &mut gpui::App) {
+        self.base = None;
+        self.kept = None;
+        self.shape = None;
+        self.nav.frost.release_images(cx);
+    }
+
     /// A shape's paths depend only on the edges and window origin. Label and
     /// region hover changes can share them outright, including their tessellation.
     pub(super) fn reuse_shape_edges(scene: &mut Scene, prior: &Scene) {

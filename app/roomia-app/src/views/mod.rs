@@ -74,7 +74,7 @@ use crate::{
         project_issues::ProjectSub,
         quota_refresh::Refresh,
         read,
-        reload::LastRead,
+        reload::{AnswerSweep, LastRead, RegistryRead},
         settings::{self as app_settings, HIDDEN_FACTOR, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
         wake::WakeHostHandle,
@@ -828,6 +828,7 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             let mut startup = true;
             let mut pane_ids = HashMap::new();
+            let mut last: Option<RegistryRead> = None;
             loop {
                 let Ok((show_temporary, pane_rooms, hiding)) = this.read_with(cx, |app, _| {
                     (
@@ -841,9 +842,15 @@ impl RoomiaApp {
                     break;
                 };
                 let wake_bg = wake.clone();
-                let (entries, took, moved, ids, room_ids) = cx
+                let (result, ids, read) = cx
                     .background_executor()
                     .spawn(async move {
+                        if last.as_ref().is_some_and(|read| {
+                            read.still_holds(&pane_rooms, show_temporary, hiding, Instant::now())
+                        }) {
+                            return (None, pane_ids, last);
+                        }
+                        let mut read = RegistryRead::start(&pane_rooms, show_temporary, hiding);
                         let paths = roomia_core::registry::RoomPaths::read();
                         let (mut entries, took) =
                             read::rooms_with_paths(show_temporary || startup, &paths);
@@ -892,45 +899,54 @@ impl RoomiaApp {
                             ),
                             _ => None,
                         };
-                        (entries, took, moved, pane_ids, room_ids)
+                        let next = entries.as_ref().ok().map(|entries| {
+                            read.finish(entries);
+                            read
+                        });
+                        (Some((entries, took, moved, room_ids)), pane_ids, next)
                     })
                     .await;
                 pane_ids = ids;
-                startup &= entries.is_err();
-                let alive = this.update(cx, |app, cx| {
-                    app.index_took = Some(took);
-                    let ids_changed = room_ids.is_some_and(|ids| app.shell.set_room_ids(ids));
-                    let first = !app.shell.index_loaded();
-                    if app.shell.set_entries(entries) || first || !moved.is_empty() {
-                        if app.shell.index_error().is_none() {
-                            app.sync_pane_rooms(&moved, cx);
-                            let pending_wake: Vec<(PathBuf, u32)> = app
-                                .leaders
-                                .iter()
-                                .filter(|(_, pane)| pane.live() && pane.wake_generation.is_none())
-                                .filter_map(|(room, pane)| {
-                                    let pid = pane.pid?;
-                                    let has_session = app.shell.entries().iter().any(|entry| {
-                                        entry.room == *room
-                                            && entry
-                                                .leaders
-                                                .iter()
-                                                .any(|leader| leader.session.is_some())
-                                    });
-                                    has_session.then(|| (room.clone(), pid))
-                                })
-                                .collect();
-                            for (room, pid) in pending_wake {
-                                app.sync_wake_registration(&room, pid, cx);
+                last = read;
+                if let Some((entries, took, moved, room_ids)) = result {
+                    startup &= entries.is_err();
+                    let alive = this.update(cx, |app, cx| {
+                        app.index_took = Some(took);
+                        let ids_changed = room_ids.is_some_and(|ids| app.shell.set_room_ids(ids));
+                        let first = !app.shell.index_loaded();
+                        if app.shell.set_entries(entries) || first || !moved.is_empty() {
+                            if app.shell.index_error().is_none() {
+                                app.sync_pane_rooms(&moved, cx);
+                                let pending_wake: Vec<(PathBuf, u32)> = app
+                                    .leaders
+                                    .iter()
+                                    .filter(|(_, pane)| {
+                                        pane.live() && pane.wake_generation.is_none()
+                                    })
+                                    .filter_map(|(room, pane)| {
+                                        let pid = pane.pid?;
+                                        let has_session = app.shell.entries().iter().any(|entry| {
+                                            entry.room == *room
+                                                && entry
+                                                    .leaders
+                                                    .iter()
+                                                    .any(|leader| leader.session.is_some())
+                                        });
+                                        has_session.then(|| (room.clone(), pid))
+                                    })
+                                    .collect();
+                                for (room, pid) in pending_wake {
+                                    app.sync_wake_registration(&room, pid, cx);
+                                }
                             }
+                            cx.notify();
+                        } else if ids_changed {
+                            cx.notify();
                         }
-                        cx.notify();
-                    } else if ids_changed {
-                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
                     }
-                });
-                if alive.is_err() {
-                    break;
                 }
                 let Ok((every, presence)) =
                     this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.registry_ms))
@@ -985,6 +1001,7 @@ impl RoomiaApp {
 
     fn watch_selected_room(window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
+            let mut sweep = AnswerSweep::default();
             loop {
                 let Ok((every, presence)) =
                     this.read_with(cx, |app, _| app.poll_wait(app.settings.poll.room_ms))
@@ -1041,13 +1058,15 @@ impl RoomiaApp {
                     });
                 }
                 if let Some(path) = selected {
-                    let Ok(binary) = this.read_with(cx, |app, _| app.roomia.clone()) else {
-                        break;
-                    };
-                    let swept = path.clone();
-                    cx.background_executor()
-                        .spawn(async move { job_read::answer_unanswered(binary, &swept) })
-                        .await;
+                    if sweep.due(&path, Instant::now()) {
+                        let Ok(binary) = this.read_with(cx, |app, _| app.roomia.clone()) else {
+                            break;
+                        };
+                        let swept = path.clone();
+                        cx.background_executor()
+                            .spawn(async move { job_read::answer_unanswered(binary, &swept) })
+                            .await;
+                    }
                     Self::read_room(this.clone(), path, cx).await;
                 }
                 Self::read_other_panes(this.clone(), cx).await;
@@ -1724,10 +1743,11 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let mut sampler = PlatformSampler::new();
+        let mut pressure = sysload::MemoryPressure::default();
         cx.spawn(async move |this, cx| {
             loop {
                 let force = wake.pending.take();
-                let (back, loaded, settings_read, hardware_read, sample, power_source) = cx
+                let (back, loaded, settings_read, hardware_read, sample, power_source, stalls) = cx
                     .background_executor()
                     .spawn(async move {
                         if force {
@@ -1752,10 +1772,12 @@ impl RoomiaApp {
                             hardware_read,
                             sample,
                             power::current(),
+                            sysload::memory_pressure(),
                         )
                     })
                     .await;
                 (theme, settings, hardware, sampler, theme_choice) = back;
+                let reclaim = pressure.reclaim(stalls);
                 let alive = this.update(cx, |app, cx| {
                     if let Some(read) = settings_read {
                         app.apply_settings(read, cx);
@@ -1793,6 +1815,11 @@ impl RoomiaApp {
                     if app.low_disk.update(crate::crash::low_disk()) {
                         cx.notify();
                     }
+                    if reclaim {
+                        app.memory.release_bodies();
+                        app.graph_scene.release(cx);
+                        app.project.update(cx, |project, _| project.release_image());
+                    }
                     app.auto_tick(sample, cx);
                     app.sync_project(cx);
                     let (every, presence) = app.poll_wait(app.settings.poll.files_ms);
@@ -1806,6 +1833,14 @@ impl RoomiaApp {
                 let Ok((every, presence)) = alive else {
                     break;
                 };
+                if reclaim {
+                    cx.background_executor()
+                        .spawn(async {
+                            roomia_core::jobs::Jobs::clear_record_cache();
+                            sysload::trim_heap();
+                        })
+                        .await;
+                }
                 // A wait begun while hidden also ends when the window returns.
                 let returns = (!presence.visible()).then(|| presence.returns.get());
                 let _ = poll_fn(|cx| {
@@ -1925,7 +1960,8 @@ impl RoomiaApp {
             return;
         }
         for pane in self.leaders.values() {
-            pane.view.update(cx, |terminal, _| terminal.set_unseen(!visible));
+            pane.view
+                .update(cx, |terminal, cx| terminal.set_unseen(!visible, cx));
         }
         if visible {
             // An open chat's job may have finished meanwhile: ask at once, not beats from now.
