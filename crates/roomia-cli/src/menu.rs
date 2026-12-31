@@ -705,7 +705,8 @@ impl Menu {
                     ""
                 }
             ),
-            (false, _) if commands.is_empty() => {
+            (false, true) => {
+                // No rows shown - user needs to name agent/model or use roomia agents --manual
                 if self.others.is_empty() {
                     "name the agent, --model and --effort, with --model-reason; run `roomia agents --manual AGENT` to list models".to_owned()
                 } else {
@@ -716,7 +717,7 @@ impl Menu {
                     )
                 }
             }
-            (false, _) => "run one of the commands above".to_owned(),
+            (false, false) => "run one of the commands above".to_owned(),
         };
         if self.kind.guessed && mcp {
             next.push_str("; pass category and level to change the guess");
