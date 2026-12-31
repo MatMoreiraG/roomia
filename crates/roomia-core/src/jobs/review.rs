@@ -6,6 +6,12 @@ const GUEST_USER_ONLY: &str = "a meeting guest made these changes, so only the u
     them. Ask the user to approve them in the Jobs tab of the Roomia app, or with roomia merge \
     review and roomia merge approve in their own terminal";
 
+fn missing_record(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 pub(super) fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
     let reason = reason.trim();
     ensure!(!reason.is_empty(), "give a reason for the review decision");
@@ -47,8 +53,13 @@ impl Jobs {
         self.read(id).is_ok_and(|job| !job.reviews.is_empty())
     }
 
+    /// The queue also handles checkouts without a job record. An unreadable record, however,
+    /// must go through request_merge_review, which reports the read error under the lock.
     pub(crate) fn is_meeting_guest(&self, id: &str) -> bool {
-        self.read(id).is_ok_and(|job| job.meeting_guest)
+        match self.read(id) {
+            Ok(job) => job.meeting_guest,
+            Err(error) => !missing_record(&error),
+        }
     }
 
     pub(crate) fn waiting_for_review(&self, id: &str) -> bool {
@@ -74,8 +85,9 @@ impl Jobs {
         let mut job = match self.read(id) {
             Ok(job) => job,
             // With nothing to review, a missing record holds nothing up.
-            Err(_)
-                if pending.worktree.sealed_paths(&pending.head)?.is_empty()
+            Err(error)
+                if missing_record(&error)
+                    && pending.worktree.sealed_paths(&pending.head)?.is_empty()
                     && pending.worktree.left_out_files(&[])?.is_empty() =>
             {
                 return Ok(false);
@@ -657,6 +669,25 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_record_cannot_bypass_guest_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        fs::write(room.path().join("room.toml"), "[merge]\nreview = 'none'\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let pending = pending_edit(&room, "guest", "guest change\n")?;
+        fs::write(jobs.path("guest", "json")?, "{")?;
+        let outcome = merge_queue::process(&room, &jobs, "guest", pending);
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        assert_eq!(
+            fs::read_to_string(room.workspace().join("seed.txt"))?,
+            "seed\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_the_recorded_process_carries_out_a_review_decision() -> Result<()> {

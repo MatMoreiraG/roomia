@@ -702,6 +702,7 @@ impl Jobs {
                 && attempt["role"].as_str() == Some(role.name())
                 && attempt["meeting_guest"] == true
                 && attempt["read_only"] != true
+                && attempt["worktree"].as_bool() == config.worktree
         };
         ensure!(
             plan["attempts"]
@@ -816,7 +817,9 @@ mod tests {
 
     #[test]
     fn a_refused_meeting_edit_creates_no_job() -> Result<()> {
-        use crate::meeting::{Actor, Guest, NewTurn, Seat, Setup, Speaker, TurnKind, edits::NewEdit};
+        use crate::meeting::{
+            Actor, Guest, NewTurn, Seat, Setup, Speaker, TurnKind, edits::NewEdit,
+        };
 
         let dir = tempfile::tempdir()?;
         let work = dir.path().join("work");
@@ -889,6 +892,36 @@ mod tests {
         assert!(refusal("e", "claude")?.contains("runs on codex"));
         // A call without the role and restrictions of a guest is refused too.
         refusal("e", "codex")?;
+
+        // The runner must not get a shared checkout when the call asked for isolation.
+        let config = Config {
+            role: Some("junior".into()),
+            meeting_guest: true,
+            worktree: Some(true),
+            ..Config::default()
+        };
+        let plan = json!({"attempts": [{
+            "agent": "codex", "role": "junior", "meeting_guest": true, "worktree": false
+        }]});
+        let error = jobs
+            .start_meeting_edit(
+                &room,
+                &id,
+                "e",
+                "codex",
+                &config,
+                plan,
+                Submission::default(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its call"),
+            "{error}"
+        );
+        assert_eq!(
+            Meeting::load(room.path(), &id)?.edit_requests()[0].job,
+            None
+        );
 
         let path = Meeting::path(room.path(), &id)?;
         let mut saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
