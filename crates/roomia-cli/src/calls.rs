@@ -78,7 +78,36 @@ pub use submit::worker_call;
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
 const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
-pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Result<Value> {
+pub fn call(room: &Room, name: &str, task: &str, options: Options<'_>) -> Result<Value> {
+    dispatch(room, name, task, options, None)
+}
+
+pub(crate) fn call_meeting_edit(
+    room: &Room,
+    name: &str,
+    meeting: &str,
+    edit: &roomia_core::meeting::edits::EditRequest,
+    mut options: Options<'_>,
+) -> Result<Value> {
+    options.meeting_guest = true;
+    options.access = Some(edit.access.clone());
+    options.worktree = Some(true);
+    options.background = Some(true);
+    options.continuation = Some(Continue::Latest(false));
+    dispatch(room, name, &edit.task, options, Some((meeting, &edit.id)))
+}
+
+fn dispatch(
+    room: &Room,
+    name: &str,
+    task: &str,
+    mut options: Options<'_>,
+    edit: Option<(&str, &str)>,
+) -> Result<Value> {
+    ensure!(
+        !options.meeting_guest || options.read_only || edit.is_some(),
+        "a writing guest needs a meeting edit request"
+    );
     let settings = Settings::load(room.path())?;
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
@@ -101,6 +130,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
         options.expected_shell.is_empty() || options.shell_free.is_none(),
         "Pass expected_shell or shell_free, not both: shell_free means open investigation with no list."
     );
+    let mut started = false;
+    if edit.is_some() {
+        ensure!(
+            !options.conversation && !cx.auto,
+            "a meeting edit needs a separate call to its guest"
+        );
+        return run_call(&mut cx, name, &mut options, &mut started, edit);
+    }
     if options.conversation {
         // A conversation is read-only (#249): declared writes would make it a write job.
         ensure!(
@@ -140,10 +177,9 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
             return roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict);
         }
     }
-    let mut started = false;
     let (kind, row) = match menu_step(&cx, name, &options)? {
         MenuStep::Reply(menu) => return Ok(menu),
-        MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started),
+        MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started, None),
         MenuStep::Start(kind, row) => (kind, row),
     };
     // The pick goes the normal way, as a call that names the row's agent, model and effort.
@@ -152,7 +188,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     options.model = Some(row.model.clone());
     options.effort.clone_from(&row.effort);
     options.exact = true;
-    let error = match run_call(&mut cx, &row.agent, &mut options, &mut started) {
+    let error = match run_call(&mut cx, &row.agent, &mut options, &mut started, None) {
         Err(error) if !started => error,
         result => return result,
     };
@@ -174,6 +210,7 @@ fn run_call(
     name: &str,
     options: &mut Options<'_>,
     started: &mut bool,
+    edit: Option<(&str, &str)>,
 ) -> Result<Value> {
     let room = cx.room;
     let mut dry = options.dry_run.then(DryRun::default);
@@ -284,6 +321,7 @@ fn run_call(
         background,
         warnings,
         &displayed_warnings,
+        edit,
     );
     match (result, read_cards) {
         (Ok(mut result), Some(cards)) => {
