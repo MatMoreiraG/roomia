@@ -16,15 +16,20 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     events::{Event, Kind},
+    instances,
     leader_input::{self, Outcome, Request, Store, Target},
     mailbox::{Envelope, Mailbox},
+    names::Names,
+    quota::{Budgets, Quota, Reading},
     room::atomic_write,
+    route::Settings,
     state::UnlockOnDrop,
+    view::Mode,
 };
 
 pub use crate::mailbox::Watermark;
@@ -57,6 +62,83 @@ fn delivered(mailbox: &Mailbox) -> Option<Delivered> {
 
 fn count(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The account the ended job of `event` ran on, from its record; else the event's agent.
+fn job_account(room: &Path, event: &Event) -> Option<String> {
+    let id = event.job.as_deref()?;
+    let record: Option<serde_json::Value> = fs::read(room.join("jobs").join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    record
+        .as_ref()
+        .and_then(|job| job["account"].as_str().or_else(|| job["agent"].as_str()))
+        .map(str::to_owned)
+        .or_else(|| event.agent.clone())
+}
+
+/// One line per account that the ended jobs among `events` used. Only cached readings: nothing
+/// here starts a CLI or goes to the network.
+fn quota_lines(room: &Path, events: &[&Event]) -> Vec<String> {
+    let mut accounts: Vec<String> = Vec::new();
+    for event in events.iter().filter(|event| event.finished.is_some()) {
+        if let Some(account) = job_account(room, event)
+            && !accounts.contains(&account)
+        {
+            accounts.push(account);
+        }
+    }
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let settings = Settings::load(room).ok();
+    let known = settings.as_ref().map_or_else(Vec::new, |settings| {
+        instances::quota_instances_or_skip(room, settings, &mut Vec::new())
+    });
+    let budgets = Budgets::load(Some(room));
+    let names = Names::load();
+    let now = Utc::now();
+    accounts
+        .iter()
+        .map(|account| {
+            let reading = settings.as_ref().and_then(|settings| {
+                let instance = known
+                    .iter()
+                    .find(|instance| instance.account_name() == account)?;
+                let quota = instance.quota_in(room, settings, &budgets, Mode::ReadOnly);
+                Some((instance.adapter().name(), quota))
+            });
+            let name = names.show(account);
+            match reading {
+                Some((adapter, quota)) => quota_line(name, adapter, &quota, now),
+                None => format!("{name}: quota unknown"),
+            }
+        })
+        .collect()
+}
+
+/// `name: 5 h 42% (3m ago), Weekly unknown`. A window with no reading, or one read before its
+/// reset, is unknown.
+fn quota_line(name: &str, adapter: &str, quota: &Quota, now: DateTime<Utc>) -> String {
+    let windows: Vec<String> = quota
+        .windows
+        .iter()
+        .map(|window| {
+            let reset = window.used != Reading::Limited
+                && window.resets_at.is_some_and(|reset| reset <= now);
+            if window.used == Reading::Unknown || reset {
+                return format!("{} unknown", window.name);
+            }
+            let age = window
+                .short_age(now)
+                .map_or_else(String::new, |age| format!(" ({age})"));
+            format!("{} {}{age}", window.name, window.label(adapter, now))
+        })
+        .collect();
+    if windows.is_empty() {
+        return format!("{name}: quota unknown");
+    }
+    format!("{name}: {}", windows.join(", "))
 }
 
 /// Puts the events of `log` after the last delivered `seq` into one message. When nothing was
@@ -102,6 +184,7 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
     };
     let mut envelope = Envelope::new(summary);
     envelope.jobs = jobs;
+    envelope.quotas = quota_lines(room, &events);
     envelope.notices = notices;
     envelope.provisional = provisional;
     let mail = mailbox.deliver(envelope)?;
@@ -307,6 +390,56 @@ mod tests {
 
     fn room() -> Result<tempfile::TempDir> {
         Ok(tempfile::tempdir()?)
+    }
+
+    #[test]
+    fn the_mail_gives_the_cached_quota_of_the_accounts_of_ended_jobs() -> Result<()> {
+        let room = room()?;
+        fs::create_dir_all(room.path().join("jobs"))?;
+        for id in ["a", "b"] {
+            fs::write(
+                room.path().join("jobs").join(format!("{id}.json")),
+                r#"{"agent": "claude", "account": "no-such-account"}"#,
+            )?;
+        }
+        let ended = |id: &str| Event {
+            finished: Some(Utc::now()),
+            ..event(id, Kind::Finished, "job finished")
+        };
+        events::append(room.path(), [ended("a"), ended("b")])?;
+        let text = read_text(room.path())?;
+        assert_eq!(
+            text.matches("quotas:\n- no-such-account: quota unknown")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("no-such-account").count(), 1, "{text}");
+
+        let now = Utc::now();
+        let window = |name: &str, used, resets_at| crate::quota::Window {
+            name: name.into(),
+            used,
+            resets_at,
+            read_at: Some(now - chrono::TimeDelta::minutes(3)),
+            credits: None,
+        };
+        let quota = Quota {
+            agent: "work".into(),
+            windows: vec![
+                window("5 h", Reading::Exact(42.0), None),
+                window("Weekly", Reading::Unknown, None),
+                window("Old", Reading::Exact(90.0), Some(now)),
+            ],
+            limits: Default::default(),
+            plan: None,
+            error: None,
+        };
+        assert_eq!(
+            quota_line("work", "claude", &quota, now),
+            "work: 5 h 42% (3m ago), Weekly unknown, Old unknown"
+        );
+        Ok(())
     }
 
     #[test]

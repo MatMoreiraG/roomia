@@ -30,7 +30,7 @@ This card gives the standing rules for leading a room.
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs
 - After call_agent, do not block. Wait for the channel notice or run awaitmail; read results with job_result. A `provisional` result is the agent's reply and diff before the tests and the merge: not done, not reviewed; another notice follows.
-- Wait for a long job in a background shell: `roomia jobs --wait-finish ID --timeout ...`. It leaves the result unread; read it with job_result.
+- Wait as the MCP instructions say for your client. Without a mail channel that usually means `roomia mail await` in a background shell while jobs run, started again after reading mail or a timeout.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - A job for a busy chair is queued. Send it anyway.
 - When a job stops at a limit, decide alone within the limits the owner configured: hand it to another agent with `from_saved`, continue it, or leave it partial. Ask the owner only if there is no way out.
