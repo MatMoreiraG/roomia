@@ -84,6 +84,25 @@ pub(super) const USER_ONLY: &str = "this room lets only the user approve a job b
     ([merge] approver = \"user\"). Ask the user to approve it in the Jobs tab of the Roomia app, \
     or with roomia merge review and roomia merge approve in their own terminal";
 
+/// What an approval or a written reason for a role above the agent's highest one was given for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct RoleApproval {
+    role: Option<String>,
+    model: Option<String>,
+    account: String,
+}
+
+impl RoleApproval {
+    /// The approval that `config` on `adapter` needs.
+    pub(super) fn of(adapter: &str, config: &Config) -> Self {
+        Self {
+            role: config.role.clone().map(crate::roles::canonical_owned),
+            model: config.effective_model(adapter),
+            account: config.account_name(adapter).to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct ReviewRequest {
     pub(super) base: String,

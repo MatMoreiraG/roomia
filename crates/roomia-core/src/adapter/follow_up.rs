@@ -21,6 +21,7 @@ use crate::roles::Resolved;
 use crate::room::Room;
 use crate::route;
 use crate::route::Settings;
+use crate::settings::AboveDefault;
 use crate::settings::SettingsFile;
 use crate::share_watch::ShareReached;
 use crate::view::Mode;
@@ -657,12 +658,28 @@ fn check_send_back_note(room: &Room, note: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resumes the author of `job` in its checkout and session with the leader's note.
-fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
+/// The call that resumes the author of `job` for a send-back. The approval or the written reason
+/// the job got for its role holds for the same role, model and account (#416, #429), unless the
+/// user has fixed the agent's highest role since.
+fn revision_call(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)> {
     let (agent, config) = jobs.conflict_author(job)?;
-    let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    let (instance, mut config) =
+        checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
     let adapter = instance.adapter().name();
     previous_session(room, jobs, job, &agent, adapter, &config)?;
+    if jobs.role_approval_covers(job, adapter, &config)? {
+        let modes = SettingsFile::load_default()?
+            .settings()
+            .above_modes(instance.name(), instance.account_name());
+        config.role_approved = modes.role != AboveDefault::Deny;
+    }
+    Ok((instance, config))
+}
+
+/// Resumes the author of `job` in its checkout and session with the leader's note.
+fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
+    let (instance, config) = revision_call(room, jobs, job)?;
+    let adapter = instance.adapter().name();
     let prompt = format!(
         "The leader sent your work back for revision. Continue in this checkout and address their \
          note.\n\n{}",
@@ -1374,6 +1391,77 @@ mod tests {
         }
         assert!(calls.take().is_empty());
         Ok(())
+    }
+
+    /// #416, #429: a send-back keeps the approval its job got for a role above the agent's
+    /// highest one, and only for the role, model and account it was given for.
+    #[test]
+    fn a_send_back_keeps_only_the_role_approval_of_its_job() -> Result<()> {
+        use crate::adapter::test_support::job_record;
+
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[codex]\nrole = 'intern'\n",
+        )?;
+        let first = Config {
+            home: temp.path().to_path_buf(),
+            role: Some("junior".into()),
+            model: Some("first-model".into()),
+            role_approved: true,
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call("codex", &room, &first, "First task", |_, _, _, _, _| {
+            turn(Some("sess-1"), Some("First reply"), Usage::default())
+        })?;
+        let id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let jobs = Jobs::new(&room);
+        let (_, config) = revision_call(&room, &jobs, &id)?;
+        assert!(config.role_approved);
+        assert_eq!(
+            call_role(&room, "codex", &config)?.role,
+            roles::Role::Contributor
+        );
+
+        let approved = job_record(&room, &id)?;
+        let refused = |record: &Value| -> Result<()> {
+            fs::write(
+                room.path().join(format!("jobs/{id}.json")),
+                record.to_string(),
+            )?;
+            let (_, config) = revision_call(&room, &jobs, &id)?;
+            assert!(!config.role_approved, "{record}");
+            let error = call_role(&room, "codex", &config)
+                .err()
+                .context("the role was not refused")?;
+            assert!(error.to_string().contains("did not approve"), "{error:#}");
+            Ok(())
+        };
+        // The approval was for a lower role, another model or another account.
+        for (key, value) in [
+            ("role", "intern"),
+            ("model", "other-model"),
+            ("account", "codex2"),
+        ] {
+            let mut record = approved.clone();
+            assert!(record["role_approval"][key].is_string(), "{record}");
+            record["role_approval"][key] = value.into();
+            refused(&record)?;
+        }
+        // The job ran within a highest role that was lowered since: nobody approved it.
+        let mut record = approved;
+        record
+            .as_object_mut()
+            .context("job record")?
+            .remove("role_approval");
+        refused(&record)
     }
 
     /// #375: a fix round resumes its job's session however large it is, so nothing refuses it.

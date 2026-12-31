@@ -260,6 +260,10 @@ pub(crate) struct Job {
     /// The reasons that took the call above a limit, by kind (`role`, `caps`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     above_default_reasons: BTreeMap<String, String>,
+    /// The call the user's approval or a written reason let run above the agent's highest role.
+    /// A send-back of the same call needs no new one (#416, #429).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_approval: Option<RoleApproval>,
     /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
