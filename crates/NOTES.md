@@ -1715,8 +1715,12 @@ the test fixtures pass the variable through their cleared environment.
   (`platform::separate_trees_rss_mb`), and a tree that cannot be read takes nothing off. A job
   reserves the
   peak its agent reached in the room (`job|AGENT` in `admission-costs.toml`, from three runs on)
-  or 1536 MB. Until then it waits as `waiting for memory: needs N MB`, and later queued jobs wait
-  behind it. The ledger `<state>/roomia/admission` is one for all rooms: it holds the jobs and a
+  or 1536 MB. Until then it waits as
+  `waiting for memory: needs N MB; largest reservation M MB, HOLDER`, and later queued jobs wait
+  behind it. Gates and `roomia check` also count only the unused part of the running gates'
+  reservations (issue 441, `unused_by_gates`), with every pid of the machine ledger as its own
+  tree, and their wait reason names the holder.
+  The ledger `<state>/roomia/admission` is one for all rooms: it holds the jobs and a
   copy of each running gate command, and entries of dead processes are dropped. Gates still
   decide by their room's own ledger, so a `roomia check` never waits for the job it runs in.
   With nothing in the ledger the first job starts. Unreadable memory waits for the running ones;

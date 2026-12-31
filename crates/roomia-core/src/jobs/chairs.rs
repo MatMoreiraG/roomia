@@ -419,7 +419,12 @@ mod tests {
                 let _home = StateHome::set(state.path().to_owned());
                 waiter.take_chair("merger", Status::Merging, |_| Ok(()))
             });
-            while jobs.read("merger")?.phase() != Some("waiting for memory: needs 1536 MB") {
+            let waits = format!(
+                "waiting for memory: needs 1536 MB; largest reservation {} MB, job other (pid {})",
+                cost.peak_mb,
+                process::id()
+            );
+            while jobs.read("merger")?.phase() != Some(waits.as_str()) {
                 assert!(!wait.is_finished(), "the job did not wait for memory");
                 thread::sleep(Duration::from_millis(10));
             }
