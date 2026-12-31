@@ -20,8 +20,8 @@ use std::{
 use chrono::{Local, Utc};
 use gpui::{
     AnyElement, AvailableSpace, Context, Div, ElementId, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement,
-    PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, ListSizingBehavior,
+    MouseButton, ParentElement, PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas, div, point,
     prelude::FluentBuilder, px, relative, size, uniform_list,
 };
@@ -77,6 +77,56 @@ const MODEL_MENU_VISIBLE_ROWS: usize = 8;
 const MODEL_MENU_ROW_HEIGHT: f32 = 30.0;
 const TOPIC_MAX_CHARS: usize = 90;
 
+/// The page's vertical spacing, which the mockup tightens in short windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spacing {
+    page_y: f32,
+    card_top: f32,
+    topic_y: f32,
+    leader_y: f32,
+    tools_top: f32,
+    tools_bottom: f32,
+    guest_y: f32,
+    footer_top: f32,
+}
+
+impl Spacing {
+    fn for_window_height(height: f32) -> Self {
+        let mut spacing = Self {
+            page_y: 20.0,
+            card_top: 12.0,
+            topic_y: 12.0,
+            leader_y: 9.0,
+            tools_top: 17.0,
+            tools_bottom: 10.0,
+            guest_y: 9.0,
+            footer_top: 16.0,
+        };
+        if height <= 800.0 {
+            spacing.card_top = 7.0;
+            spacing.topic_y = 7.0;
+            spacing.leader_y = 7.0;
+            spacing.tools_top = 10.0;
+            spacing.tools_bottom = 7.0;
+            spacing.guest_y = 5.0;
+            spacing.footer_top = 10.0;
+        }
+        if height <= 780.0 {
+            spacing.page_y = 10.0;
+        }
+        if height <= 670.0 {
+            spacing.page_y = 6.0;
+            spacing.topic_y = 4.0;
+            spacing.leader_y = 4.0;
+            spacing.tools_top = 6.0;
+            spacing.tools_bottom = 6.0;
+            spacing.guest_y = 3.0;
+            spacing.footer_top = 6.0;
+        }
+        spacing
+    }
+}
+
 /// Which selector dropdown on a guest row is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SelectorKind {
@@ -101,6 +151,8 @@ pub(super) struct SetupUiState {
     edit_room: Option<Result<EditRoom, String>>,
     /// The next render reads the room's files again.
     edit_room_wanted: Cell<bool>,
+    /// The window height the last frame was drawn in; only drawing knows it.
+    window_height: Rc<Cell<f32>>,
 }
 
 /// The room's side of whether a guest may edit, read off the UI thread.
@@ -174,6 +226,7 @@ impl SetupUiState {
             instructions: None,
             edit_room: None,
             edit_room_wanted: Cell::new(true),
+            window_height: Rc::new(Cell::new(f32::MAX)),
         }
     }
 
@@ -292,7 +345,11 @@ impl RoomiaApp {
             .line_height(relative(1.42))
             .font_weight(FontWeight(450.0))
             .child(header)
-            .child(div().mt(px(12.0)).child(inert(topic_card, pending, 1.0)))
+            .child(
+                div()
+                    .mt(px(self.setup_spacing(room).card_top))
+                    .child(inert(topic_card, pending, 1.0)),
+            )
             .child(guests_section)
             .child(footer);
 
@@ -317,7 +374,7 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .py(px(20.0))
+            .py(px(self.setup_spacing(room).page_y))
             .focusable()
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let mods = &event.keystroke.modifiers;
@@ -359,8 +416,17 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .child(page)
+            .children(ui.map(|ui| watch_window_height(ui.window_height.clone())))
             .children(self.setup_instructions_dialog(room, slot, draft, cx))
             .into_any_element()
+    }
+
+    fn setup_spacing(&self, room: &Path) -> Spacing {
+        let height = self
+            .meetings
+            .setup_ui(room)
+            .map_or(f32::MAX, |ui| ui.window_height.get());
+        Spacing::for_window_height(height)
     }
 
     fn setup_load_edit_room(&self, room: &Path, cx: &mut Context<Self>) {
@@ -440,7 +506,7 @@ impl RoomiaApp {
                     .flex_1()
                     .min_w_0()
                     .px(px(15.0))
-                    .py(px(12.0))
+                    .py(px(self.setup_spacing(room).topic_y))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(18.0))
@@ -617,7 +683,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(8.0))
             .mx(px(15.0))
-            .py(px(9.0))
+            .py(px(self.setup_spacing(room).leader_y))
             .border_t_1()
             .border_color(hsla(c.line))
             .text_size(px(13.0))
@@ -766,8 +832,8 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .pt(px(17.0))
-            .pb(px(10.0))
+            .pt(px(self.setup_spacing(room).tools_top))
+            .pb(px(self.setup_spacing(room).tools_bottom))
             .child(
                 div()
                     .flex_none()
@@ -961,7 +1027,7 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .py(px(9.0))
+            .py(px(self.setup_spacing(room).guest_y))
             .pl(px(5.0))
             .border_b_1()
             .border_color(hsla(c.line))
@@ -1069,7 +1135,10 @@ impl RoomiaApp {
             .any(|entry| entry.model.is_some());
 
         let shown_label: String = match current_entry {
-            Some(entry) => model_menu_label(entry).to_owned(),
+            Some(entry) => match provider_of(entry) {
+                Some(provider) => format!("{} · {provider}", model_menu_label(entry)),
+                None => model_menu_label(entry).to_owned(),
+            },
             None => guest
                 .runs_on
                 .model
@@ -1149,7 +1218,8 @@ impl RoomiaApp {
                                 let row = &rows[index];
                                 let id =
                                     ElementId::NamedInteger("setup-model-row".into(), index as u64);
-                                let el = row.render(&theme, id, active_row == Some(index));
+                                let active = active_row == Some(index);
+                                let el = row.render(&theme, id, active, index > 0);
                                 let el = el.when(row.is_selectable(), |el| {
                                     let entity = entity.clone();
                                     let pick = pick.clone();
@@ -1166,6 +1236,9 @@ impl RoomiaApp {
                     }
                 },
             )
+            // The card is as wide as its content, so the list must report a width.
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .with_width_from_item(widest_model_row(&rows))
             .track_scroll(&scroll)
             .h(px(
                 MODEL_MENU_ROW_HEIGHT * rows.len().min(MODEL_MENU_VISIBLE_ROWS) as f32
@@ -1190,7 +1263,6 @@ impl RoomiaApp {
                 theme,
                 SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
             )
-            .w(px(SEAT_MENU_MAX_WIDTH))
             .overflow_hidden()
             .child(filter)
             .when(!has_matches, |el| {
@@ -1552,7 +1624,7 @@ impl RoomiaApp {
         };
 
         div()
-            .mt(px(16.0))
+            .mt(px(self.setup_spacing(room).footer_top))
             .flex()
             .flex_wrap()
             .items_center()
@@ -1891,6 +1963,22 @@ fn inert(content: Div, inert: bool, opacity: f32) -> Div {
         .relative()
         .child(content.opacity(opacity))
         .child(div().absolute().top_0().left_0().size_full().occlude())
+}
+
+/// Draws nothing; notes the window height and redraws when it calls for other spacing.
+fn watch_window_height(seen: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let height = f32::from(window.viewport_size().height);
+            let before = Spacing::for_window_height(seen.replace(height));
+            if before != Spacing::for_window_height(height) {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// The mockup's `small`: 12px muted.
@@ -2273,7 +2361,34 @@ impl ModelMenuRow {
         }
     }
 
-    fn render(&self, theme: &Theme, id: ElementId, active: bool) -> Stateful<Div> {
+    /// Roughly how many characters the row takes, to pick the one that sizes the menu.
+    fn text_len(&self) -> usize {
+        match self {
+            Self::Provider(title) => title.chars().count(),
+            Self::Model {
+                label,
+                selected,
+                permission,
+                availability,
+                ..
+            } => {
+                let extra = if !self.is_selectable() {
+                    model_unavailability_reason(*permission, availability)
+                        .chars()
+                        .count()
+                        + 2
+                } else {
+                    let degraded = availability_reason(availability).chars().count();
+                    // The check mark of the selected row.
+                    degraded + if *selected { 3 } else { 0 }
+                };
+                label.chars().count() + extra
+            }
+        }
+    }
+
+    /// `divided` draws the line between a provider group and the rows above it.
+    fn render(&self, theme: &Theme, id: ElementId, active: bool, divided: bool) -> Stateful<Div> {
         let c = &theme.colors;
         match self {
             Self::Provider(title) => small_text(theme, title.clone())
@@ -2281,8 +2396,7 @@ impl ModelMenuRow {
                 .flex()
                 .items_center()
                 .px(px(9.0))
-                .border_t_1()
-                .border_color(hsla(c.line)),
+                .when(divided, |el| el.border_t_1().border_color(hsla(c.line))),
             Self::Model {
                 label,
                 selected,
@@ -2310,6 +2424,13 @@ impl ModelMenuRow {
             }
         }
     }
+}
+
+fn widest_model_row(rows: &[ModelMenuRow]) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .max_by_key(|(_, row)| row.text_len())
+        .map(|(index, _)| index)
 }
 
 fn model_menu_label(entry: &ParticipantOption) -> &str {
