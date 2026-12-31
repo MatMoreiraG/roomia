@@ -11,7 +11,8 @@ use chrono::{DateTime, Local, Utc};
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontWeight, Global, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
+    relative,
 };
 use roomia_core::{
     adapter::Effort,
@@ -28,11 +29,8 @@ use roomia_i18n::t;
 use super::{
     super::{
         RoomiaApp, hsla,
-        widgets::{
-            Icon, button, chat, chat_prose::Prose, icon, modal_backdrop, modal_card, modal_title,
-        },
+        widgets::{Icon, button, chat, icon, modal_backdrop, modal_card, modal_title},
     },
-    spending,
 };
 use crate::{
     state::{
@@ -111,6 +109,8 @@ struct Composer {
     opened_at_tail: bool,
     /// The live minutes show in place of the discussion.
     minutes: bool,
+    /// The guest spending dialog is open.
+    spending: bool,
 }
 
 /// Message boxes by room and meeting ID, kept while the Planning view is closed.
@@ -182,8 +182,75 @@ pub(super) fn guest_name(meeting: &Meeting, seat: u8) -> String {
         .find(|guest| guest.seat == seat)
         .map_or_else(
             || t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &seat.to_string()),
-            |guest| guest.role.clone(),
+            |guest| guest.runs_on.account.clone(),
         )
+}
+
+/// A token count with its unit.
+fn token_count(count: u64) -> String {
+    if count == 1 {
+        t("meeting.chat_tokens_one", "{count} token")
+    } else {
+        t("meeting.chat_tokens_many", "{count} tokens")
+    }
+    .replace("{count}", &thousands(count))
+}
+
+/// A spending as text, with the calls that have no reading named. Nothing is estimated.
+fn spent(known: Option<u64>, unavailable: usize) -> String {
+    match (known, unavailable) {
+        (known, 0) => token_count(known.unwrap_or(0)),
+        (Some(count), unavailable) => format!(
+            "{} · {}",
+            token_count(count),
+            t("meeting.spending_unavailable_count", "{count} unavailable")
+                .replace("{count}", &unavailable.to_string())
+        ),
+        (None, _) => t("meeting.spending_unavailable", "Unavailable").to_owned(),
+    }
+}
+
+/// The known tokens and the unread calls of all guests together.
+fn guest_total(meeting: &Meeting) -> (Option<u64>, usize) {
+    let mut total = (None::<u64>, 0);
+    for (speaker, spending) in meeting.token_usage().participants {
+        if matches!(speaker, Speaker::Guest(_)) {
+            if let Some(usage) = spending.known {
+                let count = usage.input_tokens.saturating_add(usage.output_tokens);
+                total.0 = Some(total.0.unwrap_or(0).saturating_add(count));
+            }
+            total.1 += spending.unavailable;
+        }
+    }
+    total
+}
+
+/// A small unboxed button of the header, with its icon if it has one.
+fn tiny(
+    theme: &Theme,
+    id: &'static str,
+    glyph: Option<(Icon, f32)>,
+    label: impl Into<SharedString>,
+    color: Color,
+) -> Stateful<Div> {
+    let hover = theme.colors.hover;
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .px(px(7.))
+        .py(px(5.))
+        .rounded(px(theme.radii.button))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(theme.sizes.text_small))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(hsla(color))
+        .hover(move |s| s.bg(hsla(hover)))
+        .when_some(glyph, |el, (glyph, size)| el.child(icon(glyph, size, color)))
+        .child(label.into())
 }
 
 /// One guest's line in a hand review.
@@ -439,6 +506,7 @@ fn ensure_composer(key: &(PathBuf, String), cx: &mut Context<RoomiaApp>) {
             anchor: None,
             opened_at_tail: false,
             minutes: false,
+            spending: false,
         };
         cx.default_global::<Composers>()
             .0
@@ -482,13 +550,15 @@ impl RoomiaApp {
         let key = (room.to_owned(), meeting.id().to_owned());
         ensure_composer(&key, cx);
         let messages = discussion(meeting);
-        let (window, scroll, anchor, should_scroll_bottom) = {
+        let (window, scroll, anchor, should_scroll_bottom, minutes) = {
             let composer = cx.default_global::<Composers>().0.get_mut(&key).unwrap();
-            let at_bottom = !composer.opened_at_tail
-                || chat::at_bottom(
-                    f32::from(composer.scroll.offset().y),
-                    f32::from(composer.scroll.max_offset().y),
-                );
+            // The minutes do not move the discussion's handle, so they keep the window as it is.
+            let at_bottom = !composer.minutes
+                && (!composer.opened_at_tail
+                    || chat::at_bottom(
+                        f32::from(composer.scroll.offset().y),
+                        f32::from(composer.scroll.max_offset().y),
+                    ));
             composer.opened_at_tail = true;
             let anchor = composer.anchor.take();
             composer
@@ -499,10 +569,14 @@ impl RoomiaApp {
                 composer.scroll.clone(),
                 anchor,
                 anchor.is_none() && at_bottom,
+                composer.minutes,
             )
         };
         let (start, hidden) = window.slice();
         let mut column = div().flex().flex_col().gap(px(12.)).py(px(14.)).px(px(3.));
+        if minutes {
+            column = self.live_minutes_head(column, meeting, &key, cx);
+        }
         if hidden > 0 {
             let show_key = key.clone();
             let label = t("meeting.chat_show_earlier", "Show earlier ({count})")
@@ -548,19 +622,17 @@ impl RoomiaApp {
             column = column.child(round_rule(&self.theme, meeting.round()));
         }
         let running = meeting.status() == Status::Running;
-        let minutes = cx.global::<Composers>().0[&key].minutes;
         let toggle_key = key.clone();
-        let toggle = button(
-            &self.theme,
-            "meeting-live-minutes",
-            if minutes {
-                t("meeting.live_discussion", "Discussion")
-            } else {
-                t("meeting.minutes", "Minutes")
-            },
-            false,
-        )
-        .on_click(cx.listener(move |_, _, _, cx| {
+        let (glyph, label) = if minutes {
+            (
+                Some((Icon::Chat, 13.)),
+                t("meeting.live_conversation", "Conversation"),
+            )
+        } else {
+            (None, t("meeting.minutes", "Minutes"))
+        };
+        let toggle = tiny(&self.theme, "meeting-live-minutes", glyph, label, c.muted);
+        let toggle = toggle.on_click(cx.listener(move |_, _, _, cx| {
             if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&toggle_key) {
                 composer.minutes = !composer.minutes;
                 cx.notify();
@@ -580,26 +652,46 @@ impl RoomiaApp {
             .font_weight(FontWeight::MEDIUM)
             .child(
                 div()
-                    .flex_1()
+                    .when(!minutes, |el| el.flex_1())
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(title.to_owned()),
-            )
-            .child(div().flex_none().child(toggle));
-        if running {
+            );
+        if minutes {
+            let position = if running {
+                t("meeting.live_position", "Live · Round {n}")
+            } else {
+                t("meeting.ended_position", "Ended · Round {n}")
+            };
+            header = header
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(self.theme.sizes.text_small))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(hsla(c.muted))
+                        .child(position.replace("{n}", &meeting.round().to_string())),
+                )
+                .child(div().flex_1());
+        } else {
+            header = header.child(self.guest_spending_button(meeting, &key, cx));
+        }
+        header = header.child(toggle);
+        if running && !minutes {
             let end_key = key.clone();
-            let end = button(
+            let end = tiny(
                 &self.theme,
                 "meeting-end",
+                None,
                 t("meeting.live_end", "End"),
-                false,
+                c.bad,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.end_meeting(&end_key, cx);
             }));
-            header = header.child(div().flex_none().child(end));
+            header = header.child(end);
         }
         let mut pane = div()
             .relative()
@@ -610,21 +702,6 @@ impl RoomiaApp {
             .flex_col()
             .child(header);
         if minutes {
-            let document = div()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .py(px(14.))
-                .px(px(3.))
-                .text_size(px(self.theme.sizes.text))
-                .text_color(hsla(c.text))
-                .child(Prose {
-                    key: format!("meeting-minutes-{}-{}", room.display(), meeting.id()).into(),
-                    text: meeting.generate_minutes(),
-                    theme: self.theme.clone(),
-                    fonts: self.fonts.clone(),
-                })
-                .child(spending::block(&self.theme, meeting));
             pane = pane.child(
                 div()
                     .id(SharedString::from(format!(
@@ -635,7 +712,7 @@ impl RoomiaApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(Column(document)),
+                    .child(Column(column)),
             );
         } else {
             pane = pane
@@ -667,9 +744,10 @@ impl RoomiaApp {
                 });
         }
         if running {
-            pane = pane
-                .child(self.meeting_floor(meeting))
-                .child(self.meeting_composer(room, meeting, cx));
+            if !minutes {
+                pane = pane.child(self.meeting_floor(meeting));
+            }
+            pane = pane.child(self.meeting_composer(room, meeting, cx));
         }
         if let Some((path, id, speaker)) = &self.meetings.role
             && path == room
@@ -678,7 +756,255 @@ impl RoomiaApp {
         {
             pane = pane.child(self.role_dialog(meeting, *speaker, person, cx));
         }
+        if cx.global::<Composers>().0[&key].spending {
+            pane = pane.child(self.spending_dialog(meeting, &key, cx));
+        }
         pane.into_any_element()
+    }
+
+    /// What the guests spent, opening the dialog that splits it by guest.
+    fn guest_spending_button(
+        &self,
+        meeting: &Meeting,
+        key: &(PathBuf, String),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (known, unavailable) = guest_total(meeting);
+        let key = key.clone();
+        tiny(
+            &self.theme,
+            "meeting-guest-spending",
+            Some((Icon::Token, 14.)),
+            t("meeting.live_guests", "Guests · {tokens}")
+                .replace("{tokens}", &spent(known, unavailable)),
+            self.theme.colors.teal,
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&key) {
+                composer.spending = true;
+                cx.notify();
+            }
+        }))
+    }
+
+    /// The top of the live minutes, above the transcript.
+    fn live_minutes_head(
+        &self,
+        column: Div,
+        meeting: &Meeting,
+        key: &(PathBuf, String),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let c = &self.theme.colors;
+        let text_size = self.theme.sizes.text;
+        let heading = |size: f32, label: &'static str| {
+            div()
+                .text_size(px(size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.ink))
+                .child(label)
+        };
+        let section = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .text_size(px(text_size))
+                .line_height(px(text_size * 1.5))
+                .text_color(hsla(c.text))
+        };
+        let decision = meeting
+            .plan()
+            .map(|plan| plan.decision.as_str())
+            .or_else(|| {
+                meeting
+                    .events()
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.kind {
+                        EventKind::Decision { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                meeting
+                    .turns()
+                    .iter()
+                    .rev()
+                    .find(|turn| turn.kind == TurnKind::Decision)
+                    .map(|turn| turn.text.as_str())
+            });
+        let mut column = column
+            .child(heading(17., t("meeting.live_minutes_title", "Meeting minutes")))
+            .child(
+                section()
+                    .child(heading(
+                        15.,
+                        if decision.is_some() {
+                            t("meeting.chat_decision", "Decision")
+                        } else {
+                            t("meeting.open_question", "Open question")
+                        },
+                    ))
+                    .child(
+                        decision
+                            .unwrap_or_else(|| {
+                                t(
+                                    "meeting.no_decision",
+                                    "No decision yet. Complete a round to settle the proposal.",
+                                )
+                            })
+                            .to_owned(),
+                    )
+                    .when(meeting.incomplete(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(self.theme.sizes.text_small))
+                                .text_color(hsla(c.warn))
+                                .child(t("meeting.ended_early", "The last round ended early.")),
+                        )
+                    }),
+            );
+        let priority = meeting.priority_inputs();
+        if !priority.is_empty() {
+            column = column.child(priority.into_iter().fold(
+                section().child(heading(15., t("meeting.you_priority", "You · Priority"))),
+                |el, input| {
+                    el.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .border_l_2()
+                            .border_color(hsla(c.accent_2))
+                            .child(input.text),
+                    )
+                },
+            ));
+        }
+        let checked = meeting
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::CheckResult { .. }));
+        column.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    self.guest_spending_button(meeting, key, cx)
+                        .bg(hsla(c.raised))
+                        .border_1()
+                        .border_color(hsla(c.line)),
+                )
+                .child(
+                    div()
+                        .text_size(px(self.theme.sizes.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(if checked {
+                            t("meeting.check_recorded", "Leader’s check recorded")
+                        } else {
+                            t("meeting.check_missing", "No command result yet")
+                        }),
+                ),
+        )
+    }
+
+    fn spending_dialog(
+        &self,
+        meeting: &Meeting,
+        key: &(PathBuf, String),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let usage = meeting.token_usage();
+        let of = |speaker: Speaker| {
+            let spending = usage.of(speaker).copied().unwrap_or_default();
+            let known = spending
+                .known
+                .map(|u| u.input_tokens.saturating_add(u.output_tokens));
+            spent(known, spending.unavailable)
+        };
+        let row = |name: String, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(theme.sizes.pad))
+                .child(div().min_w_0().child(name))
+                .child(div().flex_none().child(value))
+        };
+        let mut card = modal_card(theme, 420.)
+            .max_w(relative(0.7))
+            .max_h(relative(0.9))
+            .gap(px(8.))
+            .id("meeting-spending-card")
+            .overflow_y_scroll()
+            .child(modal_title(
+                theme,
+                t("meeting.live_spending_title", "Guest spending"),
+            ));
+        for guest in &meeting.setup().guests {
+            card = card.child(row(
+                guest.runs_on.account.clone(),
+                of(Speaker::Guest(guest.seat)),
+            ));
+        }
+        let (known, unavailable) = guest_total(meeting);
+        let leader = meeting
+            .leader()
+            .map_or(t("meeting.setup_leader", "Leader"), |s| s.account.as_str());
+        card = card
+            .child(row(
+                t("meeting.live_guest_total", "Guest total").to_owned(),
+                spent(known, unavailable),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(
+                        t(
+                            "meeting.live_leader_account",
+                            "{leader} uses a separate account · {tokens}",
+                        )
+                        .replace("{leader}", leader)
+                        .replace("{tokens}", &of(Speaker::Leader)),
+                    ),
+            );
+        let close_key = key.clone();
+        let backdrop_key = key.clone();
+        let close = button(
+            theme,
+            "meeting-spending-close",
+            t("meeting.chat_close", "Close"),
+            false,
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&close_key) {
+                composer.spending = false;
+                cx.notify();
+            }
+        }));
+        modal_backdrop(theme, "meeting-spending-backdrop")
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, _, cx| {
+                    if let Some(composer) =
+                        cx.default_global::<Composers>().0.get_mut(&backdrop_key)
+                    {
+                        composer.spending = false;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(close),
+            )
+            .into_any_element()
     }
 
     /// The round bar: the round, what the meeting does next and the raised hands.
