@@ -1,5 +1,6 @@
 //! Meeting guests run with at most the junior role. The role on the guest's card
-//! describes their part in the discussion and never grants permissions.
+//! describes their part in the discussion and never grants permissions. A guest that does not
+//! edit runs as intern where its adapter cannot run as junior.
 
 use anyhow::{Result, bail, ensure};
 
@@ -63,7 +64,11 @@ impl Guest {
             contract.adapter
         );
         let grant = settings.authorize_role(policy, account, contract.adapter, None)?;
-        let role = grant.role.min(Role::Contributor);
+        let mut role = grant.role.min(Role::Contributor);
+        // Speaking needs no more than reading, so a locked junior role is not asked for.
+        if !self.can_edit && agent_limits::role_lock(contract.adapter, role).is_some() {
+            role = Role::Viewer;
+        }
         let mut capabilities = policy.of(role).clone();
         restrict(account, adapter, role, &mut capabilities)?;
         if let Some(limit) = agent_limits::role_lock(contract.adapter, role) {
@@ -146,10 +151,25 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_turn_still_requires_shell_enforcement_and_an_unlocked_role() -> Result<()> {
+    fn a_guest_that_does_not_edit_is_not_asked_for_a_locked_junior_role() -> Result<()> {
         let settings = Settings::parse_at("[agy]\nrole = 'junior'", Path::new("."))?;
         let policy = Policy::from_table(Default::default(), true)?;
-        for adapter in [Agent::Cursor, Agent::Devin, Agent::Agy] {
+        let permissions = guest("agy", false).permissions(Agent::Agy, &settings, &policy)?;
+        assert_eq!(permissions.role, Role::Viewer);
+        assert_eq!(permissions.capabilities.scope(), EditScope::ReadOnly);
+        assert!(permissions.capabilities.shell.is_empty());
+        let error = guest("agy", true)
+            .permissions(Agent::Agy, &settings, &policy)
+            .unwrap_err();
+        assert!(error.to_string().contains("junior"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_turn_still_requires_shell_enforcement() -> Result<()> {
+        let settings = Settings::parse_at("[agy]\nrole = 'junior'", Path::new("."))?;
+        let policy = Policy::from_table(Default::default(), true)?;
+        for adapter in [Agent::Cursor, Agent::Devin] {
             let guest = guest(adapter.name(), false);
             assert!(guest.permissions(adapter, &settings, &policy).is_err());
         }

@@ -221,6 +221,23 @@ impl MiscAction {
     }
 }
 
+/// Sets `conversation = true` for `account` in the room's routing.toml, as its Routing row does.
+pub fn allow_conversation(room: &Path, account: &str) -> anyhow::Result<()> {
+    let page = MiscEditable {
+        notices: Vec::new(),
+        groups: Vec::new(),
+        file: MiscFile::Routing {
+            room: Some((room.to_owned(), Seen::read(room)?)),
+            settings_file: None,
+        },
+    };
+    MiscAction {
+        key: format!("routing.{account}.conversation"),
+        value: Some(toml::Value::Boolean(true)),
+    }
+    .run(&page, false)
+}
+
 pub(super) fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
     value
         .and_then(|value| u8::try_from(value).ok())
