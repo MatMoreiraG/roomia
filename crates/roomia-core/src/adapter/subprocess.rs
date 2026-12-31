@@ -4,15 +4,15 @@ use crate::jobs;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use roomia_platform::process::{self, GroupChild};
 use serde_json::Value;
 use std::env;
 use std::ffi::OsStr;
 #[cfg(any(unix, test))]
 use std::fs;
 use std::io::Read;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::path::Path;
-use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -262,31 +262,37 @@ pub(crate) fn login_check_command(program: &OsStr) -> Command {
     cmd
 }
 
+fn spawn_command(cmd: &mut Command) -> std::io::Result<GroupChild> {
+    #[cfg(unix)]
+    {
+        process::spawn_group(cmd)
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn().map(GroupChild::new)
+    }
+}
+
 /// Runs a status command without opening a pipe for any of its output.
 pub(crate) fn quiet_exit_code(mut cmd: Command, timeout: Duration) -> Option<i32> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().ok()?;
+    let mut group = spawn_command(&mut cmd).ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match child.try_wait() {
+        match group.child().try_wait() {
             Ok(Some(status)) => return status.code(),
             Ok(None) => {}
             Err(_) => break,
         }
         thread::sleep(remaining.min(Duration::from_millis(20)));
     }
-    terminate(&mut child);
+    let _ = terminate(&mut group);
     None
 }
 
@@ -383,18 +389,13 @@ fn spawn_watched(
         // The file is empty, keeping the usual EOF on stdin while the CLI holds the lock.
         cmd.stdin(Stdio::from(lock));
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     if jobs::cancellable() {
         jobs::check_cancelled()?;
     }
     let program = cmd.get_program().to_string_lossy().into_owned();
     let dir = cmd.get_current_dir().map(|dir| dir.display().to_string());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut group = match spawn_command(&mut cmd) {
+        Ok(group) => group,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(missing_program_error(&program));
         }
@@ -408,10 +409,11 @@ fn spawn_watched(
     if limits.cli {
         jobs::update_cli(|cli| cli.spawned = true);
     }
-    spawned(child.id());
+    let pid = group.child().id();
+    spawned(pid);
     let started = Instant::now();
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut stdout = group.child().stdout.take().expect("piped stdout");
+    let mut stderr = group.child().stderr.take().expect("piped stderr");
     let (send, recv) = mpsc::sync_channel(32);
     let send_err = send.clone();
 
@@ -481,24 +483,22 @@ fn spawn_watched(
         // until the whole line can be judged.
         let mut partial_at: Option<Instant> = None;
         loop {
-            let status = child.try_wait()?;
-            if limits.cli && status.is_some_and(|status| status.success()) {
-                jobs::update_cli(|cli| cli.succeeded = true);
-            }
             if jobs::cancellable() {
                 jobs::check_cancelled()?;
             }
             check()?;
             if limits.cli
-                && status.is_none()
+                && process::pid_is_running(pid)
                 && let Err(error) = crate::share_watch::check()
-                && child.try_wait()?.is_none()
+                && process::pid_is_running(pid)
             {
                 return Err(error.into());
             }
+            // Keep even an exited leader waitable until both pipes close. A
+            // background writer can outlive it, and reaping would release its pid.
             if stdout_done
                 && stderr_done
-                && let Some(status) = status
+                && let Some(status) = group.child().try_wait()?
             {
                 return Ok((
                     Output {
@@ -512,7 +512,7 @@ fn spawn_watched(
             let now = Instant::now();
             let waited = final_at.map(|at| now - at);
             if stop || waited.is_some_and(|waited| waited >= limits.result_grace) {
-                let output = stop_after_result(&mut child, stdout, stderr, log_output, waited)?;
+                let output = stop_after_result(&mut group, stdout, stderr, log_output, waited)?;
                 return Ok((output, true));
             }
             if files.as_mut().is_some_and(|files| files.active(now)) {
@@ -546,7 +546,7 @@ fn spawn_watched(
                 // After the final event the reply is complete: stop the CLI, not the job.
                 if stop || final_at.is_some() {
                     let waited = final_at.map(|at| now - at);
-                    let output = stop_after_result(&mut child, stdout, stderr, log_output, waited)?;
+                    let output = stop_after_result(&mut group, stdout, stderr, log_output, waited)?;
                     return Ok((output, true));
                 }
                 return Err(timeout.into());
@@ -627,15 +627,12 @@ fn spawn_watched(
             }
         }
     })();
-    if result.is_err() {
-        if limits.cli
-            && child
-                .try_wait()
-                .is_ok_and(|status| status.is_some_and(|status| status.success()))
-        {
-            jobs::update_cli(|cli| cli.succeeded = true);
-        }
-        terminate(&mut child);
+    let succeeded = match &result {
+        Ok((output, _)) => output.status.success(),
+        Err(_) => terminate(&mut group).is_ok_and(|status| status.success()),
+    };
+    if limits.cli && succeeded {
+        jobs::update_cli(|cli| cli.succeeded = true);
     }
     result
 }
@@ -644,18 +641,13 @@ fn spawn_watched(
 /// `waited` after its final event, and record that in the job log. `waited` is `None` when the
 /// caller ended the call with [`StreamLine::Stop`], without a final event.
 fn stop_after_result(
-    child: &mut Child,
+    child: &mut GroupChild,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     log: bool,
     waited: Option<Duration>,
 ) -> Result<Output> {
-    // The CLI itself may have exited while a background child in its group keeps the pipes
-    // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
-    // has members, so its id cannot have been reused.
-    kill_groups(child);
-    terminate(child);
-    let status = child.wait()?;
+    let status = terminate(child)?;
     if log {
         let line = match waited {
             Some(waited) => format!(
@@ -675,83 +667,59 @@ fn stop_after_result(
     })
 }
 
-fn terminate(child: &mut Child) -> bool {
-    if child.try_wait().is_ok_and(|status| status.is_some()) {
-        return false;
+fn terminate(group: &mut GroupChild) -> std::io::Result<ExitStatus> {
+    #[cfg(target_os = "macos")]
+    if let Ok(wrapper) = group.leader() {
+        stop_wrapped_command(wrapper);
     }
-    kill_groups(child);
+    #[cfg(unix)]
+    let _ = group.stop(process::Stop::Kill);
+    let child = group.child();
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
     let _ = child.kill();
-    let _ = child.wait();
-    true
+    child.wait()
 }
 
-/// Kill the CLI's process group (it leads one, see `spawn`), and on macOS first the groups of
-/// its children that left it for a session of their own: roomwrap runs the command so, and
-/// nothing stops that session when roomwrap dies (bubblewrap's `--die-with-parent` watches the
-/// other way round). Once the command is gone roomwrap sweeps what it started and exits; it is
-/// given the time that sweep can take, since killing it mid-sweep leaves the rest running.
-fn kill_groups(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::{Pid, getsid},
-        };
-        let kill = |group: u32| {
-            if let Ok(group) = roomia_platform::process::checked_group(i64::from(group)) {
-                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-            }
-        };
-        let own = child.id();
-        let mut exited = false;
-        if cfg!(target_os = "macos") {
-            // Only groups in a session other than roomia's: one in roomia's session could be
-            // a sibling's that a child joined.
-            let ours = getsid(None).ok();
-            let groups: Vec<u32> = roomia_platform::process::list()
-                .into_iter()
-                .filter(|process| process.parent == own && !process.exited)
-                .filter_map(|process| process.group)
-                .filter(|group| *group != own)
-                .filter(|group| {
-                    let session = getsid(Some(Pid::from_raw(*group as i32))).ok();
-                    session.is_some() && session != ours
-                })
-                .collect();
-            for group in &groups {
-                kill(*group);
-            }
-            let wrapped = roomia_platform::process::command_line(own)
-                .and_then(|argv| argv.into_iter().next())
-                .is_some_and(|program| {
-                    Path::new(&program)
-                        .file_stem()
-                        .is_some_and(|name| name == "roomwrap")
-                });
-            if wrapped && !groups.is_empty() {
-                // roomwrap's sweep is bounded (thousands of passes); a minute covers it.
-                let until = Instant::now() + Duration::from_secs(60);
-                loop {
-                    exited = child.try_wait().is_ok_and(|status| status.is_some());
-                    if exited || Instant::now() >= until {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if !exited {
-                    jobs::output(
-                        b"\nroomia: roomwrap was still clearing the sandboxed command's processes after a minute; stopped it, so some may still run.\n",
-                    );
-                }
-            }
+/// roomwrap starts the command in a new session. Only stop an immediate child
+/// that leads that session. Membership alone never authorizes a group signal.
+#[cfg(target_os = "macos")]
+fn stop_wrapped_command(wrapper: u32) {
+    let mut stopped = false;
+    for info in process::list() {
+        if info.exited || info.parent != wrapper || info.group != Some(info.pid) {
+            continue;
         }
-        // Once the CLI is reaped its group id may go to another process.
-        if !exited {
-            kill(own);
+        let id = process::Identity::of(info.pid);
+        if process::terminal(id.pid).is_ok_and(|term| {
+            term.parent == wrapper && term.session == id.pid as i32 && term.group == term.session
+        }) && process::stop_group(id, process::Stop::Kill).is_ok()
+        {
+            stopped = true;
         }
     }
-    #[cfg(not(unix))]
-    let _ = child;
+    if stopped
+        && process::command_line(wrapper)
+            .and_then(|argv| argv.into_iter().next())
+            .is_some_and(|program| {
+                Path::new(&program)
+                    .file_stem()
+                    .is_some_and(|name| name == "roomwrap")
+            })
+    {
+        // Give roomwrap time to sweep the remaining sandbox processes.
+        let until = Instant::now() + Duration::from_secs(60);
+        while process::pid_is_running(wrapper) {
+            if Instant::now() >= until {
+                jobs::output(
+                    b"\nroomia: roomwrap was still clearing the sandboxed command's processes after a minute; stopped it, so some may still run.\n",
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -938,15 +906,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn terminate_skips_reaped_child_and_kills_live_child() -> Result<()> {
-        let mut exited = Command::new("/bin/true").spawn()?;
-        assert!(exited.wait()?.success());
-        assert!(!terminate(&mut exited));
+        let mut exited = process::spawn_group(&mut Command::new("/bin/true"))?;
+        assert!(exited.child().wait()?.success());
+        assert!(exited.stop(process::Stop::Kill).is_err());
+        assert!(terminate(&mut exited)?.success());
 
         let mut running = Command::new("/bin/sleep");
         running.arg("5");
-        let mut child = running.spawn()?;
-        assert!(terminate(&mut child));
-        assert!(!terminate(&mut child));
+        let mut child = process::spawn_group(&mut running)?;
+        let status = terminate(&mut child)?;
+        assert_eq!(process::exit_signal(&status), Some(nix::libc::SIGKILL));
+        assert!(child.stop(process::Stop::Kill).is_err());
         Ok(())
     }
 
@@ -954,15 +924,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn terminate_stops_a_child_in_a_session_of_its_own() -> Result<()> {
-        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir()?;
         let pid_file = dir.path().join("pid");
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); open(F, ">", $ARGV[0]); print F $$; close F; sleep 300' "$0" & wait"#)
-            .arg(&pid_file)
-            .process_group(0);
-        let mut child = cmd.spawn()?;
+            .arg(&pid_file);
+        let mut child = process::spawn_group(&mut cmd)?;
         let until = std::time::Instant::now() + Duration::from_secs(10);
         let pid = loop {
             if let Ok(pid) = fs::read_to_string(&pid_file)
@@ -973,7 +941,7 @@ mod tests {
             anyhow::ensure!(std::time::Instant::now() < until, "the child never started");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert!(terminate(&mut child));
+        terminate(&mut child)?;
         let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while alive() && std::time::Instant::now() < until {
