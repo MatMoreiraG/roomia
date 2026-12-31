@@ -7,7 +7,12 @@
 
 #![allow(dead_code)] // Pure link resolution for chat messages (plan row C07); visual integration lands later.
 
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs,
+    ops::Range,
+    path::{Component, Path, PathBuf},
+};
 
 use roomia_core::chat::{ChatItem, ChatKind};
 
@@ -224,10 +229,14 @@ pub fn resolve_task_id(raw: &str, ctx: &LinkContext) -> Option<LinkTarget> {
     None
 }
 
-/// Resolves a single token as a validated, room-relative file reference with optional `:line`,
-/// `:line:col`, `:line-end` or `#Lline` / `#Lline-Lend` suffix.
+/// Resolves a single token as a validated, room-relative file reference with optional leading `@`
+/// and optional `:line`, `:line:col`, `:line-end` or `#Lline` / `#Lline-Lend` suffix.
 pub fn resolve_file_ref(raw: &str, ctx: &LinkContext) -> Option<LinkTarget> {
-    let (path_part, line, col) = split_location_suffix(raw);
+    let candidate = raw.strip_prefix('@').unwrap_or(raw);
+    if candidate.is_empty() {
+        return None;
+    }
+    let (path_part, line, col) = split_location_suffix(candidate);
     let normalized = normalize_room_relative_path(path_part)?;
     match &ctx.workspace_files {
         Some(files) => {
@@ -236,7 +245,7 @@ pub fn resolve_file_ref(raw: &str, ctx: &LinkContext) -> Option<LinkTarget> {
             }
         }
         None => {
-            if !looks_like_file_path(&normalized) {
+            if candidate.starts_with('@') || !looks_like_file_path(&normalized) {
                 return None;
             }
         }
@@ -246,6 +255,247 @@ pub fn resolve_file_ref(raw: &str, ctx: &LinkContext) -> Option<LinkTarget> {
         line,
         col,
     })
+}
+
+/// Directories skipped when listing candidate workspace files for context attachment.
+const ATTACH_SKIP_DIRS: [&str; 6] = [".git", ".roomia", "node_modules", "target", "dist", "build"];
+
+/// Why a candidate path cannot be attached as a room-relative context reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachPathError {
+    /// The room's workspace folder could not be resolved.
+    WorkspaceUnavailable,
+    /// The path is outside the room's workspace, including through `..` or a symlink.
+    OutsideWorkspace,
+    /// The path does not exist or is not a regular file.
+    NotAFile,
+    /// The normalized room-relative path is not a safe chat file reference.
+    InvalidReference,
+}
+
+/// Validates `candidate` against `workspace` and returns its normalized room-relative path.
+///
+/// Refuses:
+/// - any `..` segment (in relative or absolute paths)
+/// - any path outside `workspace`, including through file or directory symlinks
+/// - symlinks outside `workspace` pointing into `workspace`
+/// - missing paths, directories, and non-files
+/// - paths that fail [`normalize_room_relative_path`]
+pub fn validate_workspace_file(
+    workspace: &Path,
+    candidate: &Path,
+) -> Result<String, AttachPathError> {
+    if candidate.as_os_str().is_empty() {
+        return Err(AttachPathError::NotAFile);
+    }
+    if candidate
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(AttachPathError::OutsideWorkspace);
+    }
+    let real_workspace = workspace
+        .canonicalize()
+        .map_err(|_| AttachPathError::WorkspaceUnavailable)?;
+    if !real_workspace.is_dir() {
+        return Err(AttachPathError::WorkspaceUnavailable);
+    }
+
+    let joined = if candidate.is_absolute() {
+        if !candidate.starts_with(workspace) && !candidate.starts_with(&real_workspace) {
+            return Err(AttachPathError::OutsideWorkspace);
+        }
+        candidate.to_path_buf()
+    } else {
+        if let Some(raw) = candidate.to_str()
+            && (raw.starts_with('~')
+                || raw.starts_with('\\')
+                || raw.contains("://")
+                || (raw.len() >= 2
+                    && raw.as_bytes()[0].is_ascii_alphabetic()
+                    && raw.as_bytes()[1] == b':'))
+        {
+            return Err(AttachPathError::OutsideWorkspace);
+        }
+        workspace.join(candidate)
+    };
+
+    let real_candidate = match joined.canonicalize() {
+        Ok(path) => path,
+        Err(_) => {
+            if fs::symlink_metadata(&joined).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(AttachPathError::OutsideWorkspace);
+            }
+            return Err(AttachPathError::NotAFile);
+        }
+    };
+    let rel = real_candidate
+        .strip_prefix(&real_workspace)
+        .map_err(|_| AttachPathError::OutsideWorkspace)?;
+    if !real_candidate.is_file() {
+        return Err(AttachPathError::NotAFile);
+    }
+
+    let mut segments = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(name) => {
+                let seg = name.to_str().ok_or(AttachPathError::InvalidReference)?;
+                segments.push(seg);
+            }
+            _ => return Err(AttachPathError::OutsideWorkspace),
+        }
+    }
+    if segments.is_empty() {
+        return Err(AttachPathError::NotAFile);
+    }
+    let joined_rel = segments.join("/");
+    normalize_room_relative_path(&joined_rel).ok_or(AttachPathError::InvalidReference)
+}
+
+/// Validates multiple picked paths against `workspace`, preserving order, deduplicating valid
+/// room-relative references, and recording the first refusal reason if any path was rejected.
+pub fn validate_workspace_files(
+    workspace: &Path,
+    candidates: &[PathBuf],
+) -> (Vec<String>, Option<AttachPathError>) {
+    let mut valid = Vec::new();
+    let mut seen = HashSet::new();
+    let mut first_error = None;
+    for candidate in candidates {
+        match validate_workspace_file(workspace, candidate) {
+            Ok(rel) => {
+                if seen.insert(rel.clone()) {
+                    valid.push(rel);
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    (valid, first_error)
+}
+
+/// Lists up to `cap` validated room-relative files inside `workspace` for context attachment.
+///
+/// Validated `priority_hints` appear first, followed by breadth-first workspace files sorted
+/// within each directory. Symlinked directories are never followed, and every entry is checked
+/// through [`validate_workspace_file`] so paths outside `workspace` are never exposed.
+pub fn list_workspace_files(
+    workspace: &Path,
+    priority_hints: &[String],
+    cap: usize,
+) -> Vec<String> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let Ok(real_workspace) = workspace.canonicalize() else {
+        return Vec::new();
+    };
+    if !real_workspace.is_dir() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut sorted_hints: Vec<&str> = priority_hints.iter().map(String::as_str).collect();
+    sorted_hints.sort_unstable();
+    for hint in sorted_hints {
+        if out.len() >= cap {
+            return out;
+        }
+        if let Ok(rel) = validate_workspace_file(&real_workspace, Path::new(hint))
+            && seen.insert(rel.clone())
+        {
+            out.push(rel);
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back(real_workspace.clone());
+    while let Some(dir) = queue.pop_front() {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if !ATTACH_SKIP_DIRS.contains(&name_str) {
+                    subdirs.push(entry.path());
+                }
+            } else if ft.is_file() || ft.is_symlink() {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        subdirs.sort();
+        for file in files {
+            if out.len() >= cap {
+                break;
+            }
+            if let Ok(rel) = validate_workspace_file(&real_workspace, &file)
+                && seen.insert(rel.clone())
+            {
+                out.push(rel);
+            }
+        }
+        for sub in subdirs {
+            queue.push_back(sub);
+        }
+    }
+    out
+}
+
+/// Formats one or more validated room-relative paths as `@path` references for insertion into a
+/// composer draft between `before_cursor` and `after_cursor`.
+///
+/// Invalid paths are ignored. Returns `None` when no valid paths remain.
+pub fn format_attachment_insertion(
+    before_cursor: &str,
+    after_cursor: &str,
+    paths: &[String],
+) -> Option<String> {
+    let mut refs = Vec::new();
+    for path in paths {
+        if let Some(normalized) = normalize_room_relative_path(path) {
+            refs.push(format!("@{normalized}"));
+        }
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if before_cursor
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        out.push(' ');
+    }
+    out.push_str(&refs.join(" "));
+    if after_cursor
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_whitespace())
+    {
+        out.push(' ');
+    }
+    Some(out)
 }
 
 /// Validates and normalizes `raw` as a room-relative file path.
@@ -769,5 +1019,212 @@ mod tests {
             })
         );
         assert_eq!(resolve_file_ref("src/lib.rs:0", &lexical), None);
+    }
+
+    #[test]
+    fn resolves_at_prefixed_context_file_references_and_rejects_unsafe_ones() {
+        let ctx = LinkContext::new(Vec::<String>::new(), ["README.md", "src/main.rs"]);
+        let input = "Look at @README.md and @src/main.rs:12; ignore @../secret.rs @/etc/passwd @~/a.rs @@src/main.rs user@example.com @.";
+        let linked = resolve_message(input, &ctx);
+        assert_display_roundtrip(input, &linked);
+        assert_eq!(
+            collect_links(&linked),
+            vec![
+                (
+                    "@README.md",
+                    &LinkTarget::File {
+                        path: "README.md".into(),
+                        line: None,
+                        col: None,
+                    }
+                ),
+                (
+                    "@src/main.rs:12",
+                    &LinkTarget::File {
+                        path: "src/main.rs".into(),
+                        line: Some(12),
+                        col: None,
+                    }
+                ),
+            ]
+        );
+
+        let lexical = LinkContext::with_tasks(Vec::<String>::new());
+        assert_eq!(
+            resolve_file_ref("@src/lib.rs", &lexical),
+            Some(LinkTarget::File {
+                path: "src/lib.rs".into(),
+                line: None,
+                col: None,
+            })
+        );
+        assert_eq!(resolve_file_ref("@@src/lib.rs", &lexical), None);
+        assert_eq!(resolve_file_ref("@", &lexical), None);
+    }
+
+    #[test]
+    fn validate_workspace_file_accepts_room_files_and_refuses_outside_and_parent_dir_paths() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("room");
+        let sibling = parent.path().join("room_other");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = workspace.join("src/main.rs");
+        let sibling_file = sibling.join("secret.rs");
+        let outside_file = outside.join("secret.rs");
+        fs::write(&inside_file, "fn main() {}").unwrap();
+        fs::write(&sibling_file, "secret").unwrap();
+        fs::write(&outside_file, "secret").unwrap();
+
+        assert_eq!(
+            validate_workspace_file(&workspace, &inside_file),
+            Ok("src/main.rs".into())
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("./src/main.rs")),
+            Ok("src/main.rs".into())
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &sibling_file),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &outside_file),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("../outside/secret.rs")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("src/../../outside/secret.rs")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("src/../src/main.rs")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &workspace.join("src/../src/main.rs")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &workspace.join("src")),
+            Err(AttachPathError::NotAFile)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &workspace.join("missing.rs")),
+            Err(AttachPathError::NotAFile)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_workspace_file_refuses_symlinks_escaping_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("room");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = workspace.join("src/lib.rs");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&inside_file, "pub fn ok() {}").unwrap();
+        fs::write(&outside_file, "top secret").unwrap();
+
+        // Symlink inside workspace pointing to a file outside workspace.
+        let escape_file_link = workspace.join("escape.txt");
+        symlink(&outside_file, &escape_file_link).unwrap();
+
+        // Symlinked directory inside workspace pointing outside workspace.
+        let escape_dir_link = workspace.join("escape_dir");
+        symlink(&outside, &escape_dir_link).unwrap();
+
+        // Dangling symlink inside workspace pointing outside workspace.
+        let dangling_link = workspace.join("dangling.txt");
+        symlink(outside.join("missing.txt"), &dangling_link).unwrap();
+
+        // Symlink outside workspace pointing into workspace.
+        let inward_link = outside.join("inward.rs");
+        symlink(&inside_file, &inward_link).unwrap();
+
+        // Symlink inside workspace pointing to another file inside workspace.
+        let internal_link = workspace.join("alias.rs");
+        symlink(&inside_file, &internal_link).unwrap();
+
+        assert_eq!(
+            validate_workspace_file(&workspace, &escape_file_link),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("escape.txt")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &escape_dir_link.join("secret.txt")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, Path::new("escape_dir/secret.txt")),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &dangling_link),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &inward_link),
+            Err(AttachPathError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_workspace_file(&workspace, &internal_link),
+            Ok("src/lib.rs".into())
+        );
+
+        // Listing workspace files must never expose escaping symlinks or outside hints.
+        let listed = list_workspace_files(
+            &workspace,
+            &[
+                "escape.txt".into(),
+                "escape_dir/secret.txt".into(),
+                "../outside/secret.txt".into(),
+                outside_file.to_string_lossy().into_owned(),
+            ],
+            50,
+        );
+        assert_eq!(listed, vec!["src/lib.rs".to_owned()]);
+    }
+
+    #[test]
+    fn format_attachment_insertion_preserves_spacing_and_rejects_unsafe_paths() {
+        assert_eq!(
+            format_attachment_insertion("", "", &["src/main.rs".into()]),
+            Some("@src/main.rs ".into())
+        );
+        assert_eq!(
+            format_attachment_insertion("Review", "", &["src/main.rs".into()]),
+            Some(" @src/main.rs ".into())
+        );
+        assert_eq!(
+            format_attachment_insertion("Review ", "", &["src/main.rs".into()]),
+            Some("@src/main.rs ".into())
+        );
+        assert_eq!(
+            format_attachment_insertion("Review", " now", &["src/main.rs".into()]),
+            Some(" @src/main.rs".into())
+        );
+        assert_eq!(
+            format_attachment_insertion("Review", "now", &["src/a.rs".into(), "src/b.rs".into()]),
+            Some(" @src/a.rs @src/b.rs ".into())
+        );
+        assert_eq!(
+            format_attachment_insertion("Keep", "", &["../secret.rs".into(), "/etc/passwd".into()]),
+            None
+        );
     }
 }

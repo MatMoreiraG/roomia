@@ -5,7 +5,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -13,7 +13,7 @@ use std::{
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, ScrollHandle,
+    LineJoin, ParentElement, PathBuilder, PathPromptOptions, PathStyle, Pixels, ScrollHandle,
     StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div, point,
     prelude::FluentBuilder, px,
 };
@@ -32,7 +32,11 @@ use super::{
         chat::{
             ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, load_earlier, report_scroll,
         },
-        composer::{Composer, ComposerEvent},
+        chat_links::{
+            AttachPathError, list_workspace_files, validate_workspace_file,
+            validate_workspace_files,
+        },
+        composer::{AttachEvent, Composer, ComposerEvent},
         wrapped_tip,
     },
 };
@@ -49,6 +53,8 @@ use crate::theme::Color;
 
 /// Base beat of the transcript read, before the hardware throttling of `poll_every`.
 const POLL_MS: u64 = 500;
+/// Maximum validated workspace files listed in the context attachment popover.
+const ATTACH_FILE_CAP: usize = 80;
 
 /// The chat of one pane.
 struct Follow {
@@ -142,6 +148,16 @@ pub(super) struct LeaderChats {
     editors: HashMap<PathBuf, Entity<Composer>>,
     drafts: ChatDrafts,
     errors: HashMap<PathBuf, SendError>,
+    /// Context-attachment validation or picker errors, kept separate from send errors.
+    attach_errors: HashMap<PathBuf, String>,
+    /// Cached validated room-relative files for each room's context attachment menu.
+    attach_files: HashMap<PathBuf, Vec<String>>,
+    /// Rooms currently scanning workspace files for the attachment menu.
+    attach_loading: HashSet<PathBuf>,
+    /// Rooms with an open system file picker for context attachment.
+    attach_picking: HashSet<PathBuf>,
+    /// Per-room generation so stale background workspace scans are dropped.
+    attach_generation: HashMap<PathBuf, u64>,
     /// The session each pane's latest delivery went to.
     sent_to: HashMap<PathBuf, Target>,
     /// The header button's choice, by room. It lasts until the app closes.
@@ -170,6 +186,11 @@ impl LeaderChats {
         self.panes.remove(room);
         self.transcripts.remove(room);
         self.fallbacks.remove(room);
+        self.attach_errors.remove(room);
+        self.attach_files.remove(room);
+        self.attach_loading.remove(room);
+        self.attach_picking.remove(room);
+        self.attach_generation.remove(room);
     }
 
     fn sync_transcript(&mut self, room: &Path, status: &LeaderStatus) {
@@ -402,6 +423,18 @@ impl RoomiaApp {
         chats
             .editors
             .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_errors
+            .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_files
+            .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_loading
+            .retain(|room| chats.panes.contains_key(room));
+        chats
+            .attach_picking
+            .retain(|room| chats.panes.contains_key(room));
         for room in chats.panes.keys() {
             // The draft belongs to the room's leader tab across restarts. Only a submitted
             // request binds to a particular provider session and launch generation.
@@ -423,28 +456,65 @@ impl RoomiaApp {
                 .drafts
                 .has_in_flight(&key)
                 .then(|| words::queued().to_owned());
-            let editor = chats.editors.entry(room.clone()).or_insert_with(|| {
-                let editor = cx.new(|cx| {
-                    let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
-                    editor.set_placeholder(words::placeholder(), cx);
+            let attach_files = chats.attach_files.get(room).cloned().unwrap_or_default();
+            let attach_loading = chats.attach_loading.contains(room);
+            let editor =
+                chats.editors.entry(room.clone()).or_insert_with(|| {
+                    let editor = cx.new(|cx| {
+                        let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
+                        editor.set_placeholder(words::placeholder(), cx);
+                        editor.set_attach_enabled(true, cx);
+                        editor
+                    });
+                    let key_for_attach = key.clone();
+                    let key = key.clone();
+                    cx.subscribe(&editor, move |app, editor, event, cx| match event {
+                        ComposerEvent::Changed => {
+                            let state = editor.read(cx).state().clone();
+                            let slot = app.leader_chats.drafts.composer_mut(&key);
+                            if *slot != state {
+                                *slot = state;
+                                app.leader_chats.attach_errors.remove(key.room());
+                            }
+                        }
+                        ComposerEvent::Send(text) => {
+                            app.leader_chats.attach_errors.remove(key.room());
+                            app.send_leader_chat(key.clone(), text, cx);
+                        }
+                    })
+                    .detach();
+                    cx.subscribe_in(&editor, window, move |app, _editor, event, window, cx| {
+                        match event {
+                            AttachEvent::Open => {
+                                app.load_leader_attach_files(key_for_attach.room().to_owned(), cx);
+                            }
+                            AttachEvent::SelectFile(path) => {
+                                app.attach_leader_file(
+                                    key_for_attach.room().to_owned(),
+                                    path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            AttachEvent::Browse => {
+                                app.browse_leader_attach_files(
+                                    key_for_attach.room().to_owned(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    })
+                    .detach();
                     editor
                 });
-                let key = key.clone();
-                cx.subscribe(&editor, move |app, editor, event, cx| match event {
-                    ComposerEvent::Changed => {
-                        *app.leader_chats.drafts.composer_mut(&key) =
-                            editor.read(cx).state().clone();
-                    }
-                    ComposerEvent::Send(text) => app.send_leader_chat(key.clone(), text, cx),
-                })
-                .detach();
-                editor
-            });
             let model_note =
                 (!capabilities(&pane.program).selects_model).then(words::model_in_terminal);
             editor.update(cx, |editor, cx| {
                 editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
                 editor.set_model_note(model_note, cx);
+                editor.set_attach_enabled(true, cx);
+                editor.set_attach_files(attach_files, attach_loading, cx);
                 editor.set_status(
                     status.and_then(|s| s.model.as_deref()).map(display_name),
                     status.map(|s| s.context).unwrap_or_default(),
@@ -462,6 +532,223 @@ impl RoomiaApp {
                 }
             });
         }
+    }
+
+    fn leader_workspace(&self, room: &Path) -> Option<PathBuf> {
+        if let Some(Details::Ready(details)) = self.pane_details(room) {
+            return Some(details.workspace.clone());
+        }
+        self.leaders
+            .get(room)
+            .map(|pane| pane.launch.workspace.clone())
+    }
+
+    fn load_leader_attach_files(&mut self, room: PathBuf, cx: &mut Context<Self>) {
+        self.leader_chats.attach_errors.remove(&room);
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.leader_chats.attach_files.remove(&room);
+            self.leader_chats.attach_loading.remove(&room);
+            cx.notify();
+            return;
+        };
+        let hints: Vec<String> = self
+            .leader_chats
+            .panes
+            .get(&room)
+            .map(|follow| {
+                follow
+                    .visible()
+                    .timeline()
+                    .link_files()
+                    .iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_gen = self
+            .leader_chats
+            .attach_generation
+            .get(&room)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        self.leader_chats
+            .attach_generation
+            .insert(room.clone(), next_gen);
+        self.leader_chats.attach_loading.insert(room.clone());
+        if let Some(editor) = self.leader_chats.editors.get(&room) {
+            let cached = self
+                .leader_chats
+                .attach_files
+                .get(&room)
+                .cloned()
+                .unwrap_or_default();
+            editor.update(cx, |editor, cx| editor.set_attach_files(cached, true, cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { list_workspace_files(&workspace, &hints, ATTACH_FILE_CAP) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.leader_chats.attach_generation.get(&room) != Some(&next_gen)
+                    || !app.leader_chats.panes.contains_key(&room)
+                {
+                    return;
+                }
+                app.leader_chats.attach_loading.remove(&room);
+                app.leader_chats
+                    .attach_files
+                    .insert(room.clone(), files.clone());
+                if let Some(editor) = app.leader_chats.editors.get(&room) {
+                    editor.update(cx, |editor, cx| editor.set_attach_files(files, false, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn insert_validated_attachments(
+        &mut self,
+        room: &Path,
+        valid: &[String],
+        rejected: Option<AttachPathError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !valid.is_empty()
+            && let Some(editor) = self.leader_chats.editors.get(room).cloned()
+        {
+            let inserted = editor.update(cx, |editor, cx| {
+                editor.insert_context_files(valid, window, cx)
+            });
+            if inserted {
+                let key = DraftKey::new(room, LEADER_JOB);
+                *self.leader_chats.drafts.composer_mut(&key) = editor.read(cx).state().clone();
+            }
+        }
+        if let Some(err) = rejected {
+            self.leader_chats
+                .attach_errors
+                .insert(room.to_owned(), words::attach_error(err).to_owned());
+        } else {
+            self.leader_chats.attach_errors.remove(room);
+        }
+        self.focus_leader_composer(room, window, cx);
+        cx.notify();
+    }
+
+    fn attach_leader_file(
+        &mut self,
+        room: PathBuf,
+        relative: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.insert_validated_attachments(
+                &room,
+                &[],
+                Some(AttachPathError::WorkspaceUnavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let validated = cx
+                .background_executor()
+                .spawn(async move { validate_workspace_file(&workspace, Path::new(&relative)) })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if !app.leader_chats.panes.contains_key(&room) {
+                    return;
+                }
+                match validated {
+                    Ok(path) => {
+                        app.insert_validated_attachments(&room, &[path], None, window, cx);
+                    }
+                    Err(err) => {
+                        app.insert_validated_attachments(&room, &[], Some(err), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn browse_leader_attach_files(
+        &mut self,
+        room: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.leader_chats.attach_picking.contains(&room) {
+            return;
+        }
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.insert_validated_attachments(
+                &room,
+                &[],
+                Some(AttachPathError::WorkspaceUnavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        self.leader_chats.attach_picking.insert(room.clone());
+        self.leader_chats.attach_errors.remove(&room);
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(words::attach_prompt().into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            enum PickOutcome {
+                Cancelled,
+                Picked {
+                    valid: Vec<String>,
+                    rejected: Option<AttachPathError>,
+                },
+                Failed,
+            }
+            let outcome = match picked.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let (valid, rejected) = cx
+                        .background_executor()
+                        .spawn(async move { validate_workspace_files(&workspace, &paths) })
+                        .await;
+                    PickOutcome::Picked { valid, rejected }
+                }
+                Ok(Ok(_)) => PickOutcome::Cancelled,
+                Ok(Err(_)) | Err(_) => PickOutcome::Failed,
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.leader_chats.attach_picking.remove(&room);
+                if !app.leader_chats.panes.contains_key(&room) {
+                    return;
+                }
+                match outcome {
+                    PickOutcome::Cancelled => {
+                        app.focus_leader_composer(&room, window, cx);
+                        cx.notify();
+                    }
+                    PickOutcome::Picked { valid, rejected } => {
+                        app.insert_validated_attachments(&room, &valid, rejected, window, cx);
+                    }
+                    PickOutcome::Failed => {
+                        app.leader_chats
+                            .attach_errors
+                            .insert(room.clone(), words::attach_picker_failed().to_owned());
+                        app.focus_leader_composer(&room, window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn send_leader_chat(&mut self, key: DraftKey, text: &str, cx: &mut Context<Self>) {
@@ -841,6 +1128,15 @@ impl RoomiaApp {
                                             .child(error.reason.clone()),
                                     )
                                     .children(resend),
+                            )
+                        })
+                        .when_some(self.leader_chats.attach_errors.get(room), |el, error| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(error.clone()),
                             )
                         })
                         .child(self.leader_chats.editors.get(room)?.clone()),
@@ -1241,6 +1537,38 @@ mod words {
             "The chat view works only with Claude Code in this version",
         )
     }
+    pub fn attach_prompt() -> &'static str {
+        t(
+            "leader_chat.attach_prompt",
+            "Choose files from this room's workspace",
+        )
+    }
+    pub fn attach_picker_failed() -> &'static str {
+        t(
+            "leader_chat.attach_picker_failed",
+            "Could not open the file picker.",
+        )
+    }
+    pub fn attach_error(error: super::AttachPathError) -> &'static str {
+        match error {
+            super::AttachPathError::WorkspaceUnavailable => t(
+                "leader_chat.attach_workspace_unavailable",
+                "This room's workspace is unavailable.",
+            ),
+            super::AttachPathError::OutsideWorkspace => t(
+                "leader_chat.attach_outside",
+                "Only files inside this room's workspace can be attached.",
+            ),
+            super::AttachPathError::NotAFile => t(
+                "leader_chat.attach_not_a_file",
+                "Choose an existing file inside this room's workspace.",
+            ),
+            super::AttachPathError::InvalidReference => t(
+                "leader_chat.attach_invalid_ref",
+                "That file path cannot be attached as a context reference.",
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1314,5 +1642,38 @@ mod tests {
             before: 0,
         });
         assert_eq!(anchor_index(&state.rows(), 0, &earlier.rows()), Some(1));
+    }
+
+    #[test]
+    fn attach_validation_errors_do_not_expose_unrelated_paths_and_forget_clears_attach_state() {
+        let mut chats = LeaderChats::default();
+        let room = Path::new("/rooms/a");
+        chats
+            .attach_files
+            .insert(room.to_owned(), vec!["src/main.rs".into()]);
+        chats.attach_loading.insert(room.to_owned());
+        chats.attach_picking.insert(room.to_owned());
+        chats.attach_generation.insert(room.to_owned(), 3);
+        chats.attach_errors.insert(
+            room.to_owned(),
+            words::attach_error(AttachPathError::OutsideWorkspace).to_owned(),
+        );
+        for err in [
+            AttachPathError::WorkspaceUnavailable,
+            AttachPathError::OutsideWorkspace,
+            AttachPathError::NotAFile,
+            AttachPathError::InvalidReference,
+        ] {
+            let msg = words::attach_error(err);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("/etc"));
+            assert!(!msg.contains(".."));
+        }
+        chats.forget(room);
+        assert!(!chats.attach_files.contains_key(room));
+        assert!(!chats.attach_loading.contains(room));
+        assert!(!chats.attach_picking.contains(room));
+        assert!(!chats.attach_generation.contains_key(room));
+        assert!(!chats.attach_errors.contains_key(room));
     }
 }

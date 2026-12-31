@@ -23,7 +23,7 @@ use gpui::{
 
 use roomia_i18n::t;
 
-use super::{Fonts, Icon, hsla, icon, pill, tip};
+use super::{Fonts, Icon, chat_links, hsla, icon, pill, tip};
 use crate::{
     state::composer::{ComposerAction, ComposerState, KeyModifiers},
     state::leader_status::ContextReading,
@@ -40,6 +40,33 @@ pub enum ComposerEvent {
     Changed,
 }
 
+/// Context-attachment events emitted by [`Composer`] when attachment is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachEvent {
+    /// The user opened the context attachment popover (parent should refresh workspace files).
+    Open,
+    /// The user selected a room-relative file candidate from the context attachment popover.
+    SelectFile(String),
+    /// The user chose to pick files via the system file chooser.
+    Browse,
+}
+
+/// Applies validated room-relative `@path` references at the current selection of `state`.
+/// Returns `false` without mutating `state` when disabled or when no valid paths remain.
+fn apply_attachment_to_state(state: &mut ComposerState, relative_paths: &[String]) -> bool {
+    if state.is_disabled() {
+        return false;
+    }
+    let range = state.selected_range();
+    let text = state.text();
+    let before = &text[..range.start];
+    let after = &text[range.end..];
+    let Some(inserted) = chat_links::format_attachment_insertion(before, after, relative_paths)
+    else {
+        return false;
+    };
+    state.insert_text(&inserted)
+}
 /// Width and height of the square send button in the tools row.
 const SEND_BUTTON_PX: f32 = 30.0;
 /// Minimum line height so single-line height matches the mockup (~24–27 px).
@@ -191,6 +218,10 @@ pub struct Composer {
     /// Why the model named here cannot be changed here.
     model_note: Option<&'static str>,
     context_open: bool,
+    attach_enabled: bool,
+    attach_open: bool,
+    attach_files: Vec<String>,
+    attach_loading: bool,
     scroll_y: f32,
     keep_cursor_visible: bool,
     is_selecting: bool,
@@ -198,6 +229,7 @@ pub struct Composer {
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
+impl EventEmitter<AttachEvent> for Composer {}
 
 impl Focusable for Composer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -217,6 +249,10 @@ impl Composer {
             context: ContextReading::default(),
             model_note: None,
             context_open: false,
+            attach_enabled: false,
+            attach_open: false,
+            attach_files: Vec::new(),
+            attach_loading: false,
             scroll_y: 0.0,
             keep_cursor_visible: false,
             is_selecting: false,
@@ -266,8 +302,48 @@ impl Composer {
         self.state.set_disabled(reason);
         if self.state.is_disabled() {
             self.is_selecting = false;
+            self.attach_open = false;
         }
         cx.notify();
+    }
+
+    pub fn set_attach_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.attach_enabled != enabled {
+            self.attach_enabled = enabled;
+            if !enabled {
+                self.attach_open = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_attach_files(&mut self, files: Vec<String>, loading: bool, cx: &mut Context<Self>) {
+        if self.attach_files != files || self.attach_loading != loading {
+            self.attach_files = files;
+            self.attach_loading = loading;
+            cx.notify();
+        }
+    }
+
+    /// Inserts validated room-relative `@path` references at the current selection without
+    /// altering draft text when `relative_paths` has no valid entries or the composer is disabled.
+    pub fn insert_context_files(
+        &mut self,
+        relative_paths: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !apply_attachment_to_state(&mut self.state, relative_paths) {
+            return false;
+        }
+        self.attach_open = false;
+        self.context_open = false;
+        self.keep_cursor_visible = true;
+        window.notify_text_input_changed(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
+        cx.emit(ComposerEvent::Changed);
+        cx.notify();
+        true
     }
 
     pub fn set_queued_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
@@ -298,6 +374,7 @@ impl Composer {
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(message) = self.state.submit() {
             self.context_open = false;
+            self.attach_open = false;
             self.scroll_y = 0.0;
             self.keep_cursor_visible = true;
             window.notify_text_input_changed(&self.focus_handle);
@@ -309,8 +386,9 @@ impl Composer {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
-        if self.context_open {
+        if self.context_open || self.attach_open {
             self.context_open = false;
+            self.attach_open = false;
             cx.notify();
             if stroke.key == "escape" {
                 cx.stop_propagation();
@@ -383,6 +461,7 @@ impl Composer {
             window.request_virtual_keyboard();
         }
         self.context_open = false;
+        self.attach_open = false;
         self.is_selecting = true;
         let offset = self
             .last_layout
@@ -1040,6 +1119,146 @@ impl Composer {
                     .map(|note| div().text_color(hsla(c.muted)).child(note)),
             )
     }
+
+    fn attach_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let quiet = c.quiet;
+        let text_color = c.text;
+        let entity_id = cx.entity_id();
+
+        let body: gpui::AnyElement = if self.attach_loading && self.attach_files.is_empty() {
+            div()
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(t("composer.attach_loading", "Loading workspace files…"))
+                .into_any_element()
+        } else if self.attach_files.is_empty() {
+            div()
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(t("composer.attach_empty", "No workspace files found"))
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!(
+                    "composer-attach-list-{entity_id:?}"
+                )))
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(self.attach_files.iter().enumerate().map(|(ix, path)| {
+                    let path_for_click = path.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "composer-attach-item-{entity_id:?}-{ix}"
+                        )))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny + 2.))
+                        .rounded(px(theme.radii.button))
+                        .cursor_pointer()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .hover(move |style| style.bg(hsla(quiet)).text_color(hsla(text_color)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.attach_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.emit(AttachEvent::SelectFile(path_for_click.clone()));
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::File, 13.0, c.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font(self.fonts.mono.clone())
+                                .child(path.clone()),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "composer-attach-menu-{entity_id:?}"
+            )))
+            .absolute()
+            .left_0()
+            .bottom(relative(1.))
+            .mb(px(s.tiny))
+            .min_w(px(220.))
+            .max_w(px(420.))
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .p(px(s.small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .when(motion::shadow(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(12.), hsla(c.shadow.alpha(0.34)))
+                        .blur_radius(px(36.)),
+                ])
+            })
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.attach_open {
+                    this.attach_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(t("composer.attach_title", "Add context")),
+            )
+            .child(body)
+            .child(div().h(px(1.)).bg(hsla(c.line)).my(px(2.)))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "composer-attach-browse-{entity_id:?}"
+                    )))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny + 2.))
+                    .rounded(px(theme.radii.button))
+                    .cursor_pointer()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .hover(move |style| style.bg(hsla(quiet)).text_color(hsla(text_color)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.attach_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.emit(AttachEvent::Browse);
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Folder, 13.0, c.muted))
+                    .child(t("composer.attach_browse", "Choose file…")),
+            )
+    }
 }
 
 /// The context meter: a ring with an accent arc for the used share, clockwise from the top.
@@ -1155,6 +1374,58 @@ impl Render for Composer {
                 if can_send { c.button_text } else { c.faint },
             ));
 
+        let attach_button = self.attach_enabled.then(|| {
+            let enabled = !disabled;
+            let open = self.attach_open;
+            let quiet = c.quiet;
+            div()
+                .id(SharedString::from(format!(
+                    "composer-attach-{:?}",
+                    cx.entity_id()
+                )))
+                .flex_none()
+                .size(px(SEND_BUTTON_PX))
+                .rounded(px(theme.radii.button))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(open && enabled, |el| el.bg(hsla(c.hover)))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |style| style.bg(hsla(quiet)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.context_open = false;
+                                this.attach_open = !open;
+                                if this.attach_open {
+                                    cx.emit(AttachEvent::Open);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                })
+                .when(!enabled, |el| el.opacity(theme.opacity.disabled))
+                .tooltip(tip(
+                    t("composer.attach_tooltip", "Add context").into(),
+                    self.theme.clone(),
+                    self.fonts.ui.clone(),
+                ))
+                .child(icon(
+                    Icon::Plus,
+                    14.0,
+                    if enabled {
+                        if open { c.text } else { c.muted }
+                    } else {
+                        c.faint
+                    },
+                ))
+        });
+
+        let attach_menu = (self.attach_open && self.attach_enabled && !disabled)
+            .then(|| deferred(self.attach_popover(cx)).with_priority(1));
         let model = self
             .model
             .as_deref()
@@ -1163,6 +1434,7 @@ impl Render for Composer {
         let toggle = || {
             cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
+                this.attach_open = false;
                 this.context_open = !this.context_open;
                 cx.notify();
             })
@@ -1174,9 +1446,11 @@ impl Render for Composer {
             .flex()
             .items_center()
             .gap(px(s.small))
+            .children(attach_menu)
             .when(self.context_open, |el| {
                 el.child(deferred(self.context_popover(model)).with_priority(1))
             })
+            .children(attach_button)
             .child(
                 div()
                     .id("composer-model")
@@ -1302,5 +1576,35 @@ mod tests {
         assert_eq!(context_counts(context), "Unknown / 200000 tokens");
         context.used = Some(0);
         assert_eq!(context_counts(context), "0 / 200000 tokens");
+    }
+
+    #[test]
+    fn context_attachment_inserts_validated_refs_and_preserves_draft_on_refusal_or_cancel() {
+        let mut state = ComposerState::with_text("Check this");
+        state.move_to(5);
+
+        // Cancelled or refused attachments keep draft text and cursor intact.
+        assert!(!apply_attachment_to_state(&mut state, &[]));
+        assert!(!apply_attachment_to_state(
+            &mut state,
+            &["../secret.rs".into(), "/etc/passwd".into()]
+        ));
+        assert_eq!(state.text(), "Check this");
+        assert_eq!(state.cursor(), 5);
+
+        // Valid room-relative reference inserts cleanly at the cursor.
+        assert!(apply_attachment_to_state(
+            &mut state,
+            &["src/main.rs".into()]
+        ));
+        assert_eq!(state.text(), "Check @src/main.rs this");
+
+        // Disabled composer refuses attachment and preserves draft.
+        state.set_disabled(Some("stopped".into()));
+        assert!(!apply_attachment_to_state(
+            &mut state,
+            &["README.md".into()]
+        ));
+        assert_eq!(state.text(), "Check @src/main.rs this");
     }
 }
