@@ -26,7 +26,7 @@ use gpui::{
     prelude::FluentBuilder, px, relative, size, uniform_list,
 };
 use roomia_core::{
-    adapter::Effort,
+    adapter::{self, Effort},
     call_policy::RoomPolicy,
     instances::Agent,
     meeting::{
@@ -109,6 +109,8 @@ struct EditRoom {
     policy: roles::Policy,
     /// Whether the room's jobs get their own checkout.
     worktrees: bool,
+    /// Why the workspace cannot give a job its own checkout; `None` if it can.
+    unavailable: Option<String>,
 }
 
 impl EditRoom {
@@ -118,6 +120,12 @@ impl EditRoom {
             routing: route::Settings::load(path)?,
             policy: roles::Policy::load(&room)?,
             worktrees: RoomPolicy::load(path)?.worktrees(),
+            // A Git failure is a reason too: an error here would also stop Start for guests
+            // that only speak.
+            unavailable: adapter::isolated_checkout_unavailable(&room).map_or_else(
+                |error| Some(format!("{error:#}")),
+                |reason| reason.map(str::to_owned),
+            ),
         })
     }
 
@@ -125,6 +133,9 @@ impl EditRoom {
     fn block(&self, catalog: &ParticipantCatalog, guest: &Guest) -> Option<String> {
         if !self.worktrees {
             return Some(words::edit_no_checkout().to_owned());
+        }
+        if let Some(reason) = &self.unavailable {
+            return Some(words::edit_checkout_unavailable(reason));
         }
         let seat = &guest.runs_on;
         let adapter = catalog
@@ -2626,6 +2637,13 @@ mod words {
             "meeting.setup_edit_no_checkout",
             "This room does not give jobs their own checkout.",
         )
+    }
+    pub fn edit_checkout_unavailable(reason: &str) -> String {
+        t(
+            "meeting.setup_edit_checkout_unavailable",
+            "No isolated checkout: {reason}.",
+        )
+        .replace("{reason}", reason)
     }
     pub fn edit_off(reason: &str) -> String {
         t("meeting.setup_edit_off", "Editing is off: {reason}").replace("{reason}", reason)

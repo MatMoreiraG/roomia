@@ -131,6 +131,20 @@ fn only_a_guests_edit_is_refused_without_an_isolated_checkout() -> Result<()> {
 }
 
 #[test]
+fn isolated_checkout_unavailable_gives_the_reason_only_without_one() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let room = Room::init(temp.path())?;
+    assert_eq!(
+        isolated_checkout_unavailable(&room)?,
+        Some("workspace is not a Git checkout root")
+    );
+
+    let (_git_temp, git_room, _) = git_room()?;
+    assert_eq!(isolated_checkout_unavailable(&git_room)?, None);
+    Ok(())
+}
+
+#[test]
 fn a_guests_edit_is_refused_on_retry_and_resume_once_worktrees_are_unavailable() -> Result<()> {
     let (temp, room, project) = git_room()?;
     let first = guest_config(&temp, None);
