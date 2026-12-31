@@ -641,6 +641,62 @@ fi
         Ok(())
     }
 
+    fn probed(fake: &Fake) -> std::io::Result<(TestOutcome, Vec<String>)> {
+        let cmds = [cmd("", "cargo test")];
+        let probe = Probe {
+            folder: cmds[0].folder.clone(),
+            command: cmds[0].command.clone(),
+            cases: BTreeSet::from([("calc".to_owned(), "breaks".to_owned())]),
+            doctests: Vec::new(),
+        };
+        let plan = CommandPlan {
+            normal: &cmds,
+            probe: Some(&probe),
+            ..CommandPlan::default()
+        };
+        let work = fake.dir.path().join("work");
+        let outcome = run_plan(
+            &work,
+            plan,
+            &fake.options,
+            None,
+            || false,
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        let args = fs::read_to_string(fake.dir.path().join("args"))?;
+        Ok((outcome, args.lines().map(str::to_owned).collect()))
+    }
+
+    #[test]
+    fn a_probe_that_fails_twice_runs_nothing_else() -> std::io::Result<()> {
+        let fake = Fake::new()?;
+        let failing = [("calc", "breaks", PANIC)];
+        fake.nextest(1, &failing, 4)?;
+        fake.nextest(2, &failing, 4)?;
+        let (outcome, args) = probed(&fake)?;
+        assert_eq!(outcome.state, TestState::Failed, "{outcome:?}");
+        assert!(outcome.commands[0].retried);
+        assert_eq!(args.len(), 3, "{args:?}");
+        assert!(args[1].contains(" -E ") && args[2].contains(" -E "));
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_that_matched_nothing_runs_the_whole_command() -> std::io::Result<()> {
+        let fake = Fake::new()?;
+        fake.nextest(1, &[], 5)?;
+        fake.nextest(2, &[("calc", "a", None)], 0)?;
+        fake.answer("doctest", 1, NO_LIBRARY, 101)?;
+        let (outcome, args) = probed(&fake)?;
+        assert_eq!(outcome.state, TestState::Passed, "{outcome:?}");
+        assert_eq!(outcome.counts, counts(1, 0, 0));
+        let filtered = args.iter().filter(|line| line.contains(" -E ")).count();
+        assert_eq!(filtered, 1, "{args:?}");
+        Ok(())
+    }
+
     #[test]
     fn a_selection_without_a_library_passes() -> std::io::Result<()> {
         let fake = Fake::new()?;

@@ -47,6 +47,18 @@ pub struct TestCmd {
     pub command: String,
 }
 
+/// The tests of one command that failed, to run by themselves before the whole plan runs again.
+/// Such a run can only repeat the failure: it never stands for a pass.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Probe {
+    /// The folder and command of the [`TestCmd`] they failed in.
+    pub folder: PathBuf,
+    pub command: String,
+    /// Binary and test name, as cargo-nextest names them.
+    pub cases: BTreeSet<(String, String)>,
+    pub doctests: Vec<String>,
+}
+
 /// How long a gate command killed by a signal waits before its one rerun, so the other gates
 /// that were filling the memory can finish.
 pub const KILL_PAUSE: Duration = Duration::from_secs(5);

@@ -251,12 +251,15 @@ pub(super) fn run_batch(
                     check::from_outcome(&run, policy.check.error_lines, policy.merge.test_timeout)
                 })
                 .filter(|run| matches!(run, CheckRun::Failed { .. }));
-            running.split(culprit, failed).inspect_err(|error| {
-                step.line(format!(
-                    "the runner stops: could not put the jobs of the batch back: {error:#}{}",
-                    stop_note()
-                ));
-            })?;
+            running
+                .probing(culprit::failing_cases(&run.commands))
+                .split(culprit, failed)
+                .inspect_err(|error| {
+                    step.line(format!(
+                        "the runner stops: could not put the jobs of the batch back: {error:#}{}",
+                        stop_note()
+                    ));
+                })?;
         }
         Err(error) => {
             step.line(format!(

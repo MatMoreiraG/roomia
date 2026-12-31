@@ -138,6 +138,7 @@ impl Fixture {
             part: None,
             blamed: None,
             must_test: false,
+            probe: None,
         }
     }
 }
