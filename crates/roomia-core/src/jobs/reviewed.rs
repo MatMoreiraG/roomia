@@ -214,16 +214,28 @@ pub(super) struct Followup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewState {
     pub tags: ReviewTags,
-    /// What the automatic reviewer said about the commit that waits for review.
+    /// What a model reader said about the commit that waits for review, or that landed.
     pub auto: Option<AutoReview>,
     pub no_diff: Option<NoDiff>,
-    /// The user sent the diff in review to the leader.
+    /// The user sent the job to the leader.
     pub asked_leader: bool,
+    /// Since when the finished job has had no party's review.
+    pub unreviewed_since: Option<DateTime<Utc>>,
     pub rejected_by: Option<Reviewer>,
     /// The step the user chose for the rejected work.
     pub next_step: Option<NextStep>,
     /// The job landed commits of its own that a revert job can take back.
     pub revertible: bool,
+}
+
+impl ReviewState {
+    /// Unreviewed for `after` or longer at `now`, and not yet sent to the leader.
+    pub fn overdue(&self, after: chrono::Duration, now: DateTime<Utc>) -> bool {
+        !self.asked_leader
+            && self
+                .unreviewed_since
+                .is_some_and(|since| now - since >= after)
+    }
 }
 
 /// The job that the revert job in this record takes back whole, unless that revert came to
@@ -255,9 +267,10 @@ pub fn review_state(record: &[u8], status: Status) -> Option<ReviewState> {
         .unwrap_or_default();
     Some(ReviewState {
         tags: job.review_tags(),
-        auto: job.waiting_auto_review().cloned(),
+        auto: job.current_auto_review().cloned(),
         no_diff: job.diff_source().err(),
-        asked_leader: followup.asked_leader.is_some(),
+        asked_leader: job.sent_to_leader(),
+        unreviewed_since: job.unreviewed_since(),
         rejected_by: job
             .review_rejected()
             .then(|| followup.rejected_by.unwrap_or(Reviewer::Leader)),
@@ -341,6 +354,59 @@ impl Job {
             user,
             not_reviewed,
             auto_cleared: not_reviewed && self.auto_cleared(),
+        }
+    }
+
+    /// Since when this finished job has had no party's review: it waits for one, or its work
+    /// landed with no mark.
+    pub(super) fn unreviewed_since(&self) -> Option<DateTime<Utc>> {
+        if self.status == Status::Review {
+            let review = self.reviews.last()?;
+            let open = review.verdict.is_none() && self.marks.is_empty();
+            return open.then_some(review.requested);
+        }
+        self.finished.filter(|_| self.review_tags().not_reviewed)
+    }
+
+    fn sent_to_leader(&self) -> bool {
+        self.leader_asked.is_some()
+            || self
+                .reviews
+                .last()
+                .is_some_and(|review| review.followup.asked_leader.is_some())
+    }
+
+    /// The commit an unreviewed job waits with or landed, its diff and the files it changes,
+    /// read without sealing or recording anything. A file list that cannot be read is an error:
+    /// nobody can tell whether the change is security sensitive.
+    pub(super) fn unreviewed_diff(&self, room: &Room) -> Result<(String, String, Vec<PathBuf>)> {
+        match self.diff_source() {
+            Ok(Source::Review) => {
+                let review = self.reviews.last().context("missing review request")?;
+                let worktree = Worktree::load(room, &self.id)?;
+                let diff = worktree.review_diff(&review.base, &review.commit)?;
+                let files = worktree.paths_between(&review.base, &review.commit)?;
+                Ok((review.commit.clone(), diff, files))
+            }
+            Ok(Source::Project { from, commit, base }) => {
+                // The verdict is kept by commit, which the tag compares with the landed one.
+                ensure!(
+                    self.merge.as_ref().and_then(|merge| merge["head"].as_str())
+                        == Some(commit.as_str()),
+                    "{} landed outside the merge queue",
+                    self.id
+                );
+                let project = crate::room_locator::checkout_project(room)?;
+                let (base, diff) =
+                    crate::workspace::diff_from(&project, &from, &commit, base.as_deref())?;
+                let files = crate::workspace::merge_numstat(&project, &base, &commit)?
+                    .into_iter()
+                    .map(|file| PathBuf::from(file.path))
+                    .collect();
+                Ok((commit, diff, files))
+            }
+            Ok(Source::Checkout { .. }) => bail!("{}: it has not landed", self.id),
+            Err(why) => bail!("{}: {}", self.id, why.text()),
         }
     }
 
@@ -451,9 +517,9 @@ impl Job {
 
 const SHOW_HINT: &str = "Read the diff again with job_review_diff or roomia merge review.";
 
-fn mail_leader(room: &Room, summary: String, line: String) -> Result<()> {
+fn mail_leader(room: &Room, summary: String, lines: Vec<String>) -> Result<()> {
     let mut envelope = crate::mailbox::Envelope::new(summary);
-    envelope.jobs = vec![line];
+    envelope.jobs = lines;
     crate::leader_mail::open(room.path())?.deliver(envelope)?;
     Ok(())
 }
@@ -487,15 +553,75 @@ impl Jobs {
         mail_leader(
             room,
             format!("The user asks you to review job {}", job.id),
-            format!(
+            vec![format!(
                 "{} ({}): {}. {REVIEW_HINT}{why}",
                 job.id,
                 job.agent,
                 events::first_line(&job.task, 80)
-            ),
+            )],
         )?;
         self.save(&job)?;
         Ok(json!({"id": job.id, "sent_to": "leader"}))
+    }
+
+    /// Sends the leader, in one message, every job that finished `after` ago or longer and still
+    /// has no review (#255). Each job is sent once. Returns their ids; none is an error.
+    pub fn ask_leader_overdue(
+        &self,
+        room: &Room,
+        after: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let _lock = self.lock()?;
+        let due: Vec<String> = self
+            .records_cached()?
+            .into_iter()
+            .filter(|job| {
+                !job.sent_to_leader()
+                    && job
+                        .unreviewed_since()
+                        .is_some_and(|since| now - since >= after)
+            })
+            .map(|job| job.id)
+            .collect();
+        ensure!(!due.is_empty(), "no job is overdue for review");
+        let mut jobs = Vec::new();
+        let mut lines = Vec::new();
+        for id in &due {
+            let mut job = self.read(id)?;
+            let state = if job.status == Status::Review {
+                "waits for review"
+            } else {
+                "landed"
+            };
+            lines.push(format!(
+                "{} ({}, {state}): {}",
+                job.id,
+                job.agent,
+                events::first_line(&job.task, 80)
+            ));
+            match job.reviews.last_mut() {
+                Some(review) if job.status == Status::Review => {
+                    review.followup.asked_leader = Some(now);
+                }
+                _ => job.leader_asked = Some(now),
+            }
+            jobs.push(job);
+        }
+        mail_leader(
+            room,
+            format!(
+                "The user asks you to review {} overdue job(s): read each with job_review_diff, \
+                 then job_mark_reviewed; one that waits for review can also be approved, sent back \
+                 or rejected",
+                due.len()
+            ),
+            lines,
+        )?;
+        for job in &jobs {
+            self.save(job)?;
+        }
+        Ok(due)
     }
 
     /// Applies `[merge] unanswered_review` to every review that nobody answered within
@@ -911,7 +1037,10 @@ impl Jobs {
             mail_leader(
                 room,
                 format!("The user chose what to do with rejected job {}", job.id),
-                format!("{}. Notes: {notes}", step.instruction(&job.id, &job.agent)),
+                vec![format!(
+                    "{}. Notes: {notes}",
+                    step.instruction(&job.id, &job.agent)
+                )],
             )?;
         }
         self.save(&job)?;

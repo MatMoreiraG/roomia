@@ -622,6 +622,15 @@ refusal. Nobody having read a risky commit holds it too.
   low effort, its own job in a chair the merging job takes for it, with the usual quota and limit
   checks. Roomia sends only the diff, but a read-only call can still read the workspace.
 
+Review all and overdue (#255, Jobs tab). "Review all with AI" (`Jobs::bulk_review_plan`, then
+`roomia merge ai-review --agent A --apply ID...`) has one agent read every unreviewed job, waiting
+or landed, after showing the count and estimated tokens. It ignores `auto_review` and the 5% cost
+limit, still needs another provider than the author and never sends a security sensitive change.
+The verdict is kept like the automatic one (`auto_review`): no party's mark, nothing approved or
+landed. A job that landed outside the queue and a revert are left out. "Send overdue to leader"
+(`Jobs::ask_leader_overdue`) mails once, in one message, every job with no party's review for
+`jobs.review_overdue_minutes` (60), counted from the review request or the job's finish.
+
 Approval in part and line notes (#170, `workspace/hunks.rs`). A waiting job's diff is split into
 changes numbered from 1: one per hunk, or a whole file for a new, deleted, binary, mode-changed,
 link or type-changed one, and one change for both sides of a rename or of a file swapped with a

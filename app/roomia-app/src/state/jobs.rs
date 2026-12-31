@@ -13,7 +13,7 @@ use std::{
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
     admission::MEMORY_WAIT,
-    jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
+    jobs::{BulkReview, Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
     vault::explain_reply::display_report,
     vault::garden::{BATCH_REASON_PREFIX, PENDING_REVIEW_REASON_PREFIX, REVIEW_REASON_PREFIX},
@@ -1125,7 +1125,7 @@ impl Cost {
 }
 
 /// `950`, `12.3k`, `1.2M`.
-fn tokens(count: u64) -> String {
+pub fn tokens(count: u64) -> String {
     match count {
         0..1_000 => count.to_string(),
         1_000..1_000_000 => format!("{:.1}k", count as f64 / 1e3),
@@ -1448,6 +1448,122 @@ pub enum Loaded {
     Failed(String),
 }
 
+/// The `jobs.review_overdue_minutes` setting as a duration.
+pub fn overdue_after(minutes: u64) -> chrono::Duration {
+    // A year, which is past any value the settings page takes.
+    chrono::Duration::minutes(minutes.min(525_600) as i64)
+}
+
+/// How a "Review all with AI" run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkOutcome {
+    pub reviewed: usize,
+    pub failed: usize,
+    /// Why the first failed job got no verdict.
+    pub why: Option<String>,
+}
+
+/// "Review all with AI" (#255): the reviewer picked and what it would read, shown before
+/// anything runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BulkRun {
+    #[default]
+    Idle,
+    Choosing {
+        agents: Vec<String>,
+        /// `None`: the automatic reviewer's choice.
+        agent: Option<String>,
+        /// `None` while the jobs are counted.
+        plan: Option<Result<BulkReview, String>>,
+    },
+    Running {
+        count: usize,
+    },
+}
+
+impl BulkRun {
+    /// A click on the button. Returns whether the jobs need counting.
+    pub fn open(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::Choosing {
+            agents: Vec::new(),
+            agent: None,
+            plan: None,
+        };
+        true
+    }
+
+    /// Picks the reviewer. Returns whether the jobs need counting again: which of them it may
+    /// read depends on who it is.
+    pub fn pick(&mut self, picked: Option<String>) -> bool {
+        match self {
+            Self::Choosing { agent, plan, .. } if *agent != picked => {
+                *agent = picked;
+                *plan = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The count for the reviewer `picked`; one for a reviewer no longer picked is dropped.
+    pub fn planned(
+        &mut self,
+        picked: Option<&str>,
+        result: Result<(Vec<String>, BulkReview), String>,
+    ) -> bool {
+        let Self::Choosing {
+            agents,
+            agent,
+            plan,
+        } = self
+        else {
+            return false;
+        };
+        if agent.as_deref() != picked {
+            return false;
+        }
+        *plan = Some(result.map(|(offered, counted)| {
+            *agents = offered;
+            counted
+        }));
+        true
+    }
+
+    /// A click on Start: the reviewer and the counted jobs, or `None` with nothing to read.
+    pub fn start(&mut self) -> Option<(Option<String>, Vec<String>)> {
+        let Self::Choosing {
+            agent,
+            plan: Some(Ok(plan)),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if plan.jobs.is_empty() {
+            return None;
+        }
+        let run = (agent.take(), std::mem::take(&mut plan.jobs));
+        *self = Self::Running { count: run.1.len() };
+        Some(run)
+    }
+
+    /// Closes the choice. A run goes on.
+    pub fn close(&mut self) {
+        if matches!(self, Self::Choosing { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if matches!(self, Self::Running { .. }) {
+            *self = Self::Idle;
+        }
+    }
+}
+
 /// History rows of the selected room, the open panel and every detail loaded so far.
 #[derive(Debug, Default)]
 pub struct JobsTab {
@@ -1458,6 +1574,9 @@ pub struct JobsTab {
     /// A cancel (Jobs panel or chair X), a chair dismiss or a review command in progress, by
     /// job id.
     pub running: Option<String>,
+    pub bulk: BulkRun,
+    /// The overdue jobs are being sent to the leader.
+    pub asking_overdue: bool,
     command_error: Option<(String, String, Instant)>,
     /// The job whose diff covers the list, with what was read of it.
     diff: Option<(String, DiffLoad)>,
@@ -1477,14 +1596,30 @@ pub struct JobsTab {
 }
 
 impl JobsTab {
-    /// Forgets everything when another room is shown.
+    /// Forgets everything when another room is shown, but not a bulk review in progress, which
+    /// keeps another one from starting.
     pub fn show_room(&mut self, room: &Path) {
         if self.room.as_deref() != Some(room) {
+            let mut bulk = std::mem::take(&mut self.bulk);
+            bulk.close();
             *self = Self {
                 room: Some(room.to_owned()),
+                bulk,
                 ..Self::default()
             };
         }
+    }
+
+    /// How many jobs have gone unreviewed for `after` and were not sent to the leader.
+    pub fn overdue(&self, after: chrono::Duration, now: DateTime<Utc>) -> usize {
+        self.row_list()
+            .iter()
+            .filter(|row| {
+                row.review
+                    .as_ref()
+                    .is_some_and(|review| review.overdue(after, now))
+            })
+            .count()
     }
 
     /// Loaded job details kept, for the memory log.
@@ -2233,11 +2368,86 @@ mod tests {
             auto: None,
             no_diff: None,
             asked_leader: false,
+            unreviewed_since: None,
             rejected_by: None,
             next_step: None,
             revertible: false,
         });
         row
+    }
+
+    #[test]
+    fn only_jobs_unreviewed_past_the_setting_and_not_yet_sent_are_overdue() {
+        let room = Path::new("/room");
+        let now = Utc::now();
+        let row = |id: &str, minutes: Option<i64>, asked: bool| {
+            let mut row = filter_row(id, Status::Done, "codex", "Task", ReviewTags::default());
+            let review = row.review.as_mut().expect("a review state");
+            review.unreviewed_since = minutes.map(|minutes| now - TimeDelta::minutes(minutes));
+            review.asked_leader = asked;
+            row
+        };
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![
+                row("old", Some(61), false),
+                row("edge", Some(60), false),
+                row("new", Some(59), false),
+                row("sent", Some(600), true),
+                row("seen", None, false),
+            ]),
+        );
+        assert_eq!(tab.overdue(overdue_after(60), now), 2);
+        assert_eq!(tab.overdue(overdue_after(5), now), 3);
+        assert_eq!(tab.overdue(overdue_after(u64::MAX), now), 0);
+    }
+
+    #[test]
+    fn a_bulk_review_shows_its_count_before_it_starts() {
+        let counted = |jobs: &[&str]| {
+            Ok((
+                vec!["claude".to_owned()],
+                BulkReview {
+                    jobs: jobs.iter().map(|job| (*job).to_owned()).collect(),
+                    tokens: 900,
+                    skipped: 1,
+                },
+            ))
+        };
+        let mut run = BulkRun::default();
+        assert!(run.open());
+        assert!(!run.open());
+        // Nothing starts before the count is on screen.
+        assert_eq!(run.start(), None);
+        assert!(run.pick(Some("claude".into())));
+        assert!(!run.pick(Some("claude".into())));
+        // The count of the reviewer picked before arrives late.
+        assert!(!run.planned(None, counted(&["a1"])));
+        assert_eq!(run.start(), None);
+        assert!(run.planned(Some("claude"), counted(&[])));
+        assert_eq!(run.start(), None, "nothing to read");
+        assert!(run.planned(Some("claude"), counted(&["a1", "b2"])));
+        assert_eq!(
+            run.start(),
+            Some((Some("claude".into()), vec!["a1".into(), "b2".into()]))
+        );
+        assert_eq!(run, BulkRun::Running { count: 2 });
+
+        // Another room keeps the run, so a second one cannot start.
+        let mut tab = JobsTab {
+            bulk: run,
+            ..JobsTab::default()
+        };
+        tab.show_room(Path::new("/b"));
+        assert!(!tab.bulk.open());
+        tab.bulk.close();
+        assert_eq!(tab.bulk, BulkRun::Running { count: 2 });
+        tab.bulk.finish();
+        assert!(tab.bulk.open());
+        tab.show_room(Path::new("/c"));
+        assert_eq!(tab.bulk, BulkRun::Idle);
     }
 
     fn filter_rows() -> Vec<JobRow> {

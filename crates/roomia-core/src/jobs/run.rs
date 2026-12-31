@@ -263,7 +263,7 @@ impl Jobs {
             && Room::open(room).is_ok_and(|room| {
                 starts_isolated(&room, agent, config, submission.access.as_ref())
             });
-        let (id, log) = {
+        let (id, log, lent) = {
             let _lock = self.lock()?;
             self.check_unread(submission.max_unread)?;
             let link = submission
@@ -294,14 +294,14 @@ impl Jobs {
                 self.seat_submission(room, &job, capacity, &settings, link)
                     .map_err(|error| self.discard_start(&id, error))?;
             }
-            (id, log)
+            (id, log, lent)
         };
         let run = with_output(&id, log, false, || {
             self.await_chair(&id)?;
             execute(&id)
         });
         // A failed hand-back must not skip `finish`, or the job stays running with a live pid.
-        let returned = holder.map(|holder| self.return_lent_chair(holder, &id));
+        let returned = holder.map(|holder| self.return_lent_chair(holder, &id, lent));
         let finish = self.finish(&id, run.as_ref().map(job_result));
         #[cfg(target_os = "linux")]
         drop(runner);
@@ -342,12 +342,14 @@ impl Jobs {
 
     /// Gives the chair `borrower` still has back to `holder`, in one step under the jobs lock so
     /// no queued job takes it in between.
-    fn return_lent_chair(&self, holder: &str, borrower: &str) -> Result<()> {
+    fn return_lent_chair(&self, holder: &str, borrower: &str, lent: bool) -> Result<()> {
         let _lock = self.lock()?;
         let mut borrower = self.read(borrower)?;
         let mut lender = self.read(holder)?;
+        // A job in review gets back only the chair it lent, to a review the user asked for.
         let lender_keeps_seat = lender.status.seated()
             || lender.status == Status::Merging
+            || (lent && lender.status == Status::Review)
             || (lender.conversation.is_some()
                 && lender.dismissed.is_none()
                 && lender.chair_freed.is_none()

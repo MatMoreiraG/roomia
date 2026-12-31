@@ -225,6 +225,7 @@ pub struct Jobs {
     pub cancel_timeout_s: u64,
     pub reply_preview_kib: u64,
     pub progress_bytes: u64,
+    pub review_overdue_minutes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +453,7 @@ impl Default for Jobs {
             cancel_timeout_s: 30,
             reply_preview_kib: 256,
             progress_bytes: 2048,
+            review_overdue_minutes: 60,
         }
     }
 }

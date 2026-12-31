@@ -303,6 +303,7 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         "jobs.cancel_timeout_s",
         "jobs.reply_preview_kib",
         "jobs.progress_bytes",
+        "jobs.review_overdue_minutes",
         "close.cancel_wait_s",
         "leader.end_grace_ms",
         "terminal.quit_grace_ms",

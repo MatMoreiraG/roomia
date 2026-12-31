@@ -1138,6 +1138,133 @@ fn the_automatic_reviewer_is_not_called_when_it_may_not_clear() -> Result<()> {
     Ok(())
 }
 
+/// "Review all with AI" (#255) on `ids` with `claude`, a fake agent ending its reply with
+/// `verdict`.
+fn review_all(fx: &Fixture, ids: &[String], verdict: &str) -> Result<jobs::BulkDone> {
+    Jobs::new(&fx.room).bulk_review_with(
+        &fx.room,
+        "claude",
+        ids,
+        &|room, instance, mut config, prompt| {
+            assert!(config.read_only);
+            config.home = fx.dir.clone();
+            adapter::call(
+                instance.adapter().name(),
+                room,
+                &config,
+                prompt,
+                |_, _, role, _, prompt| {
+                    assert_eq!(role.name, "intern");
+                    assert!(prompt.contains("The user asked for this review."), "{prompt}");
+                    let token = prompt
+                        .split_whitespace()
+                        .find(|word| word.starts_with("VERDICT-"))
+                        .context("no verdict token")?;
+                    adapter::turn(
+                        Some("reviewer-session"),
+                        Some(&format!("Read it.\n{token} {verdict}")),
+                        adapter::Usage::default(),
+                    )
+                },
+            )
+        },
+    )
+}
+
+/// A landed codex job that wrote `file`, with no party's review.
+fn unreviewed_job(fx: &Fixture, jobs: &Jobs, file: &str) -> Result<String> {
+    jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit a file",
+        |id| {
+            let pending = fx.pending(id, file, "job = 1\n")?;
+            jobs.enter_merge(id)?;
+            assert_eq!(fx.process(id, pending).state, MergeState::Accepted);
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "agent reply"}),
+    )
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
+fn a_review_of_all_reads_what_a_model_may_and_marks_no_party() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'true'\n")?;
+    let jobs = Jobs::new(&fx.room);
+    let plain = unreviewed_job(&fx, &jobs, "notes.txt")?;
+    let sensitive = unreviewed_job(&fx, &jobs, "sandbox.toml")?;
+
+    let plan = jobs.bulk_review_plan(&fx.room, "claude")?;
+    assert_eq!(plan.jobs, [plain.clone()]);
+    assert_eq!(plan.skipped, 1);
+    assert!(plan.tokens > 0);
+    // The provider that wrote them reads none.
+    let own = jobs.bulk_review_plan(&fx.room, "codex")?;
+    assert_eq!((own.jobs.len(), own.skipped), (0, 2));
+
+    let done = review_all(&fx, &plan.jobs, "CLEAR")?;
+    assert_eq!(done.reviewed, [plain.clone()], "{done:?}");
+    assert!(done.failed.is_empty(), "{done:?}");
+    let review = review_of(&fx, &plain, jobs::Status::Done)?;
+    assert!(review.tags.auto_cleared, "{:?}", review.tags);
+    assert!(!review.tags.leader && !review.tags.user);
+    assert!(review.auto.is_some_and(|auto| auto.cleared));
+    assert!(jobs.bulk_review_plan(&fx.room, "claude")?.jobs.is_empty());
+
+    // A model's verdict is no party's review, so both are still overdue in an hour.
+    let hour = chrono::Duration::hours(1);
+    let now = chrono::Utc::now();
+    assert!(jobs.ask_leader_overdue(&fx.room, hour, now).is_err());
+    let mut sent = jobs.ask_leader_overdue(&fx.room, hour, now + hour)?;
+    sent.sort();
+    let mut expected = [plain.clone(), sensitive];
+    expected.sort();
+    assert_eq!(sent, expected);
+    let review = review_of(&fx, &plain, jobs::Status::Done)?;
+    assert!(review.asked_leader && !review.overdue(hour, now + hour));
+    // Each job is sent once.
+    assert!(jobs.ask_leader_overdue(&fx.room, hour, now + hour).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
+fn a_review_of_all_leaves_a_waiting_job_in_review_on_its_chair() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nreview = 'leader'\n")?;
+    let jobs = Jobs::new(&fx.room);
+    let id = reviewed_job(&fx, &jobs)?;
+    let chair = || -> Result<Value> {
+        let record = fs::read(fx.room.path().join("jobs").join(format!("{id}.json")))?;
+        Ok(serde_json::from_slice::<Value>(&record)?["chair"].clone())
+    };
+    let before = chair()?;
+
+    let done = review_all(&fx, std::slice::from_ref(&id), "ESCALATE drops a check")?;
+    assert_eq!(done.reviewed, [id.clone()], "{done:?}");
+    assert_eq!(chair()?, before);
+    let review = review_of(&fx, &id, jobs::Status::Review)?;
+    assert!(
+        review
+            .auto
+            .is_some_and(|auto| !auto.cleared && auto.reason == "drops a check")
+    );
+
+    let later = chrono::Utc::now() + chrono::Duration::hours(2);
+    let sent = jobs.ask_leader_overdue(&fx.room, chrono::Duration::hours(1), later)?;
+    assert_eq!(sent, [id.clone()]);
+    assert!(review_of(&fx, &id, jobs::Status::Review)?.asked_leader);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unanswered_review_that_lands_reads_not_reviewed() -> Result<()> {

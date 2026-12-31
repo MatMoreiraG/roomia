@@ -17,7 +17,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
+    jobs::{self, BulkReview, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
     meeting::{
         Actor,
         edits::{self, EditReview},
@@ -25,6 +25,7 @@ use roomia_core::{
     registry::RoomPaths,
     room::Room,
     thread::{DeliveryState, Thread, ThreadId, TurnId},
+    vault::garden,
     view,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -32,7 +33,11 @@ use serde::{Deserialize, de::IgnoredAny};
 use super::{
     chair_reply,
     chat::{ChatSession, ChatTurn, SessionReadError},
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
+    jobs::{
+        BulkOutcome, Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save,
+        overdue_after,
+    },
+    memory_read::{review_done, run_cli},
     merge::Diff,
 };
 
@@ -560,6 +565,75 @@ pub fn review(
     done.map(drop).map_err(|error| format!("{error:#}"))
 }
 
+/// The agents "Review all with AI" offers, and what it would read with `agent` (`None`: the
+/// automatic choice). No agent is called.
+pub fn bulk_plan(path: &Path, agent: Option<&str>) -> Result<(Vec<String>, BulkReview), String> {
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let room = Room::open(path).map_err(error)?;
+    let agents = garden::review_agents(&room)
+        .map_err(error)?
+        .into_iter()
+        .filter(|agent| agent.quota_left)
+        .map(|agent| agent.agent)
+        .collect();
+    let plan = Jobs::new(&room)
+        .bulk_review_plan(&room, agent.unwrap_or_default())
+        .map_err(error)?;
+    Ok((agents, plan))
+}
+
+/// `roomia --room ROOM merge ai-review [--agent A] --apply ID...`: only the jobs that were
+/// counted on screen.
+fn bulk_command(binary: &Path, room: &Path, agent: Option<&str>, ids: &[String]) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["merge", "ai-review", "--apply"]);
+    if let Some(agent) = agent {
+        command.args(["--agent", agent]);
+    }
+    command.args(ids).stdin(std::process::Stdio::null());
+    command
+}
+
+/// How many jobs were reviewed and failed, with why the first one failed. Blocking for the
+/// whole run: call it off the UI thread.
+pub fn bulk_review(
+    binary: Result<PathBuf, String>,
+    path: &Path,
+    agent: Option<&str>,
+    ids: &[String],
+) -> Result<BulkOutcome, String> {
+    let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let stdout = run_cli(
+        bulk_command(&binary, path, agent, ids),
+        "roomia merge ai-review",
+    )?;
+    bulk_outcome(&stdout).ok_or_else(|| "roomia merge ai-review reported no result".into())
+}
+
+fn bulk_outcome(stdout: &str) -> Option<BulkOutcome> {
+    let (reviewed, failed) = review_done(stdout)?;
+    Some(BulkOutcome {
+        reviewed,
+        failed,
+        why: (failed > 0)
+            .then(|| stdout.lines().next().map(str::to_owned))
+            .flatten(),
+    })
+}
+
+/// Sends the leader every job unreviewed for `after_minutes` or longer. Returns how many.
+pub fn ask_leader_overdue(path: &Path, after_minutes: u64) -> Result<usize, String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    Jobs::new(&room)
+        .ask_leader_overdue(&room, overdue_after(after_minutes), Utc::now())
+        .map(|sent| sent.len())
+        .map_err(|error| format!("{error:#}"))
+}
+
 /// One job's record, its final reply when there is one, and its raw log's path. At most
 /// `reply_bytes` of the reply are read (`jobs.reply_preview_kib`); a longer one says where the rest
 /// is.
@@ -705,6 +779,41 @@ mod tests {
                 ["--room", room, "job", word, "ab12c"].map(OsStr::new),
             );
         }
+    }
+
+    #[test]
+    fn a_bulk_review_names_the_counted_jobs_and_reads_its_result() {
+        let ids = ["a1".to_owned(), "b2".to_owned()];
+        let command = bulk_command(
+            Path::new("/bin/roomia"),
+            Path::new("/r"),
+            Some("claude"),
+            &ids,
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "--room",
+                "/r",
+                "merge",
+                "ai-review",
+                "--apply",
+                "--agent",
+                "claude",
+                "a1",
+                "b2"
+            ]
+            .map(OsStr::new),
+        );
+        assert_eq!(
+            bulk_outcome("b2: no quota\nReview done: 1 reviewed, 1 failed\n"),
+            Some(BulkOutcome {
+                reviewed: 1,
+                failed: 1,
+                why: Some("b2: no quota".into()),
+            })
+        );
+        assert_eq!(bulk_outcome("nothing"), None);
     }
 
     fn history_room(root: &Path) -> PathBuf {
