@@ -125,9 +125,7 @@ pub(crate) fn stays_out_of_room_checkout(
         config.role.as_deref(),
         config.role_approved,
     )?;
-    if config.read_only {
-        role.capabilities.restrict_to_read_only();
-    }
+    config.restrict_role(adapter, &mut role)?;
     let scope = role.capabilities.scope();
     if scope == roles::EditScope::ReadOnly
         && !role.capabilities.can.contains(&roles::Action::Commit)
@@ -469,9 +467,7 @@ fn run_call(
         }
         config.args.clear();
     }
-    if config.read_only {
-        role.capabilities.restrict_to_read_only();
-    }
+    config.restrict_role(adapter, &mut role)?;
     config.apply_role(adapter, &role.name, &role.capabilities)?;
     worker_folders::bind(&mut config, adapter, role.role, room, role_policy.trusted)?;
     // A `from_saved` job without saved work is refused before the call waits for a chair:
