@@ -4,8 +4,9 @@
 //! its result is dropped unless the chat it was started for is still the open one.
 
 use std::{
-    collections::HashMap,
-    io::Read,
+    collections::{HashMap, HashSet},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -20,14 +21,15 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use roomia_core::{
-    chat::{ChatItem, ChatKind},
+    chat::{ChatItem, ChatKind, ChatParseState, parse_line},
     jobs::Status,
     models::display_name,
     registry::RoomPaths,
     room::Room,
-    thread::{Thread, ThreadId},
+    thread::{Author, DeliveryState, Thread, ThreadId, Turn, TurnId},
     view,
 };
+use roomia_platform::fs::open_nofollow;
 
 use super::{
     RoomiaApp, Tab, hsla, motion,
@@ -45,7 +47,11 @@ use crate::state::{
     chair_reply::{self, ChairReply, Outgoing, Target},
     chat::{ChatSession, ChatState, MASK, SessionReadError, Who},
     chat_drafts::{DraftKey, SendId},
-    job_read::{ChatTail, ReadOutcome, reply_target_in, session_thread_in},
+    job_read::{
+        ChatTail, JobCommand, ReadOutcome, reply_target_in, retain_items, session_thread_in,
+    },
+    jobs::cancellable,
+    leader_chat::Earlier,
 };
 
 /// Base beat of the live read, before the hardware throttling of `poll_every`.
@@ -64,6 +70,8 @@ const PREVIEW_MESSAGES: usize = 4;
 const SLIDE_PX: f32 = 48.0;
 /// How long a toast stays.
 const TOAST: Duration = Duration::from_secs(5);
+/// Bytes of a log one "Load earlier" window holds.
+const EARLIER_BYTES: u64 = 512 * 1024;
 
 /// What the header shows, read once when the chat opens.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -172,11 +180,50 @@ pub(super) struct ChatController {
     moves: u64,
     toast: Option<(u64, String)>,
     toast_seq: u64,
+    /// The session's logs by job, oldest first, for reading earlier messages.
+    logs: Vec<(String, PathBuf)>,
+    /// The window with earlier messages; `state` keeps following the logs meanwhile.
+    history: Option<ChatState>,
+    /// An earlier page is being read.
+    loading: bool,
+    /// "Stop job" was pressed and waits for the person to confirm.
+    confirm_stop: bool,
+    /// The failed turn whose Resend offer was dismissed or used.
+    dismissed_turn: Option<TurnId>,
     /// The load and the live read. Dropping it ends them.
     _task: Option<Task<()>>,
 }
 
 impl ChatController {
+    fn visible(&self) -> &ChatState {
+        self.history.as_ref().unwrap_or(&self.state)
+    }
+
+    fn visible_mut(&mut self) -> &mut ChatState {
+        self.history.as_mut().unwrap_or(&mut self.state)
+    }
+
+    fn take_earlier(&mut self, page: Option<EarlierItems>) {
+        let Some(page) = page else {
+            self.visible_mut().earlier_history = false;
+            return;
+        };
+        let mut history = self.visible().prepend(Earlier {
+            items: page.items,
+            before: 0,
+        });
+        history.earlier_history = page.more;
+        self.history = Some(history);
+    }
+
+    /// The saved turns of the chat's own job.
+    fn own_thread(&self) -> Option<&Thread> {
+        self.state
+            .threads()
+            .iter()
+            .find(|thread| thread.id.as_str() == self.state.job_id)
+    }
+
     /// What the composer shows; `None` for a job that takes no reply.
     fn composer_reply(&self) -> Option<ChairReply> {
         composer_reply(self.target.as_ref())
@@ -214,7 +261,8 @@ impl ChatController {
         KeptView {
             expanded: self.state.expanded().clone(),
             scroll: -f32::from(self.scroll.offset().y),
-            follow: self.state.follow_tail,
+            // Earlier pages are not kept, so their scroll position means nothing later.
+            follow: self.state.follow_tail || self.history.is_some(),
             new_messages: self.state.new_messages,
             last_row: self.state.last_row(),
         }
@@ -239,6 +287,139 @@ fn composer_reply(target: Option<&Target>) -> Option<ChairReply> {
 
 fn in_conversation(target: &Target) -> bool {
     target.facts.conversation.is_some()
+}
+
+/// The turns still in the queue, oldest first. The job record can name a turn as running before
+/// the thread does, so only the newest `waiting` queued ones are offered.
+fn waiting_turns(thread: &Thread, waiting: usize) -> Vec<&Turn> {
+    let queued: Vec<&Turn> = thread
+        .turns
+        .iter()
+        .filter(|turn| turn.state == DeliveryState::Queued)
+        .collect();
+    let claimed = queued.len().saturating_sub(waiting);
+    queued.into_iter().skip(claimed).collect()
+}
+
+/// The newest unfinished turn, when it is the person's own and can be sent again.
+fn resendable<'a>(thread: &'a Thread, facts: &chair_reply::Facts) -> Option<&'a Turn> {
+    if facts.conversation.is_none() || !chair_reply::reply(facts).retry {
+        return None;
+    }
+    thread
+        .turns
+        .iter()
+        .rev()
+        .find(|turn| {
+            !matches!(
+                turn.state,
+                DeliveryState::Completed | DeliveryState::Cancelled
+            )
+        })
+        .filter(|turn| {
+            matches!(
+                turn.state,
+                DeliveryState::Failed | DeliveryState::Ambiguous
+            ) && matches!(turn.author, Author::Person)
+        })
+}
+
+/// What one "Load earlier" found.
+struct EarlierItems {
+    items: Vec<ChatItem>,
+    /// Something may still come before them.
+    more: bool,
+}
+
+/// Whether the offset of an item is a place in its job's log.
+fn from_log(item: &ChatItem) -> bool {
+    item.offset != u64::MAX
+        && !item
+            .event_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("task-") || id.starts_with("revision-"))
+}
+
+/// Blocking: the newest page of records that come before what `shown` holds of each log, from
+/// the newest job of the session that has any. `None` when there is nothing earlier.
+fn read_earlier(
+    logs: &[(String, PathBuf)],
+    agent: &str,
+    own: &str,
+    shown: &[ChatItem],
+) -> std::io::Result<Option<EarlierItems>> {
+    let mut first: HashMap<&str, u64> = HashMap::new();
+    for item in shown.iter().filter(|item| from_log(item)) {
+        let at = first.entry(item.job_id.as_str()).or_insert(item.offset);
+        *at = (*at).min(item.offset);
+    }
+    let ids: HashSet<&str> = shown
+        .iter()
+        .filter_map(|item| item.event_id.as_deref())
+        .collect();
+    for (index, (job_id, path)) in logs.iter().enumerate().rev() {
+        let mut file = match open_nofollow(path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        let mut end = first
+            .get(job_id.as_str())
+            .copied()
+            .unwrap_or(u64::MAX)
+            .min(len);
+        while end > 0 {
+            let from = end.saturating_sub(EARLIER_BYTES);
+            // One byte early to learn whether `from` begins a line.
+            let read_from = from.saturating_sub(1);
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(read_from))?;
+            (&mut file).take(end - read_from).read_to_end(&mut bytes)?;
+            let skip = if from == 0 {
+                0
+            } else {
+                bytes
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |newline| newline + 1)
+            };
+            if skip >= bytes.len() {
+                // Inside one record longer than the window: leave it out.
+                end = from;
+                continue;
+            }
+            let start = read_from + skip as u64;
+            let mut parse = ChatParseState::new(job_id.as_str());
+            let mut items = Vec::new();
+            let mut offset = start;
+            for line in bytes[skip..].split_inclusive(|&byte| byte == b'\n') {
+                let text = String::from_utf8_lossy(line);
+                let text = text.trim_end_matches('\n');
+                items.extend(parse_line(agent, &mut parse, text, offset));
+                offset += line.len() as u64;
+            }
+            if job_id != own {
+                scope_events(&mut items, job_id);
+            }
+            items.retain(|item| {
+                item.event_id
+                    .as_deref()
+                    .is_none_or(|id| !ids.contains(id))
+            });
+            if !items.is_empty() {
+                // Bounded like the live read; the next page reads what this one drops.
+                let mut page = Vec::new();
+                let cut = retain_items(&mut page, items).is_some();
+                return Ok(Some(EarlierItems {
+                    items: page,
+                    more: cut || start > 0 || index > 0,
+                }));
+            }
+            end = start;
+        }
+    }
+    Ok(None)
 }
 
 /// The line over the composer: what sending does when the turn does not simply start now.
@@ -865,6 +1046,11 @@ impl RoomiaApp {
             moves: generation,
             toast: None,
             toast_seq: 0,
+            logs: Vec::new(),
+            history: None,
+            loading: false,
+            confirm_stop: false,
+            dismissed_turn: None,
             _task: Some(task),
         });
         self.focus_pending = true;
@@ -998,6 +1184,11 @@ impl RoomiaApp {
         chat.state.set_session(loaded.session);
         chat.error = loaded.error;
         chat.reply = loaded.reply;
+        chat.logs = loaded
+            .logs
+            .iter()
+            .map(|log| (log.job_id.clone(), log.path.clone()))
+            .collect();
         let result = match loaded.meta {
             Ok(meta) => {
                 let status = chat.set_meta(&meta);
@@ -1045,10 +1236,23 @@ impl RoomiaApp {
         };
         let mut changed = retargeted || !beat.reset.is_empty();
         if let Some(thread) = beat.thread {
+            if let Some(history) = &mut chat.history {
+                changed |= history.set_thread(thread.clone());
+            }
             changed |= chat.state.set_thread(thread);
         }
         for job in &beat.reset {
             chat.state.forget_job(job);
+        }
+        if !beat.reset.is_empty() {
+            // The pages were read from a file that was replaced.
+            chat.history = None;
+            chat.loading = false;
+        }
+        if !beat.outcome.items.is_empty()
+            && let Some(history) = &mut chat.history
+        {
+            changed |= !std::mem::replace(&mut history.new_messages, true);
         }
         changed |= chat.state.apply(beat.outcome);
         let status = beat.meta.as_ref().and_then(|meta| chat.set_meta(meta));
@@ -1213,6 +1417,253 @@ impl RoomiaApp {
         }
     }
 
+    /// Sends the text of the failed `turn` again, as a new turn.
+    fn resend_chair_turn(&mut self, turn: TurnId, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        let (Some(key), Some(target)) = (chat.draft.clone(), chat.target.as_ref()) else {
+            return;
+        };
+        let Some(text) = chat
+            .own_thread()
+            .and_then(|thread| resendable(thread, &target.facts))
+            .filter(|failed| failed.id == turn)
+            .map(|failed| failed.text.clone())
+        else {
+            return;
+        };
+        if self.chair_replies.drafts.has_in_flight(&key) {
+            return;
+        }
+        let raise = chair_reply::reply(&target.facts).raises_limit.is_some();
+        let now = Utc::now().timestamp_micros();
+        let job_id = target.job_id.clone();
+        if let Some((id, out)) = self.chair_replies.start(&key, &job_id, &text, raise, now) {
+            chat.dismissed_turn = Some(turn);
+            self.deliver_chair_turn(key, id, out, cx);
+        }
+    }
+
+    /// Forgets the message whose outcome is unknown; it is not sent again.
+    fn dismiss_unconfirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        let Some(key) = chat.draft.as_ref() else {
+            return;
+        };
+        let id = self
+            .chair_replies
+            .unconfirmed(key, &chat.state.job_id)
+            .map(|send| send.id);
+        if let Some(id) = id {
+            self.chair_replies.drafts.dismiss(key, id);
+            cx.notify();
+        }
+    }
+
+    /// The confirmed "Stop job": cancels the chat's own job.
+    fn stop_chat_job(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        chat.confirm_stop = false;
+        let (room, job_id) = (chat.state.room.clone(), chat.state.job_id.clone());
+        if self.shell.selected() == Some(room.as_path()) {
+            self.run_job_command(JobCommand::Cancel, &job_id, cx);
+        }
+    }
+
+    fn cancel_chat_turn(&mut self, turn: TurnId, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        let (room, job_id) = (chat.state.room.clone(), chat.state.job_id.clone());
+        if self.shell.selected() == Some(room.as_path()) {
+            self.cancel_queued_turn(&job_id, turn, cx);
+        }
+    }
+
+    /// Makes the next beat of the open chat of `job_id` read its record and thread again.
+    pub(super) fn check_chat_now(&mut self, job_id: &str) {
+        if let Some(chat) = self.chat.as_mut()
+            && chat.state.job_id == job_id
+        {
+            chat.check_now = true;
+        }
+    }
+
+    fn load_earlier_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        if chat.loading {
+            return;
+        }
+        chat.loading = true;
+        let (room, job_id) = (chat.state.room.clone(), chat.state.job_id.clone());
+        let generation = chat.generation;
+        let (logs, agent) = (chat.logs.clone(), chat.info.agent.clone());
+        let shown = chat.visible().display_items();
+        cx.spawn(async move |this, cx| {
+            let read = {
+                let own = job_id.clone();
+                cx.background_executor()
+                    .spawn(async move { read_earlier(&logs, &agent, &own, &shown) })
+                    .await
+            };
+            let _ = this.update(cx, |app, cx| {
+                if !app.chat_accepts(&room, &job_id, generation) {
+                    return;
+                }
+                let Some(chat) = app.chat.as_mut() else {
+                    return;
+                };
+                // "Latest messages" was pressed meanwhile.
+                if !std::mem::take(&mut chat.loading) {
+                    return;
+                }
+                match read {
+                    Ok(page) => chat.take_earlier(page),
+                    Err(error) => {
+                        app.chat_toast(text::could_not_load_earlier(&error.to_string()), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What acts on the job over the composer: the stop question, a running or failed command,
+    /// the waiting turns, a failed turn and the way back from earlier pages.
+    fn chat_actions(&self, chat: &ChatController, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let job_id = chat.state.job_id.as_str();
+        let hide = chat.state.hide_content;
+        let running = self.jobs.running.as_deref() == Some(job_id);
+        let row = |text: String, color| {
+            div().flex().items_center().gap(px(s.pad_small)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(color))
+                    .child(SharedString::from(text)),
+            )
+        };
+        let shown = |text: &str| {
+            if hide {
+                MASK.to_owned()
+            } else {
+                text.lines().next().unwrap_or_default().to_owned()
+            }
+        };
+        let mut rows = Vec::new();
+        if chat
+            .history
+            .as_ref()
+            .is_some_and(|history| !history.new_messages)
+        {
+            rows.push(
+                div().flex().justify_center().child(
+                    button(theme, "chat-latest", text::latest(), false).on_click(cx.listener(
+                        |this, _, _, cx| this.chat_event(ChatEvent::ScrollToBottom, cx),
+                    )),
+                ),
+            );
+        }
+        if chat.confirm_stop && !running && chat.status.is_some_and(cancellable) {
+            rows.push(
+                row(text::stop_question(job_id), c.text)
+                    .child(
+                        button(theme, "chat-stop-confirm", text::stop_job(), true)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_chat_job(cx))),
+                    )
+                    .child(
+                        button(theme, "chat-stop-keep", text::keep_running(), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(chat) = this.chat.as_mut() {
+                                    chat.confirm_stop = false;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            );
+        }
+        if running {
+            rows.push(row(text::cancelling().to_owned(), c.muted));
+        }
+        if let Some(error) = self.jobs.command_error(job_id, Instant::now()) {
+            let error = if hide { MASK } else { error };
+            rows.push(row(error.to_owned(), c.warn));
+        }
+        if let (Some(thread), Some(target)) = (chat.own_thread(), chat.target.as_ref()) {
+            for turn in waiting_turns(thread, target.facts.queued_turns) {
+                let id = turn.id;
+                rows.push(
+                    row(text::waiting_turn(&shown(&turn.text)), c.muted).when(!running, |el| {
+                        el.child(
+                            button(
+                                theme,
+                                ElementId::NamedInteger("chat-cancel-turn".into(), id.0),
+                                text::cancel_turn(),
+                                false,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.cancel_chat_turn(id, cx)),
+                            ),
+                        )
+                    }),
+                );
+            }
+            if let Some(turn) = resendable(thread, &target.facts)
+                .filter(|turn| chat.dismissed_turn != Some(turn.id))
+            {
+                let id = turn.id;
+                rows.push(
+                    row(text::not_answered(&shown(&turn.text)), c.warn)
+                        .child(
+                            button(theme, "chat-resend", text::resend(), false).on_click(
+                                cx.listener(move |this, _, _, cx| this.resend_chair_turn(id, cx)),
+                            ),
+                        )
+                        .child(
+                            button(theme, "chat-resend-dismiss", text::dismiss(), false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(chat) = this.chat.as_mut() {
+                                        chat.dismissed_turn = Some(id);
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        ),
+                );
+            }
+        }
+        (!rows.is_empty()).then(|| {
+            div()
+                .id("chat-actions")
+                .flex_none()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .px(px(s.pad))
+                .pt(px(s.pad_small))
+                .children(rows)
+                .into_any_element()
+        })
+    }
+
     fn deliver_chair_turn(
         &mut self,
         key: DraftKey,
@@ -1292,6 +1743,11 @@ impl RoomiaApp {
                             button(theme, "chair-send-again", text::send_again(), false)
                                 .on_click(cx.listener(|this, _, _, cx| this.retry_chair_turn(cx))),
                         )
+                        .child(
+                            button(theme, "chair-dismiss", text::dismiss(), false).on_click(
+                                cx.listener(|this, _, _, cx| this.dismiss_unconfirmed(cx)),
+                            ),
+                        )
                 }))
                 .children(hint.map(|text| div().flex().child(line(text, c.muted))))
                 .children(chat.editor.clone())
@@ -1326,6 +1782,9 @@ impl RoomiaApp {
         let hide = self.previews.toggle_hide_content();
         if let Some(chat) = self.chat.as_mut() {
             chat.state.hide_content = hide;
+            if let Some(history) = &mut chat.history {
+                history.hide_content = hide;
+            }
         }
         self.leader_chats.set_hide_content(hide);
     }
@@ -1349,15 +1808,20 @@ impl RoomiaApp {
         };
         match event {
             ChatEvent::ToggleRow(id) => {
-                chat.state.toggle(&id);
+                chat.visible_mut().toggle(&id);
                 cx.notify();
             }
             ChatEvent::ScrollToBottom => {
+                chat.history = None;
+                chat.loading = false;
                 chat.state.follow();
                 chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
             ChatEvent::Scrolled => {
+                if chat.history.is_some() {
+                    return;
+                }
                 let before = (chat.state.follow_tail, chat.state.new_messages);
                 report_scroll(&mut chat.state, &chat.scroll);
                 if before != (chat.state.follow_tail, chat.state.new_messages) {
@@ -1365,15 +1829,10 @@ impl RoomiaApp {
                 }
             }
             ChatEvent::Back => self.close_chat(cx),
-            ChatEvent::LoadEarlier => {
-                // The reader keeps the window it started with, so there is nothing more to read.
-                self.chat_toast(text::log_truncated().into(), cx);
-            }
+            ChatEvent::LoadEarlier => self.load_earlier_messages(cx),
             ChatEvent::StopJob => {
-                // The cancel question lives on the chair tile, which the chat covers: name the job
-                // and leave Cancel on the Jobs tab as the way.
-                let text = text::cancel_in_jobs_tab(&chat.state.job_id);
-                self.chat_toast(text, cx);
+                chat.confirm_stop = true;
+                cx.notify();
             }
             ChatEvent::Open(_) => {}
             ChatEvent::ToggleHideContent => {}
@@ -1472,6 +1931,8 @@ impl RoomiaApp {
             agent: &chat.info.agent,
             role: &chat.info.role,
             elapsed_secs: chat.elapsed_secs,
+            stoppable: chat.status.is_some_and(cancellable)
+                && self.jobs.running.as_deref() != Some(chat.state.job_id.as_str()),
         };
         let c = &theme.colors;
         let view = div()
@@ -1490,7 +1951,7 @@ impl RoomiaApp {
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.chat_key(event, cx)),
                 )
             })
-            .child(chat_header(&ctx, &chat.state, &header))
+            .child(chat_header(&ctx, chat.visible(), &header))
             .children(
                 Some(read_notices(
                     chat.error.as_deref(),
@@ -1513,7 +1974,8 @@ impl RoomiaApp {
                         .children(notices.into_iter().map(SharedString::from))
                 }),
             )
-            .child(chat_body(&ctx, &chat.state, &chat.scroll))
+            .child(chat_body(&ctx, chat.visible(), &chat.scroll))
+            .children(self.chat_actions(chat, cx))
             .children(self.chair_composer(chat, cx))
             .children(chat.toast.as_ref().map(|(_, text)| {
                 div()
@@ -1652,19 +2114,56 @@ mod text {
         t("chat.send_again", "Send again")
     }
 
-    pub fn log_truncated() -> &'static str {
+    pub fn could_not_load_earlier(error: &str) -> String {
         t(
-            "chat.log_truncated",
-            "Only the last part of a long log is kept; the full log is in the job folder",
+            "chat.could_not_load_earlier",
+            "Could not load earlier messages: {error}",
         )
+        .replace("{error}", error)
     }
 
-    pub fn cancel_in_jobs_tab(job_id: &str) -> String {
+    pub fn latest() -> &'static str {
+        t("chat.latest", "Latest messages")
+    }
+
+    pub fn stop_question(job_id: &str) -> String {
         t(
-            "chat.cancel_in_jobs_tab",
-            "Job {job_id} can be cancelled from the Jobs tab",
+            "chat.stop_question",
+            "Stop job {job_id}? Messages still waiting are cancelled too.",
         )
         .replace("{job_id}", job_id)
+    }
+
+    pub fn stop_job() -> &'static str {
+        t("chat.stop_job", "Stop job")
+    }
+
+    pub fn keep_running() -> &'static str {
+        t("chat.keep_running", "Keep running")
+    }
+
+    pub fn cancelling() -> &'static str {
+        t("chat.cancelling", "Cancelling…")
+    }
+
+    pub fn waiting_turn(message: &str) -> String {
+        t("chat.waiting_turn", "Waiting: {message}").replace("{message}", message)
+    }
+
+    pub fn cancel_turn() -> &'static str {
+        t("chat.cancel_turn", "Cancel message")
+    }
+
+    pub fn not_answered(message: &str) -> String {
+        t("chat.not_answered", "Not answered: {message}").replace("{message}", message)
+    }
+
+    pub fn resend() -> &'static str {
+        t("chat.resend", "Resend")
+    }
+
+    pub fn dismiss() -> &'static str {
+        t("chat.dismiss", "Dismiss")
     }
 }
 
@@ -2058,6 +2557,90 @@ mod tests {
         assert!(loaded.error.is_some());
         assert_eq!(loaded.logs.len(), 1);
         assert_eq!(loaded.logs[0].job_id, "j0001");
+    }
+
+    #[test]
+    fn cancelling_the_exact_queued_turn_keeps_the_others_and_the_replies() {
+        use roomia_core::{
+            jobs::Jobs,
+            thread::{NewTurn, OperationId},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_room(dir.path());
+        write_job(&path, "done", CONVERSATION);
+        let id = ThreadId::new("j0002").unwrap();
+        for (operation, author, state) in [
+            ("reply", Author::Agent, DeliveryState::Completed),
+            ("first", Author::Person, DeliveryState::Queued),
+            ("second", Author::Person, DeliveryState::Queued),
+            ("third", Author::Person, DeliveryState::Queued),
+        ] {
+            let turn = NewTurn {
+                operation: OperationId::new(operation).unwrap(),
+                author,
+                text: operation.into(),
+                state,
+                strict: false,
+                job: Some("j0002".into()),
+            };
+            Thread::append(&path, &id, turn, Utc::now()).unwrap();
+        }
+        let load_thread = || Thread::load(&path, &id).unwrap().unwrap();
+        let texts = |thread: &Thread, waiting| -> Vec<String> {
+            waiting_turns(thread, waiting)
+                .iter()
+                .map(|turn| turn.text.clone())
+                .collect()
+        };
+        let before = load_thread();
+        assert_eq!(texts(&before, 3), ["first", "second", "third"]);
+        // The oldest is already claimed by the runner: it is not offered.
+        assert_eq!(texts(&before, 2), ["second", "third"]);
+
+        let second = waiting_turns(&before, 3)[1].id;
+        let command = super::super::jobs::cancel_turn_command(
+            Path::new("roomia"),
+            &path,
+            "j0002",
+            second,
+        );
+        let args: Vec<_> = command.get_args().skip(2).collect();
+        assert_eq!(args, ["jobs", "cancel", "j0002", &second.0.to_string()]);
+
+        let room = crate::state::read::open_room(&path, &RoomPaths::read()).unwrap();
+        Jobs::new(&room).cancel_turn("j0002", second).unwrap();
+        let after = load_thread();
+        assert_eq!(texts(&after, 2), ["first", "third"]);
+        assert_eq!(after.turns[0].state, DeliveryState::Completed);
+        assert_eq!(after.turns[0].text, "reply");
+        assert_eq!(after.turns[2].state, DeliveryState::Cancelled);
+    }
+
+    #[test]
+    fn earlier_records_are_read_only_from_before_what_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.log");
+        let line = |id: &str| {
+            format!(
+                r#"{{"type":"item.completed","item":{{"id":"{id}","type":"agent_message","text":"{id}"}}}}"#
+            )
+        };
+        let (old, new) = (line("item_0"), line("item_1"));
+        std::fs::write(&path, format!("{old}\n{new}\n")).unwrap();
+        let logs = [("j".to_owned(), path)];
+        let mut parse = ChatParseState::new("j");
+        let shown = parse_line("codex", &mut parse, &new, old.len() as u64 + 1);
+
+        let page = read_earlier(&logs, "codex", "j", &shown).unwrap().unwrap();
+        assert!(!page.more);
+        assert!(page.items.iter().all(|item| item.offset == 0));
+        assert!(!page.items.is_empty());
+        assert!(
+            read_earlier(&logs, "codex", "j", &page.items)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
