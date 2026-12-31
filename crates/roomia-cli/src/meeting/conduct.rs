@@ -46,8 +46,8 @@ const POLL: Duration = Duration::from_secs(2);
 const LEADER_WAIT: Duration = Duration::from_secs(30 * 60);
 
 // The parts of a question, in bytes. Together they stay below `leader_input::MAX_TEXT_BYTES`.
-const MAX_TOPIC: usize = 8 * 1024;
-const MAX_REMARK: usize = 10 * 1024;
+pub(super) const MAX_TOPIC: usize = 8 * 1024;
+pub(super) const MAX_REMARK: usize = 10 * 1024;
 const MAX_REMARKS: usize = 40 * 1024;
 const MAX_REASON: usize = 1024;
 
@@ -664,12 +664,19 @@ fn said(meeting: &Meeting) -> String {
             )
         })
         .map_or(0, |last| last + 1);
+    remarks(
+        events[heard..]
+            .iter()
+            .rev()
+            .filter_map(|event| remark(meeting, None, event)),
+    )
+}
+
+/// Bound the discussion for either reader, taking the newest entries first.
+pub(super) fn remarks(newest: impl Iterator<Item = String>) -> String {
     let mut entries = Vec::new();
     let mut size = 0;
-    for event in events[heard..].iter().rev() {
-        let Some(entry) = remark(meeting, None, event) else {
-            continue;
-        };
+    for entry in newest {
         let entry = format!("{}\n\n", cut(entry.trim_end(), MAX_REMARK));
         size += entry.len();
         if size > MAX_REMARKS {
@@ -698,8 +705,10 @@ pub(super) fn cut(text: &str, max: usize) -> String {
 }
 
 /// Refuses an answer to a question that the meeting no longer waits on.
-fn check_current(store: &Store, room: &Path, meeting: &Meeting, id: &str) -> Result<()> {
+fn check_current(store: &Store, meeting: &Meeting, id: &str) -> Result<()> {
     ensure!(meeting.phase().is_some(), "the meeting is not running");
+    // The prefix binds the request to this meeting and its last event. The
+    // rendered question can change across upgrades or a move of the room.
     let request = newest(store, &id_prefix(meeting))?
         .filter(|newest| newest.id == id)
         .with_context(|| {
@@ -717,11 +726,6 @@ fn check_current(store: &Store, room: &Path, meeting: &Meeting, id: &str) -> Res
             "the check belongs to another leader session"
         );
     }
-    ensure!(
-        // As asked: a time limit that ran out since is `apply`'s to enforce.
-        request.text == request_text(room, meeting, id, request.created),
-        "the meeting changed after question {id}"
-    );
     Ok(())
 }
 
@@ -764,11 +768,11 @@ fn store_decision(
         store.acknowledge(id, from, now)?;
         return Ok(saved);
     }
-    check_current(&store, room, &saved, id)?;
+    check_current(&store, &saved, id)?;
     // Refuses another session. An answer proves receipt.
     store.acknowledge(id, from, now)?;
     let (meeting, ()) = Meeting::update(room, meeting, now, |meeting| {
-        check_current(&store, room, meeting, id)?;
+        check_current(&store, meeting, id)?;
         apply(meeting, id, decision, now)
     })?;
     Ok(meeting)
@@ -1149,6 +1153,8 @@ mod tests {
         let unsure = ask_again()?;
         assert_eq!(unsure.id, asked);
         assert!(standing(&unsure).contains("not sent again"));
+        let answered = decide(room, &id, &asked, r#"{"message":"Open."}"#)?;
+        assert_eq!(answered.phase(), Some(Phase::Guest(1)));
         assert_eq!(store.requests()?.len(), 1);
         Ok(())
     }
