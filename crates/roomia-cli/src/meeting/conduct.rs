@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     leader_input::{self, Delivery, Outcome, Reach, Request, State, Store, Target},
     meeting::{
-        Actor, Meeting, NewTurn, Speaker, Status, TurnKind,
+        Actor, Meeting, NewTurn, Speaker, Status, Step as PlanStep, TurnKind,
         events::{EventKind, HandAction},
         hands::{HandDecision, HandState},
         priority::NextAction,
@@ -51,6 +51,9 @@ const MAX_REMARK: usize = 10 * 1024;
 const MAX_REMARKS: usize = 40 * 1024;
 const MAX_REASON: usize = 1024;
 
+/// How a conclusion carries a plan.
+const PLAN_HELP: &str = r#"With "next": "conclude" you may add a "plan" for the person to approve or reject: {"decision": "Ship the preview.", "steps": [{"text": "Write the notes.", "owner": "leader"}]}. An owner is "leader", "person" or a guest by seat, such as {"guest": 1}; leave it out when nobody has the step yet. The plan starts no work, and the plan of an incomplete meeting cannot be approved."#;
+
 /// The leader's answer to one question.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,41 @@ struct Decision {
     check: Option<checks::CheckReport>,
     #[serde(default)]
     next: Option<Next>,
+    /// What a conclusion puts up for the person's approval.
+    #[serde(default)]
+    plan: Option<PlanAnswer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanAnswer {
+    decision: String,
+    #[serde(default)]
+    steps: Vec<StepAnswer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepAnswer {
+    text: String,
+    #[serde(default)]
+    owner: Option<Speaker>,
+}
+
+impl PlanAnswer {
+    fn decision(&self) -> &str {
+        self.decision.trim()
+    }
+
+    fn steps(&self) -> Vec<PlanStep> {
+        self.steps
+            .iter()
+            .map(|step| PlanStep {
+                text: step.text.trim().to_owned(),
+                owner: step.owner,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -273,7 +311,10 @@ pub(super) fn decide_command(room: &Room, meeting: &str, request: &str) -> Resul
         serde_json::from_str(&read_answer()?).context("the decision is not valid JSON")?;
     let decided = store_decision(room.path(), meeting, request, &from, &decision, Utc::now())?;
     Ok(if decided.phase().is_none() {
-        format!("Recorded. Meeting {meeting} is concluded.")
+        let plan = decided.plan().map_or_else(String::new, |plan| {
+            format!(" Its plan is version {}.", plan.version)
+        });
+        format!("Recorded. Meeting {meeting} is concluded.{plan}")
     } else {
         format!(
             "Recorded. If you conduct this meeting from your own session, go on with: roomia --room {} {} conduct {meeting}",
@@ -488,6 +529,7 @@ fn request_text(room: &Path, meeting: &Meeting, id: &str, now: DateTime<Utc>) ->
          {task}\n\n\
          \"message\" is always required: the whole meeting reads it. You may conclude at any time \
          with \"next\": \"conclude\"; before the end of a round the meeting is kept as incomplete.\n\n\
+         {PLAN_HELP}\n\n\
          Answer with this command, with your decision in place of the example:\n\n\
          roomia --room {} {} decide {} {id} <<'JSON'\n{example}\nJSON",
         meeting.id(),
@@ -683,7 +725,31 @@ fn check_current(store: &Store, room: &Path, meeting: &Meeting, id: &str) -> Res
     Ok(())
 }
 
-/// Records the decision of the session `from` on question `id`: all of it, or nothing.
+/// Whether `decision` is the conclusion that ended `meeting`, sent again. Its message is then the
+/// last event, and the plan is the one it brought, answered or not.
+fn is_recorded_conclusion(meeting: &Meeting, id: &str, decision: &Decision) -> bool {
+    let said = EventKind::Speaker {
+        speaker: Speaker::Leader,
+        text: decision.message.trim().to_owned(),
+    };
+    let same_plan = match (meeting.plan(), &decision.plan) {
+        (Some(saved), Some(sent)) => {
+            saved.decision == sent.decision() && saved.steps == sent.steps()
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    meeting.status() == Status::Concluded
+        && decision.next == Some(Next::Conclude)
+        && same_plan
+        && meeting
+            .events()
+            .last()
+            .is_some_and(|event| event.id == format!("{id}.message") && event.kind == said)
+}
+
+/// Records the decision of the session `from` on question `id`: all of it, or nothing. The same
+/// conclusion sent again succeeds and changes nothing.
 fn store_decision(
     room: &Path,
     meeting: &str,
@@ -693,7 +759,12 @@ fn store_decision(
     now: DateTime<Utc>,
 ) -> Result<Meeting> {
     let store = Store::new(room);
-    check_current(&store, room, &Meeting::load(room, meeting)?, id)?;
+    let saved = Meeting::load(room, meeting)?;
+    if is_recorded_conclusion(&saved, id, decision) {
+        store.acknowledge(id, from, now)?;
+        return Ok(saved);
+    }
+    check_current(&store, room, &saved, id)?;
     // Refuses another session. An answer proves receipt.
     store.acknowledge(id, from, now)?;
     let (meeting, ()) = Meeting::update(room, meeting, now, |meeting| {
@@ -710,6 +781,10 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
     ensure!(
         conclude || !meeting.time_is_up(now),
         "the time limit is spent: set \"next\" to \"conclude\""
+    );
+    ensure!(
+        conclude || decision.plan.is_none(),
+        "a plan comes with the conclusion: set \"next\" to \"conclude\" or leave out \"plan\""
     );
     let pending = meeting.has_pending_priority();
     let phase = meeting.phase();
@@ -803,6 +878,10 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
     };
     meeting.speak(&format!("{id}.message"), turn, now)?;
     if conclude {
+        // Before the end, so the minutes written then include it.
+        if let Some(plan) = &decision.plan {
+            meeting.propose_plan(plan.decision(), plan.steps())?;
+        }
         meeting.conclude_rounds(Actor::Leader, now)?;
     }
     // Declining the last finish request can leave a hand review or round decision next.
@@ -819,7 +898,7 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
-    use roomia_core::meeting::{Guest, Limits, Seat, Setup, Status};
+    use roomia_core::meeting::{Approval, Guest, Limits, Seat, Setup, Status};
 
     use super::*;
 
@@ -1457,6 +1536,84 @@ mod tests {
             decide(room, &id, &request.id, done)?.status(),
             Status::Concluded
         );
+        Ok(())
+    }
+
+    /// A meeting whose only open question is the one after a complete round 1.
+    fn round_over(room: &Path) -> Result<(String, Request)> {
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        decide(room, &id, &opening.id, r#"{"message": "Open."}"#)?;
+        reply(room, &id, 1, "Point.")?;
+        reply(room, &id, 2, "Point.")?;
+        let last = question(room, &id)?;
+        Ok((id, last))
+    }
+
+    #[test]
+    fn a_retried_conclusion_keeps_its_one_plan_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let (id, request) = round_over(room)?;
+        assert!(request.text.contains(r#"{"guest": 1}"#));
+        let done = r#"{"message": "Done.", "next": "conclude", "plan": {
+            "decision": " Ship a preview. ",
+            "steps": [{"text": "Test it.", "owner": {"guest": 2}}, {"text": "Announce it."}]}}"#;
+        let saved = decide(room, &id, &request.id, done)?;
+        assert_eq!(saved.status(), Status::Concluded);
+        assert!(!saved.incomplete());
+        let plan = saved.plan().context("missing plan")?;
+        assert_eq!((plan.version, plan.approval), (1, Approval::Pending));
+        assert_eq!(plan.decision, "Ship a preview.");
+        assert_eq!(plan.steps[0].owner, Some(Speaker::Guest(2)));
+        assert_eq!(plan.steps[1].owner, None);
+        assert!(saved.minutes().contains("Ship a preview."));
+
+        assert_eq!(decide(room, &id, &request.id, done)?, saved);
+        let decision = serde_json::from_str(done)?;
+        let other = leader("other");
+        assert!(store_decision(room, &id, &request.id, &other, &decision, Utc::now()).is_err());
+        for changed in [
+            r#"{"message": "Done.", "next": "conclude"}"#,
+            r#"{"message": "Done.", "next": "conclude", "plan": {"decision": "Wait."}}"#,
+        ] {
+            assert!(
+                decide(room, &id, &request.id, changed).is_err(),
+                "{changed}"
+            );
+        }
+        assert_eq!(Meeting::load(room, &id)?, saved);
+
+        // A late retry leaves the person's answer alone.
+        let (answered, ()) = Meeting::update(room, &id, Utc::now(), |meeting| {
+            meeting.answer_plan(Actor::Person, 1, true, Utc::now())
+        })?;
+        assert_eq!(decide(room, &id, &request.id, done)?, answered);
+        assert_eq!(Meeting::load(room, &id)?, answered);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_with_an_invalid_owner_records_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let (id, request) = round_over(room)?;
+        let before = Meeting::load(room, &id)?;
+        for owner in [r#"{"guest": 3}"#, r#""roomia""#, r#""somebody""#] {
+            let wrong = format!(
+                r#"{{"message": "Done.", "next": "conclude", "plan": {{
+                    "decision": "Ship.", "steps": [{{"text": "Test it.", "owner": {owner}}}]}}}}"#
+            );
+            assert!(decide(room, &id, &request.id, &wrong).is_err(), "{owner}");
+        }
+        let early = r#"{"message": "More.", "next": "round", "plan": {"decision": "Ship."}}"#;
+        assert!(decide(room, &id, &request.id, early).is_err());
+        assert_eq!(Meeting::load(room, &id)?, before);
+
+        let right = r#"{"message": "Done.", "next": "conclude", "plan": {
+            "decision": "Ship.", "steps": [{"text": "Test it.", "owner": "person"}]}}"#;
+        let saved = decide(room, &id, &request.id, right)?;
+        assert_eq!(saved.plan().context("missing plan")?.version, 1);
         Ok(())
     }
 

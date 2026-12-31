@@ -506,6 +506,7 @@ impl Meeting {
             "the plan is already approved"
         );
         ensure!(!decision.trim().is_empty(), "the plan has no decision");
+        self.check_steps(&steps)?;
         let generated = self.has_generated_minutes();
         self.plan_version = self
             .plan_version
