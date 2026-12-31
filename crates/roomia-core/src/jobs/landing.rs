@@ -1015,7 +1015,7 @@ impl Jobs {
             return run();
         }
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
-        with_output(id, log, false, run)
+        with_output(Some(self), id, log, false, run)
     }
 
     /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.

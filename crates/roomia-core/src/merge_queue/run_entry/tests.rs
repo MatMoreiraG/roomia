@@ -98,6 +98,7 @@ fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
             timed_out,
             killed,
             low_memory,
+            ceiling_hit: None,
             retried: false,
             first_failure: None,
             excerpt: String::new(),
@@ -106,6 +107,16 @@ fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
         }],
         covered: Vec::new(),
     }
+}
+
+#[test]
+fn a_gate_reports_its_ceiling_even_when_the_host_has_memory() {
+    let mut run = run_of(true, false, false);
+    run.commands[0].ceiling_hit =
+        Some("gate stopped after exceeding the 512 MiB memory ceiling".into());
+    let reason = out_of_memory_reason(&run, "abc12").unwrap();
+    assert!(reason.contains("512 MiB memory ceiling"));
+    assert!(reason.contains("roomia merge retry abc12"));
 }
 
 #[test]

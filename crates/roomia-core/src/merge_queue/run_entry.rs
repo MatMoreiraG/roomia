@@ -10,6 +10,11 @@ pub(super) fn hold_gate(free: Option<u64>, floor: u64, held_slots: usize) -> boo
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
 /// under the floor, in plain words; `None` for any other failure (issue 245).
 pub(super) fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
+    if let Some(reason) = run.commands.iter().find_map(|cmd| cmd.ceiling_hit.as_ref()) {
+        return Some(format!(
+            "{reason}. Nothing landed. Retry with roomia merge retry {id}"
+        ));
+    }
     run.out_of_memory().then(|| {
         format!(
             "out of memory while the gate ran; retry with roomia merge retry {id}; nothing landed"

@@ -590,6 +590,7 @@ impl<'a> GateProgress<'a> {
         };
         let jobs = Jobs::new(self.room);
         let quick_timeout = plan.quick_timeout;
+        let records = jobs.gate_records(self.ids());
         let run = test_runner::run_plan(
             checkout,
             plan,
@@ -616,6 +617,7 @@ impl<'a> GateProgress<'a> {
             },
             |reason| self.phase(reason),
         );
+        drop(records);
         self.phase("merging");
         for command in &run.commands {
             if let Some(first) = &command.first_failure {
