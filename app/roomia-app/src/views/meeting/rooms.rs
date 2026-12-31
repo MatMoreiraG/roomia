@@ -1,12 +1,15 @@
 //! Planning room list and overview: a left rail listing "All rooms" and each configured room slot,
 //! paired with the overview page on the right ("In progress" and "Recent minutes").
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, LineCap,
-    LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, SharedString,
+    AnyElement, Context, Div, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent,
+    LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, SharedString,
     StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, relative,
 };
@@ -17,7 +20,7 @@ use roomia_core::meeting::{
 
 use super::super::{
     RoomiaApp, hsla,
-    widgets::{Icon, agent_icon, button, icon, note, wrapped_tip},
+    widgets::{Icon, agent_icon, button, disabled, icon, note, wrapped_tip},
 };
 use crate::{
     state::icon_style,
@@ -31,6 +34,13 @@ use crate::{
 const RAIL_WIDTH_FRACTION: f32 = 0.20;
 const RAIL_MIN_WIDTH: f32 = 124.0;
 const OVERVIEW_MAX_WIDTH: f32 = 800.0;
+const RECENT_PAGE: usize = 20;
+
+/// The page of recent minutes shown for each workspace room, from 0.
+#[derive(Default)]
+struct RecentPages(HashMap<PathBuf, usize>);
+
+impl Global for RecentPages {}
 
 impl RoomiaApp {
     /// Renders the Planning room rail on the left and the active Planning page on the right.
@@ -512,7 +522,10 @@ impl RoomiaApp {
                     .flex_none()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
-                    .child(words::slots_available(available, total)),
+                    // An unreadable room list has no slots to count.
+                    .when(total > 0, |el| {
+                        el.child(words::slots_available(available, total))
+                    }),
             );
 
         // Nothing is known about the rooms before the first read.
@@ -570,7 +583,13 @@ impl RoomiaApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.))
                         .text_color(hsla(c.text))
-                        .child(words::in_progress(live_count)),
+                        .child(words::in_progress()),
+                )
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(live_count.to_string()),
                 ),
         );
 
@@ -645,7 +664,15 @@ impl RoomiaApp {
         if recent.is_empty() {
             recent_section = recent_section.child(note(theme, words::no_recent_minutes()));
         } else {
-            for (index, meeting) in recent.into_iter().enumerate() {
+            let count = recent.len();
+            let page = cx
+                .try_global::<RecentPages>()
+                .and_then(|pages| pages.0.get(room).copied())
+                .unwrap_or(0)
+                .min((count - 1) / RECENT_PAGE);
+            let first = page * RECENT_PAGE;
+            let last = count.min(first + RECENT_PAGE);
+            for (index, meeting) in recent.into_iter().enumerate().take(last).skip(first) {
                 let meta = match meeting.slot() {
                     Some(slot_name) => words::slot_ended(slot_name),
                     None => words::ended().to_owned(),
@@ -667,6 +694,32 @@ impl RoomiaApp {
                             cx.notify();
                         }
                     })),
+                );
+            }
+            if count > RECENT_PAGE {
+                let newer = self.recent_page_button(
+                    room,
+                    "planning-recent-newer",
+                    words::newer(),
+                    page.checked_sub(1),
+                    cx,
+                );
+                let older = self.recent_page_button(
+                    room,
+                    "planning-recent-older",
+                    words::older(),
+                    (last < count).then_some(page + 1),
+                    cx,
+                );
+                recent_section = recent_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(s.pad_small))
+                        .child(newer)
+                        .child(note(theme, words::page_range(first + 1, last, count)))
+                        .child(older),
                 );
             }
         }
@@ -750,6 +803,34 @@ impl RoomiaApp {
             .overflow_y_scroll()
             .child(content)
             .into_any_element()
+    }
+
+    /// A button that shows page `target` of the recent minutes, disabled without one.
+    fn recent_page_button(
+        &self,
+        room: &Path,
+        id: &str,
+        label: &'static str,
+        target: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = &self.theme;
+        let element = button(
+            theme,
+            SharedString::from(format!("{id}-{}", room.display())),
+            label,
+            false,
+        );
+        let Some(target) = target else {
+            return disabled(element, theme, false);
+        };
+        let room = room.to_owned();
+        element.on_click(cx.listener(move |_, _, _, cx| {
+            cx.default_global::<RecentPages>()
+                .0
+                .insert(room.clone(), target);
+            cx.notify();
+        }))
     }
 }
 
@@ -1130,8 +1211,20 @@ mod words {
     pub fn new_meeting() -> &'static str {
         t("meeting.new_meeting", "New meeting")
     }
-    pub fn in_progress(count: usize) -> String {
-        t("meeting.in_progress", "In progress ({count})").replace("{count}", &count.to_string())
+    pub fn in_progress() -> &'static str {
+        t("meeting.in_progress_title", "In progress")
+    }
+    pub fn newer() -> &'static str {
+        t("meeting.recent_newer", "Newer")
+    }
+    pub fn older() -> &'static str {
+        t("meeting.recent_older", "Older")
+    }
+    pub fn page_range(first: usize, last: usize, total: usize) -> String {
+        t("meeting.recent_range", "{first}–{last} of {total}")
+            .replace("{first}", &first.to_string())
+            .replace("{last}", &last.to_string())
+            .replace("{total}", &total.to_string())
     }
     pub fn none_in_progress() -> &'static str {
         t("meeting.none_in_progress", "No meetings in progress.")

@@ -1,15 +1,20 @@
 //! Meeting records (plan row M32): a concluded or archived meeting's minutes, rendered from
-//! [`Meeting::generate_minutes`], its spending, and resume where [`Meeting::resume`] still
-//! allows it. Plan approval has no flow in the core yet, so the view offers no approval control.
+//! [`Meeting::generate_minutes`], and its plan, on separate pages. The plan page approves a
+//! pending plan; resume is offered where [`Meeting::resume`] still allows it.
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, Context, Div, Font, FontWeight, Global, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
-use roomia_core::meeting::{Actor, Meeting, Status};
+use roomia_core::meeting::{
+    Actor, Approval, Meeting, Speaker, Status, events::EventKind, plan, slots::Rooms,
+};
 
 use super::{
     super::{
@@ -18,10 +23,19 @@ use super::{
     },
     spending,
 };
-use crate::state::meeting::{Operation, PlanningTab};
+use crate::{
+    state::meeting::{ArchiveSection, Operation, PlanningTab},
+    theme::Theme,
+};
+
+/// Plan approvals by workspace room and meeting ID: `None` while in flight, else the failure.
+#[derive(Default)]
+struct PlanApprovals(HashMap<(PathBuf, String), Option<String>>);
+
+impl Global for PlanApprovals {}
 
 impl RoomiaApp {
-    /// The records page of a concluded or archived meeting: its minutes, spending and resume.
+    /// The records page of a concluded or archived meeting: its minutes and spending, or its plan.
     pub(super) fn planning_records_view(
         &self,
         room: &Path,
@@ -66,13 +80,32 @@ impl RoomiaApp {
                     .text_color(hsla(c.faint))
                     .child(words::status(status, meeting.round())),
             );
-        if meeting.incomplete() {
+        let proposal = meeting.plan();
+        let on_plan = proposal.is_some()
+            && self
+                .meetings
+                .tab(room)
+                .is_some_and(|tab| tab.archive_section() == ArchiveSection::Plan);
+        if proposal.is_some() {
+            let (label, target) = if on_plan {
+                (words::minutes(), ArchiveSection::Minutes)
+            } else {
+                (words::review_plan(), ArchiveSection::Plan)
+            };
+            let room_section = room.to_owned();
             header = header.child(
-                div()
-                    .flex_none()
-                    .text_size(px(12.))
-                    .text_color(hsla(c.warn))
-                    .child(words::incomplete()),
+                button(
+                    theme,
+                    SharedString::from(format!("planning-records-section-{}", room.display())),
+                    label,
+                    !on_plan,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(tab) = this.meetings.tab_mut(&room_section) {
+                        tab.set_archive_section(target);
+                        cx.notify();
+                    }
+                })),
             );
         }
 
@@ -84,16 +117,115 @@ impl RoomiaApp {
             .py(px(20.))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(minutes_body(
-                theme,
-                &self.fonts.mono,
-                &meeting.generate_minutes(),
-            ));
+            .gap(px(14.));
+        if on_plan && let Some(proposal) = proposal {
+            let title = match proposal.approval {
+                Approval::Pending => words::draft_plan(),
+                Approval::Approved => words::approved_plan(),
+                Approval::Rejected => words::rejected_plan(),
+            };
+            column = column.child(
+                div()
+                    .text_size(px(s.h2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(title),
+            );
+        }
+        column = column.child(decision_block(theme, meeting));
 
-        column = column.child(spending::block(theme, meeting));
+        let inputs = meeting.priority_inputs();
+        if !inputs.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(section_title(theme, words::your_priority()))
+                    .children(inputs.into_iter().map(|input| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .border_l_2()
+                            .border_color(hsla(c.accent_2))
+                            .text_color(hsla(c.text))
+                            .child(input.text)
+                    })),
+            );
+        }
 
-        if PlanningTab::is_resumable(meeting) {
+        if on_plan && let Some(proposal) = proposal {
+            for (index, step) in proposal.steps.iter().enumerate() {
+                let number = format!("{:02}", index + 1);
+                let label = match step.owner {
+                    Some(owner) => format!("{number} · {}", owner_name(meeting, owner)),
+                    None => number,
+                };
+                column = column.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(9.))
+                        .border_t_1()
+                        .border_color(hsla(c.line))
+                        .child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.teal))
+                                .child(label),
+                        )
+                        .child(div().text_color(hsla(c.text)).child(step.text.clone())),
+                );
+            }
+        } else {
+            let checked = meeting
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::CheckResult { .. }));
+            column = column
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(if checked {
+                            words::check_recorded()
+                        } else {
+                            words::no_check()
+                        }),
+                )
+                .child(minutes_body(
+                    theme,
+                    &self.fonts.mono,
+                    &meeting.generate_minutes(),
+                ))
+                .child(spending::block(theme, meeting));
+        }
+
+        if on_plan && let Some(proposal) = proposal {
+            match proposal.approval {
+                Approval::Approved => {
+                    column = column.child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.good))
+                            .child(words::approved_no_jobs()),
+                    );
+                }
+                Approval::Pending
+                    if meeting.status() == Status::Concluded && !meeting.incomplete() =>
+                {
+                    column = self.approve_control(column, room, meeting, proposal.version, cx);
+                }
+                Approval::Pending | Approval::Rejected => {}
+            }
+        }
+
+        // With a plan, resuming belongs to its page, as the approval does.
+        if (on_plan || proposal.is_none()) && PlanningTab::is_resumable(meeting) {
             let room_resume = room.to_owned();
             let meeting_resume = meeting.clone();
             let button = button(
@@ -145,8 +277,9 @@ impl RoomiaApp {
             .child(
                 div()
                     .id(SharedString::from(format!(
-                        "planning-records-scroll-{}",
-                        room.display()
+                        "planning-records-scroll-{}-{}-{on_plan}",
+                        room.display(),
+                        meeting.id()
                     )))
                     .flex_1()
                     .min_h_0()
@@ -154,6 +287,99 @@ impl RoomiaApp {
                     .child(column),
             )
             .into_any_element()
+    }
+
+    /// The "Approve plan" button and the failure of the last try, added to `column`.
+    fn approve_control(
+        &self,
+        column: Div,
+        room: &Path,
+        meeting: &Meeting,
+        version: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = &self.theme;
+        let key = (room.to_owned(), meeting.id().to_owned());
+        let state = cx
+            .try_global::<PlanApprovals>()
+            .and_then(|approvals| approvals.0.get(&key))
+            .cloned();
+        let approving = matches!(state, Some(None));
+        let button = button(
+            theme,
+            SharedString::from(format!("planning-approve-{}", room.display())),
+            if approving {
+                words::approving()
+            } else {
+                words::approve()
+            },
+            true,
+        );
+        let approve = if approving {
+            disabled(button, theme, true)
+        } else {
+            let room = room.to_owned();
+            let id = meeting.id().to_owned();
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.approve_plan(&room, &id, version, cx);
+            }))
+        };
+        let mut column = column.child(div().flex().justify_end().child(approve));
+        if let Some(Some(error)) = state {
+            column = column.child(
+                div()
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(theme.colors.bad))
+                    .child(error),
+            );
+        }
+        column
+    }
+
+    /// Records the person's approval of plan `version` and reloads the room's meetings. It
+    /// dispatches no job.
+    fn approve_plan(&mut self, room: &Path, id: &str, version: u32, cx: &mut Context<Self>) {
+        let key = (room.to_owned(), id.to_owned());
+        let approvals = &mut cx.default_global::<PlanApprovals>().0;
+        if matches!(approvals.get(&key), Some(None)) {
+            return;
+        }
+        approvals.insert(key.clone(), None);
+        if let Some(tab) = self.meetings.tab_mut(room) {
+            tab.invalidate_refresh();
+        }
+
+        cx.spawn(async move |this, cx| {
+            let (room, id) = key.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    plan::answer(&room, &id, Actor::Person, version, true, Utc::now())
+                        .map_err(|error| format!("{error:#}"))?;
+                    Ok::<_, String>(Rooms::load(&room).map_err(|error| format!("{error:#}")))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(rooms) => {
+                        cx.default_global::<PlanApprovals>().0.remove(&key);
+                        if let Some(tab) = this.meetings.tab_mut(&key.0)
+                            && let Some(token) = tab.begin_refresh()
+                        {
+                            tab.apply_refresh(token, rooms);
+                        }
+                    }
+                    Err(error) => {
+                        cx.default_global::<PlanApprovals>()
+                            .0
+                            .insert(key.clone(), Some(error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Reopens an incomplete concluded meeting through [`Meeting::resume`], reloads the room's
@@ -223,6 +449,58 @@ pub(super) fn headline(meeting: &Meeting) -> &str {
         return title;
     }
     meeting.id()
+}
+
+fn section_title(theme: &Theme, title: &'static str) -> Div {
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(hsla(theme.colors.text))
+        .child(title)
+}
+
+/// The decision of the plan, or that there is none, and whether the last round was cut short.
+fn decision_block(theme: &Theme, meeting: &Meeting) -> Div {
+    let c = &theme.colors;
+    let decision = meeting
+        .plan()
+        .map(|plan| plan.decision.trim())
+        .filter(|text| !text.is_empty());
+    let (title, text) = match decision {
+        Some(decision) => (words::decision(), decision.to_owned()),
+        None => (words::open_question(), words::no_decision().to_owned()),
+    };
+    let mut block = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(section_title(theme, title))
+        .child(div().text_color(hsla(c.text)).child(text));
+    if meeting.incomplete() {
+        block = block.child(
+            div()
+                .text_size(px(theme.sizes.text_small))
+                .text_color(hsla(c.warn))
+                .child(words::incomplete()),
+        );
+    }
+    block
+}
+
+/// Who a plan step is for, by guest role where there is one.
+fn owner_name(meeting: &Meeting, owner: Speaker) -> String {
+    match owner {
+        Speaker::Person => words::you().to_owned(),
+        Speaker::Leader => words::leader().to_owned(),
+        Speaker::Roomia => "Roomia".to_owned(),
+        Speaker::Guest(seat) => meeting
+            .setup()
+            .guests
+            .iter()
+            .find(|guest| guest.seat == seat)
+            .map_or_else(|| words::guest(seat), |guest| guest.role.clone()),
+    }
 }
 
 /// One rendered piece of the minutes document.
@@ -424,5 +702,59 @@ mod words {
     }
     pub fn resuming() -> &'static str {
         t("meeting.records_resuming", "Resuming…")
+    }
+    pub fn minutes() -> &'static str {
+        t("meeting.minutes", "Minutes")
+    }
+    pub fn review_plan() -> &'static str {
+        t("meeting.records_review_plan", "Review plan")
+    }
+    pub fn draft_plan() -> &'static str {
+        t("meeting.records_draft_plan", "Draft plan")
+    }
+    pub fn approved_plan() -> &'static str {
+        t("meeting.records_approved_plan", "Approved plan")
+    }
+    pub fn rejected_plan() -> &'static str {
+        t("meeting.records_rejected_plan", "Rejected plan")
+    }
+    pub fn decision() -> &'static str {
+        t("meeting.records_decision", "Decision")
+    }
+    pub fn open_question() -> &'static str {
+        t("meeting.records_open_question", "Open question")
+    }
+    pub fn no_decision() -> &'static str {
+        t("meeting.records_no_decision", "No decision yet.")
+    }
+    pub fn your_priority() -> &'static str {
+        t("meeting.records_your_priority", "You · Priority")
+    }
+    pub fn check_recorded() -> &'static str {
+        t("meeting.records_check_recorded", "Leader’s check recorded")
+    }
+    pub fn no_check() -> &'static str {
+        t("meeting.records_no_check", "No command result yet")
+    }
+    pub fn approve() -> &'static str {
+        t("meeting.records_approve", "Approve plan")
+    }
+    pub fn approving() -> &'static str {
+        t("meeting.records_approving", "Approving…")
+    }
+    pub fn approved_no_jobs() -> &'static str {
+        t(
+            "meeting.records_approved_no_jobs",
+            "Approved · No jobs started",
+        )
+    }
+    pub fn you() -> &'static str {
+        t("meeting.records_you", "You")
+    }
+    pub fn leader() -> &'static str {
+        t("meeting.records_leader", "Leader")
+    }
+    pub fn guest(n: u8) -> String {
+        t("meeting.records_guest", "Guest {n}").replace("{n}", &n.to_string())
     }
 }
