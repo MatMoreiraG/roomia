@@ -1,8 +1,458 @@
 use super::*;
-use crate::views::widgets::menu_card;
+use crate::{
+    state::merge::QueueState,
+    views::widgets::{Effect, MenuCard, menu_card, pressable},
+};
+
+const PATH_DURATION_MS: f32 = 970.0;
+const COUNT_DURATION_MS: f32 = 460.0;
+const TURN_DURATION_MS: f32 = 640.0;
+const SWEEP_DURATION_MS: f32 = 670.0;
+
+fn show_path(window: &Window) -> bool {
+    window.viewport_size().width > px(980.0)
+}
+
+/// Only changes to the queued count or the work in progress move the queue.
+#[derive(Clone, PartialEq)]
+struct QueueSnapshot {
+    count: usize,
+    heads: Vec<(String, QueueState)>,
+    testing_elsewhere: usize,
+}
+
+struct QueueSeen {
+    snapshot: QueueSnapshot,
+    at: Option<Instant>,
+}
+
+/// One clock per visible queue. The first child sets the time for the icon, badge and path
+/// during prepaint, so a single change starts all three and requests just one frame.
+fn queue_feedback(
+    theme: &Theme,
+    key: SharedString,
+    snapshot: QueueSnapshot,
+    at: Rc<Cell<Option<Instant>>>,
+    history: bool,
+) -> impl IntoElement + use<> {
+    let theme = theme.clone();
+    canvas(
+        move |bounds, window, cx| {
+            let style = motion::cue("queue");
+            let duration = match style {
+                Effect::Kinetic | Effect::Orbit | Effect::Prism
+                    if !history && show_path(window) =>
+                {
+                    PATH_DURATION_MS
+                }
+                Effect::Kinetic => COUNT_DURATION_MS,
+                Effect::Orbit if !history => TURN_DURATION_MS,
+                Effect::Prism if !history => SWEEP_DURATION_MS,
+                _ => 0.0,
+            };
+            let visible = duration > 0.0
+                && !cx.reduce_motion()
+                && window.is_visible()
+                && !bounds.is_empty()
+                && bounds.intersects(&window.content_mask().bounds);
+            if !visible {
+                at.set(None);
+                return None;
+            }
+            let seen = window.use_keyed_state(ElementId::Name(key), cx, |_, _| QueueSeen {
+                snapshot: snapshot.clone(),
+                at: None,
+            });
+            let start = seen.update(cx, |seen, _| {
+                if seen.snapshot != snapshot {
+                    seen.snapshot = snapshot;
+                    seen.at = Some(Instant::now());
+                }
+                seen.at = seen.at.filter(|start| motion::since(*start) < duration);
+                seen.at
+            });
+            at.set(start);
+            let start = start?;
+            window.request_animation_frame();
+            let progress = motion::since(start) / SWEEP_DURATION_MS;
+            if style != Effect::Prism || progress >= 1.0 {
+                return None;
+            }
+            let mut sweep = crate::views::jobs::sweep(&theme, progress).into_any_element();
+            sweep.layout_as_root(bounds.size.map(gpui::AvailableSpace::Definite), window, cx);
+            sweep.prepaint_at(bounds.origin, window, cx);
+            Some(sweep)
+        },
+        |_, sweep, window, cx| {
+            if let Some(mut sweep) = sweep {
+                sweep.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The count badge pops in Relay mode.
+fn count_badge(theme: &Theme, count: usize, at: Rc<Cell<Option<Instant>>>) -> Div {
+    let (wash, highlight) = (theme.colors.wash, theme.colors.highlight);
+    let (pad, radius, text) = (
+        theme.sizes.small,
+        theme.radii.button,
+        theme.sizes.text_small,
+    );
+    let badge = move |scale: f32| {
+        div()
+            .px(px(pad * scale))
+            .rounded(px(radius * scale))
+            .bg(hsla(wash))
+            .text_color(hsla(highlight))
+            .text_size(px(text * scale))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(count.to_string())
+    };
+    if motion::cue("queue") != Effect::Kinetic {
+        return badge(1.0).flex_none();
+    }
+    // The hidden copy keeps the layout still while the painted one is scaled.
+    div()
+        .relative()
+        .flex_none()
+        .child(badge(1.0).invisible())
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    let t = at.get().map_or(1.0, |at| {
+                        motion::eased(at, 0.0, COUNT_DURATION_MS, motion::EASE_OUT)
+                    });
+                    let scale = if t < 1.0 {
+                        motion::keyframes(&[(0.0, 0.5), (0.5, 1.55), (1.0, 1.0)], t)
+                    } else {
+                        1.0
+                    };
+                    let mut painted = badge(scale).into_any_element();
+                    let drawn =
+                        painted.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+                    let origin = bounds.center() - point(drawn.width * 0.5, drawn.height * 0.5);
+                    painted.prepaint_at(origin, window, cx);
+                    painted
+                },
+                |_, mut painted, window, cx| painted.paint(window, cx),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
+/// The merge and destination marks share a 24-unit grid. Only the merge mark turns in Braids.
+fn branch_icon(color: Color, turn: Option<Rc<Cell<Option<Instant>>>>) -> impl IntoElement {
+    let merge = turn.is_some();
+    let side = if merge { 17.0 } else { 14.0 };
+    canvas(
+        move |_, _, _| {
+            turn.as_ref()
+                .and_then(|at| at.get())
+                .filter(|_| motion::cue("queue") == Effect::Orbit)
+        },
+        move |bounds, start, window, _| {
+            let angle = start.map_or(0.0, |at| {
+                -270.0_f32.to_radians()
+                    * (1.0 - motion::eased(at, 0.0, TURN_DURATION_MS, motion::EASE_OUT))
+            });
+            let (sin, cos) = angle.sin_cos();
+            let scale = side / 24.0;
+            let place = |x: f32, y: f32| {
+                let (x, y) = (x - 12.0, y - 12.0);
+                bounds.center()
+                    + point(
+                        px((x * cos - y * sin) * scale),
+                        px((x * sin + y * cos) * scale),
+                    )
+            };
+            let mut path = gpui::PathBuilder::stroke(px(1.3));
+            let mut node = |x: f32, y: f32, r: f32| {
+                let radius = point(px(r * scale), px(r * scale));
+                path.move_to(place(x - r, y));
+                path.arc_to(radius, px(0.0), false, true, place(x + r, y));
+                path.arc_to(radius, px(0.0), false, true, place(x - r, y));
+            };
+            if merge {
+                node(5.5, 5.0, 2.5);
+                node(5.5, 19.0, 2.5);
+                node(18.5, 19.0, 2.5);
+                path.move_to(place(5.5, 8.0));
+                path.line_to(place(5.5, 16.5));
+                path.move_to(place(6.0, 7.0));
+                path.cubic_bezier_to(place(18.0, 16.0), place(6.0, 14.0), place(18.0, 9.0));
+            } else {
+                node(6.0, 19.0, 3.0);
+                node(18.0, 6.0, 3.0);
+                path.move_to(place(6.0, 3.0));
+                path.line_to(place(6.0, 16.0));
+                path.cubic_bezier_to(place(18.0, 9.0), place(6.0, 10.0), place(18.0, 16.0));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .size(px(side))
+    .flex_none()
+}
+
+fn queue_chevron(open: bool, color: Color) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let y = px(if open { 1.625 } else { -1.625 });
+            let mut path = gpui::PathBuilder::stroke(px(1.3));
+            path.move_to(center + point(px(-3.25), y));
+            path.line_to(center - point(px(0.0), y));
+            path.line_to(center + point(px(3.25), y));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .size(px(13.0))
+    .flex_none()
+}
+
+/// The point at the fraction `t` of the length of the polyline `points`.
+fn along(points: &[(f32, f32)], t: f32) -> (f32, f32) {
+    let length = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+    let total: f32 = points.windows(2).map(|pair| length(pair[0], pair[1])).sum();
+    let mut left = total * t.clamp(0.0, 1.0);
+    for pair in points.windows(2) {
+        let step = length(pair[0], pair[1]);
+        if left <= step && step > 0.0 {
+            let part = left / step;
+            return (
+                pair[0].0 + (pair[1].0 - pair[0].0) * part,
+                pair[0].1 + (pair[1].1 - pair[0].1) * part,
+            );
+        }
+        left -= step;
+    }
+    points.last().copied().unwrap_or_default()
+}
+
+/// The mockup's 60x26 merge path: two curves joining into one line. When the queue advances a
+/// dot travels each of them.
+fn merge_path(theme: &Theme, at: Rc<Cell<Option<Instant>>>) -> impl IntoElement + use<> {
+    let line = theme.colors.strong;
+    let cyan = motion::cyan(&theme.colors);
+    let dots = [theme.colors.teal, theme.colors.purple];
+    canvas(
+        move |_, _, _| at.get(),
+        move |bounds, at, window, _| {
+            if bounds.size.width < px(60.0) || !show_path(window) {
+                return;
+            }
+            let place = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
+            // The start height of each branch: `M2 y C34 y 18 13 44 13 H58`.
+            let branches = [5.0_f32, 21.0];
+            let current = at.filter(|_| motion::cue("queue") == Effect::Prism);
+            for y in branches {
+                let mut path = gpui::PathBuilder::stroke(px(1.25));
+                if let Some(start) = current {
+                    // Slide the 3/6 dash pattern for four repeats, then restore the solid path.
+                    let offset = (36.0 * motion::since(start) / PATH_DURATION_MS) % 9.0;
+                    let first = (3.0 - offset).max(0.0);
+                    let gap = 9.0 - offset - first;
+                    path = path.dash_array(&[px(first), px(gap), px(3.0 - first), px(6.0 - gap)]);
+                }
+                path.move_to(place((2.0, y)));
+                path.cubic_bezier_to(place((44.0, 13.0)), place((34.0, y)), place((18.0, 13.0)));
+                path.line_to(place((58.0, 13.0)));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, hsla(if current.is_some() { cyan } else { line }));
+                }
+            }
+            let Some(at) = at else {
+                return;
+            };
+            for (i, (y, mut color)) in branches.into_iter().zip(dots).enumerate() {
+                let t = motion::eased(at, 110.0 * i as f32, 860.0, motion::EASE_IN_OUT);
+                if t >= 1.0 {
+                    continue;
+                }
+                let mut points: Vec<(f32, f32)> = (0..=32)
+                    .map(|step| {
+                        let u = step as f32 / 32.0;
+                        let v = 1.0 - u;
+                        let mix = |a: f32, b: f32, c: f32, d: f32| {
+                            v * v * v * a
+                                + 3.0 * v * v * u * b
+                                + 3.0 * v * u * u * c
+                                + u * u * u * d
+                        };
+                        (mix(2.0, 34.0, 18.0, 44.0), mix(y, y, 13.0, 13.0))
+                    })
+                    .collect();
+                points.push((58.0, 13.0));
+                let (x, y) = along(&points, t);
+                color.a *= motion::keyframes(&[(0.0, 0.0), (0.15, 1.0), (1.0, 1.0)], t);
+                let radius = 2.7;
+                window.paint_quad(
+                    fill(
+                        gpui::Bounds {
+                            origin: place((x - radius, y - radius)),
+                            size: size(px(2.0 * radius), px(2.0 * radius)),
+                        },
+                        hsla(color),
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+        },
+    )
+    .w(px(60.0))
+    .h(px(26.0))
+}
+
+fn merge_seen(details: &RoomDetails) -> Option<(SharedString, QueueSnapshot)> {
+    let merge = &details.merge;
+    if merge.error.is_some() {
+        return None;
+    }
+    let mut heads = merge
+        .entries
+        .iter()
+        .filter(|entry| entry.state.is_head())
+        .map(|entry| (entry.id.clone(), entry.state.clone()))
+        .collect::<Vec<_>>();
+    // A batch can arrive in a different order on the next refresh.
+    heads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let key = SharedString::from(format!("merge-advance-{}", details.room.display()));
+    let snapshot = QueueSnapshot {
+        count: merge.queued(),
+        heads,
+        testing_elsewhere: merge.testing_elsewhere,
+    };
+    Some((key, snapshot))
+}
 
 impl RoomiaApp {
-    /// A top card: one line, and its dropdown under it while open.
+    /// The compact Merge queue entry for the Jobs History toolbar: uses the same count badge and
+    /// advance state as the Leader bar, and toggles the same queue dropdown.
+    pub(in crate::views) fn history_merge_queue_entry(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let merge = &details.merge;
+        let seen = merge_seen(details);
+        let at = Rc::new(Cell::new(None));
+        let has_items = merge.has_items();
+        let open = self.dropdown.open() == Some(TopCard::MergeQueue);
+        // Show the summary line inline when the queue is unreadable, or when there are items
+        // outside the queued count (landed outside) so an interactive `0` stays explained.
+        let note = if merge.error.is_some() {
+            Some((merge.line(), c.bad))
+        } else if has_items && merge.queued() == 0 {
+            Some((merge.line(), c.muted))
+        } else {
+            None
+        };
+        Some(
+            div()
+                .id("history-merge-queue")
+                .relative()
+                .when_some(seen.clone(), |el, (key, snapshot)| {
+                    el.child(queue_feedback(&theme, key, snapshot, at.clone(), true))
+                })
+                .flex_none()
+                .h(px(s.button + s.small))
+                .px(px(s.pad_small))
+                .flex()
+                .items_center()
+                .gap(px(s.small + s.tiny))
+                .whitespace_nowrap()
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(if open {
+                    c.accent
+                } else if has_items {
+                    c.line
+                } else {
+                    c.line_soft
+                }))
+                .text_size(px(s.text_label))
+                .when(has_items, |el| pressable(el, &theme, theme.radii.button))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(has_items, |el| {
+                            el.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(c.text))
+                        })
+                        .when(!has_items, |el| el.text_color(hsla(c.faint)))
+                        .child(words::merge_queue()),
+                )
+                .when_some(seen, |el, (_, snapshot)| {
+                    el.child(count_badge(&theme, snapshot.count, at))
+                })
+                .when_some(note, |el, (text, color)| {
+                    el.child(
+                        div()
+                            .max_w(px(220.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(color))
+                            .child(text),
+                    )
+                })
+                .when(has_items, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(if open { "▴" } else { "▾" }),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_dropdown(TopCard::MergeQueue, has_items, window, cx)
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The Merge queue dropdown, when open, positioned under a `relative` toolbar such as Jobs
+    /// History.
+    pub(in crate::views) fn merge_queue_dropdown(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.dropdown.open() != Some(TopCard::MergeQueue) {
+            return None;
+        }
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        let inset = px(self.theme.sizes.pad + self.theme.sizes.small);
+        Some(
+            deferred(
+                self.top_menu(TopCard::MergeQueue, details, None, cx)
+                    .left(inset)
+                    .right(inset),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// A top bar: one line over a bottom line, and its dropdown under it while open.
     pub(super) fn top_card(&self, which: TopCard, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -21,6 +471,15 @@ impl RoomiaApp {
             | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
+        let merge = details
+            .filter(|_| which == TopCard::MergeQueue)
+            .map(|details| &details.merge)
+            .filter(|merge| merge.error.is_none());
+        let seen = details
+            .filter(|_| which == TopCard::MergeQueue)
+            .and_then(merge_seen);
+        let at = Rc::new(Cell::new(None));
+        let branch = merge.and_then(|merge| merge.branch.clone());
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
             (TopCard::MergeQueue, Some(details)) => {
@@ -44,19 +503,36 @@ impl RoomiaApp {
             ) => (details.name.clone(), c.muted, false),
         };
         let open = self.dropdown.open() == Some(which);
-        let content = div()
+        // A flat bar over a bottom line, not a boxed card.
+        let bar = div()
+            .id(id)
+            .relative()
+            .when_some(seen.clone(), |el, (key, snapshot)| {
+                el.child(queue_feedback(&theme, key, snapshot, at.clone(), false))
+            })
             .flex_1()
             .min_w_0()
+            .h(px(s.top_strip_height()))
             .flex()
             .items_center()
             .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .border_b(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_label))
             .whitespace_nowrap()
+            .when(which == TopCard::MergeQueue, |el| {
+                el.child(branch_icon(c.highlight, Some(at.clone())))
+            })
             .child(
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
+            .when_some(seen, |el, (_, snapshot)| {
+                el.child(count_badge(&theme, snapshot.count, at.clone()))
+            })
             .child(
                 div()
                     .flex_1()
@@ -67,17 +543,41 @@ impl RoomiaApp {
                     .text_color(hsla(line_color))
                     .child(line),
             )
-            .when(has_items, |el| {
+            .when(has_items, |el| el.child(queue_chevron(open, c.muted)))
+            .when(which == TopCard::MergeQueue, |el| {
+                el.child(merge_path(&theme, at.clone()))
+            })
+            .when_some(branch, |el, branch| {
                 el.child(
                     div()
-                        .flex_none()
+                        .id("merge-destination")
+                        .flex()
+                        .items_center()
+                        .gap(px(s.small))
+                        .min_w_0()
+                        .max_w(relative(0.3))
+                        .px(px(s.tiny))
+                        .rounded(px(theme.radii.button))
+                        .font(self.fonts.mono.clone())
                         .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
-                        .child(if open { "▴" } else { "▾" }),
+                        .text_color(hsla(c.muted))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            // The bar under it toggles the list; this click only shows the files.
+                            cx.stop_propagation();
+                            this.show_tab(super::Tab::Project, cx);
+                        }))
+                        .child(branch_icon(c.muted, None))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(branch),
+                        ),
                 )
-            });
-        let card = strip_card(&theme, c.neutral, content)
-            .id(id)
+            })
             .when(has_items, |el| el.cursor_pointer())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_dropdown(which, has_items, window, cx)
@@ -87,9 +587,9 @@ impl RoomiaApp {
             .flex_1()
             .min_w_0()
             .flex()
-            .child(card)
+            .child(bar)
             .when_some(details.filter(|_| open), |el, details| {
-                el.child(deferred(self.top_menu(which, details, cx)).with_priority(1))
+                el.child(deferred(self.top_menu(which, details, Some(&at), cx)).with_priority(1))
             })
             .into_any_element()
     }
@@ -193,8 +693,9 @@ impl RoomiaApp {
         &self,
         which: TopCard,
         details: &RoomDetails,
+        at: Option<&Rc<Cell<Option<Instant>>>>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> MenuCard {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -224,62 +725,74 @@ impl RoomiaApp {
                 .child(text)
         };
         menu_card(&theme, "top-menu")
+            // Each queue entry is several lines, so its list may grow taller than a menu.
+            .when(which == TopCard::MergeQueue, |el| {
+                el.max_h(px(s.top_menu_max_height * 1.2))
+            })
             .child(caption(head))
             .children(
                 rows.iter()
                     .enumerate()
-                    .map(|(index, row)| self.menu_row(index, row, cx)),
+                    .map(|(index, row)| self.menu_row(index, row, at, cx)),
             )
             .when_some(self.open_error.clone(), |el, error| {
                 el.child(caption(error).text_color(hsla(c.bad)))
             })
             .when_some(foot, |el, foot| el.child(caption(foot)))
-            .into_any_element()
     }
 
-    /// A queue entry: dot, id, title, agent and model, state, then a note line (why it is
-    /// parked), its changes and one line per changed file. The dot of the entry under test
-    /// pulses.
-    fn menu_row(&self, index: usize, row: &MenuRow, cx: &mut Context<Self>) -> Div {
+    /// Closes the queue list and shows the job in the Jobs tab's panel.
+    pub(in crate::views) fn open_queued_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.show_tab(super::Tab::Jobs, cx);
+        if self.jobs.open() != Some(id) {
+            self.toggle_job(id, cx);
+        } else {
+            self.close_job_diff(cx);
+            cx.notify();
+        }
+    }
+
+    /// A queue entry: dot, id, title, agent mark and model, state, then why it is there and for
+    /// how long, its changes and one line per changed file. A click opens the job; a click on a
+    /// file opens the file. The dot shows the entry’s state.
+    fn menu_row(
+        &self,
+        index: usize,
+        row: &MenuRow,
+        at: Option<&Rc<Cell<Option<Instant>>>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
         let ellipsis = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
         let dot_size = px(s.status_dot);
-        let dot = div().flex_none().size(dot_size);
-        let dot = if row.pulse && super::motion::pulsing() {
-            let frame = self.motion_frame.clone();
-            let period = Duration::from_millis(theme.motion.merge_pulse_ms.max(1)).as_secs_f64();
+        let dot = div()
+            .flex_none()
+            .size(dot_size)
+            .rounded_full()
+            .bg(hsla(row.color));
+        let dot = if let Some(at) = at.filter(|_| row.pulse && motion::pulsing()) {
+            let at = at.clone();
+            let period = theme.motion.merge_pulse_ms as f32;
             let ease = pulsating_between(theme.opacity.free_chair, 1.0);
             let color = hsla(row.color);
-            dot.id(ElementId::NamedInteger("merge-pulse".into(), index as u64))
-                .child(
-                    canvas(
-                        |_, window, cx| {
-                            let start = window.use_keyed_state("start", cx, |_, _| Instant::now());
-                            *start.read(cx)
-                        },
-                        move |bounds, start, window, _| {
-                            if bounds.is_empty()
-                                || !bounds.intersects(&window.content_mask().bounds)
-                            {
-                                return;
-                            }
-                            let now = Instant::now();
-                            let phase = now.duration_since(start).as_secs_f64() % period / period;
-                            let mut color = color;
-                            color.a *= ease(phase as f32);
-                            window.paint_quad(fill(bounds, color).corner_radii(dot_size * 0.5));
-                            if window.is_visible() {
-                                frame.painted(now + MOTION_FRAME);
-                            }
-                        },
-                    )
-                    .size_full(),
+            div().flex_none().size(dot_size).child(
+                canvas(
+                    move |_, _, _| at.get(),
+                    move |bounds, start, window, _| {
+                        let mut color = color;
+                        if let Some(start) = start {
+                            let t = (motion::since(start) / period.min(PATH_DURATION_MS)).min(1.0);
+                            color.a *= ease(0.25 + t);
+                        }
+                        window.paint_quad(fill(bounds, color).corner_radii(dot_size * 0.5));
+                    },
                 )
-                .into_any_element()
+                .size_full(),
+            )
         } else {
-            dot.rounded_full().bg(hsla(row.color)).into_any_element()
+            dot
         };
         let detail = |text: String| {
             ellipsis()
@@ -300,11 +813,25 @@ impl RoomiaApp {
             });
             detail(String::new()).flex().children(spans)
         };
+        let mark = (!row.agent.is_empty()).then(|| {
+            let mark = icon_style::icon(theme, &row.agent, &row.program);
+            draw_agent_icon(mark, s.icon_small, theme.tint(&row.program))
+        });
+        let mut why = row.note.clone().unwrap_or_default();
+        if let Some(since) = row.since {
+            let seconds = (chrono::Utc::now() - since).num_seconds().max(0);
+            why.push_str(&format!(" · {} in the queue", duration(seconds)));
+        }
+        let id = row.lead.clone();
         div()
+            .id(SharedString::from(format!("merge-row-{index}")))
             .flex()
             .flex_col()
             .px(px(s.pad))
             .pb(px(s.tiny))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_queued_job(&id, cx)))
             .when(index > 0, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
@@ -326,12 +853,16 @@ impl RoomiaApp {
                     )
                     .child(ellipsis().flex_1().min_w_0().child(row.title.clone()))
                     .child(
-                        ellipsis()
+                        div()
                             .flex_none()
                             .w(px(s.top_menu_who_width))
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.muted))
-                            .child(row.who.clone()),
+                            .children(mark)
+                            .child(ellipsis().min_w_0().child(row.who.clone())),
                     )
                     .child(
                         div()
@@ -342,7 +873,14 @@ impl RoomiaApp {
                             .child(row.label),
                     ),
             )
-            .when_some(row.note.clone(), |el, note| el.child(detail(note)))
+            // Wraps rather than being cut: it is the reason the entry has not landed.
+            .child(
+                div()
+                    .pl(px(s.status_dot + s.pad_small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(why),
+            )
             .when_some(row.changes.as_deref(), |el, changes| {
                 el.child(detail_diff(changes))
             })
@@ -359,9 +897,10 @@ impl RoomiaApp {
                             .id(SharedString::from(format!("merge-file-{index}-{n}")))
                             .cursor_pointer()
                             .hover(|style| style.bg(hsla(c.hover)))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_in_editor(&path, cx);
+                            }))
                     }),
             )
     }

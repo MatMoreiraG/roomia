@@ -30,6 +30,7 @@ impl Jobs {
             return false;
         }
         !job.reviews.is_empty()
+            || job.meeting_guest
             || self
                 .0
                 .parent()
@@ -88,6 +89,7 @@ impl Jobs {
             // After a partial approval a fix round could bring the dropped work back inside
             // the declaration, so its commit is always reviewed.
             if mode == ReviewMode::Leader
+                && !job.meeting_guest
                 && review.dropped.is_none()
                 && job.fix_head.as_ref() == Some(&pending.head)
             {
@@ -114,6 +116,14 @@ impl Jobs {
         // In every mode: the job was written on work that never landed.
         if let Some(reason) = without_parents(worktree) {
             return Ok(Some(reason));
+        }
+        // Before the room's review mode, which cannot waive it (#319).
+        if job.meeting_guest
+            && !(worktree.sealed_paths(&pending.head)?.is_empty()
+                && worktree.left_out_files(&job.paths)?.is_empty()
+                && worktree.deliverable_paths(&job.paths)?.is_empty())
+        {
+            return Ok(Some("a meeting guest changed files".into()));
         }
         if mode == ReviewMode::None {
             return Ok(None);
@@ -324,6 +334,38 @@ mod tests {
         let job = jobs.read("inside")?;
         assert!(job.reviews.is_empty());
         assert!(job.stages.entered_merge_queue.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_meeting_guests_changes_wait_for_review_whatever_the_room_says() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        set_review_mode(&room, "none")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let guest = |job: &mut Job| job.meeting_guest = true;
+
+        let idle = sealed_job(&room, "idle", &[], guest)?;
+        assert_eq!(waits(&jobs, "idle", &idle)?, None);
+
+        // Inside its declaration, which would land without review for any other job.
+        let pending = sealed_job(&room, "guest", &["seed.txt"], guest)?;
+        let head = pending.head.clone();
+        let outcome = crate::merge_queue::process(&room, &jobs, "guest", pending);
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        // Queuing it again asks again and lands nothing.
+        let again = PendingMerge::load(&room, "guest")?;
+        assert_eq!(again.head, head);
+        let outcome = crate::merge_queue::process(&room, &jobs, "guest", again);
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+
+        let review = jobs.review_diff(&room, "id guest")?;
+        let receipt = review["receipt"].as_str().context("receipt")?;
+        let (_, pending, _) = jobs.approve_review(&room, "guest", receipt, "fine")?;
+        let outcome = crate::merge_queue::process(&room, &jobs, "guest", pending);
+        assert!(outcome.state.landed(), "{outcome:?}");
         Ok(())
     }
 

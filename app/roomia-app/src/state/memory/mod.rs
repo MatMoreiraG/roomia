@@ -36,7 +36,7 @@ mod words {
         t("memory_state.view_last_note", "Last note")
     }
     pub fn rebuild_pages() -> &'static str {
-        t("memory_state.rebuild_pages", "Rebuild day and agent pages")
+        t("memory_state.rebuild_pages", "Update summaries")
     }
     pub fn rebuilding() -> &'static str {
         t("memory_state.rebuilding", "Rebuilding...")
@@ -53,7 +53,7 @@ mod words {
         .replace("{agents}", &agents.to_string())
     }
     pub fn refresh_notes() -> &'static str {
-        t("memory_state.refresh_notes", "Refresh notes with AI")
+        t("memory_state.refresh_notes", "Update notes")
     }
     pub fn refreshing() -> &'static str {
         t("memory_state.refreshing", "Refreshing...")
@@ -66,11 +66,8 @@ mod words {
         .replace("{filed}", filed)
         .replace("{failed}", failed)
     }
-    pub fn top_level() -> &'static str {
-        t("memory_state.top_level", "(top level)")
-    }
     pub fn review_notes() -> &'static str {
-        t("memory_state.review_notes", "Review pending notes")
+        t("memory_state.review_notes", "Verify notes")
     }
     pub fn reviewing() -> &'static str {
         t("memory_state.reviewing", "Reviewing...")
@@ -98,8 +95,10 @@ use super::graph_map::{
     BiomeMap, OCEAN, SUBREGION_MIN, assign_subregions, label_propagate, subdivide,
 };
 use super::graph_prepare::{
-    BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
+    BuiltGraph, BuiltShape, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
+    ShapeBuffer, ShapeSwitchJob, link_lists,
 };
+use super::graph_shape::GraphShape;
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use super::hardware::Knobs;
 use super::lands::{Lands, is_wiki};
@@ -130,6 +129,10 @@ pub const FOLDERS: [&str; 16] = [
     "log",
     "user",
 ];
+
+/// The folders of the old vault layout (`roomia vault migrate` moves their notes): the graph
+/// draws one only when it has notes.
+pub const LEGACY_FOLDERS: [&str; 3] = ["knowledge", "open", "log"];
 
 /// Entry map opened by default when present in the vault.
 pub const START_NOTE: &str = "Start.md";

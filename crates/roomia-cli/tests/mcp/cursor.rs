@@ -231,7 +231,7 @@ fn cursor_is_routed_only_while_logged_in() -> Result<()> {
         String::from_utf8_lossy(&picked.stderr)
     );
     let stdout = String::from_utf8(picked.stdout)?;
-    assert!(stdout.starts_with("cursor: light task"), "{stdout}");
+    assert!(stdout.starts_with("cursor: "), "{stdout}");
 
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;

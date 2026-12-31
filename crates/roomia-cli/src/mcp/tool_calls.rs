@@ -15,13 +15,6 @@ impl<W: Fn(Option<Value>)> ToolContext<'_, W> {
             .with_context(|| format!("{key} must be a string"))
     }
 
-    pub(super) fn tier(&self) -> Result<Option<Tier>> {
-        self.args
-            .get("tier")
-            .map(|_| self.string("tier")?.parse::<Tier>())
-            .transpose()
-    }
-
     pub(super) fn kind(&self) -> Result<Option<String>> {
         self.args
             .get("kind")

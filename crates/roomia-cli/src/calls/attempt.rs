@@ -1,6 +1,22 @@
 use super::*;
 
+/// A named job reply is bound to the session and approvals checked at submission.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct ReplyTarget {
+    pub(super) session: String,
+    pub(super) fresh: bool,
+    pub(super) context_override: bool,
+    pub(super) explicit_timeout: bool,
+    pub(super) explicit_model: bool,
+    pub(super) explicit_effort: bool,
+    pub(super) allow_unknown_model: bool,
+    pub(super) packet: bool,
+    pub(super) role_card: bool,
+    pub(super) caps_card: bool,
+}
+
 pub(super) struct Attempt {
+    pub(super) reply: Option<ReplyTarget>,
     pub(super) agent: Agent,
     pub(super) config: Config,
     pub(super) account_dir: Option<PathBuf>,
@@ -17,6 +33,7 @@ impl Attempt {
     pub(super) fn to_json(&self) -> Value {
         json!({
             "agent": self.agent.name(),
+            "reply": self.reply,
             "role": self.config.role,
             "model": self.config.model,
             "args": self.config.args,
@@ -52,6 +69,7 @@ impl Attempt {
             .context("missing job timeout nanoseconds")?;
         ensure!(nanos < 1_000_000_000, "invalid job timeout nanoseconds");
         Ok(Self {
+            reply: serde_json::from_value(value["reply"].clone())?,
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             limit_only: value["limit_only"] == true,
             model_warning: value["model_warning"].as_str().map(str::to_owned),
@@ -102,6 +120,58 @@ impl Attempt {
                 ..Config::default()
             },
         })
+    }
+
+    /// The receipt check also verifies the session pinned when the call was planned.
+    pub(super) fn check_reply(
+        &self,
+        room: &Room,
+        jobs: &Jobs,
+        job: &str,
+        fresh: bool,
+    ) -> Result<()> {
+        let saved =
+            jobs.session_job_with_costs(job, Some(self.instance_name()), &room.cost_history()?)?;
+        let target = self
+            .reply
+            .as_ref()
+            .context("missing recorded reply target")?;
+        ensure!(
+            saved.session == target.session,
+            "the session of job {job} changed"
+        );
+        self.config
+            .finished_session(room, self.agent.name(), job, Some(&target.session), fresh)?;
+        Ok(())
+    }
+
+    /// A queued reply must still address the same finished session when its chair
+    /// becomes available. Only an explicit fresh request can accept a context reset.
+    pub(super) fn recheck_reply(
+        &mut self,
+        room: &Room,
+        settings: &Settings,
+        instance: &Instance,
+        task: &str,
+        id: &str,
+    ) -> Result<()> {
+        let Continue::Job(job) = &self.config.sessions.continuation else {
+            return Ok(());
+        };
+        let target = self
+            .reply
+            .as_ref()
+            .context("missing recorded reply target")?;
+        let adapter = self.agent.name();
+        let current = settings.call_sessions(instance.name(), &RoomPolicy::load(room.path())?);
+        if !target.context_override {
+            self.config.sessions.max_context = current.max_context;
+        }
+        self.config.sessions.on_max_context = current.on_max_context;
+        self.config.recheck_worker_login(room, instance)?;
+        self.config
+            .finished_session(room, adapter, job, Some(&target.session), target.fresh)?;
+        recheck_reply_policy(room, instance, &self.config, target, task, id)
     }
 
     pub(super) fn estimate_warning(&self, policy: &roles::Policy) -> Option<String> {
@@ -238,12 +308,16 @@ pub fn config(
         Some(true) => Mode::Background,
         Some(false) => Mode::Sync,
         // An MCP call returns once its job starts unless calls.mode or a routing mode was set;
-        // the plain CLI keeps the sync default.
-        None => mode.unwrap_or(if options.mcp {
-            Mode::Background
-        } else {
-            Mode::Sync
-        }),
+        // the plain CLI keeps the sync default. A reply to a job waits only when sync was asked
+        // for, so `auto` does not hold it.
+        None => match mode {
+            Some(Mode::Auto) if matches!(options.continuation, Some(Continue::Job(_))) => {
+                Mode::Background
+            }
+            Some(mode) => mode,
+            None if options.mcp => Mode::Background,
+            None => Mode::Sync,
+        },
     };
     (config, mode)
 }
@@ -304,6 +378,7 @@ mod tests {
         let mut config = agent;
         config.effort = Some(choices.effort("codex", None, "senior", Effort::Max, "max")?);
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -335,6 +410,7 @@ mod tests {
         );
         assert!(!config.prompt.report);
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -401,6 +477,7 @@ mod tests {
             &GeneralSettings::default(),
         );
         let attempt = Attempt {
+            reply: None,
             account_dir: None,
             agent: Agent::Codex,
             config,
@@ -554,6 +631,177 @@ reply_lines = 6
         fs::write(dir.path().join("room.toml"), "")?;
         fs::write(dir.path().join("routing.toml"), "[codex]\nmode = 'auto'\n")?;
         assert_eq!(mode_for(&mcp)?, Mode::Auto);
+        // `auto` does not hold a reply to a job; only an explicit sync does.
+        assert_eq!(mode_for(&continued)?, Mode::Background);
+        let foreground = Options {
+            background: Some(false),
+            ..continued
+        };
+        assert_eq!(mode_for(&foreground)?, Mode::Sync);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_needs_the_exact_recorded_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
+        let room = Room::init(dir.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let role = Settings::load(room.path())?
+            .authorize_role(&roles::Policy::load(&room)?, "codex", "codex", None)?
+            .role
+            .name();
+        let config = |role: &str| Config {
+            role: Some(role.into()),
+            ..Config::default()
+        };
+        // The fake adapter answers at once and reports the session it ran in, if any.
+        let finished = |role: &str, session: Option<&str>| -> Result<String> {
+            let reply = jobs.run_sync_with(
+                "codex",
+                &config(role),
+                "First task",
+                |id| {
+                    Ok(json!({
+                        "id": id, "agent": "codex", "text": "Done", "session_id": session,
+                    }))
+                },
+                Value::clone,
+                Submission::default(),
+            )?;
+            Ok(reply["id"].as_str().context("job id")?.to_owned())
+        };
+        let attempt = |config| Attempt {
+            reply: None,
+            account_dir: None,
+            agent: Agent::Codex,
+            config,
+            limit_only: false,
+            model_warning: None,
+        };
+        let refusal = |attempt: &Attempt, job: &str| {
+            let error = attempt
+                .config
+                .finished_session(&room, "codex", job, None, false)
+                .unwrap_err();
+            format!("{error:#}")
+        };
+        let job = finished(role, Some("session-1"))?;
+        let same = attempt(config(role));
+        assert_eq!(
+            same.config
+                .finished_session(&room, "codex", &job, None, false)?,
+            "session-1"
+        );
+        let mut planned = attempt(config(role));
+        planned.config.sessions.continuation = Continue::Job(job.clone());
+        planned.reply = Some(ReplyTarget {
+            session: "session-1".into(),
+            ..ReplyTarget::default()
+        });
+        let restored = Attempt::from_json(&planned.to_json())?;
+        restored.check_reply(&room, &jobs, &job, false)?;
+        let path = room.path().join("jobs").join(format!("{job}.json"));
+        let mut changed: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        changed["session"] = "replacement".into();
+        fs::write(&path, serde_json::to_vec(&changed)?)?;
+        let error = restored.check_reply(&room, &jobs, &job, true).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        changed["session"] = "session-1".into();
+        fs::write(&path, serde_json::to_vec(&changed)?)?;
+
+        // A newer job with a session never stands in for one that kept none.
+        let silent = finished(role, None)?;
+        finished(role, Some("session-2"))?;
+        let text = refusal(&same, &silent);
+        assert!(text.contains("has no session"), "{text}");
+
+        let other = attempt(Config {
+            account: Some("codex2".into()),
+            ..config(role)
+        });
+        let text = refusal(&other, &job);
+        assert!(text.contains("belongs to a different account"), "{text}");
+
+        let mut worker = WorkerCall::default();
+        worker.login = Some(dir.path().join("other"));
+        let moved = attempt(Config {
+            worker: Some(worker),
+            ..config(role)
+        });
+        let text = refusal(&moved, &job);
+        assert!(text.contains("another login folder"), "{text}");
+
+        let changed = if role == "senior" { "junior" } else { "senior" };
+        let text = refusal(&same, &finished(changed, Some("session-3"))?);
+        assert!(text.contains(&format!("ran as {changed}")), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn plain_continue_and_conversation_turns_have_distinct_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
+        let room = Room::init(dir.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let config = Config {
+            role: Some("junior".into()),
+            read_only: true,
+            ..Config::default()
+        };
+        let reply = jobs.run_sync_with(
+            "codex",
+            &config,
+            "First task",
+            |id| Ok(json!({"id": id, "text": "Done", "session_id": "session-1"})),
+            Value::clone,
+            Submission::default(),
+        )?;
+        let id = reply["id"].as_str().context("job id")?;
+        let preview = |conversation, background| {
+            call(
+                &room,
+                "auto",
+                "Go on",
+                Options {
+                    continuation: Some(Continue::Job(id.into())),
+                    conversation,
+                    background: Some(background),
+                    dry_run: true,
+                    read_only: true,
+                    access: Some(roomia_core::access::JobAccess {
+                        read: vec![".".into()],
+                        ..Default::default()
+                    }),
+                    ..Options::default()
+                },
+            )
+        };
+        for background in [false, true] {
+            let result = preview(false, background)?;
+            // A machine without the CLI, such as CI, refuses for that and nothing else.
+            let refusals = result["refusals"].as_array().context("refusals")?;
+            assert!(
+                refusals.iter().all(|refusal| refusal
+                    .as_str()
+                    .is_some_and(|text| text.contains("not found on PATH"))),
+                "{result}"
+            );
+            assert_eq!(result["agent"], "codex");
+        }
+        assert!(
+            preview(true, false)
+                .unwrap_err()
+                .to_string()
+                .contains("holds no conversation")
+        );
+        jobs.hold_conversation(id, 2, ConversationOnLimit::Ask)?;
+        let turn = preview(true, false)?;
+        assert_eq!(turn["id"], id);
+        assert_eq!(turn["conversation"]["round_trips"], 1);
+        let plain = preview(false, false)?;
+        assert_eq!(plain["would_start"], false, "{plain}");
+        assert!(plain["refusals"].to_string().contains("open conversation"));
         Ok(())
     }
 }

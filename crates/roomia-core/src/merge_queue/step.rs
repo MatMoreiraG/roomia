@@ -97,7 +97,10 @@ impl Step<'_> {
         let (worktree, head) = (&self.pending.worktree, &self.pending.head);
         // The room branch can also be reset while the job waits or is tested.
         if asks_for_review(self.room, jobs, &self.entry.id, worktree)?
-            && (changed || recheck || worktree.restores_discarded(head)?)
+            && (changed
+                || recheck
+                || jobs.is_meeting_guest(&self.entry.id)
+                || worktree.restores_discarded(head)?)
             && jobs.request_merge_review(&self.entry.id, self.pending, None)?
         {
             return Ok(Some(review_outcome(jobs, &self.entry.id, self.pending)));

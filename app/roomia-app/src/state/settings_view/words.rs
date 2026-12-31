@@ -19,6 +19,9 @@ pub fn chairs_everywhere_help() -> &'static str {
         "Most jobs this agent runs at once, counted over all rooms.",
     )
 }
+pub fn more_models(count: usize) -> String {
+    t("settings_view.more_models", "{count} more").replace("{count}", &count.to_string())
+}
 pub fn default_model() -> &'static str {
     t("settings_view.default_model", "Usual model")
 }
@@ -177,7 +180,7 @@ pub fn no_resolver_agent() -> &'static str {
 pub fn default_review_agent() -> &'static str {
     t(
         "settings_view.default_review_agent",
-        "Default: a light agent of another provider",
+        "Default: the highest-weight agent of another provider",
     )
 }
 pub fn default_review_model() -> &'static str {

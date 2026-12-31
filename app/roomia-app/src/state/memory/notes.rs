@@ -75,16 +75,37 @@ impl BulletinFilter {
     }
 }
 
+/// Where activating a Bulletin row navigates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BulletinTarget {
+    /// Open the real job behind this entry in the Jobs tab.
+    Job(String),
+    /// Open the session note in Memory when the entry has no job behind it.
+    Note(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulletinEntry {
     pub index: usize,
     pub path: String,
+    pub job_id: Option<String>,
     pub date: String,
     pub sort_key: String,
     pub agent: String,
     pub outcome: String,
     pub summary: String,
     pub is_leader: bool,
+}
+
+impl BulletinEntry {
+    /// Where clicking this row navigates: the real job when the entry carries one, else its
+    /// session note.
+    pub fn target(&self) -> BulletinTarget {
+        match &self.job_id {
+            Some(id) => BulletinTarget::Job(id.clone()),
+            None => BulletinTarget::Note(self.path.clone()),
+        }
+    }
 }
 
 /// Opens on `Start.md` when present, falling back to the first note.
@@ -127,8 +148,38 @@ pub fn is_session_note(note: &MemoryNote) -> bool {
         || note.path.starts_with("log/jobs/")
 }
 
+fn is_valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn frontmatter_job_id(note: &MemoryNote) -> Option<&str> {
+    note.note
+        .field("job")
+        .map(str::trim)
+        .filter(|id| is_valid_job_id(id))
+}
+
+/// The real job id carried by a session note, or `None` for session-only entries (such as leader
+/// sessions or notes without a job).
+pub fn session_job_id(note: &MemoryNote) -> Option<String> {
+    if let Some(id) = frontmatter_job_id(note) {
+        return Some(id.to_owned());
+    }
+    if note.path.starts_with("log/jobs/") && !is_leader_session(note) {
+        let stem = md_stem(&note.path).trim();
+        if is_valid_job_id(stem) {
+            return Some(stem.to_owned());
+        }
+    }
+    None
+}
+
 pub fn is_leader_session(note: &MemoryNote) -> bool {
-    if !is_session_note(note) || note.note.field("job").is_some() {
+    if !is_session_note(note) || frontmatter_job_id(note).is_some() {
         return false;
     }
     note.note.field("leader").is_some()
@@ -217,6 +268,7 @@ fn session_summary(note: &MemoryNote) -> String {
 
 fn bulletin_entry(index: usize, note: &MemoryNote) -> BulletinEntry {
     let is_leader = is_leader_session(note);
+    let job_id = session_job_id(note);
     let date = session_date(note);
     let sort_key = session_sort_key(note, &date);
     let agent = if is_leader {
@@ -247,6 +299,7 @@ fn bulletin_entry(index: usize, note: &MemoryNote) -> BulletinEntry {
     BulletinEntry {
         index,
         path: note.path.clone(),
+        job_id,
         date,
         sort_key,
         agent,
@@ -315,6 +368,10 @@ pub fn bulletin_entries(
             if !about_lower.is_empty() {
                 let text_match = entry.summary.to_ascii_lowercase().contains(&about_lower)
                     || entry.path.to_ascii_lowercase().contains(&about_lower)
+                    || entry
+                        .job_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_ascii_lowercase().contains(&about_lower))
                     || note.note.body.to_ascii_lowercase().contains(&about_lower)
                     || note
                         .note
@@ -473,4 +530,123 @@ pub fn graph_edges<N: GraphFacts>(notes: &[N]) -> Vec<(usize, usize)> {
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod bulletin_tests {
+    use super::tests::note;
+    use super::*;
+
+    #[test]
+    fn bulletin_entries_carry_real_job_id_and_target_the_job() {
+        let notes = vec![
+            note(
+                "sessions/2026-12/Job ab12c (2026-12-07).md",
+                "Done.",
+                "type: session\njob: ab12c\naccount: claude2\noutcome: merged\nstarted: 2026-12-07T10:00:00Z",
+            ),
+            note(
+                "sessions/2026-12/Job spaced (2026-12-07).md",
+                "Trimmed.",
+                "type: session\njob: \"  k1mkq  \"\naccount: codex\noutcome: done\nstarted: 2026-12-07T11:00:00Z",
+            ),
+            note(
+                "log/jobs/2026-12/old01.md",
+                "Legacy log.",
+                "type: job\nagent: codex\nstatus: merged\ncreated: 2026-12-06",
+            ),
+        ];
+
+        let entries = bulletin_entries(&notes, None, &BulletinFilter::default());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].job_id.as_deref(), Some("k1mkq"));
+        assert_eq!(entries[0].target(), BulletinTarget::Job("k1mkq".into()));
+        assert_eq!(entries[1].job_id.as_deref(), Some("ab12c"));
+        assert_eq!(entries[1].target(), BulletinTarget::Job("ab12c".into()));
+        assert_eq!(entries[2].job_id.as_deref(), Some("old01"));
+        assert_eq!(entries[2].target(), BulletinTarget::Job("old01".into()));
+    }
+
+    #[test]
+    fn session_only_and_leader_entries_keep_note_navigation() {
+        let notes = vec![
+            note(
+                "sessions/2026-12/Session 1 (2026-12-09).md",
+                "Leader summary.",
+                "type: session\nnumber: 1\nleader: claude\njobs: [a1, b2]\nstarted: 2026-12-09T09:00:00Z",
+            ),
+            note(
+                "sessions/2026-12/standup.md",
+                "Session without a job.",
+                "type: session\naccount: claude2\noutcome: done\nstarted: 2026-12-08T09:00:00Z",
+            ),
+            note(
+                "sessions/2026-12/invalid-job.md",
+                "Bad job id.",
+                "type: session\njob: \"../escape\"\naccount: claude2\noutcome: failed\nstarted: 2026-12-07T09:00:00Z",
+            ),
+            note(
+                "sessions/2026-12/blank-job.md",
+                "Blank job on leader.",
+                "type: session\njob: \"   \"\nleader: claude\nstarted: 2026-12-06T09:00:00Z",
+            ),
+        ];
+
+        let entries = bulletin_entries(&notes, None, &BulletinFilter::default());
+        assert_eq!(entries.len(), 4);
+
+        assert!(entries[0].is_leader);
+        assert_eq!(entries[0].job_id, None);
+        assert_eq!(
+            entries[0].target(),
+            BulletinTarget::Note("sessions/2026-12/Session 1 (2026-12-09).md".into())
+        );
+
+        assert!(!entries[1].is_leader);
+        assert_eq!(entries[1].job_id, None);
+        assert_eq!(
+            entries[1].target(),
+            BulletinTarget::Note("sessions/2026-12/standup.md".into())
+        );
+
+        assert_eq!(entries[2].job_id, None);
+        assert_eq!(
+            entries[2].target(),
+            BulletinTarget::Note("sessions/2026-12/invalid-job.md".into())
+        );
+
+        assert!(entries[3].is_leader);
+        assert_eq!(entries[3].job_id, None);
+        assert_eq!(
+            entries[3].target(),
+            BulletinTarget::Note("sessions/2026-12/blank-job.md".into())
+        );
+    }
+
+    #[test]
+    fn bulletin_about_filter_matches_job_id() {
+        let notes = vec![
+            note(
+                "sessions/2026-12/note-a.md",
+                "Unrelated body.",
+                "type: session\njob: xy9z1\naccount: claude2\noutcome: merged\nsummary: Refactored parser",
+            ),
+            note(
+                "sessions/2026-12/note-b.md",
+                "Other body.",
+                "type: session\njob: mn4p2\naccount: codex\noutcome: merged\nsummary: Updated docs",
+            ),
+        ];
+
+        let matched = bulletin_entries(
+            &notes,
+            None,
+            &BulletinFilter {
+                about: "XY9Z1".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].job_id.as_deref(), Some("xy9z1"));
+    }
 }

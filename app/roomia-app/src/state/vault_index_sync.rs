@@ -61,6 +61,15 @@ impl IndexLock {
     }
 }
 
+impl Drop for IndexLock {
+    /// Unlocks by hand: closing alone keeps the lock while a child process being started still
+    /// holds a copy of the handle.
+    fn drop(&mut self) {
+        use roomia_platform::fs::FileLock as _;
+        let _ = self._file.unlock_file();
+    }
+}
+
 /// Whether the vault-relative `path` is in the index: the notes `Vault::all_notes(true)` lists, the
 /// root maps (`Start.md`, `Guide.md`) and, with `wiki` (the room's `[vault] wiki`), the wiki's
 /// pages, which only the app shows: core and the agents never read them as notes. Markdown, no dot
