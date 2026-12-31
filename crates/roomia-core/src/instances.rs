@@ -269,8 +269,11 @@ impl Agent {
             );
             let name = entry.file_name();
             let target = dir.join(&name);
+            // Claude writes the identity of the signed-in account here. Keeping the old
+            // file would pair a new login with the previous account. Never parse either.
+            let identity = self == Self::Claude && name == ".claude.json";
             match fs::symlink_metadata(&target) {
-                Ok(_) if inputs.iter().any(|input| name == *input) => continue,
+                Ok(_) if !identity && inputs.iter().any(|input| name == *input) => continue,
                 Ok(meta) => ensure!(meta.is_file(), "unsafe login destination"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
