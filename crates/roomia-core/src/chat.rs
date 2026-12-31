@@ -10,10 +10,84 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::expected_shell::within;
+use crate::view::PromptPartView;
 
 #[cfg(test)]
 mod tests;
 pub mod transcript;
+
+/// Metadata for one job turn, in prompt order within each group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptProvenance {
+    /// The caller's task and structured brief.
+    pub caller: Vec<PromptPartView>,
+    /// Context and instructions inserted before or after the caller's text.
+    pub additions: Vec<PromptPartView>,
+}
+
+impl PromptProvenance {
+    pub(crate) fn from_parts(parts: Vec<crate::jobs::PromptPart>) -> Self {
+        // Job records can contain arbitrary strings. Only display labels the
+        // prompt builder writes, never free text from an unfamiliar field.
+        let (caller, additions) = parts
+            .into_iter()
+            .map(PromptPartView::from)
+            .map(|mut part| {
+                if !matches!(
+                    part.name.as_str(),
+                    "task"
+                        | "brief_goal"
+                        | "brief_decided"
+                        | "brief_limits"
+                        | "brief_where"
+                        | "brief_done"
+                        | "call_options"
+                        | "worktree"
+                        | "saved_work"
+                        | "pending_work"
+                        | "previous_session"
+                        | "interruption"
+                        | "vault_pointers"
+                        | "vault_draft"
+                        | "stored_facts"
+                        | "automatic_gate"
+                        | "role_instructions"
+                        | "report"
+                        | "capabilities"
+                ) {
+                    part.name = "unknown".into();
+                }
+                if !matches!(
+                    part.author.as_str(),
+                    "caller" | "room" | "roomia" | "job" | "vault"
+                ) {
+                    part.author = "unknown".into();
+                }
+                part
+            })
+            .partition(|part| part.author == "caller");
+        Self { caller, additions }
+    }
+}
+
+#[test]
+fn chat_provenance_hides_unrecognized_record_strings() {
+    let parts = PromptProvenance::from_parts(vec![crate::jobs::PromptPart {
+        name: "private section text".into(),
+        author: "private account".into(),
+        start: 12,
+        end: 3,
+    }]);
+    assert!(parts.caller.is_empty());
+    assert_eq!(
+        parts.additions,
+        [PromptPartView {
+            name: "unknown".into(),
+            author: "unknown".into(),
+            bytes: 0,
+        }]
+    );
+}
 
 /// One entry of the chat view of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]

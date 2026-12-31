@@ -1,195 +1,142 @@
-//! A globe that turns with the Memory graph's continents painted on it: the same folders, in
-//! the same colours and shapes as the biome map, wrapped around a sphere.
+//! Lightweight sidebar shape preview and the corner World globe.
 
 use std::{
     cell::RefCell,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
 
-use gpui::{
-    FillOptions, FillRule, PathBuilder, PathStyle, Pixels, Point, Styled, Window, canvas, point, px,
-};
+use gpui::{Bounds, Pixels, Styled, Window, canvas, fill, point, px, size};
 
 use super::{GLOBE_FRAME, widgets::hsla};
-use crate::{state::graph_map::BiomeMap, theme::Color};
+use crate::{
+    state::{
+        graph_camera::{CameraProjection, GraphCamera},
+        graph_map::BiomeMap,
+        graph_prepare::ShapeBuffer,
+        graph_shape::{GraphShape, ShapeCloud},
+    },
+    theme::{Color, Theme},
+};
 
 /// Size of the square the corner globe sits in, in pixels.
 pub(super) const GLOBE_SIZE: f32 = 104.0;
-/// Radians per second around the globe's own axis (one turn in about 17 s).
-const SPIN: f32 = 0.37;
-/// Axis tilt toward the viewer, in radians.
-const TILT: f32 = 0.41;
-/// Where the globe stands when animations are off.
-const REST_SPIN: f32 = 0.9;
-const SAMPLES: usize = 48;
-const LINE_WIDTH: f32 = 1.0;
-/// The map's width spreads over this much longitude, leaving a sea gap where it wraps.
-const LON_SPAN: f32 = 5.0;
-/// The map's height spreads over this much latitude.
-const LAT_SPAN: f32 = 2.3;
+/// Radians per second around the globe's own axis (about one turn in 3 minutes).
+const YAW_RATE: f32 = 0.035;
+/// Every how many dots of the World cloud the small globe draws.
+const SPACING: usize = 5;
+const STARS: u32 = 90;
+/// The pointer picks a land's dot closer than this.
+const HIT_RADIUS: f32 = 5.0;
 
-/// One folder's land on the sphere: rings of (latitude, longitude) in radians.
+/// One folder's land: the name shown over it and its colour.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Land {
+    pub name: String,
+    pub label: String,
     pub color: Color,
-    rings: Vec<Vec<[f32; 2]>>,
+}
+
+/// Where a land dot was painted, in window coordinates, and its land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Hit {
+    pub x: f32,
+    pub y: f32,
+    pub land: usize,
+}
+
+/// The map's lands, each in the colour `color_of` gives its name.
+pub(super) fn lands_of(map: &BiomeMap, color_of: impl Fn(&str) -> Color) -> Arc<Vec<Land>> {
+    Arc::new(
+        map.regions
+            .iter()
+            .map(|region| Land {
+                name: region.name.clone(),
+                label: region.label.clone(),
+                color: color_of(&region.name),
+            })
+            .collect(),
+    )
+}
+
+/// The radius and alpha of a Brain tissue dot at shape depth `z`, as `graph.js` shades it, for
+/// the preview and the large view alike. The dots thin out towards the grooves and the outline,
+/// and the far hemisphere fades behind the near one.
+pub(super) fn brain_dot(projection: &CameraProjection, z: f32) -> (f32, f32) {
+    let size = (projection.scale / 265.0).clamp(0.65, 1.8);
+    (
+        size * (0.68 + 0.61 * z.abs()),
+        0.27 + 0.2 * projection.hemisphere_facing(z.signum()),
+    )
+}
+
+/// The land whose nearest dot is under the pointer at (`x`, `y`).
+pub(super) fn land_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
+    let mut best = None;
+    let mut nearest = HIT_RADIUS;
+    for hit in hits {
+        let distance = (hit.x - x).hypot(hit.y - y);
+        if distance < nearest {
+            nearest = distance;
+            best = Some(hit.land);
+        }
+    }
+    best
 }
 
 thread_local! {
-    static LANDS: RefCell<Option<(u64, Arc<Vec<Land>>)>> = const { RefCell::new(None) };
+    static CLOUD: RefCell<Option<(usize, Arc<ShapeCloud>)>> = const { RefCell::new(None) };
+    static CORNER: RefCell<Preview> = RefCell::default();
 }
 
-/// The biome map's lands wrapped on the sphere, cached by the map's key and the colours.
-pub(super) fn lands_of(map: &BiomeMap, color_of: impl Fn(&str) -> Color) -> Arc<Vec<Land>> {
-    let colors: Vec<Color> = map.regions.iter().map(|r| color_of(&r.name)).collect();
-    let key = colors.iter().fold(map.key, |hash, c| {
-        (hash ^ (u64::from(c.r) << 16 | u64::from(c.g) << 8 | u64::from(c.b)))
-            .wrapping_mul(0x100000001b3)
-    });
-    if let Some(found) = LANDS.with(|cell| {
+fn cloud(regions: usize) -> Arc<ShapeCloud> {
+    if let Some(found) = CLOUD.with(|cell| {
         cell.borrow()
             .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, lands)| lands.clone())
+            .filter(|(n, _)| *n == regions)
+            .map(|(_, cloud)| cloud.clone())
     }) {
         return found;
     }
-    let lands = Arc::new(wrap(
-        map.regions
-            .iter()
-            .zip(&colors)
-            .map(|(region, &color)| (color, region.contours.as_slice())),
-    ));
-    LANDS.with(|cell| *cell.borrow_mut() = Some((key, lands.clone())));
-    lands
+    let cloud = Arc::new(ShapeCloud::build(GraphShape::World, regions));
+    CLOUD.with(|cell| *cell.borrow_mut() = Some((regions, cloud.clone())));
+    cloud
 }
 
-/// Wraps map-space rings onto the sphere (an equirectangular fit of their bounding box).
-fn wrap<'a>(regions: impl Iterator<Item = (Color, &'a [Vec<[f32; 2]>])>) -> Vec<Land> {
-    let regions: Vec<_> = regions.collect();
-    let mut lo = [f32::MAX; 2];
-    let mut hi = [f32::MIN; 2];
-    for (_, rings) in &regions {
-        for &[x, y] in rings.iter().flatten() {
-            lo = [lo[0].min(x), lo[1].min(y)];
-            hi = [hi[0].max(x), hi[1].max(y)];
+#[derive(Default)]
+pub(super) struct Preview {
+    turn: f32,
+    last: Option<Instant>,
+    pub hits: Vec<Hit>,
+    buffer: std::sync::Weak<ShapeBuffer>,
+    theme: std::sync::Weak<Theme>,
+    lands: Arc<Vec<Land>>,
+}
+
+impl Preview {
+    pub fn lands(
+        &mut self,
+        buffer: &Arc<ShapeBuffer>,
+        theme: &Arc<Theme>,
+        build: impl FnOnce() -> Vec<Land>,
+    ) -> Arc<Vec<Land>> {
+        if self.buffer.as_ptr() != Arc::as_ptr(buffer) || self.theme.as_ptr() != Arc::as_ptr(theme)
+        {
+            self.buffer = Arc::downgrade(buffer);
+            self.theme = Arc::downgrade(theme);
+            self.lands = Arc::new(build());
         }
+        self.lands.clone()
     }
-    if lo[0] > hi[0] {
-        return Vec::new();
-    }
-    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
-    let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
-    regions
-        .into_iter()
-        .map(|(color, rings)| Land {
-            color,
-            rings: rings
-                .iter()
-                .filter(|ring| ring.len() >= 3)
-                .map(|ring| {
-                    ring.iter()
-                        .map(|&[x, y]| {
-                            [
-                                -(y - mid[1]) / span[1] * LAT_SPAN,
-                                (x - mid[0]) / span[0] * LON_SPAN,
-                            ]
-                        })
-                        .collect()
-                })
-                .collect(),
-        })
-        .collect()
 }
 
-/// A point of the unit sphere (latitude, longitude, radians) seen after the globe turned by
-/// `spin` radians: screen x and y in -1..1 (y down) and its depth (positive faces the viewer).
-fn project(lat: f32, lon: f32, spin: f32) -> [f32; 3] {
-    let (x, y, z) = (
-        lat.cos() * (lon + spin).sin(),
-        lat.sin(),
-        lat.cos() * (lon + spin).cos(),
-    );
-    let (sin_t, cos_t) = TILT.sin_cos();
-    let (y, z) = (y * cos_t - z * sin_t, y * sin_t + z * cos_t);
-    [x, -y, z]
-}
-
-/// A land's rings at `spin` as unit-circle points. Rings wholly on the far side are left out; a
-/// ring that crosses the horizon keeps its far points pushed onto the rim.
-pub(super) fn visible_rings(land: &Land, spin: f32) -> Vec<Vec<[f32; 2]>> {
-    land.rings
-        .iter()
-        .filter_map(|ring| {
-            let points: Vec<[f32; 3]> = ring
-                .iter()
-                .map(|&[lat, lon]| project(lat, lon, spin))
-                .collect();
-            if points.iter().all(|p| p[2] < 0.0) {
-                return None;
-            }
-            Some(
-                points
-                    .into_iter()
-                    .map(|[x, y, z]| {
-                        if z >= 0.0 {
-                            [x, y]
-                        } else {
-                            let len = (x * x + y * y).sqrt();
-                            if len > 1e-4 {
-                                [x / len, y / len]
-                            } else {
-                                [1.0, 0.0]
-                            }
-                        }
-                    })
-                    .collect(),
-            )
-        })
-        .collect()
-}
-
-/// The visible polylines of the faint grid at `spin`: five parallels and twelve meridians, only
-/// the half that faces the viewer, as unit-circle points.
-pub(super) fn wire(spin: f32) -> Vec<Vec<[f32; 2]>> {
-    use std::f32::consts::{FRAC_PI_6, PI, TAU};
-    let mut lines: Vec<Vec<[f32; 2]>> = Vec::new();
-    let mut run = |samples: &mut dyn Iterator<Item = [f32; 3]>| {
-        let mut current: Vec<[f32; 2]> = Vec::new();
-        for [x, y, z] in samples {
-            if z >= 0.0 {
-                current.push([x, y]);
-            } else if current.len() > 1 {
-                lines.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-        if current.len() > 1 {
-            lines.push(current);
-        }
-    };
-    for parallel in -2..=2 {
-        let lat = parallel as f32 * FRAC_PI_6;
-        run(&mut (0..=SAMPLES).map(|i| project(lat, TAU * i as f32 / SAMPLES as f32, spin)));
-    }
-    for meridian in 0..12 {
-        let lon = meridian as f32 * FRAC_PI_6;
-        run(&mut (0..=SAMPLES)
-            .map(|i| project(-PI / 2.0 + PI * i as f32 / SAMPLES as f32, lon, spin)));
-    }
-    lines
-}
-
-fn spin_now() -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
-    let frame = elapsed / GLOBE_FRAME.as_millis();
-    frame as f32 * GLOBE_FRAME.as_secs_f32() * SPIN
+/// A value in 0..1 that depends only on `seed`, as the mockup scatters its stars.
+fn random(seed: u32) -> f32 {
+    let n = (f64::from(seed + 4) * 43.12).sin() * 15236.24;
+    (n - n.floor()) as f32
 }
 
 static SPINNING: AtomicBool = AtomicBool::new(false);
@@ -206,96 +153,114 @@ pub(super) fn visible_this_frame() -> bool {
     PAINTED.swap(false, Ordering::Relaxed)
 }
 
-/// Paints the globe centred at `center` with the given radius. The app's ticker repaints at
-/// 30 fps, and the spin follows the same cadence during redraws from other causes.
-pub(super) fn paint(
-    window: &mut Window,
-    center: Point<Pixels>,
-    radius: f32,
-    color: Color,
-    lands: &[Land],
-) {
-    let at = |p: [f32; 2]| -> Point<Pixels> {
-        point(center.x + px(p[0] * radius), center.y + px(p[1] * radius))
-    };
-    let moving = SPINNING.load(Ordering::Relaxed) && window.is_window_active();
-    if moving {
-        PAINTED.store(true, Ordering::Relaxed);
-    }
-    let spin = if moving { spin_now() } else { REST_SPIN };
-    let circle = |path: &mut PathBuilder| {
-        for i in 0..=SAMPLES * 2 {
-            let a = std::f32::consts::TAU * i as f32 / (SAMPLES * 2) as f32;
-            let p = at([a.cos(), a.sin()]);
-            if i == 0 {
-                path.move_to(p);
-            } else {
-                path.line_to(p);
+impl Preview {
+    /// Only the projection and hit positions change during rotation.
+    pub(super) fn paint(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+        muted: Color,
+        lands: &[Land],
+        hot: Option<usize>,
+        shape_cloud: Option<&ShapeCloud>,
+    ) {
+        let moving = hot.is_none() && SPINNING.load(Ordering::Relaxed) && window.is_window_active();
+        if moving {
+            PAINTED.store(true, Ordering::Relaxed);
+            let now = Instant::now();
+            if let Some(last) = self.last.replace(now) {
+                self.turn += now.duration_since(last).min(GLOBE_FRAME * 3).as_secs_f32() * YAW_RATE;
             }
+        } else {
+            self.last = None;
         }
-    };
-    let mut sea = PathBuilder::fill();
-    circle(&mut sea);
-    sea.close();
-    if let Ok(path) = sea.build() {
-        window.paint_path(path, hsla(color.alpha(0.12)));
-    }
-    let mut grid = PathBuilder::stroke(px(LINE_WIDTH));
-    for line in wire(spin) {
-        for (i, &p) in line.iter().enumerate() {
-            if i == 0 {
-                grid.move_to(at(p));
-            } else {
-                grid.line_to(at(p));
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let left = f32::from(bounds.origin.x);
+        let top = f32::from(bounds.origin.y);
+        let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
+            window.paint_quad(
+                fill(
+                    Bounds {
+                        origin: point(px(x - radius), px(y - radius)),
+                        size: size(px(radius * 2.0), px(radius * 2.0)),
+                    },
+                    hsla(color),
+                )
+                .corner_radii(px(radius)),
+            );
+        };
+        for i in 0..STARS {
+            let side = if i % 7 == 0 { 1.6 } else { 1.0 };
+            let x = left + random(i + 30) * width;
+            let y = top + random(i + 600) * height;
+            dot(
+                x,
+                y,
+                side / 2.0,
+                muted.alpha(0.07 + 0.29 * random(1000 + i)),
+            );
+        }
+        let world;
+        let cloud = match shape_cloud {
+            Some(cloud) => cloud,
+            None => {
+                world = cloud(lands.len().max(1));
+                &world
             }
-        }
-    }
-    if let Ok(path) = grid.build() {
-        window.paint_path(path, hsla(color.alpha(0.16)));
-    }
-    for land in lands {
-        let rings = visible_rings(land, spin);
-        if rings.is_empty() {
-            continue;
-        }
-        let mut body = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
-            fill_rule: FillRule::NonZero,
-        }));
-        let mut coast = PathBuilder::stroke(px(LINE_WIDTH * 0.8));
-        for ring in &rings {
-            for (i, &p) in ring.iter().enumerate() {
-                if i == 0 {
-                    body.move_to(at(p));
-                    coast.move_to(at(p));
-                } else {
-                    body.line_to(at(p));
-                    coast.line_to(at(p));
+        };
+        let viewport = [width, height];
+        let projection = GraphCamera::mini_preview(cloud.shape, self.turn)
+            .mini_projection(cloud.shape, viewport);
+        let diameter = (projection.scale / 260.0).clamp(0.55, 1.9);
+        let spacing = if cloud.shape == GraphShape::Galaxy {
+            1
+        } else {
+            SPACING
+        };
+        self.hits.clear();
+        let mut stipple = |points: &[[f32; 3]], radius: f32, color: Color, land: Option<usize>| {
+            for &p in points.iter().step_by(spacing) {
+                let q = projection.project(p);
+                if !projection.is_visible(q) {
+                    continue;
+                }
+                let (x, y) = (left + q.x, top + q.y);
+                if let Some(land) = land {
+                    self.hits.push(Hit { x, y, land });
+                }
+                match cloud.shape {
+                    GraphShape::World => {
+                        dot(x, y, radius * diameter * (0.64 + 0.36 * q.depth), color)
+                    }
+                    GraphShape::Brain => {
+                        let (size, alpha) = brain_dot(&projection, p[2]);
+                        dot(x, y, radius * size, color.alpha(color.a * alpha))
+                    }
+                    GraphShape::Galaxy => dot(x, y, radius * 0.62, color),
                 }
             }
-            body.close();
-            coast.line_to(at(ring[0]));
+        };
+        stipple(&cloud.background, 1.03, muted.alpha(0.45), None);
+        for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
+            let (radius, alpha) = match hot {
+                Some(hot) if hot == i => (1.55, 1.0),
+                Some(_) => (1.13, 0.10),
+                None => (1.13, 0.88),
+            };
+            stipple(points, radius, land.color.alpha(alpha), Some(i));
         }
-        if let Ok(path) = body.build() {
-            window.paint_path(path, hsla(land.color.alpha(0.55)));
-        }
-        if let Ok(path) = coast.build() {
-            window.paint_path(path, hsla(land.color.alpha(0.95)));
-        }
-    }
-    let mut rim = PathBuilder::stroke(px(LINE_WIDTH));
-    circle(&mut rim);
-    if let Ok(path) = rim.build() {
-        window.paint_path(path, hsla(color.alpha(0.6)));
     }
 }
 
 /// The globe as an element: a square canvas.
-pub(super) fn globe(color: Color, lands: Arc<Vec<Land>>) -> impl gpui::IntoElement {
+pub(super) fn globe(muted: Color, lands: Arc<Vec<Land>>) -> impl gpui::IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let radius = f32::from(bounds.size.width.min(bounds.size.height)) * 0.5 - 2.0;
-            paint(window, bounds.center(), radius, color, &lands);
+            CORNER.with_borrow_mut(|preview| {
+                preview.paint(window, bounds, muted, &lands, None, None)
+            });
         },
     )
     .size(px(GLOBE_SIZE))
@@ -305,60 +270,54 @@ pub(super) fn globe(color: Color, lands: Arc<Vec<Land>>) -> impl gpui::IntoEleme
 mod tests {
     use super::*;
 
-    fn square(color: Color) -> Vec<Land> {
-        let ring = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
-        wrap(std::iter::once((color, std::slice::from_ref(&ring))))
+    #[test]
+    fn the_nearest_dot_within_reach_picks_its_land() {
+        let hits = [
+            Hit {
+                x: 10.0,
+                y: 10.0,
+                land: 0,
+            },
+            Hit {
+                x: 13.0,
+                y: 10.0,
+                land: 1,
+            },
+        ];
+        assert_eq!(land_at(&hits, 12.5, 10.0), Some(1));
+        assert_eq!(land_at(&hits, 30.0, 10.0), None);
     }
 
     #[test]
-    fn every_drawn_point_is_inside_the_unit_circle() {
-        let lands = square(Color::rgb(0x3388ff));
-        for spin in [0.0, 1.0, 3.0, 6.0] {
-            for line in wire(spin) {
-                for [x, y] in line {
-                    assert!(x * x + y * y <= 1.0 + 1e-4, "{x} {y}");
-                }
-            }
-            for land in &lands {
-                for [x, y] in visible_rings(land, spin).into_iter().flatten() {
-                    assert!(x * x + y * y <= 1.0 + 1e-3, "{x} {y}");
-                }
-            }
-        }
+    fn brain_tissue_has_relief_and_a_fainter_far_hemisphere() {
+        let projection =
+            GraphCamera::overview(GraphShape::Brain).projection(GraphShape::Brain, [1200.0, 800.0]);
+        let size = projection.scale / 265.0;
+        let (crown, near) = brain_dot(&projection, 0.6);
+        let (groove, _) = brain_dot(&projection, 0.1);
+        let (mirrored, far) = brain_dot(&projection, -0.6);
+        assert!((crown - size * 1.046).abs() < 1e-4);
+        assert!((groove - size * 0.741).abs() < 1e-4);
+        assert_eq!(mirrored, crown);
+        assert!((near - 0.47).abs() < 1e-6);
+        assert!((far - 0.07).abs() < 1e-6);
+
+        let small = GraphCamera::mini_preview(GraphShape::Brain, 0.0)
+            .mini_projection(GraphShape::Brain, [200.0, 200.0]);
+        assert!((brain_dot(&small, 0.0).0 - 0.65 * 0.68).abs() < 1e-6);
     }
 
     #[test]
-    fn the_globe_draws_lines_and_they_change_as_it_turns() {
-        let (a, b) = (wire(0.0), wire(0.5));
-        assert!(!a.is_empty() && !b.is_empty());
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn a_land_comes_around_and_hides_on_the_far_side() {
-        // A small land at the map's left edge; a wide one gives the map its width.
-        let small = vec![[0.0, 40.0], [8.0, 40.0], [8.0, 60.0], [0.0, 60.0]];
-        let wide = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
-        let color = Color::rgb(0x3388ff);
-        let lands = wrap(
-            [
-                (color, std::slice::from_ref(&small)),
-                (color, std::slice::from_ref(&wide)),
-            ]
-            .into_iter(),
-        );
-        let seen: Vec<bool> = (0..24)
-            .map(|i| !visible_rings(&lands[0], i as f32 * 0.27).is_empty())
-            .collect();
-        assert!(
-            seen.iter().any(|&s| s) && seen.iter().any(|&s| !s),
-            "{seen:?}"
-        );
-    }
-
-    #[test]
-    fn an_empty_map_wraps_to_no_land() {
-        assert!(wrap(std::iter::empty()).is_empty());
+    fn turning_half_way_round_hides_the_front() {
+        let front = [0.0, 0.0, 0.98];
+        let visible = |turn| {
+            GraphCamera::mini_preview(GraphShape::World, turn)
+                .mini_projection(GraphShape::World, [100., 100.])
+                .project(front)
+                .is_world_front()
+        };
+        assert!(visible(0.0));
+        assert!(!visible(std::f32::consts::PI));
     }
 }
 

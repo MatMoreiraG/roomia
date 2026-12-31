@@ -1480,20 +1480,19 @@ impl Render for PluginsWindow {
             .child(self.tabs(cx))
             .child(content)
             .children(match &self.import {
-                Import::Review(review) => Some(plugin_install::dialog(
-                    review,
-                    &self.install_focus,
-                    self.busy,
-                    theme,
-                    cx,
-                )),
-                Import::Adopt(review) => Some(plugin_adopt::dialog(
-                    review,
-                    &self.install_focus,
-                    self.busy,
-                    theme,
-                    cx,
-                )),
+                Import::Review(review) => Some(
+                    super::widgets::dialog_layer(
+                        theme,
+                        "plugin-enter",
+                        plugin_install::dialog(review, &self.install_focus, self.busy, theme, cx)
+                            .bg(hsla(theme.colors.scrim)),
+                    )
+                    .into_any_element(),
+                ),
+                Import::Adopt(review) => Some(
+                    plugin_adopt::dialog(review, &self.install_focus, self.busy, theme, cx)
+                        .into_any_element(),
+                ),
                 _ => None,
             })
     }

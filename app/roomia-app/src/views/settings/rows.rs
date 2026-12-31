@@ -18,7 +18,7 @@ impl SettingsWindow {
             .justify_center()
             .cursor_pointer()
             .hover(|style| style.bg(hsla(theme.colors.hover)))
-            .child(icon(glyph, theme.sizes.icon, theme.colors.faint))
+            .child(icon(glyph, theme.sizes.icon, theme.colors.muted))
     }
 
     pub(super) fn short(&self, path: &Path) -> String {
@@ -90,12 +90,19 @@ impl SettingsWindow {
     ) -> AnyElement {
         let (value, explicit) = self.row_value(page, row.key);
         let key = row.key;
-        let help = if key == THEME_FILE_KEY && self.theme_overridden {
-            words::theme_overridden()
-        } else {
-            row.help
-        };
-        let text = self.row_text(row.label.into(), None, row.restart, help);
+        // An override is state the control depends on, so it stays in view; the rest is help.
+        let overridden = key == THEME_FILE_KEY && self.theme_overridden;
+        let help = if overridden { "" } else { row.help };
+        let text = self
+            .row_text(row.label.into(), None, row.restart, help)
+            .when(overridden, |el| {
+                el.child(
+                    div()
+                        .text_size(px(self.theme.sizes.text_small))
+                        .text_color(hsla(self.theme.colors.muted))
+                        .child(words::theme_overridden()),
+                )
+            });
         let tip = wrapped_tip(key.into(), self.theme.clone(), self.fonts.ui.clone(), 360.);
         let text = div()
             .id(ElementId::Name(format!("settings-key-{key}").into()))
@@ -111,11 +118,11 @@ impl SettingsWindow {
             });
             self.reset_link(id).on_click(on_click)
         });
-        self.row_frame(index > 0, text, reset, control)
+        self.row_frame(text, reset, control)
     }
 
-    /// A row's left side: the label with a marker after it, if any, then the help. The setting's
-    /// key stays out of the row; callers put it in the row's hover tooltip.
+    /// A row's left side: the label, a "?" that shows the help on hover, and a marker if any. The
+    /// setting's key stays out of the row; callers put it in the row's hover tooltip.
     pub(super) fn row_text(
         &self,
         label: SharedString,
@@ -125,6 +132,24 @@ impl SettingsWindow {
     ) -> gpui::Div {
         let s = &self.theme.sizes;
         let c = &self.theme.colors;
+        let help_mark = (!help.is_empty()).then(|| {
+            let tip = wrapped_tip(help.into(), self.theme.clone(), self.fonts.ui.clone(), 360.);
+            div()
+                .id(SharedString::from(format!("settings-help-{label}")))
+                .flex_none()
+                .size(px(s.icon))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(self.theme.radii.pill))
+                .border_1()
+                .border_color(hsla(c.line))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.ink)))
+                .tooltip(tip)
+                .child("?")
+        });
         div()
             .flex_1()
             .min_w_0()
@@ -134,15 +159,15 @@ impl SettingsWindow {
             .child(
                 div()
                     .flex()
-                    .items_baseline()
+                    .items_center()
                     .gap(px(s.icon_gap))
                     .child(
                         div()
-                            .text_size(px(s.text_label))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
                             .text_color(hsla(c.text))
                             .child(label),
                     )
+                    .children(help_mark)
                     .children(marker)
                     .when(restart, |el| {
                         el.child(
@@ -153,14 +178,6 @@ impl SettingsWindow {
                         )
                     }),
             )
-            .when(!help.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(help),
-                )
-            })
     }
 
     /// The Reset link of a row that has something to reset.
@@ -180,7 +197,6 @@ impl SettingsWindow {
     /// A setting row: its text, the Reset link when there is one, and its control.
     pub(super) fn row_frame(
         &self,
-        divider: bool,
         text: impl IntoElement,
         reset: Option<impl IntoElement>,
         control: AnyElement,
@@ -190,10 +206,9 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(16.0))
-            .py(px(12.0))
-            .when(divider, |el| {
-                el.border_t_1().border_color(hsla(c.line_soft))
-            })
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(hsla(c.line))
             .child(text)
             .children(reset)
             .child(div().flex_none().w(px(240.0)).child(control))

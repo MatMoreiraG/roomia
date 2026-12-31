@@ -7,7 +7,7 @@
 
 // No caller until the Project tab view (P9a) lands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// Folder names the non-git walker never enters.
@@ -41,6 +41,16 @@ pub struct Child {
     /// Full path from the root, `/`-separated.
     pub path: String,
     pub is_dir: bool,
+}
+
+/// One row of the tree: a child and where it sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub child: Child,
+    /// 0 at the root.
+    pub depth: usize,
+    /// A folder whose children follow it.
+    pub open: bool,
 }
 
 /// One entry of the ignored list; an ignored directory is a single entry.
@@ -239,6 +249,25 @@ impl PathIndex {
             .or_else(|| self.in_untracked_dir(path).then_some(Change::Untracked))
     }
 
+    /// Exclude new paths even when an older, deleted file had the same name.
+    pub fn has_history(&self, child: &Child) -> bool {
+        let tracked = |path: &str| {
+            !matches!(
+                self.change(path),
+                Some(Change::Untracked | Change::Added | Change::Renamed)
+            )
+        };
+        if !child.is_dir {
+            return tracked(&child.path);
+        }
+        let prefix = format!("{}/", child.path);
+        let start = self.paths.partition_point(|p| p < &prefix);
+        self.paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(&prefix))
+            .any(|p| tracked(p))
+    }
+
     /// True when any file under `dir` carries a mark (the dot on a folder row).
     pub fn dir_changed(&self, dir: &str) -> bool {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
@@ -285,6 +314,47 @@ impl PathIndex {
                 .then_with(|| a.name.cmp(&b.name))
         });
         out
+    }
+
+    /// The tree as one list: each folder in `open` is followed by its children. With `find`,
+    /// only the files whose name holds it (ignoring case) and their folders, all open.
+    pub fn tree(&self, open: &BTreeSet<String>, find: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if find.is_empty() {
+            self.push_rows("", 0, Some(open), &mut rows);
+        } else {
+            let find = key_lower(find);
+            let found = self.paths.iter().filter(|path| {
+                let name = path
+                    .rsplit_once('/')
+                    .map_or(path.as_str(), |(_, name)| name);
+                !name.is_empty() && key_lower(name).contains(&find)
+            });
+            Self::new(found.cloned().collect(), usize::MAX).push_rows("", 0, None, &mut rows);
+        }
+        rows
+    }
+
+    /// Appends the rows of `dir`; `open: None` opens every folder.
+    fn push_rows(
+        &self,
+        dir: &str,
+        depth: usize,
+        open: Option<&BTreeSet<String>>,
+        rows: &mut Vec<Row>,
+    ) {
+        for child in self.children(dir) {
+            let is_open = child.is_dir && open.is_none_or(|open| open.contains(&child.path));
+            let path = is_open.then(|| child.path.clone());
+            rows.push(Row {
+                child,
+                depth,
+                open: is_open,
+            });
+            if let Some(path) = path {
+                self.push_rows(&path, depth + 1, open, rows);
+            }
+        }
     }
 }
 
@@ -350,6 +420,34 @@ mod tests {
                 ("c.rs", false),
             ]
         );
+    }
+
+    #[test]
+    fn open_folders_list_inline_and_find_matches_file_names() {
+        let i = idx(&["src/a.rs", "src/sub/Main.rs", "main/readme", "z"]);
+        let shown = |open: &[&str], find: &str| -> Vec<(String, usize)> {
+            let open = open.iter().map(|dir| (*dir).to_owned()).collect();
+            let rows = i.tree(&open, find).into_iter();
+            rows.map(|row| (row.child.path, row.depth)).collect()
+        };
+        let at = |path: &str, depth: usize| (path.to_owned(), depth);
+        assert_eq!(shown(&[], ""), [at("main", 0), at("src", 0), at("z", 0)]);
+        assert_eq!(
+            shown(&["src"], ""),
+            [
+                at("main", 0),
+                at("src", 0),
+                at("src/sub", 1),
+                at("src/a.rs", 1),
+                at("z", 0)
+            ]
+        );
+        // The folder `main` holds no file of that name.
+        assert_eq!(
+            shown(&[], "MAIN"),
+            [at("src", 0), at("src/sub", 1), at("src/sub/Main.rs", 2)]
+        );
+        assert!(shown(&["src"], "nope").is_empty());
     }
 
     #[test]
@@ -465,6 +563,9 @@ mod tests {
     fn files_in_an_untracked_folder_are_marked() {
         let mut i = idx(&["dir/a.txt", "dir/sub/b.txt", "dirt.txt", "top.txt"]);
         i.apply_status(&parse_status(b"? dir/\0? top.txt\0"));
+        for child in i.children("") {
+            assert_eq!(i.has_history(&child), child.name == "dirt.txt");
+        }
         assert_eq!(i.change("dir/a.txt"), Some(Change::Untracked));
         assert_eq!(i.change("dir/sub/b.txt"), Some(Change::Untracked));
         assert_eq!(i.change("top.txt"), Some(Change::Untracked));

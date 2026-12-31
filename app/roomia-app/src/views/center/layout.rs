@@ -241,7 +241,12 @@ impl RoomiaApp {
         }
     }
 
-    fn select_pane_room(&mut self, room: PathBuf, tab: Tab, cx: &mut Context<Self>) {
+    pub(in crate::views) fn select_pane_room(
+        &mut self,
+        room: PathBuf,
+        tab: Tab,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(previous) = self.shell.selected()
             && previous != room
             && self
@@ -363,12 +368,20 @@ impl RoomiaApp {
             window.blur(cx);
             return;
         }
-        // The chat view draws no terminal, so keys must not reach the one behind it.
+        // The chat view gives the keyboard to its composer.
+        if self.shown_tab() == Tab::Leader
+            && let Some(room) = self.shell.selected()
+            && self.shows_leader_chat(room)
+            && self.focus_leader_composer(room, window, cx)
+        {
+            return;
+        }
+        // The chat or planning view draws no terminal, so keys must not reach the one behind it.
         if self.shown_tab() == Tab::Leader
             && self
                 .shell
                 .selected()
-                .is_some_and(|room| self.shows_leader_chat(room))
+                .is_some_and(|room| self.shows_leader_chat(room) || self.shows_planning(room))
         {
             self.center.focus.focus(window, cx);
             return;
@@ -403,6 +416,12 @@ impl RoomiaApp {
             cx.stop_propagation();
             return;
         }
+        // The raised chairs hide the panes, so their shortcuts wait.
+        let raised = self.raised_chair().is_some();
+        if self.dock_shortcut(event, window, cx) || raised {
+            return;
+        }
+        let key = &event.keystroke;
         let modifiers = key.modifiers;
         if !modifiers.control
             || modifiers.alt

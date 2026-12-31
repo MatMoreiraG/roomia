@@ -72,13 +72,13 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(s.pad_small))
             .px(px(FILE_PAGE_INSET))
-            .pt(px(s.pad_small))
+            .pt(px(20.0))
             .bg(hsla(theme.backdrop(c.base)))
             .child(
                 div()
-                    .text_size(px(20.0))
+                    .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
+                    .text_color(hsla(c.ink))
                     .child(settings_view::text::about()),
             )
             .child(

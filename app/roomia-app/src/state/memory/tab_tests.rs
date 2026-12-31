@@ -34,7 +34,8 @@ fn vault_result_follows_completion_order_and_clears_on_room_change() {
         tab.vault_result.as_ref().unwrap().kind,
         VaultResultKind::Rebuild
     );
-    tab.note_refresh.planned(Err("Refresh plan failed".into()));
+    tab.note_refresh
+        .planned(Default::default(), Err("Refresh plan failed".into()));
     tab.record_vault_result(VaultResultKind::Refresh);
     assert_eq!(
         tab.vault_result.as_ref().unwrap().kind,
@@ -740,4 +741,81 @@ fn a_rebuild_for_a_room_that_was_left_is_dropped() {
     assert!(tab.apply_graph(job.run()).is_none());
     assert!(tab.notes().is_empty());
     assert_eq!(tab.graph.len(), 0);
+}
+
+#[test]
+fn graph_shape_persists_across_restarts_and_room_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph-shape.toml");
+    let mut tab = MemoryTab::with_shape_path(path.clone());
+    assert_eq!(tab.graph_shape(), GraphShape::Brain);
+
+    let room_a = Path::new("/tmp/room-a");
+    tab.show_room(room_a);
+    assert!(tab.set_snapshot(room_a, Ok(snapshot(synthetic_notes(6, 1)))));
+    tab.settle_graph();
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::Brain);
+
+    let job = tab
+        .set_graph_shape(GraphShape::World)
+        .expect("switch job created");
+    assert_eq!(tab.graph_shape(), GraphShape::World);
+    assert!(tab.apply_shape_switch(job.run()).is_some());
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::World);
+
+    // Switching rooms keeps the chosen shape and builds the next room's buffer for it.
+    let room_b = Path::new("/tmp/room-b");
+    tab.show_room(room_b);
+    assert_eq!(tab.graph_shape(), GraphShape::World);
+    assert_eq!(tab.graph.shape(), GraphShape::World);
+    assert!(tab.set_snapshot(room_b, Ok(snapshot(synthetic_notes(4, 1)))));
+    tab.settle_graph();
+    assert_eq!(tab.graph.shape_buffer().unwrap().shape, GraphShape::World);
+
+    // Reloading from disk remembers the chosen shape.
+    let reloaded = MemoryTab::with_shape_path(path);
+    assert_eq!(reloaded.graph_shape(), GraphShape::World);
+    assert_eq!(reloaded.graph.shape(), GraphShape::World);
+}
+
+#[test]
+fn comments_go_only_where_core_takes_them() {
+    for path in ["decisions/a.md", "knowledge/a.md", "open/a.md"] {
+        assert!(can_comment(path, Some("codex")), "{path}");
+        assert!(!can_comment(path, Some("roomia")), "{path}");
+        assert!(!can_comment(path, None), "{path}");
+    }
+    for path in ["user/a.md", "problems/a.md", "Start.md"] {
+        assert!(!can_comment(path, Some("codex")), "{path}");
+    }
+}
+
+#[test]
+fn a_comment_draft_survives_a_failed_save_and_clears_on_success() {
+    let mut tab = MemoryTab::default();
+    tab.open_comment("decisions/a.md");
+    let comment = tab.comment.as_mut().unwrap();
+    assert_eq!(comment.submit(), None);
+    comment.input = crate::state::line_input::LineInput::new(" Still true ");
+    assert_eq!(comment.submit().as_deref(), Some("Still true"));
+    assert_eq!(comment.submit(), None, "one save at a time");
+
+    // A save in flight keeps its box, and another note's result is not this one's.
+    tab.open_comment("decisions/b.md");
+    tab.finish_comment("decisions/b.md", Ok(()));
+    assert!(tab.comment.as_ref().unwrap().saving());
+
+    tab.finish_comment("decisions/a.md", Err("locked".into()));
+    tab.open_comment("decisions/a.md");
+    let comment = tab.comment.as_mut().unwrap();
+    assert_eq!(comment.status, CommentStatus::Failed("locked".into()));
+    assert_eq!(comment.submit().as_deref(), Some("Still true"));
+
+    tab.finish_comment("decisions/a.md", Ok(()));
+    let comment = tab.comment.as_ref().unwrap();
+    assert_eq!(comment.status, CommentStatus::Saved("Still true".into()));
+    assert_eq!(comment.input.text(), "");
+
+    tab.open_comment("decisions/a.md");
+    assert_eq!(tab.comment.as_ref().unwrap().status, CommentStatus::Editing);
 }

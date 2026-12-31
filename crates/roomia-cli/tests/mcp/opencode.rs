@@ -187,7 +187,7 @@ fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
     trust_fixture(&room, home)?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nweight = 10\nsandbox = 'off'\n[codex]\nweight = 1\ntiers = ['light', 'medium', 'heavy']\n",
+        "[opencode]\nweight = 10\nsandbox = 'off'\n[codex]\nweight = 1\n",
     )?;
     let opencode = home.join("opencode");
     fs::write(

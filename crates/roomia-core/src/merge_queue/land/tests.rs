@@ -3,6 +3,121 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+fn unfinished_work_is_parked_only_when_there_is_work_to_review() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let empty = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "Blocked: missing input")?;
+            jobs.enter_merge(id)?;
+            let outcome = park_unfinished(&fx.room, &jobs, id, &pending, "missing input");
+            assert_eq!(outcome.state, MergeState::Blocked);
+            assert!(outcome.recovery.is_none());
+            assert!(!pending.worktree.path.exists());
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "Blocked: missing input"}),
+    )?;
+    let job = jobs.status(Some(&format!("id {empty}")))?;
+    assert_eq!(job["status"], "blocked", "{job}");
+    assert_eq!(job["merge"]["reason"], "unfinished: missing input");
+    let changed = parked_job(&fx, &jobs, true)?;
+    let view = snapshot(&fx.room)?;
+    assert!(view.entries.is_empty());
+    assert_eq!(view.parked.len(), 1);
+    assert_eq!(view.parked[0].id, changed);
+    assert!(Worktree::load(&fx.room, &changed).is_ok());
+    Ok(())
+}
+
+/// #412: a job with no changes (no sealed paths, no deliverables) but with untracked files
+/// (e.g. build artifacts) that declares unfinished ends as Blocked, not Parked.
+/// The checkout is kept when untracked files exist.
+#[test]
+fn unfinished_with_untracked_files_but_no_changes_ends_blocked() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let id = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            // Create an untracked file (simulating a build artifact)
+            fs::write(worktree.path.join("build_artifact.o"), "binary")?;
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "Left: waiting for input")?;
+            jobs.enter_merge(id)?;
+            let outcome = park_unfinished(&fx.room, &jobs, id, &pending, "waiting for input");
+            assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("unfinished: waiting for input")
+            );
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "Left: waiting for input"}),
+    )?;
+    let job = jobs.status(Some(&format!("id {id}")))?;
+    assert_eq!(job["status"], "blocked", "{job}");
+    assert_eq!(job["merge"]["state"], "blocked", "{job}");
+    assert!(
+        job["merge"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unfinished: waiting for input")
+    );
+    // The checkout is kept because it has untracked files (build artifacts)
+    assert!(Worktree::load(&fx.room, &id).is_ok());
+    Ok(())
+}
+
+/// #412: a job with no changes at all must not stay in the merge queue.
+#[test]
+fn job_with_no_changes_does_not_enter_queue() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'true'\n")?;
+    let jobs = Jobs::new(&fx.room);
+    jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            // No changes at all
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "nothing to do")?;
+            jobs.enter_merge(id)?;
+            let outcome = fx.process(id, pending);
+            // Should be accepted (branch already has the work) or blocked, not queued
+            assert!(
+                outcome.state.landed() || outcome.state == MergeState::Blocked,
+                "{outcome:?}"
+            );
+            assert!(fx.queue()?.entries()?.is_empty());
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "nothing to do"}),
+    )?;
+    assert!(fx.queue()?.entries()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn cancel_while_waiting_removes_the_entry() -> Result<()> {
     let fx = Fixture::new()?;
     fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'sleep 1'\n")?;
@@ -286,6 +401,67 @@ fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
 
 fn no_fix(_: &Room, _: &str, _: &str) -> Result<adapter::Turn> {
     bail!("the agent must not be resumed")
+}
+
+/// #390: a job that only wrote under `deliverables/` is resumed once, also when it then removes
+/// that file, and never again.
+#[test]
+fn a_job_that_only_wrote_deliverables_is_sent_back_once() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n")?;
+    let jobs = Jobs::new(&fx.room);
+    let prompts = std::cell::RefCell::new(Vec::new());
+    let idle = |room: &Room, id: &str, prompt: &str| {
+        prompts.borrow_mut().push(prompt.to_owned());
+        fs::remove_file(
+            Worktree::load(room, id)?
+                .path
+                .join("deliverables/README.md"),
+        )?;
+        fix_turn()
+    };
+    let (id, outcome) = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let record = jobs.path(id, "json")?;
+            let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&record)?)?;
+            job["access"] = json!({"edit": ["README.md"]});
+            fs::write(&record, serde_json::to_vec(&job)?)?;
+            let worktree = Worktree::create(&fx.room, id)?;
+            fs::create_dir_all(worktree.path.join("deliverables"))?;
+            fs::write(worktree.path.join("deliverables/README.md"), "readme\n")?;
+            let head = worktree.seal(id, &[])?;
+            jobs.save_reply(id, "reply")?;
+            jobs.save_merge_result(id, json!({}))?;
+            jobs.enter_merge(id)?;
+            let pending = PendingMerge::new(worktree, head);
+            let outcome = settle(&fx, id, pending, None, &idle)?.outcome;
+            jobs.finish_merge(id, false, outcome.reason.clone())?;
+            Ok((id.to_owned(), outcome))
+        },
+        |_| json!({"text": "reply"}),
+    )?;
+
+    assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+    let copy = fx.room.path().join("deliverables/README.md");
+    let reason = outcome.reason.unwrap_or_default();
+    assert!(reason.contains(&copy.display().to_string()), "{reason}");
+    assert_eq!(prompts.borrow().len(), 1);
+    assert!(prompts.borrow()[0].contains("declared README.md"));
+    let selector = format!("id {id}");
+    assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+
+    let (id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+    fs::create_dir_all(pending.worktree.path.join("deliverables"))?;
+    fs::write(
+        pending.worktree.path.join("deliverables/README.md"),
+        "readme\n",
+    )?;
+    let outcome = settle(&fx, &id, pending, None, &no_fix)?.outcome;
+    assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+    Ok(())
 }
 
 /// #355: a landed job read `done` before its `check` was saved.

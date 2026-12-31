@@ -342,3 +342,44 @@ fn routing_summary_reads_common_and_advanced_fields() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_long_allowed_model_list_is_summarized() {
+    assert_eq!(model_list_summary("any"), "any");
+    assert_eq!(model_list_summary(r#"["a","b","c"]"#), r#"["a","b","c"]"#);
+    let many: Vec<String> = (0..300).map(|index| format!("m{index}")).collect();
+    let value = serde_json::to_string(&many).unwrap();
+    assert_eq!(model_list_summary(&value), "m0, m1, m2, 297 more");
+}
+
+#[test]
+fn an_account_without_a_routing_table_shows_read_only_rows() -> anyhow::Result<()> {
+    if isolated_profile_test(
+        "state::settings_view::tests::misc::an_account_without_a_routing_table_shows_read_only_rows",
+    ) {
+        return Ok(());
+    }
+    let store = accounts::store()?;
+    std::fs::create_dir_all(store.parent().unwrap())?;
+    std::fs::write(
+        &store,
+        r#"{"claude2":{"service":"claude","dir":"/claude2"}}"#,
+    )?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("routing.toml"), "[claude]\n")?;
+    let page = read_routing_with(Some(dir.path()), None, &["claude2".to_owned()])?;
+    for (key, value) in [("adapter", "claude"), ("weight", "1")] {
+        let row = routing_row(&page, &format!("routing.claude2.{key}")).unwrap();
+        assert_eq!(row.value, value);
+    }
+    let group = page.groups.iter().find(|group| group.name == "claude2");
+    assert!(
+        group
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.key.starts_with("routing."))
+            .all(|row| !row.editable && !row.resettable)
+    );
+    Ok(())
+}
