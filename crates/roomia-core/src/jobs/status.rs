@@ -568,6 +568,9 @@ impl Jobs {
             "stages": job.stages,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
+        if !job.memory_ceiling.is_empty() {
+            view["memory_ceiling"] = json!(job.memory_ceiling);
+        }
         if let Some(phase) = job.phase() {
             view["phase"] = phase.into();
         }

@@ -690,7 +690,7 @@ impl Jobs {
             job.leader_call = Some(this_process());
             Ok(log)
         })?;
-        let result = with_output(&id, log, false, || run(&id));
+        let result = with_output(Some(self), &id, log, false, || run(&id));
         self.finish_run(&id, result.as_ref().map(Value::clone), true)?;
         result
     }
@@ -780,7 +780,7 @@ impl Jobs {
         // the merge queue reads as every entry of the job being alive.
         let _handoff = hold_handoff_lock(&self.0, id, process::id())?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
-        let result = with_output(id, log, true, || {
+        let result = with_output(Some(self), id, log, true, || {
             if let Err(error) = self.await_chair(id) {
                 self.reopen_review(id, &error)?;
                 return Err(error);

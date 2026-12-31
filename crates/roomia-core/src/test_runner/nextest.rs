@@ -1003,6 +1003,7 @@ struct Attempt {
     timed_out: bool,
     killed: bool,
     low_memory: bool,
+    ceiling_hit: Option<String>,
     counts: Option<TestCounts>,
     excerpt: String,
     /// The tests nextest ran.
@@ -1027,6 +1028,7 @@ impl Attempt {
         self.timed_out = ran.timed_out;
         self.killed = ran.killed;
         self.low_memory = ran.low_memory;
+        self.ceiling_hit.clone_from(&ran.ceiling_hit);
         self.failing = None;
         push_line(&mut self.excerpt, excerpt.trim_end());
         self
@@ -1050,7 +1052,7 @@ impl<C: Fn() -> bool> Runner<'_, C> {
     /// SIGKILL, and one retry of the failing tests, or of everything when a failure names none.
     pub(super) fn run(&self) -> TestCommandOutcome {
         let mut last = self.attempt(None);
-        if last.killed && !last.timed_out && !(self.cancelled)() {
+        if last.killed && last.ceiling_hit.is_none() && !last.timed_out && !(self.cancelled)() {
             std::thread::sleep(self.opts.kill_pause);
             last = self.attempt(None);
         }
@@ -1113,6 +1115,7 @@ impl<C: Fn() -> bool> Runner<'_, C> {
             timed_out: last.timed_out,
             killed: last.killed,
             low_memory: last.low_memory,
+            ceiling_hit: last.ceiling_hit,
             retried,
             first_failure,
             excerpt: last.excerpt,
@@ -1151,6 +1154,7 @@ impl<C: Fn() -> bool> Runner<'_, C> {
             timed_out: false,
             killed: false,
             low_memory: false,
+            ceiling_hit: None,
             retried: first_failure.is_some(),
             first_failure,
             excerpt,

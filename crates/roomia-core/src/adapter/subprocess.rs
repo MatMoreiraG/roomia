@@ -397,6 +397,11 @@ fn spawn_watched(
     }
     let program = cmd.get_program().to_string_lossy().into_owned();
     let dir = cmd.get_current_dir().map(|dir| dir.display().to_string());
+    let ceiling = if limits.cli {
+        jobs::agent_ceiling(&mut cmd)
+    } else {
+        None
+    };
     let mut group = match spawn_command(&mut cmd) {
         Ok(group) => group,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -637,6 +642,9 @@ fn spawn_watched(
         Err(_) => terminate(&mut group).is_ok_and(|status| status.success()),
     };
     let peak_mb = sampler.and_then(admission_costs::Sampler::finish);
+    if let Some(reason) = ceiling.and_then(|limit| limit.stopped("agent")) {
+        anyhow::bail!("{reason}");
+    }
     if limits.cli && succeeded {
         jobs::update_cli(|cli| {
             cli.succeeded = true;

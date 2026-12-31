@@ -178,7 +178,7 @@ impl Jobs {
             (job.task, job.plan.context("missing job plan")?)
         };
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
-        let run = with_output(id, log, true, || {
+        let run = with_output(Some(self), id, log, true, || {
             self.await_chair(id)?;
             execute(&task, plan)
         });
@@ -296,7 +296,7 @@ impl Jobs {
             }
             (id, log, lent)
         };
-        let run = with_output(&id, log, false, || {
+        let run = with_output(Some(self), &id, log, false, || {
             self.await_chair(&id)?;
             execute(&id)
         });

@@ -391,7 +391,7 @@ fn run_one(
     let mut execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     // A command the kernel killed did not fail a test: run it once more after a pause, without
     // marking it as a retry. A second kill leaves `killed` set for the caller to block on.
-    if execution.killed && !execution.timed_out && !cancelled() {
+    if execution.killed && execution.ceiling_hit.is_none() && !execution.timed_out && !cancelled() {
         std::thread::sleep(opts.kill_pause);
         execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     }
@@ -487,6 +487,7 @@ fn run_one(
         timed_out: execution.timed_out && skip_reason.is_none(),
         killed: execution.killed,
         low_memory: execution.low_memory,
+        ceiling_hit: execution.ceiling_hit,
         retried,
         first_failure,
         excerpt,

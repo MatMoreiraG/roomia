@@ -148,6 +148,8 @@ pub struct TestCommandOutcome {
     /// `MemAvailable` was under [`GATE_MEM_FLOOR`] when the command ended (issue 245); read
     /// only for a command that was killed or timed out.
     pub low_memory: bool,
+    /// Confirmed cgroup memory kill, independent of the host's free memory.
+    pub ceiling_hit: Option<String>,
     pub retried: bool,
     /// The first run's failure excerpt when the command was retried.
     pub first_failure: Option<String>,
@@ -167,6 +169,7 @@ impl TestCommandOutcome {
             timed_out: false,
             killed: false,
             low_memory: false,
+            ceiling_hit: None,
             retried: false,
             first_failure: None,
             excerpt: String::new(),

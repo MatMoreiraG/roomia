@@ -18,6 +18,7 @@ pub(super) struct Execution {
     pub(super) program_missing: bool,
     pub(super) killed: bool,
     pub(super) low_memory: bool,
+    pub(super) ceiling_hit: Option<String>,
     pub(super) tail: String,
     pub(super) failures: Option<String>,
     pub(super) tests: FailedTests,
@@ -264,6 +265,19 @@ pub(super) fn execute_capturing(
         command = sandbox(command);
     }
 
+    let policy = opts
+        .admission
+        .as_ref()
+        .map(|gate| gate.policy.clone())
+        .unwrap_or_default();
+    let cost = learn.map_or_else(
+        || admission::default_cost(admission::command_language(script)),
+        |(learn, name)| {
+            admission_costs::learned_cost(learn.room_state, learn.folder, dir, name, &opts.env)
+        },
+    );
+    let ceiling = admission::ceiling::Ceiling::prepare(&mut command, "gate", &policy, &cost);
+
     // Cold or warm is decided as the command starts: a rerun finds the build folder the first
     // run made and is warm.
     let learn = learn.map(|(learn, name)| {
@@ -321,6 +335,7 @@ pub(super) fn execute_capturing(
                     .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
         }
     };
+    let stopped = ceiling.and_then(|limit| limit.stopped("gate"));
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
@@ -365,6 +380,8 @@ pub(super) fn execute_capturing(
     {
         killed = true;
     }
+    let success = success && stopped.is_none();
+    killed |= stopped.is_some();
     // Read as the command ends, before the kill pause lets other gates finish.
     let low_memory = (killed || timed_out) && low_memory();
     if timed_out && tail.trim().is_empty() {
@@ -374,7 +391,13 @@ pub(super) fn execute_capturing(
         if !tail.is_empty() && !tail.ends_with('\n') {
             tail.push('\n');
         }
-        tail.push_str(KILLED_NOTE);
+        if let Some(reason) = &stopped {
+            failures = None;
+            tail.push_str(reason);
+            tail.push('\n');
+        } else {
+            tail.push_str(KILLED_NOTE);
+        }
     }
 
     // A run that was cut short (out of memory, timeout, cancel) did not reach its real peak, so
@@ -394,6 +417,7 @@ pub(super) fn execute_capturing(
         program_missing,
         killed,
         low_memory,
+        ceiling_hit: stopped,
         tail,
         failures,
         tests,

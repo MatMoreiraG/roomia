@@ -55,8 +55,9 @@ pub(crate) use job_log::test_umask_zero;
 pub(crate) use job_log::with_test_output;
 use job_log::*;
 pub(crate) use job_log::{
-    CliProgress, active, cancellable, cancelled_record, cli_progress, closed_record, current_id,
-    observe_cli_output, output, progress_tail, take_log_error, update_cli,
+    CliProgress, active, agent_ceiling, cancellable, cancelled_record, cli_progress, closed_record,
+    current_id, observe_cli_output, output, progress_tail, record_ceiling, take_log_error,
+    update_cli,
 };
 pub use job_log::{check_cancelled, fallback_allowed, redact_secrets};
 pub(crate) use landing::MERGE_INTERRUPTED_ERROR;
@@ -169,6 +170,9 @@ pub(crate) struct Job {
     /// resolver): [`MAX_UNFINISHED`] never holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     uncapped: bool,
+    /// Best-effort enforcement can differ between the agent and the merge gate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory_ceiling: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
     /// How the job's last conversation ended (#249): its round trips and why, for the vault note.
@@ -438,6 +442,7 @@ fn user_caps() -> BTreeMap<String, usize> {
 
 /// The `jobs` directory of one room. A handle made by [`Jobs::new`] is fenced to that room: a
 /// runner that keeps it across a move cannot write into a new room that reuses the old path.
+#[derive(Clone)]
 pub struct Jobs(PathBuf, RoomFence);
 
 /// Stable job IDs and shared locks held until the caller finishes delivering a wait.

@@ -426,6 +426,7 @@ impl Jobs {
             yielded_chair: None,
             wants_chair_since: None,
             uncapped: false,
+            memory_ceiling: BTreeMap::new(),
             stopping: false,
             stale: false,
             agent: "agy".into(),

@@ -1,4 +1,5 @@
 //! Host resource snapshots and admission decisions for concurrent jobs.
+pub(crate) mod ceiling;
 
 use roomia_platform::fs::FileLock as _;
 use std::{

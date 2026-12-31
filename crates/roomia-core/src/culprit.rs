@@ -866,6 +866,7 @@ error: test failed, to rerun pass `-p roomia-i18n --test catalog`
             timed_out: false,
             killed: false,
             low_memory: false,
+            ceiling_hit: None,
             retried: false,
             first_failure: None,
             excerpt: output.into(),

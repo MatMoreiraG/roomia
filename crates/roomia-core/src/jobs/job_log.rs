@@ -114,6 +114,7 @@ pub(crate) fn progress_tail(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 thread_local! {
+    static GATE_JOBS: RefCell<Vec<(Jobs, String)>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<Option<JobOutput>> = const { RefCell::new(None) };
 }
 
@@ -121,6 +122,7 @@ struct JobOutput {
     id: String,
     log: File,
     cancellable: bool,
+    jobs: Option<Jobs>,
     cli: CliProgress,
     log_error: Option<io::Error>,
 }
@@ -191,7 +193,7 @@ pub(crate) fn with_test_output<T>(
     cancellable: bool,
     run: impl FnOnce() -> T,
 ) -> T {
-    with_output(id, log, cancellable, run)
+    with_output(None, id, log, cancellable, run)
 }
 
 #[cfg(test)]
@@ -222,17 +224,86 @@ pub(crate) fn test_umask_zero() -> UmaskGuard {
     }
 }
 
-pub(super) fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_output<T>(
+    jobs: Option<&Jobs>,
+    id: &str,
+    log: File,
+    cancellable: bool,
+    run: impl FnOnce() -> T,
+) -> T {
     let previous = OUTPUT.replace(Some(JobOutput {
         id: id.into(),
         log,
         cancellable,
+        jobs: jobs.cloned(),
         cli: CliProgress::default(),
         log_error: None,
     }));
     let result = run();
     OUTPUT.set(previous);
     result
+}
+
+fn current_job() -> Option<(Jobs, String)> {
+    OUTPUT.with_borrow(|output| {
+        let output = output.as_ref()?;
+        Some((output.jobs.clone()?, output.id.clone()))
+    })
+}
+
+impl Jobs {
+    /// A merge retry can run outside the job runner, and a batch shares one gate.
+    pub(crate) fn gate_records<'a>(&self, ids: impl Iterator<Item = &'a str>) -> impl Drop {
+        struct Restore(Vec<(Jobs, String)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GATE_JOBS.set(std::mem::take(&mut self.0));
+            }
+        }
+        Restore(GATE_JOBS.replace(ids.map(|id| (self.clone(), id.to_owned())).collect()))
+    }
+
+    fn save_ceiling(&self, id: &str, kind: &str, message: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job
+            .memory_ceiling
+            .get(kind)
+            .is_some_and(|previous| previous == message)
+        {
+            return Ok(());
+        }
+        job.memory_ceiling.insert(kind.into(), message.into());
+        self.save(&job)
+    }
+}
+
+pub(crate) fn record_ceiling(kind: &str, message: String) {
+    let save = |jobs: &Jobs, id: &str| {
+        if let Err(error) = jobs.save_ceiling(id, kind, &message) {
+            eprintln!("roomia: {kind} {message}, could not save memory status: {error:#}");
+        }
+    };
+    GATE_JOBS.with_borrow(|batch| {
+        if kind == "gate" && !batch.is_empty() {
+            for (jobs, id) in batch {
+                save(jobs, id);
+            }
+        } else if let Some((jobs, id)) = current_job() {
+            save(&jobs, &id);
+        }
+    });
+}
+
+pub(crate) fn agent_ceiling(cmd: &mut Command) -> Option<crate::admission::ceiling::Ceiling> {
+    let (jobs, id) = current_job()?;
+    let room = jobs.0.parent()?;
+    let policy = RoomPolicy::load(room).unwrap_or_default().admission.policy;
+    let cost = jobs.read(&id).map_or_else(
+        |_| crate::admission::default_cost("agent"),
+        |job| crate::admission_costs::agent_cost(room, &job.agent),
+    );
+    crate::admission::ceiling::Ceiling::prepare(cmd, "agent", &policy, &cost)
 }
 
 pub(crate) fn active() -> bool {
@@ -326,6 +397,36 @@ pub(crate) fn closed_record(room: &Path, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_ceiling_is_saved_without_failing_the_job() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "memory",
+            |id| {
+                record_ceiling("agent", "memory ceiling unavailable".into());
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "done", "agent": "codex"}),
+        )?;
+        {
+            let _records = jobs.gate_records(std::iter::once(id.as_str()));
+            record_ceiling("gate", "memory ceiling unavailable".into());
+        }
+        let job = jobs.read(&id)?;
+        assert_eq!(job.memory_ceiling["agent"], "memory ceiling unavailable");
+        assert_eq!(job.memory_ceiling["gate"], "memory ceiling unavailable");
+        assert_eq!(
+            jobs.view(&job, 100)?["memory_ceiling"],
+            json!(job.memory_ceiling)
+        );
+        Ok(())
+    }
 
     #[test]
     fn job_logs_hide_credentials() {
