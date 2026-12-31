@@ -176,6 +176,16 @@ enum ToolMenu {
     Filters,
 }
 
+/// How fast the graph moves: 0 when motion is off (the motion style, the speed, reduced motion
+/// or an unfocused window), else the chosen speed.
+pub(in crate::views) fn graph_pace() -> f32 {
+    if super::widgets::effect() == super::widgets::Effect::Off {
+        0.0
+    } else {
+        super::motion::speed()
+    }
+}
+
 /// State local to this graph. Previewing a note never changes the reader's selection.
 #[derive(Default)]
 pub(super) struct GraphNav {
@@ -213,7 +223,8 @@ impl GraphNav {
 
     fn advance(&mut self, shape: GraphShape, hovering: bool) -> bool {
         self.select_shape(shape);
-        if self.paused || hovering || !super::motion::moving() {
+        let pace = graph_pace();
+        if self.paused || hovering || pace == 0.0 {
             self.tick = None;
             return false;
         }
@@ -222,7 +233,7 @@ impl GraphNav {
             self.pose.advance_spin(
                 shape,
                 now.duration_since(prev).as_secs_f32().min(0.1) * 1000.,
-                1.,
+                pace,
                 &mut self.rock,
             );
         }
@@ -1261,7 +1272,7 @@ impl RoomiaApp {
         if section.is_none() {
             nav.pose = GraphCamera::overview(self.memory.graph_shape());
             let camera = &mut self.memory.graph.camera;
-            if !super::motion::moving() {
+            if graph_pace() == 0.0 {
                 camera.center = [0., 0.];
                 camera.zoom = 1.;
             }
@@ -1891,7 +1902,7 @@ impl RoomiaApp {
         };
         nav.pose = pose;
         let center = [-pose.x / pose.zoom, -pose.y / pose.zoom];
-        if !super::motion::moving() {
+        if graph_pace() == 0.0 {
             graph.camera.center = center;
             graph.camera.zoom = pose.zoom;
         }
@@ -1903,11 +1914,11 @@ impl RoomiaApp {
         let theme = &self.theme;
         let c = &theme.colors;
         let nav = &self.graph_scene.nav;
-        let spin = !nav.paused && super::motion::moving();
+        let spin = !nav.paused && graph_pace() > 0.0;
         let actions = [
             (
                 if spin { Pause } else { Play },
-                if super::motion::moving() {
+                if graph_pace() > 0.0 {
                     "Toggle rotation"
                 } else {
                     "Rotation off · Motion settings"
@@ -2033,7 +2044,7 @@ impl RoomiaApp {
             .copied()
             .unwrap_or_else(|| c.land_colors(graph.lands.keys()).get(&info.folder));
         let (_, start) = self.graph_scene.nav.preview.as_ref()?;
-        let entering = super::motion::moving() && start.elapsed() < Duration::from_millis(420);
+        let entering = graph_pace() > 0.0 && super::motion::since(*start) < 420.;
         let t = if entering {
             super::motion::eased(*start, 0., 420., super::motion::SPRING)
         } else {
