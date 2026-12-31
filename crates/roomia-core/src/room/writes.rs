@@ -34,7 +34,7 @@ const REPLACED_FILES: &[&str] = &[
     "sessions.json",
     "sessions.json.bak",
 ];
-/// Room configuration roomia itself rewrites for the person (Settings, `profile set`, quota
+/// Room configuration roomia itself rewrites for the person (Settings, `room set`, quota
 /// limits). A rewrite through [`crate::room::atomic_write`] leaves a verified receipt the
 /// audit accepts; any other change to these files stays blamed.
 pub(crate) const CONFIG_FILES: &[&str] =

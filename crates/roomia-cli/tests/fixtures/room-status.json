@@ -370,11 +370,9 @@
         "testing": null
       },
       "profile": {
-        "changed_by_leader": [],
         "custom": true,
         "differs": ["room.chairs", "routing.review.adapter"],
         "label": "profile fixture (custom)",
-        "leader_may_change": [],
         "name": "fixture"
       },
       "quotas": [

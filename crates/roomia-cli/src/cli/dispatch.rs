@@ -460,6 +460,27 @@ pub(crate) fn run(
             );
         }
         Action::Merge {
+            action: MergeAction::AiReview { agent, apply, ids },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            let jobs = Jobs::new(&room);
+            if apply {
+                let done = jobs.bulk_review(&room, &agent, &ids)?;
+                for failure in &done.failed {
+                    println!("{}", failure.replace('\n', " "));
+                }
+                println!(
+                    "Review done: {} reviewed, {} failed",
+                    done.reviewed.len(),
+                    done.failed.len()
+                );
+            } else {
+                let plan = jobs.bulk_review_plan(&room, &agent)?;
+                println!("{}", serde_json::to_string(&plan)?);
+            }
+        }
+        Action::Merge {
             action: MergeAction::NextStep { id, step },
         } => {
             user_command()?;

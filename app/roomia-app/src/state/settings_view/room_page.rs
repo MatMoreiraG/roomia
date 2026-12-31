@@ -36,7 +36,7 @@ pub fn room_value(value: Option<&toml::Value>) -> String {
 pub fn marker(row: &RoomFieldValue) -> Option<&'static str> {
     match row.origin {
         FieldOrigin::Profile => None,
-        FieldOrigin::Custom | FieldOrigin::Leader => Some(words::marker_custom()),
+        FieldOrigin::Custom => Some(words::marker_custom()),
     }
 }
 

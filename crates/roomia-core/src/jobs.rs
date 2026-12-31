@@ -43,7 +43,7 @@ mod test_support;
 mod vault_facts;
 mod wait;
 
-pub use auto_review::AutoReview;
+pub use auto_review::{AutoReview, BulkDone, BulkReview};
 use conversation::running_turn;
 pub use history::{JobModel, SessionJob};
 pub(crate) use inbox::JobSnapshot;
@@ -394,6 +394,10 @@ pub(crate) struct Job {
     /// What the automatic reviewer said about the newest sealed commit it read (#226).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_review: Option<AutoReview>,
+    /// When the user sent this landed job to the leader as overdue for review (#255). A job
+    /// waiting for review keeps that on its review request instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leader_asked: Option<DateTime<Utc>>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     adapter::{Config, Effort},
     platform::SandboxHome,
-    profile::ROOM_TOML_TABLES,
+    profile::{RETIRED_LEADER_MARKS, ROOM_TOML_TABLES},
     test_runner::TestCmd,
     workspace::Access,
 };
@@ -1170,7 +1170,7 @@ impl RoomPolicy {
         let mut root: toml::Table = toml::from_str(text)?;
         for key in root.keys() {
             ensure!(
-                ROOM_TOML_TABLES.contains(&key.as_str()),
+                ROOM_TOML_TABLES.contains(&key.as_str()) || key == RETIRED_LEADER_MARKS,
                 "unknown room.toml setting {key}; expected one of {}",
                 ROOM_TOML_TABLES.join(", ")
             );

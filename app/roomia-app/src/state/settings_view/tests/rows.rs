@@ -342,9 +342,9 @@ fn an_old_hardware_file_with_removed_or_advanced_keys_still_loads() -> anyhow::R
 #[test]
 fn the_default_row_counts_per_page() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    // General: 58 rows, 35 of them advanced (8 of those decimal); `render.gpu` lives on
+    // General: 59 rows, 36 of them advanced (8 of those decimal); `render.gpu` lives on
     // Performance.
-    assert_eq!(general_rows().len(), 58);
+    assert_eq!(general_rows().len(), 59);
     assert_eq!(common(&general_rows()).len(), 23);
     // Appearance: the icons are one row; 3 rows are advanced.
     assert_eq!(APPEARANCE.len(), 19);
