@@ -40,7 +40,6 @@ mod tests {
             id: id.into(),
             created: created.parse::<DateTime<Utc>>().unwrap(),
             goal: format!("Goal {id}"),
-            tier: None,
             kind: None,
             warnings: Vec::new(),
             tasks: Vec::new(),

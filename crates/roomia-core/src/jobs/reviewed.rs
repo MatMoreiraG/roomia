@@ -460,9 +460,7 @@ fn mail_leader(room: &Room, summary: String, line: String) -> Result<()> {
 
 impl Jobs {
     fn selected_job(&self, selector: &str) -> Result<Job> {
-        let id = self
-            .resolve(selector)
-            .or_else(|_| self.resolve_id(selector))?;
+        let id = self.resolve_job_id(selector)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         Ok(job)

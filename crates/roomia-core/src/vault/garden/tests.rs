@@ -937,6 +937,7 @@ fn plan(sizes: &[usize], spent: u64, limit: u64) -> GardenPlan {
         limit,
         agents: vec!["opencode".into()],
         order: Vec::new(),
+        refresh: 0,
     }
 }
 
@@ -1168,6 +1169,7 @@ fn take_notes_follows_the_order_and_keeps_batch_ids() {
         limit: 1_000_000,
         agents: Vec::new(),
         order,
+        refresh: 0,
     };
     let summary = garden_summary(&plan, 4);
     assert_eq!((summary.notes, summary.batches), (4, 2));
@@ -1229,35 +1231,107 @@ fn review_summary_counts_one_call_per_note_and_the_budget() {
 }
 
 #[test]
-fn the_default_reviewer_is_the_strongest_with_quota_left() {
-    let agent = |name: &str, heavy: bool, weight: i64, quota_left: bool| ReviewAgent {
+fn the_default_reviewer_is_the_heaviest_weight_with_quota_left() {
+    let agent = |name: &str, weight: i64, quota_left: bool| ReviewAgent {
         agent: name.into(),
-        heavy,
         weight,
         quota_left,
         ..ReviewAgent::default()
     };
     let mut agents = vec![
-        agent("cheap", false, 9, true),
-        agent("spent", true, 5, false),
-        agent("strong", true, 3, true),
-        agent("strong2", true, 3, true),
+        agent("low", 1, true),
+        agent("spent", 5, false),
+        agent("mid", 3, true),
+        agent("mid2", 3, true),
     ];
     rank_reviewers(&mut agents);
     let names: Vec<&str> = agents.iter().map(|a| a.agent.as_str()).collect();
-    assert_eq!(names, ["spent", "strong", "strong2", "cheap"]);
+    assert_eq!(names, ["spent", "mid", "mid2", "low"]);
     assert_eq!(default_reviewer(&agents), Some(1));
-    assert_eq!(default_reviewer(&[agent("x", true, 1, false)]), None);
+    assert_eq!(default_reviewer(&[agent("x", 1, false)]), None);
     let mut agents = vec![
-        agent("strong", true, 9, true),
-        agent("mine", false, 8, true),
-        agent("cheap", false, 3, true),
-        agent("spent", false, 5, false),
+        agent("low", 2, true),
+        agent("mine", 8, true),
+        agent("mid", 3, true),
+        agent("spent", 5, false),
     ];
     agents[1].leader = true;
     assert_eq!(cheap_reviewer(&agents), Some(2));
     assert_eq!(cheap_reviewer(&agents[..2]), Some(0));
     assert_eq!(cheap_reviewer(&agents[1..2]), None);
+}
+
+#[test]
+fn a_review_selection_keeps_the_chosen_states_in_order() {
+    let note = |name: &str, state, tokens| PendingReview {
+        state,
+        ..pending(name, tokens)
+    };
+    let plan = ReviewPlan {
+        pending: vec![
+            note("a", ReviewState::Changed, 1_000),
+            note("b", ReviewState::Never, 2_000),
+            note("c", ReviewState::Changed, 3_000),
+        ],
+        never: 1,
+        changed: 2,
+        limit: 10_000,
+        ..ReviewPlan::default()
+    };
+    assert_eq!(plan.selected(ReviewSelection::default()), plan);
+    let only = |never, changed| plan.selected(ReviewSelection { never, changed });
+    let changed = only(false, true);
+    assert_eq!((changed.never, changed.changed, changed.notes()), (0, 2, 2));
+    assert_eq!(changed.pending[0].note, "a");
+    assert_eq!(changed.pending[1].note, "c");
+    assert_eq!(review_summary(&changed, 9).tokens, 4_000);
+    let never = only(true, false);
+    assert_eq!((never.never, never.changed, never.notes()), (1, 0, 1));
+    assert_eq!(review_summary(&never, 9).tokens, 2_000);
+    assert_eq!(only(false, false).notes(), 0);
+}
+
+#[test]
+fn a_garden_selection_leaves_out_empty_or_stale_notes() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put("files/merge_queue.rs.md", STUB);
+    fixture.put(
+        "concepts/Gate.md",
+        "---\ntype: concept\nwriter: roomia\nstatus: written\n---\n# Gate\n",
+    );
+    queue_notes(
+        &fixture.room,
+        fixture.vault.root(),
+        vec![entry(
+            "concepts/Gate.md",
+            PRIORITY_STALE,
+            "stale".into(),
+            None,
+            "2026-12-07T00:00:00Z",
+        )],
+    )?;
+    let notes = |empty, stale| -> Result<Vec<String>> {
+        let selection = GardenSelection { empty, stale };
+        let batches = fixture
+            .vault
+            .garden_plan_selected(&inventory(), None, selection)?;
+        assert!(batches.iter().all(|batch| !batch.items.is_empty()));
+        let mut notes: Vec<String> = batches
+            .into_iter()
+            .flat_map(|batch| batch.items)
+            .map(|item| item.note)
+            .collect();
+        notes.sort();
+        Ok(notes)
+    };
+    assert_eq!(
+        notes(true, true)?,
+        ["concepts/Gate.md", "files/merge_queue.rs.md"]
+    );
+    assert_eq!(notes(true, false)?, ["files/merge_queue.rs.md"]);
+    assert_eq!(notes(false, true)?, ["concepts/Gate.md"]);
+    assert!(notes(false, false)?.is_empty());
+    Ok(())
 }
 
 #[test]

@@ -513,18 +513,15 @@ mod tests {
     fn a_gate_beside_another_limits_its_commands() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let room = tempfile::tempdir()?;
-        let mut options = gate_in(room.path());
-        let gate = options.admission.as_mut().unwrap();
-        gate.policy = admission::Policy {
-            reserve_desktop_mb: 0,
-            max_cpu_pressure: f64::INFINITY,
-            max_mem_pressure: f64::INFINITY,
-        };
-        // The slot and ledger entry of another live gate.
+        let options = gate_in(room.path());
+        let gate = options.admission.as_ref().unwrap();
+        // The slot of another live gate, which `cat` keeps alive until it is killed. No ledger
+        // entry: with no other command running, admission never waits for the host's memory.
         fs::create_dir_all(&gate.dir)?;
-        let mut other = Command::new("sleep").arg("30").spawn()?;
+        let mut other = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
         fs::write(gate.dir.join(format!("{}.slot", other.id())), "0 0\n")?;
-        fs::write(gate.dir.join(other.id().to_string()), "1 0\n")?;
 
         let script =
             "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";

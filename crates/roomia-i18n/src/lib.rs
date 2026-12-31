@@ -5,6 +5,8 @@
 //! active language while the app is open; [`t`] falls back to English for English, an unknown
 //! language, or a missing key.
 
+pub mod catalog;
+
 use std::collections::BTreeSet;
 use std::sync::{PoisonError, RwLock};
 

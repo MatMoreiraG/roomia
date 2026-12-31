@@ -4,16 +4,27 @@
 // The balloon messages and `scrolled_up` are used by the chair tiles, which land in a later job.
 
 use std::{
-    collections::HashSet,
+    borrow::Cow,
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    fmt,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use roomia_core::{
-    chat::{ChatItem, ChatKind, CommandStatus, FileOp},
-    view::HistoryEntry,
+    chat::{ChatItem, ChatKind, CommandStatus, FileOp, PromptProvenance},
+    thread::{Thread, Turn},
+    view::{HistoryEntry, PromptPartView},
 };
 
-use super::job_read::{ReadOutcome, retain_items};
+use super::{
+    job_read::{MAX_ITEMS, MAX_TEXT_BYTES, ReadOutcome, text_bytes, trim_items},
+    leader_chat::{Earlier, LEADER_JOB, Progress},
+};
 
 mod words {
     use roomia_i18n::t;
@@ -106,7 +117,105 @@ pub const BALLOON_LINE_CHARS: usize = 70;
 /// Most lines of a balloon message.
 pub const BALLOON_LINES: usize = 2;
 
-/// The author of a message.
+/// A job turn loaded off the UI thread. Missing provenance leaves the task intact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatTurn {
+    pub entry: HistoryEntry,
+    pub provenance: Option<PromptProvenance>,
+}
+
+/// A partial failure while reading one exact session: readable jobs, turns and provenance
+/// stay available, and each incomplete part is reported explicitly instead of dropped.
+#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionReadError {
+    /// One or more saved turns in a durable thread file could not be parsed.
+    UnreadableTurns { thread_id: String, count: usize },
+    /// Prompt provenance could not be read for one job in the session.
+    Provenance { job_id: String, error: String },
+}
+
+impl fmt::Display for SessionReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnreadableTurns { thread_id, count } => {
+                let word = if *count == 1 { "turn" } else { "turns" };
+                write!(f, "thread {thread_id} has {count} unreadable {word}")
+            }
+            Self::Provenance { job_id, error } => {
+                write!(
+                    f,
+                    "could not read prompt provenance for job {job_id}: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionReadError {}
+
+/// Everything read for one exact session: every job (oldest first, including later jobs)
+/// with its prompt provenance, every saved durable thread named by those jobs, and any
+/// explicit partial-read errors.
+#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChatSession {
+    pub turns: Vec<ChatTurn>,
+    pub threads: Vec<Thread>,
+    pub errors: Vec<SessionReadError>,
+}
+
+impl ChatSession {
+    /// True when part of the session could not be read.
+    #[allow(dead_code)]
+    pub fn is_partial(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    /// Every readable durable turn across the session's saved threads, in thread and turn order.
+    #[allow(dead_code)]
+    pub fn durable_turns(&self) -> impl Iterator<Item = (&Thread, &Turn)> {
+        self.threads
+            .iter()
+            .flat_map(|thread| thread.turns.iter().map(move |turn| (thread, turn)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAuthor {
+    You,
+    Leader,
+    Roomia,
+    Agent,
+}
+
+/// Roomia records section metadata only. Never slice the original task to reconstruct it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthoredItem {
+    Item(ChatItem),
+    Additions {
+        job_id: String,
+        /// Hidden sections keep their place without revealing names or sizes.
+        parts: Option<Vec<PromptPartView>>,
+    },
+}
+
+impl AuthoredItem {
+    /// The leader transcript uses the same prompt/reply kinds as a job log.
+    #[allow(dead_code)] // Used by the rich chat renderer.
+    pub fn author(&self) -> ChatAuthor {
+        let Self::Item(item) = self else {
+            return ChatAuthor::Roomia;
+        };
+        match (item.job_id == super::leader_chat::LEADER_JOB, &item.kind) {
+            (true, ChatKind::LeaderMessage { .. }) => ChatAuthor::You,
+            (true, _) | (false, ChatKind::LeaderMessage { .. }) => ChatAuthor::Leader,
+            (false, _) => ChatAuthor::Agent,
+        }
+    }
+}
+
+/// The two sides of the chair preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     Leader,
@@ -131,6 +240,7 @@ pub enum ChatRow {
 
 impl ChatRow {
     /// "3 commands, 2 files" for a summary, `None` for an item.
+    #[allow(dead_code)] // The chat view draws summaries as activity folds.
     pub fn label(&self) -> Option<String> {
         match self {
             ChatRow::Summary {
@@ -152,8 +262,260 @@ fn summary_label(commands: usize, files: usize) -> String {
     parts.join(", ")
 }
 
+fn next_timeline_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Stable identity and content fingerprint for one row of a [`ChatTimeline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowEntry {
+    /// Stable row key (`id` of [`ChatRow::Item`] or [`ChatRow::Summary`]).
+    pub row_id: String,
+    /// Stable anchor identity: `row_id` for a single item, or the first member item's stable
+    /// identity for a summary fold.
+    pub anchor_id: String,
+    /// Content and expansion fingerprint used to detect in-place row changes without scanning
+    /// the whole conversation.
+    pub fingerprint: u64,
+}
+
+/// Indexed, pre-folded snapshot of a chat timeline. Rebuilt only when items, history, or
+/// expansion state change — never on render.
+#[derive(Debug, Clone)]
+pub struct ChatTimeline {
+    revision: u64,
+    rows: Vec<ChatRow>,
+    entries: Vec<RowEntry>,
+    /// Maps every row's stable `row_id` and every folded member item's stable identity to its
+    /// row index in `rows`.
+    row_by_id: HashMap<String, usize>,
+    /// Index of the newest `ChatKind::Thinking` row while the chat is thinking.
+    thinking_row: Option<usize>,
+    /// Snapshot of expanded row/entry/context keys matching `rows` and `entries`.
+    expanded: HashSet<String>,
+    /// Non-leader job ids appearing in this timeline, for link resolution.
+    link_tasks: HashSet<String>,
+    /// Unmasked changed file paths appearing in this timeline, for link resolution.
+    link_files: HashSet<String>,
+    /// Non-empty prompt additions per job id.
+    additions: HashMap<String, Vec<PromptPartView>>,
+}
+
+impl ChatTimeline {
+    fn empty() -> Self {
+        Self {
+            revision: next_timeline_revision(),
+            rows: Vec::new(),
+            entries: Vec::new(),
+            row_by_id: HashMap::new(),
+            thinking_row: None,
+            expanded: HashSet::new(),
+            link_tasks: HashSet::new(),
+            link_files: HashSet::new(),
+            additions: HashMap::new(),
+        }
+    }
+
+    fn build(
+        items: &[ChatItem],
+        history: &[ChatTurn],
+        expanded: &mut HashSet<String>,
+        is_thinking: bool,
+    ) -> Self {
+        let authored = collect_authored_unmasked(items, history);
+        let mut rows = Vec::new();
+        let mut run: Vec<ChatItem> = Vec::new();
+        let mut link_tasks = HashSet::new();
+        let mut link_files = HashSet::new();
+        let mut additions = HashMap::new();
+        let mut seen_ids: HashMap<String, usize> = HashMap::new();
+
+        for entry in authored {
+            match entry {
+                AuthoredItem::Additions {
+                    job_id,
+                    parts: Some(parts),
+                } => {
+                    additions.insert(job_id, parts);
+                }
+                AuthoredItem::Additions { parts: None, .. } => {}
+                AuthoredItem::Item(item) => {
+                    if let ChatKind::FileChange { path, .. } = &item.kind {
+                        link_files.insert(path.clone());
+                    }
+                    if item.job_id != LEADER_JOB {
+                        link_tasks.insert(item.job_id.clone());
+                    }
+                    if foldable(&item) {
+                        run.push(item);
+                    } else {
+                        flush_run(&mut run, &mut rows, expanded, &mut seen_ids);
+                        let id = unique_item_id(&item, &mut seen_ids);
+                        rows.push(ChatRow::Item { id, item });
+                    }
+                }
+            }
+        }
+        flush_run(&mut run, &mut rows, expanded, &mut seen_ids);
+
+        // A row opened on its own stays open once a later command or file folds it into a block.
+        if !expanded.is_empty() {
+            for row in &mut rows {
+                let ChatRow::Summary {
+                    id: sum_id,
+                    expanded: row_expanded,
+                    items,
+                    ..
+                } = row
+                else {
+                    continue;
+                };
+                let block = format!("activity:{}", row_id(&items[0]));
+                for id in items.iter().map(row_id) {
+                    if expanded.remove(&id) {
+                        expanded.insert(entry_key(&id));
+                        expanded.insert(block.clone());
+                    }
+                }
+                *row_expanded = expanded.contains(sum_id.as_str());
+            }
+        }
+
+        let thinking_row = if is_thinking {
+            rows.iter().rposition(|row| {
+                matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
+            })
+        } else {
+            None
+        };
+
+        let mut row_by_id = HashMap::with_capacity(rows.len());
+        let mut entries = Vec::with_capacity(rows.len());
+        for (row_ix, row) in rows.iter().enumerate() {
+            let (id, anchor_id) = match row {
+                ChatRow::Item { id, item } => {
+                    row_by_id.entry(id.clone()).or_insert(row_ix);
+                    let raw = row_id(item);
+                    if raw != *id {
+                        row_by_id.entry(raw).or_insert(row_ix);
+                    }
+                    (id.clone(), id.clone())
+                }
+                ChatRow::Summary { id, items, .. } => {
+                    row_by_id.entry(id.clone()).or_insert(row_ix);
+                    let first = row_id(&items[0]);
+                    for item in items {
+                        row_by_id.entry(row_id(item)).or_insert(row_ix);
+                    }
+                    (id.clone(), first)
+                }
+            };
+            let fingerprint = row_fingerprint(row, row_ix, thinking_row, expanded, &additions);
+            entries.push(RowEntry {
+                row_id: id,
+                anchor_id,
+                fingerprint,
+            });
+        }
+
+        Self {
+            revision: next_timeline_revision(),
+            rows,
+            entries,
+            row_by_id,
+            thinking_row,
+            expanded: expanded.clone(),
+            link_tasks,
+            link_files,
+            additions,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn rows(&self) -> &[ChatRow] {
+        &self.rows
+    }
+
+    pub fn entries(&self) -> &[RowEntry] {
+        &self.entries
+    }
+
+    pub fn visible_row(&self, index: usize, hide_content: bool) -> Option<Cow<'_, ChatRow>> {
+        let row = self.rows.get(index)?;
+        Some(if hide_content {
+            Cow::Owned(mask_row(row))
+        } else {
+            Cow::Borrowed(row)
+        })
+    }
+
+    /// O(1) lookup of a row index by either its row id or any folded member item's stable id.
+    pub fn row_index_for_id(&self, id: &str) -> Option<usize> {
+        self.row_by_id.get(id).copied()
+    }
+
+    fn row_index_for_toggle(&self, id: &str) -> Option<usize> {
+        self.row_by_id
+            .get(id)
+            .copied()
+            .or_else(|| {
+                id.strip_prefix("activity:")
+                    .and_then(|rest| self.row_by_id.get(rest).copied())
+            })
+            .or_else(|| {
+                id.strip_prefix("entry:")
+                    .and_then(|rest| self.row_by_id.get(rest).copied())
+            })
+            .or_else(|| {
+                id.strip_prefix("context:")
+                    .and_then(|job| self.row_by_id.get(&format!("task-{job}")).copied())
+            })
+    }
+
+    pub fn thinking_row(&self) -> Option<usize> {
+        self.thinking_row
+    }
+
+    pub fn is_expanded(&self, id: &str) -> bool {
+        self.expanded.contains(id)
+    }
+
+    pub fn link_tasks(&self) -> &HashSet<String> {
+        &self.link_tasks
+    }
+
+    pub fn link_files(&self) -> &HashSet<String> {
+        &self.link_files
+    }
+
+    /// Returns `Some(Some(parts))` when the job has visible additions, `Some(None)` when they
+    /// exist but content is hidden, and `None` when the job has no recorded additions.
+    pub fn additions_for(
+        &self,
+        job_id: &str,
+        hide_content: bool,
+    ) -> Option<Option<&[PromptPartView]>> {
+        let parts = self.additions.get(job_id)?;
+        Some((!hide_content).then_some(parts.as_slice()))
+    }
+}
+
 /// The chat of one job.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ChatState {
     pub room: PathBuf,
     pub job_id: String,
@@ -169,11 +531,52 @@ pub struct ChatState {
     pub hide_content: bool,
     /// Log content before the first item was skipped.
     pub earlier_history: bool,
-    /// Items read from the log, capped by `retain_items`.
+    /// For a leader transcript, the upper bound of the next backward read.
+    pub before: u64,
+    /// Finished thinking markers can disappear from the rows.
+    had_activity: bool,
+    /// Items read from the log, capped by `trim_items`.
     items: Vec<ChatItem>,
-    /// Jobs of the session: tasks and revisions.
-    history: Vec<HistoryEntry>,
+    /// O(1) index from `event_id` to slot in `items`.
+    event_index: HashMap<String, usize>,
+    /// Jobs of the session: tasks, revisions and prompt provenance.
+    history: Vec<ChatTurn>,
+    /// Saved durable threads named by the jobs of the exact session.
+    threads: Vec<Thread>,
+    /// Explicit partial-read errors from the last exact-session read.
+    session_errors: Vec<SessionReadError>,
     expanded: HashSet<String>,
+    /// Cached, indexed timeline rebuilt only on mutations.
+    timeline: Arc<ChatTimeline>,
+}
+
+impl PartialEq for ChatState {
+    fn eq(&self, other: &Self) -> bool {
+        self.room == other.room
+            && self.job_id == other.job_id
+            && self.origin_tab == other.origin_tab
+            && self.scroll == other.scroll
+            && self.follow_tail == other.follow_tail
+            && self.new_messages == other.new_messages
+            && self.hide_content == other.hide_content
+            && self.earlier_history == other.earlier_history
+            && self.before == other.before
+            && self.had_activity == other.had_activity
+            && self.items == other.items
+            && self.history == other.history
+            && self.threads == other.threads
+            && self.session_errors == other.session_errors
+            && self.expanded == other.expanded
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptStatus {
+    Waiting,
+    Empty,
+    Activity,
+    Incomplete,
+    Messages,
 }
 
 impl ChatState {
@@ -187,9 +590,15 @@ impl ChatState {
             new_messages: false,
             hide_content: false,
             earlier_history: false,
+            before: 0,
+            had_activity: false,
             items: Vec::new(),
+            event_index: HashMap::new(),
             history: Vec::new(),
+            threads: Vec::new(),
+            session_errors: Vec::new(),
             expanded: HashSet::new(),
+            timeline: Arc::new(ChatTimeline::empty()),
         }
     }
 
@@ -197,26 +606,149 @@ impl ChatState {
         (&self.room, &self.job_id)
     }
 
+    /// The cached, indexed timeline snapshot for bounded viewport rendering.
+    pub fn timeline(&self) -> &Arc<ChatTimeline> {
+        &self.timeline
+    }
+
+    /// Number of folded rows in the current timeline.
+    #[allow(dead_code)]
+    pub fn row_count(&self) -> usize {
+        self.timeline.len()
+    }
+
+    /// O(1) lookup of a row index by stable row id or any folded member item's stable id.
+    #[allow(dead_code)]
+    pub fn row_index_for_id(&self, id: &str) -> Option<usize> {
+        self.timeline.row_index_for_id(id)
+    }
+
+    /// Stable anchor identity for the row at `index`.
+    #[allow(dead_code)]
+    pub fn anchor_id_at(&self, index: usize) -> Option<&str> {
+        self.timeline
+            .entries
+            .get(index)
+            .map(|entry| entry.anchor_id.as_str())
+    }
+
+    /// O(1) lookup of a log item by its `event_id`.
+    #[allow(dead_code)]
+    pub fn item_by_event_id(&self, event_id: &str) -> Option<&ChatItem> {
+        let &slot = self.event_index.get(event_id)?;
+        self.items.get(slot)
+    }
+
+    fn rebuild_timeline(&mut self) {
+        let thinking = self.is_thinking();
+        self.timeline = Arc::new(ChatTimeline::build(
+            &self.items,
+            &self.history,
+            &mut self.expanded,
+            thinking,
+        ));
+    }
+
     /// Applies one read of the log. Returns whether anything changed.
     pub fn apply(&mut self, outcome: ReadOutcome) -> bool {
         let mut changed = false;
+        let mut items_changed = false;
         if outcome.reset {
             changed = !self.items.is_empty() || self.earlier_history;
+            items_changed = !self.items.is_empty();
             self.items.clear();
+            self.event_index.clear();
             self.earlier_history = false;
+            self.before = 0;
+            self.had_activity = false;
         }
         if outcome.gap_before && !self.earlier_history {
             self.earlier_history = true;
             changed = true;
         }
         if !outcome.items.is_empty() {
-            retain_items(&mut self.items, outcome.items);
+            merge_indexed(&mut self.items, &mut self.event_index, outcome.items);
+            let before_trim = self.items.len();
+            let dropped = trim_items(&mut self.items, true);
+            if self.items.len() != before_trim {
+                rebuild_event_index(&self.items, &mut self.event_index);
+            }
+            if self.job_id == LEADER_JOB {
+                self.before = self.before.max(dropped.unwrap_or_default());
+            }
             changed = true;
+            items_changed = true;
             if !self.follow_tail {
                 self.new_messages = true;
             }
         }
+        if items_changed {
+            self.rebuild_timeline();
+        }
         changed
+    }
+
+    /// Build a reading window from a page and the preceding view. The later copy of
+    /// a command wins, including results that arrived after the page was written.
+    pub fn prepend(&self, page: Earlier) -> Self {
+        let mut state = Self::new(&self.room, &self.job_id, &self.origin_tab);
+        state.hide_content = self.hide_content;
+        state.follow_tail = false;
+        state.before = page.before;
+        state.had_activity = self.had_activity;
+        state.history = self.history.clone();
+        state.threads = self.threads.clone();
+        state.session_errors = self.session_errors.clone();
+        state.items = page.items;
+        rebuild_event_index(&state.items, &mut state.event_index);
+        merge_indexed(&mut state.items, &mut state.event_index, self.items.clone());
+        // Keep the new page and up to one page of overlap for the scroll anchor.
+        let mut total = 0;
+        state.items.truncate(2 * MAX_ITEMS);
+        state.items.retain(|item| {
+            total += text_bytes(item);
+            total <= 2 * MAX_TEXT_BYTES
+        });
+        rebuild_event_index(&state.items, &mut state.event_index);
+        state.expanded = self.expanded.clone();
+        state.rebuild_timeline();
+        state
+    }
+
+    pub fn transcript_status(&self, progress: Progress) -> TranscriptStatus {
+        match progress {
+            Progress::Waiting => TranscriptStatus::Waiting,
+            Progress::Incomplete => TranscriptStatus::Incomplete,
+            Progress::Complete
+                if self.items.iter().any(|item| {
+                    matches!(
+                        item.kind,
+                        ChatKind::LeaderMessage { .. } | ChatKind::AgentMessage { .. }
+                    )
+                }) =>
+            {
+                TranscriptStatus::Messages
+            }
+            Progress::Complete if !self.items.is_empty() || self.had_activity => {
+                TranscriptStatus::Activity
+            }
+            Progress::Complete if self.before > 0 => TranscriptStatus::Incomplete,
+            Progress::Complete => TranscriptStatus::Empty,
+        }
+    }
+
+    pub fn expanded(&self) -> &HashSet<String> {
+        &self.expanded
+    }
+
+    pub fn set_expanded(&mut self, expanded: HashSet<String>) {
+        self.expanded = expanded;
+        self.rebuild_timeline();
+    }
+
+    /// The key of the newest row.
+    pub fn last_row(&self) -> Option<String> {
+        self.items.last().map(row_id)
     }
 
     /// Whether no item was read.
@@ -240,12 +772,60 @@ impl ChatState {
             index += 1;
             keep
         });
-        before != self.items.len()
+        let dropped = before != self.items.len();
+        self.had_activity |= dropped;
+        if dropped {
+            rebuild_event_index(&self.items, &mut self.event_index);
+            self.rebuild_timeline();
+        }
+        dropped
     }
 
     /// Sets the jobs and revisions of the session.
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
-        self.history = entries;
+        self.set_turns(
+            entries
+                .into_iter()
+                .map(|entry| ChatTurn {
+                    entry,
+                    provenance: None,
+                })
+                .collect(),
+        );
+    }
+
+    pub fn set_turns(&mut self, turns: Vec<ChatTurn>) {
+        self.history = turns;
+        self.threads.clear();
+        self.session_errors.clear();
+        self.rebuild_timeline();
+    }
+
+    /// Replaces the session's job history, durable threads and partial-read errors together.
+    #[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
+    pub fn set_session(&mut self, session: ChatSession) {
+        self.history = session.turns;
+        self.threads = session.threads;
+        self.session_errors = session.errors;
+        self.rebuild_timeline();
+    }
+
+    /// Every job of the exact session, oldest first, including later jobs and provenance.
+    #[allow(dead_code)]
+    pub fn session_turns(&self) -> &[ChatTurn] {
+        &self.history
+    }
+
+    /// Saved durable threads of the exact session, in job order.
+    #[allow(dead_code)]
+    pub fn threads(&self) -> &[Thread] {
+        &self.threads
+    }
+
+    /// Explicit partial-read errors from the last exact-session read.
+    #[allow(dead_code)]
+    pub fn session_errors(&self) -> &[SessionReadError] {
+        &self.session_errors
     }
 
     /// The view reports its scroll position; `at_bottom` tells whether it shows the end.
@@ -270,11 +850,40 @@ impl ChatState {
     }
 
     pub fn toggle(&mut self, id: &str) {
-        if !self.expanded.remove(id) {
+        let added = if self.expanded.remove(id) {
+            false
+        } else {
             self.expanded.insert(id.to_owned());
+            true
+        };
+        let target = self.timeline.row_index_for_toggle(id);
+        let tl = Arc::make_mut(&mut self.timeline);
+        if added {
+            tl.expanded.insert(id.to_owned());
+        } else {
+            tl.expanded.remove(id);
+        }
+        if let Some(row_ix) = target {
+            if let ChatRow::Summary {
+                id: sum_id,
+                expanded,
+                ..
+            } = &mut tl.rows[row_ix]
+            {
+                *expanded = tl.expanded.contains(sum_id.as_str());
+            }
+            tl.entries[row_ix].fingerprint = row_fingerprint(
+                &tl.rows[row_ix],
+                row_ix,
+                tl.thinking_row,
+                &tl.expanded,
+                &tl.additions,
+            );
+            tl.revision = next_timeline_revision();
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_expanded(&self, id: &str) -> bool {
         self.expanded.contains(id)
     }
@@ -293,103 +902,41 @@ impl ChatState {
             .is_some_and(|item| matches!(item.kind, ChatKind::Thinking))
     }
 
-    /// All items in order, with history tasks and revisions merged in. Not masked.
-    fn merged(&self) -> Vec<ChatItem> {
-        if self.history.is_empty() {
-            return self.items.clone();
+    /// The full timeline, including separate Roomia additions for each recorded turn.
+    pub fn authored_items(&self) -> Vec<AuthoredItem> {
+        let raw = collect_authored_unmasked(&self.items, &self.history);
+        if !self.hide_content {
+            return raw;
         }
-        let mut out = Vec::with_capacity(self.items.len() + self.history.len());
-        let mut used = vec![false; self.items.len()];
-        for entry in &self.history {
-            out.push(leader_item(
-                &entry.job_id,
-                0,
-                format!("task-{}", entry.job_id),
-                entry.task.clone(),
-            ));
-            let mine: Vec<usize> = (0..self.items.len())
-                .filter(|&i| self.items[i].job_id == entry.job_id)
-                .collect();
-            let mut revisions: Vec<_> = entry.revisions.iter().enumerate().collect();
-            // Known offsets go in place; the rest go after the job's items.
-            revisions.sort_by_key(|(i, r)| (r.at_offset.is_none(), r.at_offset, r.at, *i));
-            let mut pending = revisions.into_iter().peekable();
-            for &i in &mine {
-                while let Some((n, rev)) =
-                    pending.next_if(|(_, r)| r.at_offset.is_some_and(|o| o <= self.items[i].offset))
-                {
-                    out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
-                }
-                used[i] = true;
-                out.push(self.items[i].clone());
-            }
-            for (n, rev) in pending {
-                out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
-            }
-        }
-        for (i, item) in self.items.iter().enumerate() {
-            if !used[i] {
-                out.push(item.clone());
-            }
-        }
-        out
+        raw.into_iter()
+            .map(|entry| match entry {
+                AuthoredItem::Item(item) => AuthoredItem::Item(mask_item(&item)),
+                AuthoredItem::Additions { job_id, .. } => AuthoredItem::Additions {
+                    job_id,
+                    parts: None,
+                },
+            })
+            .collect()
     }
 
-    /// The items to show, masked when `hide_content` is on.
+    /// Plain log and chair previews have no row for section metadata.
     pub fn display_items(&self) -> Vec<ChatItem> {
-        let items = self.merged();
-        if self.hide_content {
-            items.iter().map(mask_item).collect()
-        } else {
-            items
-        }
+        self.authored_items()
+            .into_iter()
+            .filter_map(|row| match row {
+                AuthoredItem::Item(item) => Some(item),
+                AuthoredItem::Additions { .. } => None,
+            })
+            .collect()
     }
 
     /// The rows to show: consecutive commands and file changes fold into one summary until
     /// expanded. A deviation or a denied command is never folded.
     pub fn rows(&self) -> Vec<ChatRow> {
-        let mut rows = Vec::new();
-        let mut run: Vec<ChatItem> = Vec::new();
-        for item in self.display_items() {
-            if foldable(&item) {
-                run.push(item);
-            } else {
-                self.flush(&mut run, &mut rows);
-                rows.push(ChatRow::Item {
-                    id: row_id(&item),
-                    item,
-                });
-            }
-        }
-        self.flush(&mut run, &mut rows);
-        rows
-    }
-
-    fn flush(&self, run: &mut Vec<ChatItem>, rows: &mut Vec<ChatRow>) {
-        match run.len() {
-            0 => {}
-            1 => {
-                let item = run.pop().expect("one item");
-                rows.push(ChatRow::Item {
-                    id: row_id(&item),
-                    item,
-                });
-            }
-            _ => {
-                let commands = run
-                    .iter()
-                    .filter(|i| matches!(i.kind, ChatKind::Command { .. }))
-                    .count();
-                let files = run.len() - commands;
-                let id = format!("group:{}", row_id(&run[0]));
-                rows.push(ChatRow::Summary {
-                    expanded: self.is_expanded(&id),
-                    id,
-                    commands,
-                    files,
-                    items: std::mem::take(run),
-                });
-            }
+        if self.hide_content {
+            self.timeline.rows.iter().map(mask_row).collect()
+        } else {
+            self.timeline.rows.clone()
         }
     }
 
@@ -445,27 +992,296 @@ impl ChatState {
     /// The last `n` messages, each cut to two lines of 70 chars, oldest first.
     pub fn recent_messages(&self, n: usize) -> Vec<(Who, String)> {
         let mut out: Vec<(Who, String)> = self
-            .merged()
-            .into_iter()
+            .timeline
+            .rows
+            .iter()
             .rev()
-            .filter_map(|item| match item.kind {
-                ChatKind::LeaderMessage { text } => Some((Who::Leader, text)),
-                ChatKind::AgentMessage { text, .. } => Some((Who::Agent, text)),
-                _ => None,
+            .filter_map(|row| match row {
+                ChatRow::Item { item, .. } => match &item.kind {
+                    ChatKind::LeaderMessage { text } => Some((Who::Leader, text.as_str())),
+                    ChatKind::AgentMessage { text, .. } => Some((Who::Agent, text.as_str())),
+                    _ => None,
+                },
+                ChatRow::Summary { .. } => None,
             })
             .take(n)
             .map(|(who, text)| {
-                let text = if self.hide_content {
-                    MASK.to_owned()
-                } else {
-                    balloon_text(&text)
-                };
-                (who, text)
+                let shown = if self.hide_content { MASK } else { text };
+                (who, balloon_text(shown))
             })
             .collect();
         out.reverse();
         out
     }
+}
+
+fn rebuild_event_index(items: &[ChatItem], index: &mut HashMap<String, usize>) {
+    index.clear();
+    index.reserve(items.len());
+    for (slot, item) in items.iter().enumerate() {
+        if let Some(id) = &item.event_id {
+            index.insert(id.clone(), slot);
+        }
+    }
+}
+
+fn merge_indexed(
+    items: &mut Vec<ChatItem>,
+    index: &mut HashMap<String, usize>,
+    new: Vec<ChatItem>,
+) {
+    for item in new {
+        if let Some(id) = item.event_id.as_ref() {
+            if let Some(&slot) = index.get(id) {
+                items[slot] = item;
+            } else {
+                let slot = items.len();
+                index.insert(id.clone(), slot);
+                items.push(item);
+            }
+        } else {
+            items.push(item);
+        }
+    }
+}
+
+/// Builds the full unmasked timeline in O(|history| + |items|) by grouping log items by `job_id`
+/// once instead of scanning `items` for every turn in `history`.
+fn collect_authored_unmasked(items: &[ChatItem], history: &[ChatTurn]) -> Vec<AuthoredItem> {
+    if history.is_empty() {
+        return items.iter().cloned().map(AuthoredItem::Item).collect();
+    }
+    let mut by_job: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        by_job.entry(item.job_id.as_str()).or_default().push(i);
+    }
+    let mut out = Vec::with_capacity(items.len() + history.len());
+    let mut used = vec![false; items.len()];
+    for ChatTurn { entry, provenance } in history {
+        out.push(AuthoredItem::Item(leader_item(
+            &entry.job_id,
+            0,
+            format!("task-{}", entry.job_id),
+            entry.task.clone(),
+        )));
+        if let Some(parts) = provenance
+            .as_ref()
+            .map(|p| &p.additions)
+            .filter(|parts| !parts.is_empty())
+        {
+            out.push(AuthoredItem::Additions {
+                job_id: entry.job_id.clone(),
+                parts: Some(parts.clone()),
+            });
+        }
+        let mine = by_job
+            .get(entry.job_id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut revisions: Vec<_> = entry.revisions.iter().enumerate().collect();
+        // Known offsets go in place; the rest go after the job's items.
+        revisions.sort_by_key(|(i, r)| (r.at_offset.is_none(), r.at_offset, r.at, *i));
+        let mut pending = revisions.into_iter().peekable();
+        for &i in mine {
+            while let Some((n, rev)) =
+                pending.next_if(|(_, r)| r.at_offset.is_some_and(|o| o <= items[i].offset))
+            {
+                out.push(AuthoredItem::Item(revision_item(
+                    entry,
+                    n,
+                    rev.reason.clone(),
+                    rev.at_offset,
+                )));
+            }
+            used[i] = true;
+            out.push(AuthoredItem::Item(items[i].clone()));
+        }
+        for (n, rev) in pending {
+            out.push(AuthoredItem::Item(revision_item(
+                entry,
+                n,
+                rev.reason.clone(),
+                rev.at_offset,
+            )));
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !used[i] {
+            out.push(AuthoredItem::Item(item.clone()));
+        }
+    }
+    out
+}
+
+fn unique_item_id(item: &ChatItem, seen: &mut HashMap<String, usize>) -> String {
+    let base = row_id(item);
+    let count = seen.entry(base.clone()).or_insert(0);
+    let occ = *count;
+    *count += 1;
+    if occ == 0 || item.event_id.is_some() {
+        base
+    } else {
+        format!("{base}#{occ}")
+    }
+}
+
+fn flush_run(
+    run: &mut Vec<ChatItem>,
+    rows: &mut Vec<ChatRow>,
+    expanded: &HashSet<String>,
+    seen_ids: &mut HashMap<String, usize>,
+) {
+    match run.len() {
+        0 => {}
+        1 => {
+            let item = run.pop().expect("one item");
+            let id = unique_item_id(&item, seen_ids);
+            rows.push(ChatRow::Item { id, item });
+        }
+        _ => {
+            let commands = run
+                .iter()
+                .filter(|i| matches!(i.kind, ChatKind::Command { .. }))
+                .count();
+            let files = run.len() - commands;
+            let id = format!("group:{}", row_id(&run[0]));
+            rows.push(ChatRow::Summary {
+                expanded: expanded.contains(id.as_str()),
+                id,
+                commands,
+                files,
+                items: std::mem::take(run),
+            });
+        }
+    }
+}
+
+fn mask_row(row: &ChatRow) -> ChatRow {
+    match row {
+        ChatRow::Item { id, item } => ChatRow::Item {
+            id: id.clone(),
+            item: mask_item(item),
+        },
+        ChatRow::Summary {
+            id,
+            commands,
+            files,
+            expanded,
+            items,
+        } => ChatRow::Summary {
+            id: id.clone(),
+            commands: *commands,
+            files: *files,
+            expanded: *expanded,
+            items: items.iter().map(mask_item).collect(),
+        },
+    }
+}
+
+fn hash_chat_kind(kind: &ChatKind, state: &mut DefaultHasher) {
+    std::mem::discriminant(kind).hash(state);
+    match kind {
+        ChatKind::LeaderMessage { text } => text.hash(state),
+        ChatKind::AgentMessage { text, final_ } => {
+            text.hash(state);
+            final_.hash(state);
+        }
+        ChatKind::Command {
+            command,
+            status,
+            exit_code,
+            deviation,
+        } => {
+            command.hash(state);
+            std::mem::discriminant(status).hash(state);
+            exit_code.hash(state);
+            deviation.hash(state);
+        }
+        ChatKind::FileChange {
+            path,
+            op,
+            additions,
+            deletions,
+        } => {
+            path.hash(state);
+            std::mem::discriminant(op).hash(state);
+            additions.hash(state);
+            deletions.hash(state);
+        }
+        ChatKind::Thinking => {}
+        ChatKind::Usage {
+            input,
+            cached,
+            output,
+        } => {
+            input.hash(state);
+            cached.hash(state);
+            output.hash(state);
+        }
+    }
+}
+
+fn row_fingerprint(
+    row: &ChatRow,
+    row_ix: usize,
+    thinking_row: Option<usize>,
+    expanded: &HashSet<String>,
+    additions: &HashMap<String, Vec<PromptPartView>>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match row {
+        ChatRow::Item { id, item } => {
+            0u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+            item.job_id.hash(&mut hasher);
+            item.offset.hash(&mut hasher);
+            item.event_id.hash(&mut hasher);
+            hash_chat_kind(&item.kind, &mut hasher);
+            expanded.contains(id.as_str()).hash(&mut hasher);
+            (Some(row_ix) == thinking_row).hash(&mut hasher);
+            if *id == format!("task-{}", item.job_id)
+                && let Some(parts) = additions.get(&item.job_id)
+            {
+                true.hash(&mut hasher);
+                expanded
+                    .contains(&format!("context:{}", item.job_id))
+                    .hash(&mut hasher);
+                parts.len().hash(&mut hasher);
+                for part in parts {
+                    part.name.hash(&mut hasher);
+                    part.author.hash(&mut hasher);
+                    part.bytes.hash(&mut hasher);
+                }
+            } else {
+                false.hash(&mut hasher);
+            }
+        }
+        ChatRow::Summary {
+            id,
+            commands,
+            files,
+            expanded: row_expanded,
+            items,
+        } => {
+            1u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+            commands.hash(&mut hasher);
+            files.hash(&mut hasher);
+            row_expanded.hash(&mut hasher);
+            if let Some(first) = items.first() {
+                expanded
+                    .contains(&format!("activity:{}", row_id(first)))
+                    .hash(&mut hasher);
+            }
+            for item in items {
+                let item_id = row_id(item);
+                item_id.hash(&mut hasher);
+                expanded.contains(&entry_key(&item_id)).hash(&mut hasher);
+                hash_chat_kind(&item.kind, &mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 fn leader_item(job_id: &str, offset: u64, id: String, text: String) -> ChatItem {
@@ -484,6 +1300,11 @@ fn revision_item(entry: &HistoryEntry, n: usize, reason: String, at: Option<u64>
         format!("revision-{}-{n}", entry.job_id),
         reason,
     )
+}
+
+/// The expansion key of an entry inside a fold, apart from the key of a lone row.
+pub fn entry_key(id: &str) -> String {
+    format!("entry:{id}")
 }
 
 /// The key of an item for expanding it.
@@ -807,6 +1628,63 @@ mod tests {
     }
 
     #[test]
+    fn transcript_status_distinguishes_waiting_empty_activity_and_incomplete() {
+        use TranscriptStatus::*;
+        let mut state = ChatState::new("/room", LEADER_JOB, "");
+        assert_eq!(state.transcript_status(Progress::Waiting), Waiting);
+        assert_eq!(state.transcript_status(Progress::Complete), Empty);
+        state.before = 10;
+        assert_eq!(state.transcript_status(Progress::Complete), Incomplete);
+        state.apply(read(vec![plain(ChatKind::Thinking)]));
+        state.drop_thinking(false);
+        assert_eq!(state.transcript_status(Progress::Complete), Activity);
+        state.apply(read(vec![agent("a", "answer")]));
+        assert_eq!(state.transcript_status(Progress::Incomplete), Incomplete);
+        assert_eq!(state.transcript_status(Progress::Complete), Messages);
+        state.apply(ReadOutcome {
+            reset: true,
+            ..Default::default()
+        });
+        assert_eq!(state.transcript_status(Progress::Complete), Empty);
+    }
+
+    #[test]
+    fn earlier_pages_keep_the_latest_copy_and_bound_the_reading_window() {
+        let mut live = ChatState::new("/room", LEADER_JOB, "");
+        live.apply(read(vec![agent("same", "latest"), agent("last", "end")]));
+        live.hide_content = true;
+        let mut history = live.prepend(Earlier {
+            items: vec![agent("first", "old"), agent("same", "stale")],
+            before: 7,
+        });
+        assert!(history.hide_content && !history.follow_tail && !history.new_messages);
+        assert_eq!(history.items.len(), 3);
+        assert_eq!(history.items[1], live.items[0]);
+        assert_eq!(history.before, 7);
+        for page in 0..4 {
+            history = history.prepend(Earlier {
+                items: (0..MAX_ITEMS)
+                    .map(|n| agent(&format!("{page}-{n}"), "text"))
+                    .collect(),
+                before: 0,
+            });
+            assert!(history.items.len() <= 2 * MAX_ITEMS);
+            assert_eq!(row_id(&history.items[0]), format!("{page}-0"));
+        }
+        let text = "x".repeat(32 * 1024);
+        for page in 0..4 {
+            history = history.prepend(Earlier {
+                items: (0..64)
+                    .map(|n| agent(&format!("long-{page}-{n}"), &text))
+                    .collect(),
+                before: 0,
+            });
+            assert!(history.items.iter().map(text_bytes).sum::<usize>() <= 2 * MAX_TEXT_BYTES);
+        }
+        assert_eq!(live.items.len(), 2);
+    }
+
+    #[test]
     fn merges_in_place_by_event_id_and_reset_clears() {
         let mut s = state();
         s.apply(read(vec![
@@ -905,6 +1783,80 @@ mod tests {
                 vec![rev(None, "late"), rev(Some(100), "fix it")],
             ),
         ]
+    }
+
+    #[test]
+    fn transcript_distinguishes_you_from_the_leader_even_when_hidden() {
+        let id = super::super::leader_chat::LEADER_JOB;
+        let mut s = ChatState::new("/room", id, "");
+        let mut reply = agent("reply", "answer");
+        reply.job_id = id.into();
+        s.apply(read(vec![
+            leader_item(id, 0, "prompt".into(), "question".into()),
+            reply,
+        ]));
+        s.hide_content = true;
+        let rows = s.authored_items();
+        assert_eq!(
+            rows.iter().map(AuthoredItem::author).collect::<Vec<_>>(),
+            [ChatAuthor::You, ChatAuthor::Leader]
+        );
+        assert!(
+            matches!(&rows[0], AuthoredItem::Item(ChatItem {kind: ChatKind::LeaderMessage {text}, ..}) if text == MASK)
+        );
+        assert!(
+            matches!(&rows[1], AuthoredItem::Item(ChatItem {kind: ChatKind::AgentMessage {text, ..}, ..}) if text == MASK)
+        );
+    }
+
+    #[test]
+    fn only_the_recorded_turn_gets_separate_maskable_additions() {
+        let mut s = state();
+        let part = PromptPartView {
+            name: "worktree".into(),
+            author: "roomia".into(),
+            bytes: 123,
+        };
+        s.set_turns(
+            history()
+                .into_iter()
+                .map(|entry| ChatTurn {
+                    provenance: (entry.job_id == "j1").then(|| PromptProvenance {
+                        caller: vec![],
+                        additions: vec![part.clone()],
+                    }),
+                    entry,
+                })
+                .collect(),
+        );
+        s.apply(read(vec![agent("reply", "answer")]));
+        let rows = s.authored_items();
+        use ChatAuthor::{Agent, Leader, Roomia};
+        assert_eq!(
+            rows.iter().map(AuthoredItem::author).collect::<Vec<_>>(),
+            [Leader, Leader, Roomia, Agent, Leader, Leader]
+        );
+        assert!(
+            matches!(&rows[1], AuthoredItem::Item(ChatItem {kind: ChatKind::LeaderMessage {text}, ..}) if text == "second task")
+        );
+        assert_eq!(
+            rows[2],
+            AuthoredItem::Additions {
+                job_id: "j1".into(),
+                parts: Some(vec![part])
+            }
+        );
+        s.hide_content = true;
+        assert_eq!(
+            s.authored_items()[2],
+            AuthoredItem::Additions {
+                job_id: "j1".into(),
+                parts: None
+            }
+        );
+        assert!(s.recent_messages(6).iter().all(|(_, text)| text == MASK));
+        s.hide_content = false;
+        assert_eq!(s.authored_items(), rows);
     }
 
     #[test]
@@ -1076,6 +2028,107 @@ mod tests {
     }
 
     #[test]
+    fn set_session_preserves_later_jobs_durable_turns_provenance_and_errors() {
+        use roomia_core::thread::{Author, DeliveryState, NewTurn, OperationId, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let thread_id = ThreadId::new("j1").unwrap();
+        Thread::append(
+            dir.path(),
+            &thread_id,
+            NewTurn {
+                operation: OperationId::new("op-1").unwrap(),
+                author: Author::Person,
+                text: "follow up".into(),
+                state: DeliveryState::Completed,
+                strict: false,
+                job: Some("j1".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        let thread = Thread::load(dir.path(), &thread_id).unwrap().unwrap();
+
+        let part = PromptPartView {
+            name: "worktree".into(),
+            author: "roomia".into(),
+            bytes: 42,
+        };
+        let mut turns: Vec<ChatTurn> = history()
+            .into_iter()
+            .map(|entry| ChatTurn {
+                provenance: (entry.job_id == "j1").then(|| PromptProvenance {
+                    caller: vec![],
+                    additions: vec![part.clone()],
+                }),
+                entry,
+            })
+            .collect();
+        turns.push(ChatTurn {
+            entry: HistoryEntry {
+                job_id: "j2".into(),
+                task: "later task".into(),
+                log_path: "/log2".into(),
+                started: Utc::now(),
+                finished: None,
+                usage: Usage::default(),
+                revisions: vec![],
+            },
+            provenance: None,
+        });
+        let errors = vec![
+            SessionReadError::UnreadableTurns {
+                thread_id: "j1".into(),
+                count: 1,
+            },
+            SessionReadError::Provenance {
+                job_id: "j2".into(),
+                error: "missing record".into(),
+            },
+        ];
+        let session = ChatSession {
+            turns: turns.clone(),
+            threads: vec![thread.clone()],
+            errors: errors.clone(),
+        };
+        assert!(session.is_partial());
+        let durable: Vec<_> = session.durable_turns().collect();
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].0.id, thread_id);
+        assert_eq!(durable[0].1.text, "follow up");
+        assert_eq!(errors[0].to_string(), "thread j1 has 1 unreadable turn");
+        assert_eq!(
+            errors[1].to_string(),
+            "could not read prompt provenance for job j2: missing record"
+        );
+
+        let mut s = state();
+        s.set_session(session);
+        assert_eq!(s.session_turns(), turns.as_slice());
+        assert_eq!(s.threads(), std::slice::from_ref(&thread));
+        assert_eq!(s.session_errors(), errors.as_slice());
+        assert!(s.authored_items().iter().any(|row| {
+            matches!(
+                row,
+                AuthoredItem::Item(ChatItem {
+                    job_id,
+                    kind: ChatKind::LeaderMessage { text },
+                    ..
+                }) if job_id == "j2" && text == "later task"
+            )
+        }));
+        assert!(s.authored_items().contains(&AuthoredItem::Additions {
+            job_id: "j1".into(),
+            parts: Some(vec![part]),
+        }));
+
+        // Replacing turns directly clears stale threads and partial-read errors.
+        s.set_turns(Vec::new());
+        assert!(s.threads().is_empty());
+        assert!(s.session_errors().is_empty());
+    }
+
+    #[test]
     fn follow_tail_and_new_messages() {
         let mut s = state();
         assert!(s.follow_tail && !s.new_messages);
@@ -1094,5 +2147,276 @@ mod tests {
         s.follow();
         assert!(s.follow_tail && !s.new_messages);
         assert_eq!(s.key(), (Path::new("/room"), "j1"));
+    }
+
+    #[test]
+    fn timeline_indexes_stable_identities_across_long_history() {
+        let mut s = ChatState::new("/room", "j119", "chairs");
+        let mut turns = Vec::new();
+        let mut items = Vec::new();
+        for n in 0..120usize {
+            let job = format!("j{n}");
+            turns.push(ChatTurn {
+                entry: HistoryEntry {
+                    job_id: job.clone(),
+                    task: format!("task {n}"),
+                    log_path: format!("/log/{n}").into(),
+                    started: Utc::now(),
+                    finished: None,
+                    usage: Usage::default(),
+                    revisions: if n % 10 == 0 {
+                        vec![Revision {
+                            at: Utc::now(),
+                            at_offset: Some(15),
+                            reason: format!("rev {n}"),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                provenance: (n % 2 == 0).then(|| PromptProvenance {
+                    caller: vec![],
+                    additions: vec![PromptPartView {
+                        name: "context".into(),
+                        author: "roomia".into(),
+                        bytes: 64,
+                    }],
+                }),
+            });
+            items.push(ChatItem {
+                job_id: job.clone(),
+                offset: 10,
+                event_id: Some(format!("c{n}-1")),
+                kind: ChatKind::Command {
+                    command: "ls".into(),
+                    status: CommandStatus::Completed,
+                    exit_code: Some(0),
+                    deviation: false,
+                },
+            });
+            items.push(ChatItem {
+                job_id: job.clone(),
+                offset: 12,
+                event_id: Some(format!("f{n}-1")),
+                kind: ChatKind::FileChange {
+                    path: format!("src/file_{n}.rs"),
+                    op: FileOp::Modify,
+                    additions: Some(1),
+                    deletions: Some(0),
+                },
+            });
+            items.push(ChatItem {
+                job_id: job,
+                offset: 20,
+                event_id: Some(format!("a{n}")),
+                kind: ChatKind::AgentMessage {
+                    text: format!("reply {n}"),
+                    final_: true,
+                },
+            });
+        }
+        s.set_turns(turns);
+        s.apply(read(items));
+
+        let rev = s.timeline().revision();
+        assert_eq!(s.row_count(), s.rows().len());
+        assert_eq!(s.timeline().revision(), rev);
+
+        // O(1) lookup hits tasks, revisions, folded member items, and messages alike.
+        assert_eq!(s.row_index_for_id("task-j0"), Some(0));
+        let summary_ix = s.row_index_for_id("c0-1").expect("first command");
+        assert_eq!(s.row_index_for_id("f0-1"), Some(summary_ix));
+        assert_eq!(s.row_index_for_id("group:c0-1"), Some(summary_ix));
+        assert_eq!(s.anchor_id_at(summary_ix), Some("c0-1"));
+        assert!(s.row_index_for_id("revision-j0-0").is_some());
+        assert!(s.row_index_for_id("task-j119").is_some());
+        assert!(s.row_index_for_id("a119").is_some());
+        assert_eq!(s.timeline().link_tasks().len(), 120);
+        assert_eq!(s.timeline().link_files().len(), 120);
+        assert!(
+            s.timeline()
+                .additions_for("j0", false)
+                .is_some_and(|p| p.is_some())
+        );
+        assert!(
+            s.timeline()
+                .additions_for("j0", true)
+                .is_some_and(|p| p.is_none())
+        );
+        assert!(s.timeline().additions_for("j1", false).is_none());
+
+        // Event index resolves in place and updates without duplicating rows.
+        assert!(s.item_by_event_id("a50").is_some());
+        let rows_before = s.row_count();
+        s.apply(read(vec![ChatItem {
+            job_id: "j50".into(),
+            offset: 20,
+            event_id: Some("a50".into()),
+            kind: ChatKind::AgentMessage {
+                text: "updated reply 50".into(),
+                final_: true,
+            },
+        }]));
+        assert_eq!(s.row_count(), rows_before);
+        assert!(s.timeline().revision() > rev);
+        assert!(matches!(
+            s.item_by_event_id("a50").map(|i| &i.kind),
+            Some(ChatKind::AgentMessage { text, .. }) if text == "updated reply 50"
+        ));
+    }
+
+    #[test]
+    fn toggle_updates_only_the_targeted_row_fingerprint() {
+        let mut s = state();
+        s.set_turns(vec![ChatTurn {
+            entry: HistoryEntry {
+                job_id: "j1".into(),
+                task: "task one".into(),
+                log_path: "/log".into(),
+                started: Utc::now(),
+                finished: None,
+                usage: Usage::default(),
+                revisions: vec![],
+            },
+            provenance: Some(PromptProvenance {
+                caller: vec![],
+                additions: vec![PromptPartView {
+                    name: "worktree".into(),
+                    author: "roomia".into(),
+                    bytes: 32,
+                }],
+            }),
+        }]);
+        s.apply(read(vec![
+            cmd("c1", "ls", CommandStatus::Completed, false),
+            cmd("c2", "pwd", CommandStatus::Completed, false),
+            cmd("c3", "curl x", CommandStatus::Completed, true),
+            agent("a1", "done"),
+        ]));
+        // Rows: 0=task-j1, 1=group:c1(c1,c2), 2=c3, 3=a1.
+        assert_eq!(s.row_count(), 4);
+        let fingerprints = |s: &ChatState| -> Vec<u64> {
+            s.timeline()
+                .entries()
+                .iter()
+                .map(|entry| entry.fingerprint)
+                .collect()
+        };
+
+        let before = fingerprints(&s);
+        let rev0 = s.timeline().revision();
+        s.toggle("context:j1");
+        let after_context = fingerprints(&s);
+        assert!(s.timeline().revision() > rev0);
+        assert_ne!(after_context[0], before[0]);
+        assert_eq!(after_context[1..], before[1..]);
+
+        s.toggle("activity:c1");
+        let after_activity = fingerprints(&s);
+        assert_eq!(after_activity[0], after_context[0]);
+        assert_ne!(after_activity[1], after_context[1]);
+        assert_eq!(after_activity[2..], after_context[2..]);
+
+        s.toggle(&entry_key("c2"));
+        let after_entry = fingerprints(&s);
+        assert_eq!(after_entry[0], after_activity[0]);
+        assert_ne!(after_entry[1], after_activity[1]);
+        assert_eq!(after_entry[2..], after_activity[2..]);
+
+        s.toggle("c3");
+        let after_cmd = fingerprints(&s);
+        assert_eq!(after_cmd[..2], after_entry[..2]);
+        assert_ne!(after_cmd[2], after_entry[2]);
+        assert_eq!(after_cmd[3], after_entry[3]);
+    }
+
+    #[test]
+    fn prepend_preserves_stable_identities_and_carries_expanded_into_folds() {
+        let mut live = ChatState::new("/room", LEADER_JOB, "");
+        live.apply(read(vec![
+            ChatItem {
+                job_id: LEADER_JOB.into(),
+                ..cmd("current", "cargo check", CommandStatus::Completed, false)
+            },
+            ChatItem {
+                job_id: LEADER_JOB.into(),
+                ..agent("m1", "looks good")
+            },
+        ]));
+        live.toggle("current");
+        assert!(live.is_expanded("current"));
+
+        let earlier = live.prepend(Earlier {
+            items: vec![
+                ChatItem {
+                    job_id: LEADER_JOB.into(),
+                    ..agent("m0", "earlier reply")
+                },
+                ChatItem {
+                    job_id: LEADER_JOB.into(),
+                    ..cmd("previous", "git status", CommandStatus::Completed, false)
+                },
+            ],
+            before: 12,
+        });
+        // Rows: 0=m0, 1=group:previous(previous, current), 2=m1.
+        assert_eq!(earlier.row_count(), 3);
+        assert_eq!(earlier.row_index_for_id("m0"), Some(0));
+        assert_eq!(earlier.row_index_for_id("previous"), Some(1));
+        assert_eq!(earlier.row_index_for_id("current"), Some(1));
+        assert_eq!(earlier.row_index_for_id("m1"), Some(2));
+        assert!(earlier.is_expanded("activity:previous"));
+        assert!(earlier.is_expanded(&entry_key("current")));
+        assert!(!earlier.is_expanded("current"));
+    }
+
+    #[test]
+    fn event_index_stays_consistent_after_trim_and_drop_thinking() {
+        let mut s = state();
+        let mut batch: Vec<ChatItem> = (0..520)
+            .map(|i| agent(&format!("a{i}"), &format!("msg {i}")))
+            .collect();
+        batch.push(ChatItem {
+            event_id: Some("t1".into()),
+            ..plain(ChatKind::Thinking)
+        });
+        s.apply(read(batch));
+        // Oldest items were trimmed by MAX_ITEMS.
+        assert!(s.item_by_event_id("a0").is_none());
+        assert!(s.item_by_event_id("a519").is_some());
+        assert!(s.item_by_event_id("t1").is_some());
+
+        assert!(s.drop_thinking(false));
+        assert!(s.item_by_event_id("t1").is_none());
+        assert!(s.item_by_event_id("a519").is_some());
+
+        let len_before = s.row_count();
+        s.apply(read(vec![agent("a519", "revised")]));
+        assert_eq!(s.row_count(), len_before);
+        assert!(matches!(
+            s.item_by_event_id("a519").map(|i| &i.kind),
+            Some(ChatKind::AgentMessage { text, .. }) if text == "revised"
+        ));
+    }
+
+    #[test]
+    fn duplicate_offset_items_without_event_id_get_unique_stable_row_ids() {
+        let mut s = state();
+        let make = |text: &str| ChatItem {
+            job_id: "j1".into(),
+            offset: 42,
+            event_id: None,
+            kind: ChatKind::AgentMessage {
+                text: text.into(),
+                final_: false,
+            },
+        };
+        s.apply(read(vec![make("first"), make("second")]));
+        let entries = s.timeline().entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].row_id, "j1:42");
+        assert_eq!(entries[1].row_id, "j1:42#1");
+        assert_eq!(s.row_index_for_id("j1:42"), Some(0));
+        assert_eq!(s.row_index_for_id("j1:42#1"), Some(1));
     }
 }

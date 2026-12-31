@@ -1096,13 +1096,15 @@ mod tests {
         assert!(lock_holders(&probe)?.is_empty());
         assert!(!flock_listed(&probe)?);
         holder.lock_file()?;
-        assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
+        // A child another test is starting may hold a copy of the handle and be named too.
+        assert!(lock_holders(&probe)?.contains(&std::process::id()));
         // On btrfs this holds only with the superblock's device.
         assert!(flock_listed(&probe)?);
         holder.unlock_file()?;
         let ofd = fs::OpenOptions::new().write(true).open(&path)?;
         assert!(ofd_try_lock(&ofd)?);
-        assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
+        // A child another test is starting may hold a copy of the handle and be named too.
+        assert!(lock_holders(&probe)?.contains(&std::process::id()));
         ofd_unlock(&ofd);
         fs::remove_dir_all(dir)?;
         Ok(())

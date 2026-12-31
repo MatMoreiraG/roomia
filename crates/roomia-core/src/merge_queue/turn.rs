@@ -64,8 +64,10 @@ pub(super) fn wait_turn(
                 match read_entry(head) {
                     // Removed between the listing and the read.
                     Ok(None) => continue,
+                    // Try again later: the entry may be valid and its owner alive.
+                    Err(error) if keep_unreadable(head, &error) => break,
                     Err(_) => {
-                        // An unreadable entry would block the queue forever.
+                        // A corrupt entry would block the queue forever.
                         queue.remove(head)?;
                         continue;
                     }
@@ -123,6 +125,40 @@ pub(super) fn wait_turn(
     }
 }
 
+/// Whether the entry at `path`, which [`read_entry`] failed on with `error`, stays queued: after
+/// an I/O error, and when it does not parse, for instance with a state of a newer version, but
+/// names a holder that is alive.
+fn keep_unreadable(path: &Path, error: &anyhow::Error) -> bool {
+    /// What it takes to check the holder of an entry.
+    #[derive(Deserialize)]
+    struct Holder {
+        room: EntryRoom,
+        id: String,
+        pid: u32,
+        birth: Option<u64>,
+        #[serde(default)]
+        boot: Option<u64>,
+    }
+
+    if error.is::<io::Error>() {
+        return true;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    let Ok(holder) = serde_json::from_slice::<Holder>(&bytes) else {
+        return false;
+    };
+    let birth = jobs::birth_here(holder.birth, holder.boot);
+    match holder.room.path(path) {
+        Ok(room) => {
+            valid_id(&holder.id)
+                && jobs::runner_alive(&room.join("jobs"), &holder.id, holder.pid, birth)
+        }
+        Err(_) => jobs::same_process(holder.pid, birth),
+    }
+}
+
 /// The outcome of work that reached the room branch before its queue process died. `unverified`
 /// is why no tests ran on it.
 pub(super) fn landed_before_death(unverified: Option<&str>) -> MergeOutcome {
@@ -177,9 +213,20 @@ pub(super) fn recover(
     {
         return Ok(());
     }
+    // A reboot stops every queue process. That says nothing about this job, so it costs it no
+    // recovery.
+    let rebooted = jobs::from_earlier_boot(entry.boot);
+    let seen = last_seen(path).map_or_else(String::new, |time| format!(", last seen alive {time}"));
+    let why = recorded_end(room.path(), &id, entry.pid)
+        .map_or_else(String::new, |why| format!("; recorded: {why}"));
     log.line(format!(
-        "the queue process {} died with this entry in state {}; recovering",
+        "the queue process {} {} with this entry in state {}{seen}{why}; recovering",
         entry.pid,
+        if rebooted {
+            "was stopped by a reboot"
+        } else {
+            "died"
+        },
         entry.state.as_str()
     ));
     let record = |mut outcome: MergeOutcome| {
@@ -299,7 +346,7 @@ pub(super) fn recover(
     }
 
     let mut pending = match PendingMerge::load(&room, &id) {
-        Ok(pending) if entry.recovered < MAX_RECOVERIES => pending,
+        Ok(pending) if rebooted || entry.recovered < MAX_RECOVERIES => pending,
         Ok(pending) => {
             let mut outcome = MergeOutcome::new(
                 MergeState::Blocked,
@@ -328,14 +375,14 @@ pub(super) fn recover(
         }
     };
 
-    // Run it again once, now owned by this process.
+    // Run it again, now owned by this process.
     let pid = process::id();
     let birth = jobs::process_birth(pid);
     entry.room = EntryRoom::for_room(&room)?;
     entry.pid = pid;
     entry.birth = birth;
     entry.boot = jobs::current_boot();
-    entry.recovered += 1;
+    entry.recovered += u32::from(!rebooted);
     entry.state = EntryState::Queued;
     entry.candidate = None;
     entry.tested_parent = None;
@@ -343,13 +390,19 @@ pub(super) fn recover(
     // The entry keeps the commit it was queued with: `run_entry` compares the checkout with it.
     entry.source = Some(pending.worktree.merge_source());
     write_entry(path, &entry)?;
+    // This process owns the entry now, also for what is recorded about its end.
+    also_watch(&room, &id);
+    let _beat = heartbeat(path.to_owned());
     // A cancellation signal for this process belongs to its own job, not to the adopted one.
     let cancel = Cancel {
         room: room.path(),
         id: &id,
         own: false,
     };
-    let outcome = run_entry(Step {
+    // `run_entry` asks the review rule about an earlier conflict resolution only after a counted
+    // recovery, so after a reboot it is asked here.
+    let recheck = rebooted && entry.resolution.is_some();
+    let mut step = Step {
         room: &room,
         pending: &mut pending,
         log: &log,
@@ -359,7 +412,17 @@ pub(super) fn recover(
         entry,
         partners: Vec::new(),
         resolve: &adapter::resolve_merge_conflict,
-    });
+    };
+    let review = if recheck {
+        step.adopt_head(&jobs, &jobs.declared_paths(&id), true)
+    } else {
+        Ok(None)
+    };
+    let outcome = match review {
+        Ok(None) => run_entry(step),
+        Ok(Some(review)) => Ok(review),
+        Err(error) => Err(error),
+    };
     // A retry can start while this run is under way and waits behind it. Recording a failure
     // here would close the job as blocked, and it would stay so after the retry lands it.
     let landed = outcome.as_ref().is_ok_and(|done| done.state.landed());

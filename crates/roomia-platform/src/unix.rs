@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
     os::{
@@ -16,7 +16,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicI32, AtomicUsize, Ordering},
+    },
 };
 
 use crate::process::{ProcInfo, Stop};
@@ -264,7 +267,8 @@ static CHILD: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward(signal: libc::c_int) {
     let pid = CHILD.load(Ordering::Relaxed);
-    if pid > 0 {
+    // A reaped child's id may belong to another process by now.
+    if pid > 0 && unreaped_child(pid) {
         // SAFETY: kill is async-signal-safe.
         unsafe {
             libc::kill(pid, signal);
@@ -272,7 +276,95 @@ extern "C" fn forward(signal: libc::c_int) {
     }
 }
 
+/// Whether `pid` is a child of this process that nobody has reaped, so no other process can
+/// hold the id. Async-signal-safe, and it leaves the child's status in place.
+fn unreaped_child(pid: libc::pid_t) -> bool {
+    // SAFETY: an all-zero siginfo_t is valid plain data. waitid only writes into it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a valid, writable siginfo_t for the whole call.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    result == 0
+}
+
 extern "C" fn ignore(_: libc::c_int) {}
+
+/// The files [`record_fatal_signals`] appends to, each with the start of the line it writes.
+static ENDINGS: [OnceLock<(CString, String)>; 8] = [const { OnceLock::new() }; 8];
+
+/// Async-signal-safe: only open, write, close and raise, plus reads of data built before.
+extern "C" fn record_signal(signal: libc::c_int) {
+    let number = [
+        b'0' + (signal / 10 % 10) as u8,
+        b'0' + (signal % 10) as u8,
+        b'\n',
+    ];
+    for (path, start) in ENDINGS.iter().filter_map(OnceLock::get) {
+        // SAFETY: the path is NUL-terminated and every buffer outlives its write.
+        unsafe {
+            let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC;
+            let fd = libc::open(path.as_ptr(), flags, 0o600 as libc::c_uint);
+            if fd >= 0 {
+                libc::write(fd, start.as_ptr().cast(), start.len());
+                libc::write(fd, number.as_ptr().cast(), number.len());
+                libc::close(fd);
+            }
+        }
+    }
+    // SA_RESETHAND restored the default action, so this ends the process as the signal would.
+    // SAFETY: raise is async-signal-safe.
+    unsafe { libc::raise(signal) };
+}
+
+pub(crate) fn record_fatal_signals(file: &Path) -> io::Result<()> {
+    let path = CString::new(file.as_os_str().as_bytes())?;
+    let start = format!("runner {} got signal ", std::process::id());
+    if !ENDINGS
+        .iter()
+        .any(|slot| slot.set((path.clone(), start.clone())).is_ok())
+    {
+        return Err(io::Error::other("too many files to record signals in"));
+    }
+    for signal in [
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGABRT,
+        libc::SIGBUS,
+        libc::SIGFPE,
+        libc::SIGILL,
+        libc::SIGSEGV,
+        libc::SIGALRM,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGXCPU,
+        libc::SIGXFSZ,
+    ] {
+        // SAFETY: plain sigaction calls with zeroed, then filled, structures. Signals that are
+        // ignored or already handled stay as they are.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction != libc::SIG_DFL
+            {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record_signal as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    Ok(())
+}
 
 /// Catch (not ignore) the signals so the CLI starts with default actions: exec resets caught
 /// signals but inherits ignored ones. Signals inherited as ignored stay ignored, as before.
@@ -1057,7 +1149,8 @@ mod tests {
         assert_eq!(process::exit_signal(&status), Some(libc::SIGHUP));
         // SIGINT is ignored by the handler, so raising it leaves this process alive.
         unsafe { libc::raise(libc::SIGINT) };
-        // The child is reaped; do not leave its pid for a later signal to hit.
+        // The child is reaped, so its id is no longer forwarded to.
+        assert!(!super::unreaped_child(child.id() as libc::pid_t));
         process::forward_stop_to(0).unwrap();
     }
 
@@ -1113,11 +1206,21 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         assert!(!process::signal_checked(pid, || process::Check::Gone, Stop::Kill).unwrap());
         assert!(child.try_wait().unwrap().is_none());
-        assert!(process::signal_checked(pid, || process::Check::Verified, Stop::Kill).unwrap());
+        let born = process::birth(pid).unwrap();
+        let check = |born: u64| {
+            move || match process::birth(pid) {
+                Some(now) if now == born => process::Check::Verified,
+                _ => process::Check::Gone,
+            }
+        };
+        // A stale identity, as after the id was reused.
+        assert!(!process::signal_checked(pid, check(born + 1), Stop::Kill).unwrap());
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(process::signal_checked(pid, check(born), Stop::Kill).unwrap());
         let status = child.wait().unwrap();
         assert_eq!(process::exit_signal(&status), Some(libc::SIGKILL));
         // The pid is reaped, so there is nothing left to signal.
-        assert!(!process::signal_checked(pid, || process::Check::Verified, Stop::Kill).unwrap());
+        assert!(!process::signal_checked(pid, check(born), Stop::Kill).unwrap());
     }
 
     // ---- fs ----

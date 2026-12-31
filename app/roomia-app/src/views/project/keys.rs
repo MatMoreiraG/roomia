@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::project_file::CopyError;
 
 impl ProjectView {
     /// The file view's scroll position and page, taken from the list before a key moves the cursor.
@@ -21,18 +22,96 @@ impl ProjectView {
         handle.set_offset(point(x, offset.y));
     }
 
+    /// Keys of the "Find a file" box. Up, Down and Enter go on to the tree.
+    pub(super) fn on_find_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stroke = &event.keystroke;
+        let mods = stroke.modifiers;
+        match stroke.key.as_str() {
+            "up" | "down" => return,
+            "enter" => return self.focus(window, cx),
+            _ if mods.control || mods.platform || mods.alt => return,
+            _ => {}
+        }
+        let was = self.selected_path();
+        let Some(Ok(read)) = &self.read else { return };
+        if stroke.key == "escape" {
+            self.listing.clear_find(&read.index);
+            self.focus.focus(window, cx);
+        } else {
+            let typed = line_input::typed(stroke.key_char.as_deref(), mods.control, mods.platform);
+            self.listing.find_key(&stroke.key, typed, &read.index);
+        }
+        self.scroll
+            .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
+        self.follow_selection(was, cx);
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn selected_path(&self) -> Option<String> {
+        self.listing
+            .selected_child()
+            .map(|child| child.path.clone())
+    }
+
+    /// After a key in the tree or the filter box: a newly selected row is shown. On a narrow pane
+    /// the file would cover the tree, so there Enter or a click opens it.
+    fn follow_selection(&mut self, was: Option<String>, cx: &mut Context<Self>) {
+        if self.selected_path() != was && !self.narrow {
+            self.show_selected(cx);
+        } else if self.listing.file().is_none() {
+            self.loading = None;
+            self.drop_file();
+            self.select_preview(cx);
+        }
+    }
+
     pub(super) fn on_key(
         &mut self,
         event: &gpui::KeyDownEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sub == ProjectSub::Issues {
-            if self.issues.key(&event.keystroke) {
-                cx.notify();
-                cx.stop_propagation();
+        // Only the Files sub-tab has the listing's keys; Issues and Commits take their own.
+        match self.sub {
+            ProjectSub::Files => {}
+            ProjectSub::Issues => {
+                if self.issues.key(&event.keystroke) {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                return;
             }
-            return;
+            ProjectSub::Commits => {
+                if self.commits.key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Ci => {
+                if self.ci.key(&event.keystroke, &self.repo, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Changes => {
+                if self.changes.key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            ProjectSub::Prs => {
+                let theme = self.theme.clone();
+                if self.prs.key(&event.keystroke, &theme, &self.repo, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {
@@ -55,6 +134,11 @@ impl ProjectView {
         }
         let mods = stroke.modifiers;
         if stroke.key == "escape" && !mods.modified() {
+            if self.listing.clear_selection() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.listing.file().is_some() && self.claims.is_open() {
                 self.clear_claims(cx);
                 cx.stop_propagation();
@@ -72,7 +156,37 @@ impl ProjectView {
                 ..Default::default()
             };
         let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
-        let in_file = self.listing.file().is_some();
+        let in_file = self.listing.keys_in_file();
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && stroke.key == "c"
+            && self.listing.selection().is_some()
+        {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let shift_only = mods
+            == gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+        if in_file && shift_only && matches!(stroke.key.as_str(), "up" | "down") {
+            self.remember_file_scroll();
+            let cursor = self.listing.cursor();
+            let line = if stroke.key == "up" {
+                cursor.saturating_sub(1)
+            } else {
+                cursor + 1
+            };
+            self.listing.extend_selection(line);
+            self.file_scroll
+                .scroll_to_item(self.listing.cursor() as usize - 1, ScrollStrategy::Nearest);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if in_file && !mods.modified() {
             let step = match stroke.key.as_str() {
                 "left" => Some(-4.),
@@ -94,7 +208,8 @@ impl ProjectView {
         let key = match (stroke.key.as_str(), alt_only, mods.modified()) {
             ("up", true, true) => Key::AltUp,
             ("left", true, true) => Key::AltLeft,
-            ("right", true, true) => Key::AltRight,
+            ("left", false, false) => Key::Left,
+            ("right", false, false) => Key::Right,
             ("up", false, false) => Key::Up,
             ("down", false, false) => Key::Down,
             ("pageup", false, false) => Key::PageUp,
@@ -118,38 +233,26 @@ impl ProjectView {
         }
         let Some(Ok(read)) = &self.read else { return };
         let before = self.listing.cursor();
+        let was = self
+            .listing
+            .selected_child()
+            .map(|child| child.path.clone());
         let action = self.listing.key(key, &read.index);
         match action {
             Action::None => return,
             Action::Redraw => {
-                let history = matches!(
-                    key,
-                    Key::AltLeft
-                        | Key::AltRight
-                        | Key::AltUp
-                        | Key::Backspace
-                        | Key::Enter
-                        | Key::Esc
-                );
-                if self.listing.file().is_some() {
+                if self.listing.keys_in_file() {
                     if self.listing.cursor() != before {
                         self.file_scroll.scroll_to_item(
                             self.listing.cursor() as usize - 1,
                             ScrollStrategy::Nearest,
                         );
                     }
-                } else if history && !in_file {
-                    self.scroll
-                        .scroll_to_item_strict(self.listing.scroll(), ScrollStrategy::Top);
                 } else {
-                    // A moved selection, or a closed file whose listing stayed on screen.
+                    // A moved selection, or a closed file whose tree stayed on screen.
                     self.scroll
                         .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
-                }
-                if self.listing.file().is_none() {
-                    self.loading = None;
-                    self.drop_file();
-                    self.select_preview(cx);
+                    self.follow_selection(was, cx);
                 }
             }
             Action::LoadFile(path) => self.open_file(path, cx),
@@ -162,11 +265,13 @@ impl ProjectView {
                     .and_then(|data| data.line(line as usize - 1))
                     .map(str::to_owned);
                 if let Some(text) = text {
+                    self.copying = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.notice = Some(words::copied_line(line));
                 }
             }
             Action::CopyPathLine { path, line } => {
+                self.copying = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
                 self.notice = Some(words::copied_path_line(&path, line));
             }
@@ -175,6 +280,66 @@ impl ProjectView {
         }
         cx.notify();
         cx.stop_propagation();
+    }
+
+    /// Copies the selected lines, whole even where the view cuts a long one.
+    pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((first, last)) = self.listing.selection() else {
+            return;
+        };
+        let Some(data) = &self.data else { return };
+        let Some(text) = data.lines_text(first as usize - 1, last as usize - 1) else {
+            return;
+        };
+        self.copying = None;
+        // A decoding replacement is not what the file holds.
+        self.notice = Some(if data.lossy && text.contains('\u{fffd}') {
+            words::copy_not_utf8().to_owned()
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            if first == last {
+                words::copied_line(first)
+            } else {
+                words::copied_lines(first, last)
+            }
+        });
+        cx.notify();
+    }
+
+    /// Copies the complete file, read again off the UI thread: the views hold only a part of a
+    /// large one. A newer copy drops this one.
+    pub(super) fn copy_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let root = root.clone();
+        let limit = self.limits.max_bytes;
+        self.notice = None;
+        self.copying = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { project_file::read_for_copy(&root, &path, limit) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.copying = None;
+                view.notice = Some(match result {
+                    Ok(text) => {
+                        let size = project_file::human_bytes(text.len() as u64);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        words::copied_file(&size)
+                    }
+                    Err(CopyError::Read(error)) => error,
+                    Err(CopyError::Binary) => words::copy_binary().to_owned(),
+                    Err(CopyError::NotUtf8) => words::copy_not_utf8().to_owned(),
+                    Err(CopyError::TooLarge { bytes, limit }) => words::copy_too_large(
+                        &project_file::human_bytes(bytes),
+                        &project_file::human_bytes(limit),
+                    ),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// `project_editor`, else `editor.command`, else a found GUI editor, at `line`. Started without

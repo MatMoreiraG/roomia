@@ -57,8 +57,51 @@ pub fn copied_path_line(path: &str, line: u32) -> String {
 pub fn sub_files() -> &'static str {
     t("project.sub_files", "Files")
 }
+pub fn sub_changes() -> &'static str {
+    t("project.sub_changes", "Changes")
+}
 pub fn sub_issues() -> &'static str {
     t("project.sub_issues", "Issues")
+}
+pub fn sub_prs() -> &'static str {
+    t("project.sub_prs", "PRs")
+}
+pub fn sub_ci() -> &'static str {
+    t("project.sub_ci", "CI")
+}
+pub fn sub_commits() -> &'static str {
+    t("project.sub_commits", "Commits")
+}
+pub fn back_to_files() -> &'static str {
+    t("project.back_to_files", "Back to files")
+}
+pub fn copy_file() -> &'static str {
+    t("project.copy_file", "Copy file")
+}
+pub fn copy_selection() -> &'static str {
+    t("project.copy_selection", "Copy selection")
+}
+pub fn copied_file(size: &str) -> String {
+    t("project.copied_file", "Copied the whole file ({size})").replace("{size}", size)
+}
+pub fn copied_lines(first: u32, last: u32) -> String {
+    t("project.copied_lines", "Copied lines {first}–{last}")
+        .replace("{first}", &first.to_string())
+        .replace("{last}", &last.to_string())
+}
+pub fn copy_binary() -> &'static str {
+    t("project.copy_binary", "Binary file: nothing was copied")
+}
+pub fn copy_not_utf8() -> &'static str {
+    t("project.copy_not_utf8", "Not UTF-8: nothing was copied")
+}
+pub fn copy_too_large(size: &str, limit: &str) -> String {
+    t(
+        "project.copy_too_large",
+        "File is {size}, over the {limit} copy limit: nothing was copied",
+    )
+    .replace("{size}", size)
+    .replace("{limit}", limit)
 }
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")
@@ -152,6 +195,12 @@ pub fn folder_empty() -> &'static str {
         "This folder is empty. Work done by jobs appears here after it lands.",
     )
 }
+pub fn find_a_file() -> &'static str {
+    t("project.find_a_file", "Find a file")
+}
+pub fn no_files_match() -> &'static str {
+    t("project.no_files_match", "No files match.")
+}
 pub fn showing_up_to(cap: usize) -> String {
     t("project.showing_up_to", "Showing up to {cap} paths.").replace("{cap}", &cap.to_string())
 }
@@ -164,6 +213,134 @@ pub fn workspace_unavailable() -> &'static str {
 pub fn could_not_run_git(error: &str) -> String {
     t("project.could_not_run_git", "Could not run git: {error}").replace("{error}", error)
 }
-pub fn changed_count(count: usize) -> String {
-    t("project.changed_count", "{count} changed").replace("{count}", &count.to_string())
+pub fn repo_ahead(count: u64) -> String {
+    t("project.repo_ahead", "↑{count}").replace("{count}", &count.to_string())
+}
+pub fn repo_behind(count: u64) -> String {
+    t("project.repo_behind", "↓{count}").replace("{count}", &count.to_string())
+}
+pub fn repo_detached() -> &'static str {
+    t("project.repo_detached", "Detached HEAD")
+}
+pub fn repo_empty() -> &'static str {
+    t("project.repo_empty", "No commits")
+}
+pub fn repo_loading() -> &'static str {
+    t("project.repo_loading", "Reading repository…")
+}
+pub fn repo_not_git() -> &'static str {
+    t("project.repo_not_git", "Not a Git repository")
+}
+pub fn repo_unavailable() -> &'static str {
+    t("project.repo_unavailable", "Repository unavailable")
+}
+pub fn repo_upstream_gone() -> &'static str {
+    t("project.repo_upstream_gone", "upstream gone")
+}
+pub fn remotes_branches() -> &'static str {
+    t("project.remotes_branches", "Branches")
+}
+pub fn remotes_fetch() -> &'static str {
+    t("project.remotes_fetch", "Fetch")
+}
+pub fn remotes_push() -> &'static str {
+    t("project.remotes_push", "Push")
+}
+pub fn remotes_close() -> &'static str {
+    t("project.remotes_close", "Close")
+}
+pub fn remotes_working() -> &'static str {
+    t("project.remotes_working", "Working…")
+}
+pub fn remotes_current() -> &'static str {
+    t("project.remotes_current", "current")
+}
+pub fn remotes_switch() -> &'static str {
+    t("project.remotes_switch", "Switch")
+}
+pub fn remotes_create() -> &'static str {
+    t("project.remotes_create", "Create branch")
+}
+pub fn remotes_new_branch() -> &'static str {
+    t("project.remotes_new_branch", "New branch name")
+}
+pub fn remotes_fast_forward() -> &'static str {
+    t("project.remotes_fast_forward", "Fast-forward")
+}
+pub fn remotes_up_to_date() -> &'static str {
+    t(
+        "project.remotes_up_to_date",
+        "Nothing to bring in from the upstream.",
+    )
+}
+pub fn remotes_synced() -> &'static str {
+    t("project.remotes_synced", "Branch fast-forwarded.")
+}
+pub fn remotes_confirm_push() -> &'static str {
+    t("project.remotes_confirm_push", "Confirm push")
+}
+pub fn remotes_pushed() -> &'static str {
+    t("project.remotes_pushed", "Push finished.")
+}
+pub fn remotes_nothing_to_push() -> &'static str {
+    t("project.remotes_nothing_to_push", "Nothing to push.")
+}
+pub fn remotes_new_remote_branch() -> &'static str {
+    t(
+        "project.remotes_new_remote_branch",
+        "This creates the branch on the remote.",
+    )
+}
+pub fn remotes_sets_upstream() -> &'static str {
+    t(
+        "project.remotes_sets_upstream",
+        "It also becomes the branch's upstream.",
+    )
+}
+pub fn remotes_detached() -> &'static str {
+    t(
+        "project.remotes_detached",
+        "HEAD is detached. Switch to a branch with Git first.",
+    )
+}
+pub fn remotes_dirty() -> &'static str {
+    t(
+        "project.remotes_dirty",
+        "The worktree has changes. Commit or stash them first.",
+    )
+}
+pub fn remotes_diverged() -> &'static str {
+    t(
+        "project.remotes_diverged",
+        "The branch and its upstream diverged. Integrate them yourself with Git.",
+    )
+}
+pub fn remotes_more_one() -> &'static str {
+    t("project.remotes_more_one", "and 1 more commit")
+}
+pub fn remotes_more_many(count: usize) -> String {
+    t("project.remotes_more_many", "and {count} more commits")
+        .replace("{count}", &count.to_string())
+}
+pub fn remotes_refused(error: &str) -> String {
+    t("project.remotes_refused", "Refused: {error}").replace("{error}", error)
+}
+pub fn remotes_compare(branch: &str, upstream: &str, ahead: u64, behind: u64) -> String {
+    t(
+        "project.remotes_compare",
+        "{branch} and {upstream}: {ahead} ahead, {behind} behind",
+    )
+    .replace("{branch}", branch)
+    .replace("{upstream}", upstream)
+    .replace("{ahead}", &ahead.to_string())
+    .replace("{behind}", &behind.to_string())
+}
+pub fn remotes_push_to(branch: &str, remote: &str, destination: &str) -> String {
+    t(
+        "project.remotes_push_to",
+        "Push {branch} to {remote}/{destination}",
+    )
+    .replace("{branch}", branch)
+    .replace("{remote}", remote)
+    .replace("{destination}", destination)
 }

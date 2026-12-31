@@ -10,12 +10,15 @@
 //! [`ImageSlot`] says when the decoded copy of the open image is released.
 
 use std::{
+    borrow::Cow,
     fs::File,
     io::{BufRead, BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+use roomia_i18n::t;
 
 use super::{
     highlight::{Checkpoints, HandLexer, Highlighter, LangId, LexState, Token, TokenClass},
@@ -213,7 +216,14 @@ impl FileData {
             .map_or(self.text.len(), |next| *next as usize);
         let line = &self.text[start..end];
         let line = line.strip_suffix('\n').unwrap_or(line);
-        Some(line.strip_suffix('\r').unwrap_or(line))
+        Some(without_cr(line))
+    }
+
+    /// Lines `first..=last` (from 0) as they are in the file, without the last line's ending.
+    pub fn lines_text(&self, first: usize, last: usize) -> Option<&str> {
+        let start = *self.starts.get(first)? as usize;
+        let end = *self.starts.get(last)? as usize + self.line(last)?.len();
+        self.text.get(start..end)
     }
 
     /// The tokens of lines `first..first + count`, from the nearest checkpoint. Lines are cut
@@ -234,11 +244,14 @@ impl FileData {
 
     /// The language's name for the file header.
     pub fn language_name(&self) -> &'static str {
-        self.lang.map_or("Plain text", lang_name)
+        language_name(self.lang)
     }
 }
 
-fn lang_name(lang: LangId) -> &'static str {
+fn language_name(lang: Option<LangId>) -> &'static str {
+    let Some(lang) = lang else {
+        return t("project.plain_text", "Plain text");
+    };
     match lang {
         LangId::Rust => "Rust",
         LangId::Toml => "TOML",
@@ -350,12 +363,62 @@ pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
     Row { text, spans }
 }
 
+/// Why a whole file was not copied.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// A sentence for the UI.
+    Read(String),
+    Binary,
+    NotUtf8,
+    TooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+}
+
+/// The complete text of `relative` under `root`, byte for byte, read again from disk. A file that
+/// cannot be copied whole and unchanged is an error: never a prefix or a lossy decoding.
+pub fn read_for_copy(root: &Path, relative: &str, max_bytes: u64) -> Result<String, CopyError> {
+    let path = open_external::resolve_in(root, relative).map_err(CopyError::Read)?;
+    let failed = |error| CopyError::Read(read_error(relative, error));
+    let file = File::open(&path).map_err(failed)?;
+    let bytes = file.metadata().map_err(failed)?.len();
+    let too_large = |bytes| CopyError::TooLarge {
+        bytes,
+        limit: max_bytes,
+    };
+    if bytes > max_bytes {
+        return Err(too_large(bytes));
+    }
+    let mut raw = Vec::new();
+    // One byte past the limit shows a file that grew after the size was read.
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(failed)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(too_large(raw.len() as u64));
+    }
+    // A clipboard string ends at a NUL, so one anywhere counts, not only in the first bytes.
+    if raw.contains(&0) {
+        return Err(CopyError::Binary);
+    }
+    String::from_utf8(raw).map_err(|_| CopyError::NotUtf8)
+}
+
 const PREVIEW_BYTES: usize = 200 * 1024;
 
 #[derive(Debug)]
 pub enum Preview {
-    Binary,
+    Binary {
+        bytes: u64,
+    },
+    Image {
+        bytes: u64,
+    },
     Text {
+        bytes: u64,
+        lang: Option<LangId>,
+        lossy: bool,
         rows: Vec<String>,
         /// The lexer tokens of each row, as byte ranges into it; empty for an unknown language.
         tokens: Vec<Vec<Token>>,
@@ -366,39 +429,60 @@ pub enum Preview {
     },
 }
 
+impl Preview {
+    pub fn bytes(&self) -> u64 {
+        match *self {
+            Self::Binary { bytes } | Self::Image { bytes } | Self::Text { bytes, .. } => bytes,
+        }
+    }
+
+    pub fn language_name(&self) -> Option<&'static str> {
+        match *self {
+            Self::Text { lang, .. } => Some(language_name(lang)),
+            _ => None,
+        }
+    }
+}
+
 /// Reads at most the preview limit plus one byte, so an exact fit needs no warning.
 pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
     let path = open_external::resolve_in(root, relative)?;
-    let read_error = |error: std::io::Error| format!("Could not read {relative}: {error}");
+    let read_error = |error| read_error(relative, error);
+    let file = File::open(&path).map_err(read_error)?;
+    let bytes = file.metadata().map_err(read_error)?.len();
+    if image_extension(&path).is_some() {
+        return Ok(Preview::Image { bytes });
+    }
     let mut raw = Vec::new();
-    File::open(path)
-        .map_err(read_error)?
-        .take((PREVIEW_BYTES + 1) as u64)
+    file.take((PREVIEW_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(read_error)?;
-    let truncated = raw.len() > PREVIEW_BYTES;
-    raw.truncate(PREVIEW_BYTES);
-    let source = match std::str::from_utf8(&raw) {
-        Ok(source) => source,
-        // A multibyte character can straddle the byte limit.
-        Err(error) if truncated && error.error_len().is_none() => {
-            std::str::from_utf8(&raw[..error.valid_up_to()]).expect("validated UTF-8 prefix")
-        }
-        Err(_) => return Ok(Preview::Binary),
-    };
-    if source
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\u{c}'))
-    {
-        return Ok(Preview::Binary);
+    Ok(preview_from_bytes(relative, bytes, &raw))
+}
+
+fn preview_from_bytes(relative: &str, bytes: u64, raw: &[u8]) -> Preview {
+    if is_binary(raw) {
+        return Preview::Binary { bytes };
     }
+    let truncated = raw.len() > PREVIEW_BYTES;
+    let raw = &raw[..raw.len().min(PREVIEW_BYTES)];
+    // Decode like the full reader, dropping a character split by the preview boundary.
+    let source = match std::str::from_utf8(raw) {
+        Ok(source) => Cow::Borrowed(source),
+        Err(error) if truncated && error.error_len().is_none() => {
+            String::from_utf8_lossy(&raw[..error.valid_up_to()])
+        }
+        Err(_) => String::from_utf8_lossy(raw),
+    };
+    let lossy = matches!(source, Cow::Owned(_));
 
     let mut rows = Vec::new();
     let mut tokens = Vec::new();
     let mut line_numbers = Vec::new();
-    let lang = HandLexer.language(relative, source.lines().next().unwrap_or(""));
+    let mut lines = source.split_terminator('\n').map(without_cr).peekable();
+    let lang = HandLexer.language(relative, lines.peek().copied().unwrap_or(""));
     let mut state = LexState::default();
-    for (ix, mut line) in source.lines().enumerate() {
+    for (ix, mut line) in lines.enumerate() {
         let line_number = ix + 1;
         // The whole line is lexed before it is wrapped, so a token can cross two rows.
         let mut rest = lang.map_or_else(Vec::new, |lang| HandLexer.line(lang, &mut state, line));
@@ -415,13 +499,26 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
         line_numbers.push(line_number);
     }
     let max_cols = rows.iter().map(|row| display_cols(row)).max().unwrap_or(0);
-    Ok(Preview::Text {
+    Preview::Text {
+        bytes,
+        lang,
+        lossy,
         rows,
         tokens,
         line_numbers,
         max_cols,
         truncated,
-    })
+    }
+}
+
+fn without_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Continuation rows point to the same source line, with a blank gutter label.
+pub fn preview_line_label(line_numbers: &[usize], row: usize) -> Option<usize> {
+    let &line = line_numbers.get(row)?;
+    (line_numbers[..row].last() != Some(&line)).then_some(line)
 }
 
 /// Removes the tokens of the first `at` bytes of a line and returns them; those left in `rest`
@@ -444,18 +541,31 @@ fn take_row_tokens(rest: &mut Vec<Token>, at: usize) -> Vec<Token> {
     row
 }
 
+fn read_error(relative: &str, error: std::io::Error) -> String {
+    t("project.read_error", "Could not read {path}: {error}")
+        .replace("{error}", &error.to_string())
+        .replace("{path}", relative)
+}
+
+fn image_extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    IMAGE_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some(extension)
+}
+
+fn is_binary(raw: &[u8]) -> bool {
+    raw[..raw.len().min(BINARY_PROBE)].contains(&0)
+}
+
 /// Reads and classifies `relative` under `root`. `Err` is a sentence for the UI.
 pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, String> {
     let real = open_external::resolve_in(root, relative)?;
     let path = relative.to_owned();
-    let metadata =
-        std::fs::metadata(&real).map_err(|error| format!("Could not read {relative}: {error}"))?;
+    let read_error = |error| read_error(relative, error);
+    let metadata = std::fs::metadata(&real).map_err(read_error)?;
     let bytes = metadata.len();
-    let extension = real
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+    if let Some(extension) = image_extension(&real) {
         let mut header = [0; 24];
         let image_size = (extension == "png")
             .then(|| File::open(&real).and_then(|mut file| file.read_exact(&mut header)))
@@ -472,11 +582,10 @@ pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, Strin
             image_size,
         });
     }
-    let read_error = |error: std::io::Error| format!("Could not read {relative}: {error}");
     let mut file = File::open(&real).map_err(read_error)?;
     let mut probe = vec![0; BINARY_PROBE.min(bytes as usize)];
     file.read_exact(&mut probe).map_err(read_error)?;
-    if probe.contains(&0) {
+    if is_binary(&probe) {
         return Ok(Loaded {
             open: OpenFile::Binary { path, bytes },
             data: None,
@@ -617,6 +726,46 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn lines_text_keeps_the_files_bytes_between_lines() {
+        let data = FileData::new("a.txt", "a\r\n\tb\r\nc\n".to_owned(), 9, false, 100);
+        assert_eq!(data.lines_text(0, 0), Some("a"));
+        assert_eq!(data.lines_text(0, 1), Some("a\r\n\tb"));
+        assert_eq!(data.lines_text(1, 2), Some("\tb\r\nc"));
+        assert_eq!(data.lines_text(0, 3), None);
+        assert_eq!(data.lines_text(2, 0), None);
+    }
+
+    #[test]
+    fn copy_gives_the_exact_whole_file_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long = format!("\u{feff}{}\r\nend\n", "x".repeat(PREVIEW_BYTES));
+        fs::write(root.join("long.txt"), &long).unwrap();
+        let limit = long.len() as u64;
+        assert_eq!(read_for_copy(root, "long.txt", limit), Ok(long));
+        assert_eq!(
+            read_for_copy(root, "long.txt", limit - 1),
+            Err(CopyError::TooLarge {
+                bytes: limit,
+                limit: limit - 1
+            })
+        );
+        let mut late_nul = vec![b'a'; BINARY_PROBE];
+        late_nul.push(0);
+        fs::write(root.join("a.bin"), late_nul).unwrap();
+        assert_eq!(read_for_copy(root, "a.bin", limit), Err(CopyError::Binary));
+        fs::write(root.join("latin1.txt"), b"caf\xe9").unwrap();
+        assert_eq!(
+            read_for_copy(root, "latin1.txt", limit),
+            Err(CopyError::NotUtf8)
+        );
+        assert!(matches!(
+            read_for_copy(root, "gone.txt", limit),
+            Err(CopyError::Read(_))
+        ));
+    }
 
     fn tok(range: Range<usize>, class: TokenClass) -> Token {
         Token { range, class }
@@ -843,15 +992,20 @@ mod tests {
 
     #[test]
     fn preview_shows_at_most_the_first_200_kb() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("long.txt");
-        let limit = 200 * 1024;
+        let limit = PREVIEW_BYTES;
         for extra in ["", "ignored"] {
             let prefix = "a".repeat(limit);
-            fs::write(&path, format!("{prefix}{extra}")).unwrap();
+            let raw = format!("{prefix}{extra}");
+            let bytes = raw.len() as u64;
+            let preview = preview_from_bytes(
+                "long.txt",
+                bytes,
+                &raw.as_bytes()[..raw.len().min(limit + 1)],
+            );
+            assert_eq!(preview.bytes(), bytes);
             let Preview::Text {
                 rows, truncated, ..
-            } = load_preview(dir.path(), "long.txt").unwrap()
+            } = preview
             else {
                 panic!("expected text");
             };
@@ -860,54 +1014,72 @@ mod tests {
         }
 
         let prefix = "a".repeat(limit - 1);
-        fs::write(&path, format!("{prefix}é")).unwrap();
+        let raw = format!("{prefix}é");
         let Preview::Text {
-            rows, truncated, ..
-        } = load_preview(dir.path(), "long.txt").unwrap()
+            rows,
+            truncated,
+            lossy,
+            ..
+        } = preview_from_bytes("long.txt", raw.len() as u64, raw.as_bytes())
         else {
             panic!("expected text at a split UTF-8 character");
         };
         assert!(truncated);
+        assert!(!lossy);
         assert_eq!(rows.concat(), prefix);
     }
 
     #[test]
-    fn preview_uses_content_to_detect_binary_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
-        for raw in [b"text\0\n".as_slice(), b"text\xff", b"text\x01"] {
-            fs::write(&path, raw).unwrap();
-            assert!(matches!(
-                load_preview(dir.path(), "file.txt"),
-                Ok(Preview::Binary)
-            ));
-        }
-
-        fs::write(&path, "plain text\r\n\twith cafés\n").unwrap();
+    fn preview_uses_the_full_readers_binary_probe_and_handles_non_utf8() {
         assert!(matches!(
-            load_preview(dir.path(), "file.txt"),
-            Ok(Preview::Text { rows, truncated: false, .. })
+            preview_from_bytes("file.txt", 6, b"text\0\n"),
+            Preview::Binary { bytes: 6 }
+        ));
+        let mut beyond_probe = vec![b'x'; BINARY_PROBE];
+        beyond_probe.push(0);
+        assert!(!is_binary(&beyond_probe));
+        assert!(matches!(
+            preview_from_bytes("file.txt", 5, b"text\xff"),
+            Preview::Text { rows, lossy: true, .. } if rows == ["text�"]
+        ));
+
+        let raw = "plain text\r\n\twith cafés\r";
+        assert!(matches!(
+            preview_from_bytes("file.txt", raw.len() as u64, raw.as_bytes()),
+            Preview::Text { rows, truncated: false, lossy: false, .. }
                 if rows == ["plain text", "\twith cafés"]
         ));
     }
 
     #[test]
     fn preview_line_numbers_follow_source_lines_across_wrapped_rows() {
-        let dir = tempfile::tempdir().unwrap();
         let long = "x".repeat(MAX_LINE_CHARS + 5);
-        fs::write(
-            dir.path().join("wrapped.rs"),
-            format!("one\n{long}\nthree\n"),
-        )
-        .unwrap();
+        let raw = format!("one\n{long}\n\nlast\n");
+        let preview = preview_from_bytes("wrapped.rs", raw.len() as u64, raw.as_bytes());
+        assert_eq!(preview.language_name(), Some("Rust"));
         let Preview::Text {
             rows, line_numbers, ..
-        } = load_preview(dir.path(), "wrapped.rs").unwrap()
+        } = preview
         else {
             panic!("expected text");
         };
-        assert_eq!(rows.len(), 4);
-        assert_eq!(line_numbers, [1, 2, 2, 3]);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(line_numbers, [1, 2, 2, 3, 4]);
+        let labels: Vec<_> = (0..rows.len())
+            .map(|row| preview_line_label(&line_numbers, row))
+            .collect();
+        assert_eq!(labels, [Some(1), Some(2), None, Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn previews_detect_shebangs_and_use_plain_text_for_empty_files() {
+        let script = b"#!/usr/bin/env python3\nprint('hi')\n";
+        let preview = preview_from_bytes("script", script.len() as u64, script);
+        assert_eq!(preview.language_name(), Some("Python"));
+        let empty = preview_from_bytes("empty", 0, b"");
+        assert_eq!(empty.bytes(), 0);
+        assert_eq!(empty.language_name(), Some("Plain text"));
+        assert!(matches!(empty, Preview::Text { rows, .. } if rows.is_empty()));
     }
 
     #[test]

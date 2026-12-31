@@ -645,6 +645,11 @@ pub(super) fn split_job_facts(reply: &str) -> (&str, &str) {
     reply.split_at(start)
 }
 
+/// A job's report as people read it: without the trailing claim markers that [`job_facts`] reads.
+pub fn display_report(reply: &str) -> &str {
+    split_job_facts(reply).0
+}
+
 pub(crate) fn job_facts(reply: &str, revision: Option<&str>) -> (Vec<JobFact>, Vec<String>) {
     let mut facts = Vec::new();
     let mut warnings = Vec::new();
@@ -719,6 +724,18 @@ fn report_facts_are_independent_and_bounded() {
         .zip(["missing", "300", "outside", "first 5"])
     {
         assert!(warning.contains(reason), "{warning}");
+    }
+}
+
+#[test]
+fn a_displayed_report_drops_only_the_trailing_claim_markers() {
+    let reply = "Done: yes\r\nLeft: nothing\r\n@@claim One.\r\n@@quote x 1-2\r\n@@end\r\n";
+    assert_eq!(display_report(reply), "Done: yes\r\nLeft: nothing\r\n");
+    for kept in [
+        "Done: yes\n```\n@@claim Example\n@@quote x 1-2\n```",
+        "Done: yes\n@@quote x 1-2",
+    ] {
+        assert_eq!(display_report(kept), kept);
     }
 }
 

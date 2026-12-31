@@ -1,26 +1,29 @@
-//! The Project tab's Issues sub-tab: the filter row, the list and the selected issue. `gh` (with
-//! the user's own login) and git run on background threads, and nothing is written to GitHub.
+//! The Project tab's Issues sub-tab: the filter row, the list, the new-issue form, and the
+//! selected issue with comment and close actions. GitHub reads and explicit user-triggered writes
+//! go through [`crate::state::project_remote`] and [`roomia_core::github`] on background threads;
+//! git runs on background threads for work-state detection.
 
 use std::{
     collections::HashSet,
-    fs::File,
-    io::{ErrorKind, Read, Seek},
     ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Arc,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    AnyElement, Context, Div, ElementId, FocusHandle, Font, FontWeight, IntoElement, KeyDownEvent,
     Keystroke, MouseButton, ParentElement, ScrollHandle, ScrollStrategy, SharedString, Styled,
-    Task, UniformListScrollHandle, deferred, div, prelude::*, px, uniform_list,
+    Task, UniformListScrollHandle, deferred, div, prelude::*, px, relative, uniform_list,
 };
+use roomia_core::github;
 
 use super::{
-    project::{ProjectSource, ProjectView, git},
+    project::{
+        ProjectSource, ProjectView, git,
+        issue_form::{IssueActions, NewIssueForm, words as form_words},
+        search_icon,
+    },
     widgets::{button, hsla, menu_card},
 };
 use crate::{
@@ -29,8 +32,10 @@ use crate::{
         line_input::{self, LineInput, Outcome},
         project_issues::{
             self, Cited, Detail, Filters, Issue, IssueState, LIMIT, Work, categories, day,
-            gh_reason, other_hosts, parse_detail, parse_issues,
+            from_github_detail, from_github_issues,
         },
+        project_remote::{RemoteRequest, RemoteResolver},
+        project_repo::ProjectRepoState,
     },
     theme::Theme,
 };
@@ -38,25 +43,6 @@ use crate::{
 mod words {
     use roomia_i18n::t;
 
-    pub fn could_not_run_gh(error: &str) -> String {
-        t(
-            "project_issues.could_not_run_gh",
-            "Could not run gh: {error}",
-        )
-        .replace("{error}", error)
-    }
-    pub fn gh_not_installed() -> &'static str {
-        t(
-            "project_issues.gh_not_installed",
-            "gh is not installed in the system's program folders. Install the GitHub CLI to list issues.",
-        )
-    }
-    pub fn gh_timeout() -> &'static str {
-        t(
-            "project_issues.gh_timeout",
-            "GitHub did not answer in time. Check the network and press Refresh.",
-        )
-    }
     pub fn choice_all() -> &'static str {
         t("project_issues.choice_all", "all")
     }
@@ -141,9 +127,6 @@ mod words {
     }
 }
 
-/// A `gh` call that takes longer is stopped.
-const GH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Where "landed on main" looks, first that exists.
 const MAIN_REFS: [&str; 4] = [
     "refs/heads/main",
@@ -151,63 +134,6 @@ const MAIN_REFS: [&str; 4] = [
     "refs/heads/master",
     "refs/remotes/origin/master",
 ];
-
-/// Runs `command`, a `gh` call. Its output goes to temporary files, so a long list cannot fill a
-/// pipe while the time limit is watched. A failure is the one line to show.
-fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
-    let failed = |error: std::io::Error| words::could_not_run_gh(&error.to_string());
-    let mut out = tempfile::tempfile().map_err(failed)?;
-    let mut err = tempfile::tempfile().map_err(failed)?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(out.try_clone().map_err(failed)?)
-        .stderr(err.try_clone().map_err(failed)?)
-        .spawn()
-        .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => words::gh_not_installed().to_owned(),
-            _ => failed(error),
-        })?;
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(words::gh_timeout().to_owned());
-            }
-        }
-    };
-    let read = |file: &mut File| {
-        let mut bytes = Vec::new();
-        file.rewind()
-            .and_then(|()| file.read_to_end(&mut bytes))
-            .map(|_| bytes)
-    };
-    if status.success() {
-        read(&mut out).map_err(failed)
-    } else {
-        let stderr = read(&mut err).map_err(failed)?;
-        Err(gh_reason(status.code(), &String::from_utf8_lossy(&stderr)))
-    }
-}
-
-fn gh(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = roomia_platform::programs::command("gh");
-    command
-        .current_dir(root)
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        // The room's repository, as plain JSON, whatever the app was started with.
-        .env_remove("GH_REPO")
-        .env_remove("GH_FORCE_TTY")
-        .env_remove("CLICOLOR_FORCE");
-    run(command, GH_TIMEOUT)
-}
 
 /// The issues cited by the current branch, with two log reads however many issues there are.
 fn read_cited(root: &Path) -> Result<Cited, String> {
@@ -240,62 +166,6 @@ struct Snapshot {
     cited: Cited,
     categories: Vec<String>,
     git_error: Option<String>,
-}
-
-/// Fails for a repository that is not on GitHub, before `gh` can ask for a login it does not
-/// need. When git cannot list the remotes, `gh` gives the reason.
-fn check_remote(root: &Path) -> Result<(), String> {
-    let Ok(remotes) = git(root, &["remote", "-v"]) else {
-        return Ok(());
-    };
-    let Some(hosts) = other_hosts(&String::from_utf8_lossy(&remotes)) else {
-        return Ok(());
-    };
-    let known = hosts
-        .iter()
-        .any(|host| gh(root, &["auth", "status", "--hostname", host]).is_ok());
-    if known {
-        Ok(())
-    } else {
-        Err(project_issues::NOT_ON_GITHUB.to_owned())
-    }
-}
-
-fn fetch(root: &Path) -> Result<Snapshot, String> {
-    check_remote(root)?;
-    let limit = LIMIT.to_string();
-    let json = gh(
-        root,
-        &[
-            "issue",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            &limit,
-            "--json",
-            "number,title,state,labels,createdAt,closedAt,url",
-        ],
-    )?;
-    let issues = parse_issues(&json)?;
-    let (cited, git_error) = match read_cited(root) {
-        Ok(cited) => (cited, None),
-        Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
-    };
-    Ok(Snapshot {
-        categories: categories(&issues),
-        issues,
-        cited,
-        git_error,
-    })
-}
-
-fn fetch_detail(root: &Path, number: u64) -> Result<Detail, String> {
-    let number = number.to_string();
-    parse_detail(&gh(
-        root,
-        &["issue", "view", &number, "--json", "body,comments"],
-    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +207,10 @@ impl Choice {
 
 pub(super) struct ProjectIssues {
     root: Option<PathBuf>,
+    binding: Option<RemoteResolver>,
+    repository: Option<String>,
+    /// True while the sub-tab is on screen and waiting for `ProjectRepoState` to finish loading.
+    waiting_for_repo: bool,
     /// The sub-tab is on screen, so the next sync is not an opening.
     shown: bool,
     data: Option<Snapshot>,
@@ -356,16 +230,41 @@ pub(super) struct ProjectIssues {
     detail: Option<Result<Detail, String>>,
     detail_task: Option<Task<()>>,
     detail_scroll: ScrollHandle,
+    pub(super) form: NewIssueForm,
+    pub(super) actions: IssueActions,
 }
 
 impl ProjectIssues {
-    pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
-        Self::empty(None, cx.focus_handle(), cx.focus_handle())
+    #[cfg(feature = "snapshots")]
+    pub(super) fn set_offline_notice(&mut self, notice: &str) {
+        self.loading = None;
+        self.detail_task = None;
+        self.waiting_for_repo = false;
+        self.error = Some(notice.to_owned());
     }
 
-    fn empty(root: Option<PathBuf>, input_focus: FocusHandle, menu_focus: FocusHandle) -> Self {
+    pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
+        Self::empty(
+            None,
+            cx.focus_handle(),
+            cx.focus_handle(),
+            NewIssueForm::new(cx),
+            IssueActions::new(cx),
+        )
+    }
+
+    fn empty(
+        root: Option<PathBuf>,
+        input_focus: FocusHandle,
+        menu_focus: FocusHandle,
+        form: NewIssueForm,
+        actions: IssueActions,
+    ) -> Self {
         Self {
             root,
+            binding: None,
+            repository: None,
+            waiting_for_repo: false,
             shown: false,
             data: None,
             read_at: None,
@@ -382,42 +281,140 @@ impl ProjectIssues {
             detail: None,
             detail_task: None,
             detail_scroll: ScrollHandle::new(),
+            form,
+            actions,
         }
     }
 
-    /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
-    /// Opening it reads again when the data is old; another workspace starts over.
-    pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
+    /// `root` is the room's workspace once known, `repo` the tracked repository state, `shown`
+    /// whether the sub-tab is on screen. Opening it reads again when the data is old; another
+    /// workspace starts over.
+    pub(super) fn sync(
+        &mut self,
+        root: Option<&Path>,
+        repo: &ProjectRepoState,
+        shown: bool,
+        cx: &mut Context<ProjectView>,
+    ) {
         let other = root.is_some() && self.root.as_deref() != root;
         if other {
+            self.form.reset();
+            self.actions.reset();
             *self = Self::empty(
                 root.map(Path::to_owned),
                 self.input_focus.clone(),
                 self.menu_focus.clone(),
+                NewIssueForm::new(cx),
+                IssueActions::new(cx),
             );
+        }
+        let next_binding = RemoteResolver::new(repo);
+        let binding_changed = self.binding != next_binding;
+        if binding_changed {
+            self.binding = next_binding;
+            self.repository = None;
+            self.loading = None;
+            self.detail_task = None;
+            self.form.reset();
+            self.actions.reset();
+            if !repo.is_loading() {
+                self.data = None;
+                self.read_at = None;
+                self.visible.clear();
+                self.selected = None;
+                self.detail = None;
+            }
         }
         let on_screen = shown && root.is_some();
         let opened = on_screen && (other || !self.shown);
         self.shown = on_screen;
+        self.waiting_for_repo = on_screen && repo.is_loading();
         if !on_screen {
             self.dropdown.close();
+            return;
         }
-        if opened && project_issues::stale(self.read_at.map(|at| at.elapsed())) {
-            self.refresh(cx);
+        if repo.is_loading() {
+            return;
+        }
+        let needs_error = repo.binding().is_none() && self.data.is_none() && self.error.is_none();
+        if ((opened || binding_changed)
+            && project_issues::stale(self.read_at.map(|at| at.elapsed())))
+            || needs_error
+        {
+            self.refresh(repo, cx);
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
+    fn refresh(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
         if self.loading.is_some() {
             return;
         }
+        let Some(resolver) = RemoteResolver::new(repo) else {
+            if let Err(error) = RemoteRequest::new(repo, "") {
+                self.error = Some(error.to_owned());
+                cx.notify();
+            }
+            return;
+        };
+        let root = resolver.root().to_path_buf();
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { fetch(&root) }).await;
+            let request = resolver.clone();
+            let resolved = cx
+                .background_spawn(async move { request.resolve(git) })
+                .await;
+            let request = this
+                .update(cx, |view, cx| {
+                    if !resolver.is_current(&view.repo) {
+                        return None;
+                    }
+                    let repository = match resolved {
+                        Ok(Some(repository)) => repository,
+                        Ok(None) => {
+                            view.issues.repository = None;
+                            view.issues.loading = None;
+                            view.issues.error = Some(project_issues::NOT_ON_GITHUB.to_owned());
+                            cx.notify();
+                            return None;
+                        }
+                        Err(error) => {
+                            view.issues.repository = None;
+                            view.issues.loading = None;
+                            view.issues.error = Some(error);
+                            cx.notify();
+                            return None;
+                        }
+                    };
+                    if view.issues.repository.as_deref() != Some(repository.as_str()) {
+                        view.issues.repository = Some(repository.clone());
+                        view.issues.detail_task = None;
+                    }
+                    match RemoteRequest::new(&view.repo, &repository) {
+                        Ok(request) => Some((request, repository)),
+                        Err(error) => {
+                            view.issues.loading = None;
+                            view.issues.error = Some(error.to_owned());
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            let Some((request, repository)) = request else {
+                return;
+            };
+            let (remote, cited) = cx
+                .background_spawn(async move {
+                    let remote = request.run(|gh| gh.list_issues(github::State::All));
+                    let cited = read_cited(&root);
+                    (remote, cited)
+                })
+                .await;
             this.update(cx, |view, cx| {
-                view.issues.loaded(result, cx);
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.loaded(result, cited, &view.repo, cx);
                 cx.notify();
             })
             .ok();
@@ -426,10 +423,27 @@ impl ProjectIssues {
     }
 
     /// A failed refresh keeps the list it had, under the reason.
-    fn loaded(&mut self, result: Result<Snapshot, String>, cx: &mut Context<ProjectView>) {
+    fn loaded(
+        &mut self,
+        result: Result<Vec<github::Issue>, String>,
+        cited: Result<Cited, String>,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
         self.loading = None;
         match result {
-            Ok(data) => {
+            Ok(raw_issues) => {
+                let issues = from_github_issues(raw_issues);
+                let (cited, git_error) = match cited {
+                    Ok(cited) => (cited, None),
+                    Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
+                };
+                let data = Snapshot {
+                    categories: categories(&issues),
+                    issues,
+                    cited,
+                    git_error,
+                };
                 if self
                     .filters
                     .category
@@ -444,9 +458,11 @@ impl ProjectIssues {
                 self.data = Some(data);
                 self.read_at = Some(Instant::now());
                 self.error = None;
+                self.form.refreshed();
+                self.actions.refreshed_all();
                 self.apply();
                 if self.selected.is_some() {
-                    self.load_detail(cx);
+                    self.load_detail(repo, cx);
                 }
             }
             Err(error) => self.error = Some(error),
@@ -464,14 +480,15 @@ impl ProjectIssues {
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
     }
 
-    fn select(&mut self, number: u64, cx: &mut Context<ProjectView>) {
+    fn select(&mut self, number: u64, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
         if self.selected == Some(number) && !matches!(self.detail, Some(Err(_))) {
             return;
         }
         self.selected = Some(number);
         self.detail = None;
         self.detail_scroll = ScrollHandle::new();
-        self.load_detail(cx);
+        self.actions.blur_comment();
+        self.load_detail(repo, cx);
         cx.notify();
     }
 
@@ -479,19 +496,42 @@ impl ProjectIssues {
         self.selected = None;
         self.detail = None;
         self.detail_task = None;
+        self.actions.blur_comment();
     }
 
-    fn load_detail(&mut self, cx: &mut Context<ProjectView>) {
-        let (Some(root), Some(number)) = (self.root.clone(), self.selected) else {
+    fn load_detail(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
+        let Some(number) = self.selected else {
             return;
+        };
+        let Some(repository) = self.repository.clone() else {
+            self.detail = Some(Err(project_issues::NOT_ON_GITHUB.to_owned()));
+            self.detail_task = None;
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.detail = Some(Err(error.to_owned()));
+                self.detail_task = None;
+                return;
+            }
         };
         // Replacing the task drops the read of the row selected before.
         self.detail_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { fetch_detail(&root, number) })
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.view_issue(number)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.issues.detail = Some(result);
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                if view.issues.selected != Some(number) {
+                    return;
+                }
+                if result.is_ok() {
+                    view.issues.actions.refreshed(number);
+                }
+                view.issues.detail = Some(result.map(from_github_detail));
                 view.issues.detail_task = None;
                 cx.notify();
             })
@@ -499,12 +539,153 @@ impl ProjectIssues {
         }));
     }
 
-    /// Escape closes the open list, else the open issue.
+    pub(super) fn submit_new_issue(
+        &mut self,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.form
+                .set_error(project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.form.set_error(error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some((title, body)) = self.form.begin_create() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move {
+                    request.run(|gh| gh.create_issue(&title, &body).map(|created| created.number))
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                if let Some(number) = view.issues.form.finish_create(result) {
+                    view.issues.selected = Some(number);
+                    view.issues.detail = None;
+                    view.issues.detail_task = None;
+                    view.issues.detail_scroll = ScrollHandle::new();
+                }
+                view.issues.loading = None;
+                view.issues.refresh(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.form.set_task(task);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_comment(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.actions
+                .set_comment_error(number, project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions.set_comment_error(number, error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(body) = self.actions.begin_comment(number) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.comment_issue(number, &body)) })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.actions.finish_comment(number, result);
+                if view.issues.selected == Some(number) {
+                    view.issues.load_detail(&view.repo, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_close(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.actions
+                .set_close_error(number, project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions.set_close_error(number, error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.actions.begin_close(number) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.close_issue(number)) })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.actions.finish_close(number, result);
+                view.issues.loading = None;
+                view.issues.refresh(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    /// Escape closes the open list, new-issue modal, confirmation, or open issue.
     pub(super) fn key(&mut self, stroke: &Keystroke) -> bool {
         if stroke.key != "escape" || stroke.modifiers.modified() {
             return false;
         }
         if self.dropdown.close() {
+            return true;
+        }
+        if self.form.is_open() {
+            return self.form.close();
+        }
+        if let Some(number) = self.selected
+            && self.actions.cancel_confirm(number)
+        {
             return true;
         }
         let open = self.selected.is_some();
@@ -539,6 +720,7 @@ impl ProjectIssues {
     pub(super) fn render(
         &self,
         theme: &Arc<Theme>,
+        mono: &Font,
         source: &ProjectSource,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -582,7 +764,9 @@ impl ProjectIssues {
                 el.child(message(words::showing_newest(LIMIT).into()))
             });
         let list = match data {
-            None if self.loading.is_some() => message(words::loading().into()).into_any_element(),
+            None if self.loading.is_some() || self.waiting_for_repo => {
+                message(words::loading().into()).into_any_element()
+            }
             None => div().into_any_element(),
             Some(data) if data.issues.is_empty() => {
                 message(words::empty().into()).into_any_element()
@@ -592,17 +776,18 @@ impl ProjectIssues {
             }
             Some(_) => {
                 let theme = theme.clone();
+                let mono = mono.clone();
                 uniform_list(
                     "project-issues",
                     self.visible.len(),
-                    cx.processor(move |view, range, _, cx| view.issues.rows(&theme, range, cx)),
+                    cx.processor(move |view, range, _, cx| {
+                        view.issues.rows(&theme, &mono, range, cx)
+                    }),
                 )
                 .track_scroll(&self.scroll)
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(s.pad_small))
-                .py(px(s.tiny))
                 .into_any_element()
             }
         };
@@ -624,6 +809,7 @@ impl ProjectIssues {
                 .children(self.detail_pane(theme, cx)),
         )
         .children(self.backdrop(cx))
+        .children(self.form.render(theme, self.repository.is_some(), cx))
     }
 
     fn filter_row(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
@@ -636,21 +822,26 @@ impl ProjectIssues {
         let input = div()
             .id("issues-title-filter")
             .track_focus(&self.input_focus)
-            .flex_1()
-            .min_w(px(s.project_list_width * 0.5))
-            .h(px(s.button + s.small))
-            .px(px(s.pad_small))
+            .flex_none()
+            .w(relative(0.16))
+            .min_w(px(145.))
+            .max_w(px(270.))
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(7.))
             .flex()
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .rounded(px(theme.radii.button))
+            .bg(hsla(c.quiet))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(c.line))
             .focus(|style| style.border_color(hsla(c.accent)))
             .cursor_text()
-            .text_size(px(s.text_label))
-            .map(|el| {
+            .text_size(px(13.))
+            .child(search_icon(hsla(c.muted)))
+            .child(div().flex_1().min_w_0().flex().overflow_hidden().map(|el| {
                 if empty {
                     el.text_color(hsla(c.faint))
                         .child(words::filter_placeholder())
@@ -659,7 +850,7 @@ impl ProjectIssues {
                         .child(div().text_color(hsla(c.accent)).child("▏"))
                         .child(after)
                 }
-            })
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _, window, cx| {
@@ -683,15 +874,17 @@ impl ProjectIssues {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
+            .min_h(px(50.))
+            .gap(px(7.))
+            .px(px(s.page_pad))
+            .py(px(10.))
             .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .border_color(hsla(c.line))
             .child(self.filter(theme, Menu::State, cx))
             .child(self.filter(theme, Menu::Category, cx))
             .child(self.filter(theme, Menu::Work, cx))
             .child(input)
+            .child(div().flex_1())
             .when(self.data.is_some(), |el| {
                 el.child(
                     div()
@@ -714,8 +907,21 @@ impl ProjectIssues {
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus(window, cx);
-                    view.issues.refresh(cx);
+                    view.issues.refresh(&view.repo, cx);
                 })),
+            )
+            .child(
+                button(theme, "issues-new", form_words::new_issue(), false)
+                    .when(self.repository.is_none(), |el| {
+                        el.cursor_default().opacity(theme.opacity.stopped)
+                    })
+                    .when(self.repository.is_some(), |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.issues.dropdown.close();
+                            view.issues.actions.blur_comment();
+                            view.issues.form.open(window, cx);
+                        }))
+                    }),
             )
     }
 
@@ -859,6 +1065,7 @@ impl ProjectIssues {
     fn rows(
         &self,
         theme: &Theme,
+        mono: &Font,
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
@@ -882,24 +1089,17 @@ impl ProjectIssues {
                     Work::Landed => c.good,
                     Work::NoCommit | Work::Closed => c.faint,
                 };
-                div()
-                    .id(("project-issue", ix))
-                    .w_full()
-                    .flex()
+                crate::views::project::list_row(div().id(("project-issue", ix)), theme, selected)
                     .items_center()
-                    .h(px(s.project_row_height))
-                    .px(px(s.pad_small))
-                    .gap(px(s.icon_gap))
+                    .gap(px(15.))
                     .whitespace_nowrap()
-                    .rounded(px(theme.radii.row))
                     .text_size(px(s.project_list_text))
-                    .when(selected, |el| el.bg(hsla(c.raised)))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
                     .child(div().flex_none().text_color(hsla(mark_color)).child(mark))
                     .child(
                         div()
                             .flex_none()
+                            .font(mono.clone())
+                            .text_size(px(s.time))
                             .text_color(hsla(c.faint))
                             .child(format!("#{number}")),
                     )
@@ -908,7 +1108,8 @@ impl ProjectIssues {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.text))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
                             .child(issue.title.clone()),
                     )
                     .child(
@@ -939,7 +1140,7 @@ impl ProjectIssues {
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
-                        view.issues.select(number, cx);
+                        view.issues.select(number, &view.repo, cx);
                     }))
                     .into_any_element()
             })
@@ -982,10 +1183,12 @@ impl ProjectIssues {
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .p(px(s.pad))
+            .p(px(s.page_pad))
             .text_color(hsla(c.text))
             .child(
                 block()
+                    .text_size(px(s.h2))
+                    .text_color(hsla(c.ink))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(issue.title.clone()),
             )
@@ -1012,23 +1215,34 @@ impl ProjectIssues {
                             day(&comment.created_at)
                         )))
                         .child(block().child(comment.body.clone()))
-                })),
+                }))
+                .child(self.actions.render(
+                    theme,
+                    number,
+                    issue.state == IssueState::Open,
+                    self.repository.is_some(),
+                    cx,
+                )),
         };
         Some(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_none()
+                .w(relative(0.30))
+                .min_w(px(300.))
+                .max_w(px(510.))
                 .min_h_0()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                .bg(hsla(c.sidebar))
+                .text_size(px(13.))
                 .border_l_1()
                 .border_color(hsla(c.line))
                 .child(
                     div()
                         .flex_none()
                         .h(px(s.bar_height))
-                        .px(px(s.pad))
+                        .px(px(s.page_pad))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1068,13 +1282,6 @@ impl ProjectIssues {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_missing_gh_says_so() {
-        let command = Command::new("roomia-test-no-such-gh");
-        let error = run(command, GH_TIMEOUT).unwrap_err();
-        assert!(error.starts_with("gh is not installed"), "{error}");
-    }
 
     #[test]
     fn work_state_reads_the_branch_and_main_of_a_repository() {
