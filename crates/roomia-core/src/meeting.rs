@@ -1,8 +1,8 @@
 //! Planning: the persisted record of a room's meetings, one JSON file each under
 //! `<room>/meetings/`.
 //!
-//! This module only keeps the record and checks its state changes; it runs no agent and
-//! dispatches nothing. The fields of [`Meeting`] are private so every change goes through a
+//! The meeting runs no agent. [`edits::answer`] hands approved work to the merge runner.
+//! The fields of [`Meeting`] are private so every change goes through a
 //! checked method, applied and saved with [`Meeting::update`].
 //!
 //! ```text
@@ -147,7 +147,7 @@ pub struct Turn {
     /// The job that produced the turn.
     #[serde(default)]
     pub job: Option<String>,
-    /// Set when the job edited files: they stay out of the merge queue until approved.
+    /// Summary of the edits of this turn. A separate edit job is on its [`edits::EditRequest`].
     #[serde(default)]
     pub changes: Option<Approval>,
 }
@@ -437,8 +437,9 @@ impl Meeting {
         Ok(n)
     }
 
-    /// Answer a guest's pending edits, in any status so an archive strands none.
-    pub fn answer_changes(&mut self, actor: Actor, turn: u32, approve: bool) -> Result<()> {
+    /// Update the turn only through [`edits::answer`] or [`edits::recover`]. Even archived
+    /// meetings can have outstanding reviews.
+    fn answer_changes(&mut self, actor: Actor, turn: u32, approve: bool) -> Result<()> {
         ensure!(actor == Actor::Person, "only the person answers changes");
         let changes = self
             .turns

@@ -1,4 +1,9 @@
 use super::*;
+use crate::meeting::{
+    Approval,
+    edits::{EditRequest, EditRevision},
+};
+use roomia_i18n::t;
 
 /// Why anyone but the user is refused the approval of a meeting guest's changes, whatever
 /// `[merge] approver` says.
@@ -188,14 +193,10 @@ impl Jobs {
     pub fn review_diff(&self, room: &Room, selector: &str) -> Result<Value> {
         let _lock = self.lock()?;
         let mut job = self.review_job(selector)?;
-        let (pending, _) = self.review_checkout(room, &mut job)?;
-        let review = job.reviews.last_mut().context("missing review request")?;
-        let diff = pending.worktree.review_diff(&review.base, &review.commit)?;
-        let receipt = review
-            .receipt
-            .get_or_insert_with(crate::leaders::new_run_id);
+        let (pending, diff) = self.prepare_diff(room, &mut job)?;
+        let review = job.reviews.last().context("missing review request")?;
         let mut result = json!({"id": job.id, "commit": review.commit, "base": review.base,
-                                "diff": null, "receipt": receipt});
+                                "diff": null, "receipt": review.receipt});
         // A file list that cannot be read only drops the note.
         if let Ok(files) = pending.worktree.paths_between(&review.base, &review.commit) {
             auto_review::note_risk(&mut result, &files, &diff);
@@ -205,8 +206,131 @@ impl Jobs {
         if let Some(auto) = job.waiting_auto_review() {
             result["auto_review"] = json!(auto);
         }
-        self.save(&job)?;
         Ok(result)
+    }
+
+    fn prepare_diff(&self, room: &Room, job: &mut Job) -> Result<(PendingMerge, String)> {
+        let (pending, _) = self.review_checkout(room, job)?;
+        let review = job.reviews.last_mut().context("missing review request")?;
+        let diff = pending.worktree.review_diff(&review.base, &review.commit)?;
+        review
+            .receipt
+            .get_or_insert_with(crate::leaders::new_run_id);
+        self.save(job)?;
+        Ok((pending, diff))
+    }
+
+    // Meeting operations hold the jobs lock across the meeting update. Never resolve the
+    // recorded ID as a chair or prefix. The speaking job can be a different, read-only job.
+    fn meeting_job(&self, edit: &EditRequest, agent: &str) -> Result<Job> {
+        let job = self.read(edit.job.as_deref().context("missing guest job")?)?;
+        ensure!(
+            job.meeting_guest && job.agent == agent && job.access.as_ref() == Some(&edit.access),
+            "the job does not match the guest edit"
+        );
+        Ok(job)
+    }
+
+    pub(crate) fn meeting_diff(
+        &self,
+        room: &Room,
+        meeting: &str,
+        edit: &EditRequest,
+        agent: &str,
+    ) -> Result<(EditRevision, String, String)> {
+        let mut job = self.meeting_job(edit, agent)?;
+        ensure!(
+            job.status == Status::Review,
+            "{} is not {REVIEW_PHASE}",
+            job.id
+        );
+        let (_, diff) = self.prepare_diff(room, &mut job)?;
+        let review = job.reviews.pop().context("missing review request")?;
+        Ok((
+            EditRevision {
+                base: review.base,
+                commit: review.commit,
+                requested: review.requested,
+                approval: Approval::Pending,
+                origin: edit.origin(meeting)?,
+            },
+            review.receipt.context("missing receipt")?,
+            diff,
+        ))
+    }
+
+    fn meeting_revision(&self, edit: &EditRequest, agent: &str) -> Result<Job> {
+        let job = self.meeting_job(edit, agent)?;
+        let shown = edit.review.as_ref().context("missing edit review")?;
+        let review = job.reviews.last().context("missing review request")?;
+        ensure!(
+            review.requested == shown.requested
+                && review.base == shown.base
+                && review.commit == shown.commit,
+            "the guest review changed. {REVIEW_HINT}"
+        );
+        Ok(job)
+    }
+
+    /// A crash can leave the job's answer ahead of the meeting. No receipt is reissued or
+    /// consumed when reading it back. A mark alone, silence or a leader verdict cannot count.
+    pub(crate) fn meeting_verdict(
+        &self,
+        edit: &EditRequest,
+        agent: &str,
+    ) -> Result<Option<Approval>> {
+        let job = self.meeting_revision(edit, agent)?;
+        let review = job.reviews.last().context("missing review request")?;
+        if job.user_approved(&review.commit) {
+            Ok(Some(Approval::Approved))
+        } else if job.review_rejected() && review.followup.rejected_by == Some(Reviewer::User) {
+            Ok(Some(Approval::Rejected))
+        } else {
+            ensure!(
+                review.verdict.is_none() && job.status == Status::Review,
+                "no matching person verdict"
+            );
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn answer_meeting_edit(
+        &self,
+        room: &Room,
+        edit: &EditRequest,
+        agent: &str,
+        receipt: &str,
+        approve: bool,
+        program: Option<&Path>,
+    ) -> Result<()> {
+        let mut job = self.meeting_revision(edit, agent)?;
+        ensure!(
+            job.status == Status::Review,
+            "{} is not {REVIEW_PHASE}",
+            job.id
+        );
+        let review = job.reviews.last().context("missing review request")?;
+        ensure!(
+            review.verdict.is_none() && review.receipt.as_deref() == Some(receipt),
+            "the guest review changed. {REVIEW_HINT}"
+        );
+        let reason = t(
+            "meeting.edit_verdict",
+            "Guest {seat} edits for meeting turn {turn}",
+        )
+        .replace("{seat}", &edit.seat.to_string())
+        .replace("{turn}", &edit.turn.to_string());
+        if approve {
+            self.hand_off_locked(room, Reviewer::User, job, receipt, &reason, &[], program)?;
+        } else {
+            // Ordinary rejection saves even unseen changes. Here only the displayed SHA may
+            // be rejected. Use the same sealed head for the check and the saved work.
+            let (pending, changed) = self.review_checkout(room, &mut job)?;
+            ensure!(!changed, "job commit changed. {REVIEW_HINT}");
+            let verdict = review_verdict(ReviewAction::Rejected, &reason)?;
+            self.record_rejection(room, Reviewer::User, &mut job, pending, verdict)?;
+        }
+        Ok(())
     }
 
     /// The changes of the diff in review that can be dropped from it or take a line note (#170).
@@ -253,8 +377,9 @@ impl Jobs {
         drop: &[usize],
     ) -> Result<(String, PendingMerge, String)> {
         let _lock = self.lock()?;
+        let job = self.review_job(selector)?;
         let (job, pending, diff) =
-            self.record_approval(room, by, selector, receipt, reason, drop, |job, pending| {
+            self.record_approval(room, by, job, receipt, reason, drop, |job, pending| {
                 job.pid = process::id();
                 job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
@@ -290,10 +415,25 @@ impl Jobs {
         program: Option<&Path>,
     ) -> Result<Value> {
         let _lock = self.lock()?;
+        let job = self.review_job(selector)?;
+        self.hand_off_locked(room, by, job, receipt, reason, drop, program)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hand_off_locked(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        job: Job,
+        receipt: &str,
+        reason: &str,
+        drop: &[usize],
+        program: Option<&Path>,
+    ) -> Result<Value> {
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
         let (job, pending, ()) =
-            self.record_approval(room, by, selector, receipt, reason, drop, |job, _| {
+            self.record_approval(room, by, job, receipt, reason, drop, |job, _| {
                 let spawned = self.spawn_review_runner(room, &job.id, program)?;
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
@@ -329,7 +469,7 @@ impl Jobs {
         &self,
         room: &Room,
         by: Reviewer,
-        selector: &str,
+        mut job: Job,
         receipt: &str,
         reason: &str,
         drop: &[usize],
@@ -340,7 +480,6 @@ impl Jobs {
             USER_ONLY
         );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
-        let mut job = self.review_job(selector)?;
         ensure!(by == Reviewer::User || !job.meeting_guest, GUEST_USER_ONLY);
         let (mut pending, changed) = self.review_checkout(room, &mut job)?;
         ensure!(!changed, "job commit changed. {REVIEW_HINT}");
@@ -468,6 +607,24 @@ impl Jobs {
         let lock = self.lock()?;
         let mut job = self.review_job(selector)?;
         let pending = PendingMerge::load(room, &job.id)?;
+        self.record_rejection(room, by, &mut job, pending, verdict)?;
+        drop(lock);
+        // The work is saved as commits; the job will not return to build in its checkout.
+        crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
+        Ok(
+            json!({"id": job.id, "verdict": "rejected", "work": job.work,
+                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}),
+        )
+    }
+
+    fn record_rejection(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        job: &mut Job,
+        pending: PendingMerge,
+        verdict: ReviewVerdict,
+    ) -> Result<()> {
         let review = job.reviews.last_mut().context("missing review request")?;
         let work = pending
             .worktree
@@ -490,15 +647,9 @@ impl Jobs {
         job.vacate_chair();
         job.yielded_chair = None;
         job.work = Some(work);
-        self.save(&job)?;
-        self.note_vault_completion(&mut job);
-        drop(lock);
-        // The work is saved as commits; the job will not return to build in its checkout.
-        crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
-        Ok(
-            json!({"id": job.id, "verdict": "rejected", "work": job.work,
-                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}),
-        )
+        self.save(job)?;
+        self.note_vault_completion(job);
+        Ok(())
     }
 
     pub(crate) fn run_review_revision(
@@ -669,6 +820,207 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meeting::{Actor, Guest, Meeting, NewTurn, Seat, Setup, Speaker, TurnKind, edits};
+
+    fn guest_review(room: &Room, jobs: &Jobs) -> Result<(String, PendingMerge)> {
+        let now = Utc::now();
+        let id = Meeting::create(room.path(), "Atlas", "Seed", now)?
+            .id()
+            .to_owned();
+        let (meeting, ()) = Meeting::update(room.path(), &id, now, |meeting| {
+            let seat = Seat {
+                account: "codex".into(),
+                model: None,
+                effort: None,
+            };
+            meeting.set_leader(seat.clone())?;
+            meeting.set_setup(Setup {
+                guests: vec![Guest {
+                    seat: 1,
+                    runs_on: seat,
+                    role: "Editor".into(),
+                    instructions: String::new(),
+                    can_edit: true,
+                }],
+                ..Setup::default()
+            })?;
+            meeting.start(Actor::Person, now)?;
+            for _ in 0..2 {
+                meeting.add_turn(
+                    NewTurn {
+                        speaker: Speaker::Guest(1),
+                        kind: TurnKind::Message,
+                        text: "Fix seed".into(),
+                        job: Some("speak".into()),
+                        edited: false,
+                    },
+                    now,
+                )?;
+            }
+            meeting.request_edit(
+                room,
+                "fix",
+                edits::NewEdit {
+                    seat: 1,
+                    turn: 1,
+                    files: vec!["seed.txt".into()],
+                    task: "Fix seed".into(),
+                },
+                now,
+            )?;
+            meeting.claim_edit(room, "fix", "guest")?;
+            meeting.propose_plan("Ship it", vec![])?;
+            meeting.conclude(false, now)
+        })?;
+        fs::create_dir_all(&jobs.0)?;
+        seated(jobs, "guest", 1)?;
+        let mut job = jobs.read("guest")?;
+        job.meeting_guest = true;
+        job.access = Some(meeting.edit_requests()[0].access.clone());
+        jobs.save(&job)?;
+        jobs.enter_merge("guest")?;
+        let pending = pending_edit(room, "guest", "edited\n")?;
+        assert!(jobs.request_merge_review("guest", &pending, None)?);
+        Ok((id, pending))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_meeting_answers_recover_only_the_reviewed_job() -> Result<()> {
+        for approve in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (room, _state) = review_room(&temp)?;
+            let jobs = Jobs::new(&room);
+            let (id, pending) = guest_review(&room, &jobs)?;
+            let shown = edits::review(&room, &id, "fix")?;
+            assert!(shown.diff().contains("+edited"));
+            let path = Meeting::path(room.path(), &id)?;
+            let before = fs::read(&path)?;
+            // The test runner must not actually merge the job.
+            let answer = |id: &str, actor, choice| {
+                edits::answer(
+                    &room,
+                    id,
+                    actor,
+                    &shown,
+                    choice,
+                    Some(Path::new("/bin/true")),
+                )
+            };
+            assert!(answer(&id, Actor::Leader, approve).is_err());
+            let other = Meeting::create(room.path(), "Other", "Seed", Utc::now())?;
+            fs::write(Meeting::path(room.path(), other.id())?, &before)?;
+            assert!(answer(other.id(), Actor::Person, approve).is_err());
+            let mut moved: Value = serde_json::from_slice(&before)?;
+            moved["edits"][0]["turn"] = json!(2);
+            fs::write(&path, serde_json::to_vec(&moved)?)?;
+            assert!(answer(&id, Actor::Person, approve).is_err());
+            assert_eq!(jobs.read("guest")?.status, Status::Review);
+            fs::write(&path, &before)?;
+            answer(&id, Actor::Person, approve)?;
+            let job = jobs.read("guest")?;
+            assert_eq!(job.user_approved(&pending.head), approve);
+            if approve {
+                assert_eq!(job.status, Status::Merging);
+            } else {
+                assert!(job.review_rejected());
+                assert_eq!(
+                    job.work.context("saved rejection")?.commit.as_ref(),
+                    Some(&pending.head)
+                );
+            }
+            let saved = fs::read(jobs.path("guest", "json")?)?;
+            assert!(edits::recover(&room, other.id(), "fix").is_err());
+            fs::write(&path, serde_json::to_vec(&moved)?)?;
+            assert!(edits::recover(&room, &id, "fix").is_err());
+            // Simulate losing only the last atomic write. A restart has no receipt.
+            fs::write(&path, &before)?;
+            assert!(answer(&id, Actor::Person, !approve).is_err());
+            let recovered = edits::recover(&room, &id, "fix")?;
+            let decision = if approve {
+                Approval::Approved
+            } else {
+                Approval::Rejected
+            };
+            assert_eq!(recovered.turns()[0].changes, Some(decision));
+            assert_eq!(recovered.turns()[0].job.as_deref(), Some("speak"));
+            assert_eq!(recovered.turns()[1].changes, None);
+            assert_eq!(
+                recovered.plan().context("plan")?.approval,
+                Approval::Pending
+            );
+            let revision = recovered.edit_requests()[0]
+                .review
+                .as_ref()
+                .context("review")?;
+            assert_eq!(revision.commit, pending.head);
+            assert_eq!(revision.approval, decision);
+            fs::write(&path, &before)?;
+            answer(&id, Actor::Person, approve)?;
+            answer(&id, Actor::Person, approve)?;
+            assert!(answer(&id, Actor::Person, !approve).is_err());
+            assert_eq!(fs::read(jobs.path("guest", "json")?)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn meeting_answers_require_the_guest_and_the_current_diff_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let (id, _) = guest_review(&room, &jobs)?;
+        let shown = edits::review(&room, &id, "fix")?;
+        let mut job = jobs.read("guest")?;
+        job.meeting_guest = false;
+        jobs.save(&job)?;
+        assert!(edits::review(&room, &id, "fix").is_err());
+        assert!(edits::answer(&room, &id, Actor::Person, &shown, false, None).is_err());
+        job.meeting_guest = true;
+        job.reviews.last_mut().context("review")?.receipt = None;
+        jobs.save(&job)?;
+        let fresh = edits::review(&room, &id, "fix")?;
+        assert_eq!(shown.diff(), fresh.diff());
+        for approve in [false, true] {
+            assert!(edits::answer(&room, &id, Actor::Person, &shown, approve, None).is_err());
+        }
+        assert_eq!(jobs.read("guest")?.status, Status::Review);
+        edits::answer(&room, &id, Actor::Person, &fresh, false, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn neither_meeting_answer_can_follow_a_changed_checkout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let (id, pending) = guest_review(&room, &jobs)?;
+        let now = Utc::now();
+        Meeting::update(room.path(), &id, now, |meeting| {
+            meeting.answer_plan(Actor::Person, 1, true, now)?;
+            meeting.archive()
+        })?;
+        for approve in [false, true] {
+            let shown = edits::review(&room, &id, "fix")?;
+            fs::write(
+                pending.worktree.path.join("seed.txt"),
+                format!("new {approve}\n"),
+            )?;
+            let answer = || edits::answer(&room, &id, Actor::Person, &shown, approve, None);
+            assert!(answer().is_err());
+            assert!(edits::recover(&room, &id, "fix").is_err());
+            let fresh = edits::review(&room, &id, "fix")?;
+            assert_ne!(shown.diff(), fresh.diff());
+            assert!(answer().is_err());
+            let job = jobs.read("guest")?;
+            assert_eq!(job.status, Status::Review);
+            assert!(job.reviews.iter().all(|review| review.verdict.is_none()));
+        }
+        let meeting = Meeting::load(room.path(), &id)?;
+        assert_eq!(meeting.plan().context("plan")?.approval, Approval::Approved);
+        assert_eq!(meeting.pending_changes().count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn an_unreadable_record_cannot_bypass_guest_review() -> Result<()> {

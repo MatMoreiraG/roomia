@@ -3,6 +3,8 @@
 //! Editing is off unless [`Guest::can_edit`] is set. A request names the seat, the turn it came
 //! from and the files; [`crate::jobs::Jobs::start_meeting_edit`] checks it again and gives it at
 //! most one job. Requests are kept apart from the meeting's events: they take no turn.
+//! Show [`review`]'s diff, pass it to [`answer`], and use [`recover`] on restart for a
+//! pending review. These operations take the jobs lock before updating the meeting.
 
 use std::{
     io,
@@ -11,10 +13,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
+use roomia_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use super::{Guest, Meeting, Speaker, Status};
-use crate::{access::JobAccess, room::Room, workspace::Worktree};
+use super::{Actor, Approval, Guest, Meeting, Speaker, Status};
+use crate::{access::JobAccess, jobs::Jobs, room::Room, workspace::Worktree};
 
 /// A recorded request of a guest to edit the files it declared.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +35,215 @@ pub struct EditRequest {
     /// The job that does the edit, once it is claimed for one.
     #[serde(default)]
     pub job: Option<String>,
+    /// The exact diff opened from this request, independent of any plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<EditRevision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditRevision {
+    pub base: String,
+    pub commit: String,
+    /// A new review can start even on the same commit.
+    pub requested: DateTime<Utc>,
+    pub approval: Approval,
+    /// Binds recovery to the original meeting and claim even after the receipt is consumed.
+    pub(crate) origin: String,
+}
+
+impl EditRequest {
+    pub(crate) fn origin(&self, meeting: &str) -> Result<String> {
+        Ok(crate::state::digest(&serde_json::to_vec(&(
+            meeting, &self.id, self.at, self.seat, self.turn, &self.job,
+        ))?))
+    }
+}
+
+/// Keep this with the displayed diff. The receipt never goes into the meeting file.
+pub struct EditReview {
+    meeting: String,
+    edit: EditRequest,
+    receipt: String,
+    diff: String,
+}
+
+impl EditReview {
+    pub fn request(&self) -> &EditRequest {
+        &self.edit
+    }
+
+    pub fn diff(&self) -> &str {
+        &self.diff
+    }
+}
+
+/// Open the claimed job's diff. A fresh review after a checkout change needs a fresh answer.
+pub fn review(room: &Room, id: &str, request: &str) -> Result<EditReview> {
+    let (_, shown) = with_edit(room, id, request, |jobs, edit, agent| {
+        let (revision, receipt, diff) = jobs.meeting_diff(room, id, edit, agent)?;
+        edit.review = Some(revision);
+        Ok(EditReview {
+            meeting: id.to_owned(),
+            edit: edit.clone(),
+            receipt,
+            diff,
+        })
+    })?;
+    Ok(shown)
+}
+
+/// Apply the person's decision to the diff they saw. As with [`Jobs::hand_off_approval_by`],
+/// the app supplies the path to the roomia executable for an approval.
+pub fn answer(
+    room: &Room,
+    id: &str,
+    actor: Actor,
+    shown: &EditReview,
+    approve: bool,
+    program: Option<&Path>,
+) -> Result<Meeting> {
+    ensure!(actor == Actor::Person, "only the person answers changes");
+    ensure!(shown.meeting == id, "this diff belongs to another meeting");
+    let decision = super::answer(approve);
+    let mut rejected = false;
+    let result = with_edit(room, id, &shown.edit.id, |jobs, edit, agent| {
+        let revision = edit.review.as_mut().context("missing edit review")?;
+        ensure!(
+            revision.approval == Approval::Pending || revision.approval == decision,
+            "the edit already has another answer"
+        );
+        // Compare the entire original claim and review, allowing only an identical retry.
+        let previous = std::mem::replace(&mut revision.approval, Approval::Pending);
+        ensure!(
+            *edit == shown.edit,
+            "{}",
+            t(
+                "meeting.edit_stale",
+                "The guest edit or its revision changed. Read the diff again."
+            )
+        );
+        if let Some(saved) = jobs.meeting_verdict(edit, agent)? {
+            ensure!(saved == decision, "the job already has another answer");
+        } else {
+            ensure!(
+                previous == Approval::Pending,
+                "the job has reopened for review"
+            );
+            jobs.answer_meeting_edit(room, edit, agent, &shown.receipt, approve, program)?;
+            rejected = !approve;
+        }
+        edit.review
+            .as_mut()
+            .context("missing edit review")?
+            .approval = decision;
+        Ok(())
+    });
+    if rejected && let Some(job) = &shown.edit.job {
+        crate::workspace::build_cache::release(room, job);
+    }
+    Ok(result?.0)
+}
+
+/// After an interruption between the job save and the meeting save, copy the existing
+/// person-only verdict back to the meeting. This never issues a review decision.
+pub fn recover(room: &Room, id: &str, request: &str) -> Result<Meeting> {
+    let (meeting, ()) = with_edit(room, id, request, |jobs, edit, agent| {
+        let saved = jobs
+            .meeting_verdict(edit, agent)?
+            .unwrap_or(Approval::Pending);
+        let revision = edit.review.as_mut().context("missing edit review")?;
+        ensure!(
+            revision.approval == Approval::Pending || revision.approval == saved,
+            "the meeting and job answers disagree"
+        );
+        revision.approval = saved;
+        Ok(())
+    })?;
+    Ok(meeting)
+}
+
+// Same lock order as start_meeting_edit. Validate the saved link before touching the job.
+// Only the job verdict authorizes a merge, so a failed meeting write is safe to retry.
+fn with_edit<T>(
+    room: &Room,
+    id: &str,
+    request: &str,
+    change: impl FnOnce(&Jobs, &mut EditRequest, &str) -> Result<T>,
+) -> Result<(Meeting, T)> {
+    let jobs = Jobs::new(room);
+    jobs.locked(|| {
+        Meeting::update(room.path(), id, Utc::now(), |meeting| {
+            let mut matching = meeting
+                .edits
+                .iter()
+                .enumerate()
+                .filter(|(_, edit)| edit.id == request);
+            let (index, edit) = matching.next().context("missing edit request")?;
+            let job = edit.job.as_deref().context("the edit has no job")?;
+            ensure!(
+                matching.next().is_none()
+                    && meeting
+                        .edits
+                        .iter()
+                        .filter(|e| e.job.as_deref() == Some(job))
+                        .count()
+                        == 1,
+                "ambiguous edit request or job"
+            );
+            if let Some(revision) = &edit.review {
+                ensure!(
+                    revision.origin == edit.origin(id)?,
+                    "the review belongs to another guest edit"
+                );
+            }
+            let n = edit.turn;
+            let mut turns = meeting.turns.iter_mut().filter(|turn| turn.n == n);
+            let turn = turns.next().context("missing guest turn")?;
+            ensure!(
+                turns.next().is_none() && turn.speaker == Speaker::Guest(edit.seat),
+                "the edit does not belong to this turn"
+            );
+            // An older turn may have brought its own changes. A separate request cannot
+            // answer those by taking over that turn's pending decision.
+            ensure!(
+                turn.changes.is_none()
+                    || turn.job == edit.job
+                    || meeting
+                        .edits
+                        .iter()
+                        .any(|other| other.turn == n && other.review.is_some()),
+                "this turn already has changes from another job"
+            );
+            let guest = meeting
+                .setup
+                .guests
+                .iter()
+                .find(|g| g.seat == edit.seat && g.can_edit)
+                .context("the guest cannot edit")?;
+            let result = change(&jobs, &mut meeting.edits[index], &guest.runs_on.account)?;
+
+            // Several requests can come from one discussion turn. Preserve its conversation job.
+            turn.changes = Some(Approval::Pending);
+            let mut approved = true;
+            for edit in meeting
+                .edits
+                .iter()
+                .filter(|e| e.turn == n && e.job.is_some())
+            {
+                match edit
+                    .review
+                    .as_ref()
+                    .map_or(Approval::Pending, |review| review.approval)
+                {
+                    Approval::Pending => return Ok(result),
+                    Approval::Rejected => approved = false,
+                    Approval::Approved => {}
+                }
+            }
+            meeting.answer_changes(Actor::Person, n, approved)?;
+            Ok(result)
+        })
+    })
 }
 
 /// An edit to ask for with [`Meeting::request_edit`].
@@ -141,6 +353,7 @@ impl Meeting {
             task: task.to_owned(),
             access,
             job: None,
+            review: None,
         });
         Ok(())
     }
@@ -175,6 +388,7 @@ impl Meeting {
         for edit in &mut self.edits {
             if edit.id == id && edit.job.as_deref() == Some(job) {
                 edit.job = None;
+                edit.review = None;
             }
         }
     }
