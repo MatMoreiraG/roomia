@@ -6,13 +6,37 @@ use std::{io, process::Command};
 
 const MIB: u64 = 1024 * 1024;
 
-// Allow cold builds to exceed their estimate, but never spend the reserve.
-// Even the first command (which admission always lets through) gets a limit.
-fn budget(available: u64, reserve: u64, peak: u64) -> u64 {
-    available
-        .saturating_sub(reserve)
-        .min(peak.saturating_mul(2).max(4096))
-        .max(1)
+/// The lowest memory ceiling roomia ever sets.
+const FLOOR_MB: u64 = 8192;
+
+/// What the cgroup gets, in MB.
+#[derive(Debug, PartialEq)]
+struct Limits {
+    /// The kernel kills the workload above this.
+    max: u64,
+    /// The kernel throttles the workload above this.
+    high: Option<u64>,
+}
+
+// The ceiling only stops runaway builds, so a normal one must fit whatever is
+// free now: it is never under the floor, three quarters of the physical memory
+// or 1.5 times the learned peak, and free memory can only raise it. Throttling
+// follows free memory but stays above the learned peak, or a normal build stalls.
+// With neither a learned peak nor the physical memory there is no safe ceiling.
+fn budget(available: u64, reserve: u64, physical: Option<u64>, cost: &Cost) -> Option<Limits> {
+    let learned = (cost.learned_runs > 0).then_some(cost.peak_mb);
+    if learned.is_none() && physical.is_none() {
+        return None;
+    }
+    let spare = available.saturating_sub(reserve);
+    let burst = learned.map_or(0, |peak| peak.saturating_add(peak.div_ceil(2)));
+    let max = physical
+        .map_or(0, |mb| mb / 4 * 3)
+        .max(FLOOR_MB)
+        .max(burst)
+        .max(spare);
+    let high = learned.map(|peak| spare.max(peak.saturating_add(peak / 4)).min(max));
+    Some(Limits { max, high })
 }
 
 // Other jobs may not yet be using what admission promised them. Exclude this
@@ -43,6 +67,10 @@ impl Ceiling {
         policy: &Policy,
         cost: &Cost,
     ) -> Option<Self> {
+        // Unit tests of gates and jobs must not depend on a systemd user session.
+        if cfg!(test) {
+            return None;
+        }
         match Self::new(policy, cost).and_then(|mut limit| {
             limit.attach(cmd)?;
             Ok(limit)
@@ -56,21 +84,29 @@ impl Ceiling {
     }
 
     fn new(policy: &Policy, cost: &Cost) -> io::Result<Self> {
-        let free = crate::platform::available_memory().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "no available memory reading")
-        })?;
+        // Without a reading, free memory raises nothing.
+        let free = crate::platform::available_memory().unwrap_or_default();
         let reserve = policy
             .reserve_desktop_mb
             .saturating_add(outstanding().unwrap_or_default());
-        let mb = budget(free / MIB, reserve, cost.peak_mb);
+        let physical = crate::platform::total_memory().map(|bytes| bytes / MIB);
+        let limits = budget(free / MIB, reserve, physical, cost).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no learned peak and no physical memory reading",
+            )
+        })?;
         #[cfg(target_os = "linux")]
         return Ok(Self {
-            mb,
-            scope: linux::Scope::start(mb * MIB)?,
+            mb: limits.max,
+            scope: linux::Scope::start(
+                limits.max.saturating_mul(MIB),
+                limits.high.map(|mb| mb.saturating_mul(MIB)),
+            )?,
         });
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = mb;
+            let _ = (limits.max, limits.high);
             Err(io::ErrorKind::Unsupported.into())
         }
     }
@@ -136,7 +172,7 @@ mod linux {
     }
 
     impl Scope {
-        pub(super) fn start(bytes: u64) -> io::Result<Self> {
+        pub(super) fn start(max: u64, high: Option<u64>) -> io::Result<Self> {
             // A delegated scope lets us keep a sibling alive to read memory.events
             // even after the kernel kills every process in the workload. EOF on
             // stdin releases the helper if the runner itself disappears.
@@ -182,11 +218,11 @@ mod linux {
                 ));
             }
             scope.group = PathBuf::from(path.trim_end());
-            fs::write(scope.group.join("memory.high"), (bytes / 8 * 7).to_string())?;
-            fs::write(scope.group.join("memory.max"), bytes.to_string())?;
+            if let Some(high) = high {
+                fs::write(scope.group.join("memory.high"), high.to_string())?;
+            }
+            fs::write(scope.group.join("memory.max"), max.to_string())?;
             fs::write(scope.group.join("memory.oom.group"), "1")?;
-            // Swapping out the whole build would still stall the desktop.
-            let _ = fs::write(scope.group.join("memory.swap.max"), "0");
             Ok(scope)
         }
 
@@ -259,8 +295,38 @@ mod linux {
 }
 
 #[test]
-fn ceilings_allow_bursts_and_preserve_the_desktop_reserve() {
-    assert_eq!(budget(32000, 3072, 4096), 8192);
-    assert_eq!(budget(5120, 3072, 4096), 2048);
-    assert_eq!(budget(2000, 3072, 4096), 1);
+fn a_learned_build_fits_under_both_limits_whatever_is_free() {
+    let cost = Cost {
+        peak_mb: 8192,
+        learned_runs: 3,
+    };
+    let limits = |available, physical| budget(available, 3072, physical, &cost).unwrap();
+    for (available, physical, max, high) in [
+        (7168, Some(32768), 24576, 10240),
+        (0, Some(8192), 12288, 10240),
+        (7168, None, 12288, 10240),
+        // Free memory raises both.
+        (20480, None, 17408, 17408),
+        (16384, Some(16384), 13312, 13312),
+    ] {
+        assert_eq!(
+            limits(available, physical),
+            Limits {
+                max,
+                high: Some(high)
+            },
+            "{available} {physical:?}"
+        );
+    }
+}
+
+#[test]
+fn without_a_learned_peak_the_ceiling_is_generous_or_absent() {
+    let cost = super::default_cost("rust");
+    let limits = |available, physical| budget(available, 3072, physical, &cost);
+    let max = |max| Some(Limits { max, high: None });
+    assert_eq!(limits(100, Some(32768)), max(24576));
+    assert_eq!(limits(100, Some(4096)), max(8192));
+    assert_eq!(limits(40960, Some(32768)), max(37888));
+    assert_eq!(limits(40960, None), None);
 }
