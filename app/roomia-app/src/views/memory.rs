@@ -308,6 +308,7 @@ impl RoomiaApp {
     fn animated_memory_graph(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use super::widgets::{Effect, effect};
         use memory::ShapeStyle;
+        self.memory.graph.motion_speed = Some(super::memory_graph::graph_pace());
         if std::env::var_os("ROOMIA_GRAPH_2D").is_some_and(|v| v == "1") {
             return self.memory_graph_view(cx);
         }
@@ -336,7 +337,10 @@ impl RoomiaApp {
                 .child(view)
                 .with_animation(
                     ("memory-shape-fade", buffer.shape as usize),
-                    Animation::new(std::time::Duration::from_millis(135)),
+                    // Calm implies motion is on, so the speed is above 0.
+                    Animation::new(
+                        std::time::Duration::from_millis(135).div_f32(super::motion::speed()),
+                    ),
                     |el, t| {
                         el.opacity(0.66 + 0.34 * super::motion::bezier(super::motion::EASE_OUT, t))
                     },

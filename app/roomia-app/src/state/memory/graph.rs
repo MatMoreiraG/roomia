@@ -120,6 +120,9 @@ pub struct GraphState {
     /// Entry resolved by begin_shape_frame, for the view's section and note card.
     pub(crate) entered_note: Option<(String, usize)>,
     pub(super) motion: ShapeMotion,
+    /// How fast the camera and morphs move, set by the view from the motion settings every frame:
+    /// `None` is the normal speed, 0 is motion off.
+    pub motion_speed: Option<f32>,
     pub(super) runner: Option<SimRunner>,
     pub(super) input: Arc<GraphInput>,
     pub(super) frame: Frame,
@@ -721,7 +724,7 @@ impl GraphState {
                     .or_else(|| self.camera.fit_for(self.positions(), FIT_MARGIN, lens))
             })
             .flatten();
-        let moving = self.camera.tick(dt, fit);
+        let moving = self.tick_camera(dt, fit);
         let wanted = awake || moving || resized;
         self.last_tick = wanted.then_some(now);
         wanted
@@ -744,9 +747,30 @@ impl GraphState {
             return true;
         }
         let fit = self.camera.follow.then_some(([0.0, 0.0], 1.0));
-        let wanted = self.camera.tick(dt, fit) || resized;
+        let wanted = self.tick_camera(dt, fit) || resized;
         self.last_tick = wanted.then_some(now);
         wanted
+    }
+
+    fn speed(&self) -> f32 {
+        self.motion_speed.unwrap_or(1.0)
+    }
+
+    /// Moves the camera `dt` seconds at the motion speed. With motion off it goes straight to
+    /// where it was heading. Returns whether it is still moving.
+    fn tick_camera(&mut self, dt: f32, fit: Option<(Vec2, f32)>) -> bool {
+        let speed = self.speed();
+        if speed > 0.0 {
+            return self.camera.tick(dt * speed, fit);
+        }
+        self.camera.fling([0.0, 0.0]);
+        // The longest steps the camera takes, all at once; far more than any flight needs.
+        for _ in 0..64 {
+            if !self.camera.tick(0.1, fit) {
+                break;
+            }
+        }
+        false
     }
 
     /// Takes the latest physics positions without touching the camera (the sidebar preview fits
@@ -1114,7 +1138,16 @@ impl GraphState {
             self.camera
                 .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
         }
-        let Some(style) = style else {
+        let speed = self.speed();
+        let Some(style) = style.filter(|_| speed > 0.0) else {
+            // A flight cut off here lands at once, unless the camera was just moved elsewhere.
+            if let Some(journey) = &self.motion.journey
+                && self.motion.last == Some((self.camera, *pose))
+            {
+                *pose = journey.camera.to;
+                self.camera
+                    .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
+            }
             self.motion = ShapeMotion::default();
             return;
         };
@@ -1198,7 +1231,7 @@ impl GraphState {
         }
         m.target = Some(target.clone());
         let Some(j) = m.journey.as_mut() else { return };
-        let elapsed = now.saturating_duration_since(j.started).as_secs_f32() * 1000.;
+        let elapsed = now.saturating_duration_since(j.started).as_secs_f32() * 1000. * speed;
         let mut view = j.camera.advance(elapsed - j.camera.age_ms);
         let t = j.camera.progress();
         let e = ease_smoothstep(t);
