@@ -208,7 +208,7 @@ pub(super) struct GraphNav {
     pub(super) agent_colors: Option<Rc<Vec<Color>>>,
     colors_for: Option<(u64, std::sync::Weak<Theme>)>,
     pointer: Option<Vec2>,
-    frost: Rc<super::graph_scene::FrostCache>,
+    pub(super) frost: Rc<super::graph_scene::FrostCache>,
 }
 
 impl GraphNav {

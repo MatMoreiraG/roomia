@@ -603,6 +603,20 @@ pub(in crate::views) struct Frost {
     pub base: Color,
 }
 
+impl FrostCache {
+    pub(in crate::views) fn release_images(&self, cx: &mut gpui::App) {
+        LABEL_LINES.with_borrow_mut(|cache| cache.lines = Default::default());
+        for radial in RADIALS.take().0 {
+            if let Some(image) = radial.image {
+                cx.drop_image(image, None);
+            }
+        }
+        for frost in self.0.take().into_iter().flatten() {
+            cx.drop_image(frost.image, None);
+        }
+    }
+}
+
 impl Frost {
     fn paint(
         &self,

@@ -263,6 +263,10 @@ pub(super) struct ProjectView {
 }
 
 impl ProjectView {
+    pub(super) fn release_image(&mut self) {
+        self.image.release();
+    }
+
     pub(super) fn new(theme: Arc<Theme>, cx: &mut Context<Self>) -> Self {
         Self {
             source: ProjectSource::NoRoom,

@@ -152,7 +152,9 @@ pub fn snapshot<'a>(
         display_offset: offset,
         history: term.total_lines() - lines,
         mode: *term.mode(),
-        cursor_blinking: term.cursor_style().blinking,
+        cursor_blinking: cursor.shape != CursorShape::Hidden
+            && (0..lines as i32).contains(&(cursor.point.line.0 + offset as i32))
+            && term.cursor_style().blinking,
         changed,
     }
 }
@@ -286,10 +288,11 @@ mod tests {
             focused: true,
             cursor_on: false,
         };
-        f.frame(off);
+        f.feed(b"\x1b[5 q");
+        assert!(f.frame(off).1.cursor_blinking);
         assert_eq!(f.rows[0].cursor, None);
         f.feed(b"\x1b[?25l");
-        f.frame(FOCUSED);
+        assert!(!f.frame(FOCUSED).1.cursor_blinking);
         assert_eq!(f.rows[0].cursor, None, "hidden by DECTCEM");
     }
 

@@ -162,11 +162,34 @@ pub struct TerminalView {
     exit: Option<Exit>,
     /// See [`TerminalView::set_unseen`].
     unseen: bool,
-    _tasks: [Task<()>; 2],
+    _output: Task<()>,
+    timer: Option<(Instant, Task<()>)>,
 }
 
-/// How many times less often an unseen terminal does its housekeeping.
-const UNSEEN_SLOWER: u32 = 10;
+/// Output (including EOF) wakes the view independently. Only timed work
+/// needs a timer, and a blinking cursor can sleep until its next transition.
+fn next_tick(
+    now: Instant,
+    tick: Duration,
+    polling: bool,
+    resize: Option<Instant>,
+    bell: Option<Instant>,
+    blink: Option<Instant>,
+) -> Option<Instant> {
+    let phase = blink.map(|epoch| {
+        let elapsed = now.saturating_duration_since(epoch);
+        now + BLINK - Duration::from_nanos((elapsed.as_nanos() % BLINK.as_nanos()) as u64)
+    });
+    [
+        polling.then_some(now + tick),
+        resize,
+        bell.map(|at| at + BELL_FLASH),
+        phase,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
@@ -215,23 +238,6 @@ impl TerminalView {
                 }
             }
         });
-        let housekeeping = cx.spawn(async move |this, cx| {
-            loop {
-                let tick = this.read_with(cx, |this, _| {
-                    let tick = this.config.settings.housekeeping;
-                    if this.unseen {
-                        tick * UNSEEN_SLOWER
-                    } else {
-                        tick
-                    }
-                });
-                let Ok(tick) = tick else { break };
-                cx.background_executor().timer(tick).await;
-                if this.update(cx, |this, cx| this.housekeep(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let now = Instant::now();
         Self {
             session,
@@ -254,14 +260,52 @@ impl TerminalView {
             title: None,
             exit: None,
             unseen: false,
-            _tasks: [output, housekeeping],
+            _output: output,
+            timer: None,
         }
     }
 
-    /// The window is not visible: the cursor's blink, the bell, a resize and the program's exit
-    /// are looked at less often. Output is read as before.
-    pub fn set_unseen(&mut self, unseen: bool) {
+    /// Hidden terminals still finish resizes, bell flashes and process exits.
+    pub fn set_unseen(&mut self, unseen: bool, cx: &mut Context<Self>) {
         self.unseen = unseen;
+        self.schedule(cx);
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let polling = (self.session.is_eof() && self.exit.is_none())
+            || (!self.unseen && self.drag_lines() != 0);
+        let blink = !self.unseen
+            && self.blinking
+            && self.focused
+            && self.config.settings.cursor_blink
+            && self.cursor_on(now) == self.painted_cursor_on;
+        let Some(due) = next_tick(
+            now,
+            self.config.settings.housekeeping,
+            polling,
+            self.session.resize_due(),
+            self.bell,
+            blink.then_some(self.blink_epoch),
+        ) else {
+            self.timer = None;
+            return;
+        };
+        if self.timer.as_ref().is_some_and(|(at, _)| *at <= due) {
+            return;
+        }
+        self.timer = Some((
+            due,
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(due.saturating_duration_since(Instant::now()))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.timer = None;
+                    this.housekeep(cx);
+                });
+            }),
+        ));
     }
 
     pub fn session(&self) -> &Session {
@@ -346,6 +390,7 @@ impl TerminalView {
             cx.emit(TerminalEvent::Exited(exit));
             cx.notify();
         }
+        self.schedule(cx);
     }
 
     fn key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
@@ -557,18 +602,22 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// While a drag sits above or below the pane, scroll the history and extend the selection.
-    fn autoscroll(&mut self, now: Instant, cx: &mut Context<Self>) {
+    fn drag_lines(&self) -> i32 {
         if !self.selecting {
-            return;
+            return 0;
         }
         let bounds = self.bounds.get();
-        let lines = input::edge_scroll(
+        input::edge_scroll(
             f32::from(self.drag.y),
             f32::from(bounds.origin.y),
             f32::from(bounds.origin.y + bounds.size.height),
             self.config.metrics.height,
-        );
+        )
+    }
+
+    /// While a drag sits above or below the pane, scroll the history and extend the selection.
+    fn autoscroll(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let lines = self.drag_lines();
         if lines == 0 || now - self.edge < EDGE_TICK {
             return;
         }
@@ -689,6 +738,11 @@ impl Render for TerminalView {
         // Shape outside the lock.
         self.mode = frame.mode;
         self.blinking = frame.cursor_blinking;
+        // A mode change during the off phase may now require a steady cursor.
+        if self.cursor_on(Instant::now()) != cursor_on {
+            cx.notify();
+        }
+        self.schedule(cx);
         let config = &self.config;
         frame.apply(&mut self.rows, |content| {
             Rc::new(Row::new(content, config, window))
@@ -763,7 +817,22 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::scrollbar;
+    use super::*;
+
+    #[test]
+    fn idle_sleeps_and_earliest_deadline_wins() {
+        let now = Instant::now();
+        let due =
+            |poll, resize, bell, blink| next_tick(now, HOUSEKEEPING, poll, resize, bell, blink);
+        assert_eq!(due(false, None, None, None), None);
+        assert_eq!(due(true, None, None, None), Some(now + HOUSEKEEPING));
+        assert_eq!(due(false, None, None, Some(now)), Some(now + BLINK));
+        assert_eq!(
+            due(false, None, Some(now), Some(now)),
+            Some(now + BELL_FLASH)
+        );
+        assert_eq!(due(true, Some(now), Some(now), Some(now)), Some(now));
+    }
 
     #[test]
     fn scrollbar_thumb_tracks_the_view() {

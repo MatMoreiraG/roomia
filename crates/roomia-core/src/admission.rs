@@ -50,13 +50,14 @@ impl Snapshot {
 
         Ok(Self {
             mem_available_mb: mem_available_kb / 1024,
-            cpu_pressure_avg10: pressure_avg10(cpu),
-            mem_pressure_avg10: pressure_avg10(mem),
+            cpu_pressure_avg10: pressure_avg10(cpu).unwrap_or(0.0),
+            mem_pressure_avg10: pressure_avg10(mem).unwrap_or(0.0),
         })
     }
 }
 
-fn pressure_avg10(pressure: &str) -> f64 {
+/// Linux PSI "some" stall percentage over ten seconds, if available.
+pub fn pressure_avg10(pressure: &str) -> Option<f64> {
     pressure
         .lines()
         .map(str::split_whitespace)
@@ -69,7 +70,6 @@ fn pressure_avg10(pressure: &str) -> f64 {
         })
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| (0.0..=100.0).contains(value))
-        .unwrap_or(0.0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
