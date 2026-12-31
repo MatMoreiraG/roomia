@@ -330,6 +330,17 @@ impl Jobs {
         ))
     }
 
+    /// Whether job `id` ran above its agent's highest role with an approval or a written reason
+    /// given for the role, model and account of `config`.
+    pub(crate) fn role_approval_covers(
+        &self,
+        id: &str,
+        adapter: &str,
+        config: &Config,
+    ) -> Result<bool> {
+        Ok(self.read(id)?.role_approval == Some(RoleApproval::of(adapter, config)))
+    }
+
     /// The worker login folder the CLI saved `session` in, from the newest job that ran it.
     /// `None` is the account's own folder.
     pub fn session_login(&self, session: &str) -> Result<Option<PathBuf>> {
@@ -669,6 +680,9 @@ impl Jobs {
         job.config_dir = config_dir;
         job.role = config.role.clone().map(crate::roles::canonical_owned);
         job.model = model;
+        if config.role_approved {
+            job.role_approval = Some(RoleApproval::of(adapter, config));
+        }
         job.effort = config.effort;
         job.worker = used_worker(config);
         job.estimate = config.estimate;

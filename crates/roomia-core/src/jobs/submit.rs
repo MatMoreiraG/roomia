@@ -469,6 +469,7 @@ impl Jobs {
             outside_ack: None,
             model_reason: None,
             above_default_reasons: BTreeMap::new(),
+            role_approval: None,
             parent_session: None,
             paths: Vec::new(),
             access: None,
