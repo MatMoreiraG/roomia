@@ -1,6 +1,6 @@
-//! The participant cards of the live meeting on screen, shown where the job chairs are.
+//! The participant cards of the meeting or setup on screen, shown where the job chairs are.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -10,7 +10,7 @@ use gpui::{
 use roomia_core::{
     adapter::Effort,
     meeting::{
-        Meeting, Speaker, Status,
+        Guest, Meeting, Seat, Speaker, Status,
         events::EventKind,
         hands::{Hand, HandState},
         rounds::Phase,
@@ -26,7 +26,14 @@ use super::{
     },
     Composers, participant,
 };
-use crate::{state::icon_style, theme::Color, views::motion::mix};
+use crate::{
+    state::{
+        icon_style,
+        meeting::{ActiveView, SetupDraft},
+    },
+    theme::Color,
+    views::motion::mix,
+};
 
 const CARD_MIN_WIDTH: f32 = 182.0;
 
@@ -39,6 +46,10 @@ pub(super) enum Activity {
     Speaking,
     Waiting,
     Working,
+    /// The meeting has not started.
+    Ready,
+    /// The meeting is over.
+    Ended,
 }
 
 impl Activity {
@@ -51,6 +62,8 @@ impl Activity {
             Self::Speaking => t("meeting.activity_speaking", "speaking"),
             Self::Waiting => t("meeting.activity_waiting", "waiting"),
             Self::Working => t("meeting.activity_working", "working"),
+            Self::Ready => t("meeting.activity_ready", "ready"),
+            Self::Ended => t("meeting.activity_ended", "ended"),
         }
     }
 }
@@ -133,7 +146,7 @@ pub(super) fn activity(state: &MeetingActivity, speaker: Speaker) -> Activity {
 }
 
 impl RoomiaApp {
-    /// The cards of the running meeting that the Planning view of `room` shows, if it shows one.
+    /// The cards of the meeting or setup that the Planning view of `room` shows, if it shows one.
     pub(in crate::views) fn meeting_participants(
         &self,
         room: &Path,
@@ -142,53 +155,59 @@ impl RoomiaApp {
         if !self.shows_planning(room) {
             return None;
         }
-        let meeting = self.meetings.tab(room)?.selected_meeting()?;
-        if meeting.status() != Status::Running {
-            return None;
-        }
+        // The seat button's meeting and whether the person holds the seat; only while running.
+        let mut seat_button = None;
+        let cards = match self.meetings.tab(room)?.active_view() {
+            ActiveView::Overview => return None,
+            ActiveView::Setup { draft, .. } => draft_cards(draft),
+            // Only the live view has the role dialog.
+            ActiveView::Live { meeting, .. } => {
+                if meeting.status() == Status::Running {
+                    let key = (room.to_owned(), meeting.id().to_owned());
+                    seat_button = Some((key, meeting.person_joined()));
+                }
+                meeting_cards(room, meeting, true, cx)
+            }
+            ActiveView::Archive { meeting, .. } => meeting_cards(room, meeting, false, cx),
+        };
         let theme = &self.theme;
         let c = &theme.colors;
-        let state = MeetingActivity::read(meeting);
-        let joined = meeting.person_joined();
-        let guests = meeting.setup().guests.iter();
-        let speakers = std::iter::once(Speaker::Leader)
-            .chain(guests.map(|guest| Speaker::Guest(guest.seat)))
-            .chain(joined.then_some(Speaker::Person));
-        let cards = speakers
-            .enumerate()
-            .map(|(index, speaker)| {
-                self.participant_card(room, meeting, &state, index, speaker, cx)
-            })
-            .collect::<Vec<_>>();
         let count = cards.len();
+        let opens_roles = cards.iter().any(|card| card.target.is_some());
+        let cards = cards
+            .into_iter()
+            .enumerate()
+            .map(|(index, card)| self.participant_card(room, index, card, cx))
+            .collect::<Vec<_>>();
 
-        let key = (room.to_owned(), meeting.id().to_owned());
-        let label = if joined {
-            t("meeting.participants_leave", "Leave seat")
-        } else {
-            t("meeting.participants_join", "Join meeting")
-        };
-        let seat = pressable(
-            div()
-                .id("meeting-seat")
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .px(px(7.))
-                .py(px(5.))
-                .whitespace_nowrap()
-                .rounded(px(theme.radii.button))
-                .text_size(px(theme.sizes.text_small))
-                .text_color(hsla(c.blue)),
-            theme,
-            theme.radii.button,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.seat_person(&key, !joined, cx);
-        }))
-        .child(label);
+        let seat = seat_button.map(|(key, joined)| {
+            let label = if joined {
+                t("meeting.participants_leave", "Leave seat")
+            } else {
+                t("meeting.participants_join", "Join meeting")
+            };
+            pressable(
+                div()
+                    .id("meeting-seat")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(5.))
+                    .whitespace_nowrap()
+                    .rounded(px(theme.radii.button))
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(c.blue)),
+                theme,
+                theme.radii.button,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.seat_person(&key, !joined, cx);
+            }))
+            .child(label)
+        });
         let header = div()
             .flex_none()
             .w_full()
@@ -213,18 +232,20 @@ impl RoomiaApp {
                     .child(count.to_string()),
             )
             .child(div().flex_1().min_w_0())
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme.sizes.text_small))
-                    .text_color(hsla(c.muted))
-                    .child(t(
-                        "meeting.participants_hint",
-                        "Choose a role to read its instructions",
-                    )),
-            )
-            .child(seat);
+            .when(opens_roles, |header| {
+                header.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme.sizes.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(t(
+                            "meeting.participants_hint",
+                            "Choose a role to read its instructions",
+                        )),
+                )
+            })
+            .children(seat);
         let body = div()
             .id("meeting-participants")
             .w_full()
@@ -250,17 +271,22 @@ impl RoomiaApp {
     fn participant_card(
         &self,
         room: &Path,
-        meeting: &Meeting,
-        state: &MeetingActivity,
         index: usize,
-        speaker: Speaker,
+        card: Card<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let lower = mix(c.raised, c.base, 0.4);
-        let person = participant(meeting, speaker);
-        let seat = person.as_ref().and_then(|p| p.seat);
+        let Card {
+            speaker,
+            name,
+            role,
+            seat,
+            doing,
+            reason,
+            target,
+        } = card;
         let badge = match seat {
             Some(seat) => {
                 let program = self
@@ -277,30 +303,6 @@ impl RoomiaApp {
             }
             None => icon(Icon::Person, 19., c.highlight).into_any_element(),
         };
-        let name = person
-            .as_ref()
-            .map_or(t("leader_chat.you", "You"), |p| p.name);
-        let role = person
-            .as_ref()
-            .map_or(t("meeting.participants_person_role", "Participant"), |p| {
-                p.role
-            });
-        let doing = if speaker == Speaker::Person {
-            let key = (room.to_owned(), meeting.id().to_owned());
-            let typing = cx.try_global::<Composers>().is_some_and(|composers| {
-                composers
-                    .0
-                    .get(&key)
-                    .is_some_and(|composer| !composer.input.text().is_empty())
-            });
-            if typing {
-                Activity::Typing
-            } else {
-                Activity::Listening
-            }
-        } else {
-            activity(state, speaker)
-        };
         let runs_on = match seat {
             Some(seat) => {
                 let model = seat.model.as_deref().map_or_else(
@@ -315,21 +317,17 @@ impl RoomiaApp {
                     .replace("{model}", &model)
                     .replace("{effort}", &effort)
             }
-            None => t("meeting.chat_priority", "Priority").to_owned(),
-        };
-        let reason = match speaker {
-            Speaker::Guest(n) => state.hand_reason(n).map(str::to_owned),
-            _ => None,
+            None if speaker == Speaker::Person => {
+                t("meeting.chat_priority", "Priority").to_owned()
+            }
+            // A draft whose room has no leader yet.
+            None => String::new(),
         };
         let color = match doing {
             Activity::Speaking => c.teal,
             Activity::Waiting => c.muted,
             _ => c.blue,
         };
-        // The person has no instructions to open.
-        let target = person
-            .is_some()
-            .then(|| (room.to_owned(), meeting.id().to_owned(), speaker));
         div()
             .id(("meeting-participant", index))
             .relative()
@@ -422,6 +420,121 @@ impl RoomiaApp {
             })
             .into_any_element()
     }
+}
+
+/// What one participant card shows, from a persisted meeting or a setup draft.
+struct Card<'a> {
+    speaker: Speaker,
+    name: &'a str,
+    role: &'a str,
+    seat: Option<&'a Seat>,
+    doing: Activity,
+    /// Why the hand is raised; only while running.
+    reason: Option<String>,
+    /// The role dialog a click opens, where the view on screen has one.
+    target: Option<(PathBuf, String, Speaker)>,
+}
+
+/// The leader, the guests and, when seated, the person.
+fn speakers(guests: &[Guest], joined: bool) -> impl Iterator<Item = Speaker> + '_ {
+    std::iter::once(Speaker::Leader)
+        .chain(guests.iter().map(|guest| Speaker::Guest(guest.seat)))
+        .chain(joined.then_some(Speaker::Person))
+}
+
+fn draft_cards(draft: &SetupDraft) -> Vec<Card<'_>> {
+    speakers(&draft.guests, draft.include_person)
+        .map(|speaker| {
+            let (name, role, seat) = match speaker {
+                Speaker::Leader => {
+                    let role = t("meeting.setup_leader", "Leader");
+                    let seat = draft.leader.as_ref();
+                    (seat.map_or(role, |s| &s.account), role, seat)
+                }
+                Speaker::Guest(n) => match draft.guest(n) {
+                    Some(guest) => (
+                        guest.runs_on.account.as_str(),
+                        guest.role.as_str(),
+                        Some(&guest.runs_on),
+                    ),
+                    None => ("", "", None),
+                },
+                _ => (
+                    t("leader_chat.you", "You"),
+                    t("meeting.participants_person_role", "Participant"),
+                    None,
+                ),
+            };
+            Card {
+                speaker,
+                name,
+                role,
+                seat,
+                doing: Activity::Ready,
+                reason: None,
+                target: None,
+            }
+        })
+        .collect()
+}
+
+fn meeting_cards<'a>(
+    room: &Path,
+    meeting: &'a Meeting,
+    opens_roles: bool,
+    cx: &Context<RoomiaApp>,
+) -> Vec<Card<'a>> {
+    let state = MeetingActivity::read(meeting);
+    // The status every card shows outside a run.
+    let idle = match meeting.status() {
+        Status::Draft | Status::Proposed => Some(Activity::Ready),
+        Status::Running => None,
+        Status::Concluded | Status::Archived => Some(Activity::Ended),
+    };
+    speakers(&meeting.setup().guests, meeting.person_joined())
+        .map(|speaker| {
+            let person = participant(meeting, speaker);
+            let doing = idle.unwrap_or_else(|| {
+                if speaker != Speaker::Person {
+                    return activity(&state, speaker);
+                }
+                let key = (room.to_owned(), meeting.id().to_owned());
+                let typing = cx.try_global::<Composers>().is_some_and(|composers| {
+                    composers
+                        .0
+                        .get(&key)
+                        .is_some_and(|composer| !composer.input.text().is_empty())
+                });
+                if typing {
+                    Activity::Typing
+                } else {
+                    Activity::Listening
+                }
+            });
+            let reason = match speaker {
+                Speaker::Guest(n) if idle.is_none() => state.hand_reason(n).map(str::to_owned),
+                _ => None,
+            };
+            // The person has no instructions to open.
+            let target = (opens_roles && person.is_some())
+                .then(|| (room.to_owned(), meeting.id().to_owned(), speaker));
+            Card {
+                speaker,
+                name: person
+                    .as_ref()
+                    .map_or(t("leader_chat.you", "You"), |p| p.name),
+                role: person
+                    .as_ref()
+                    .map_or(t("meeting.participants_person_role", "Participant"), |p| {
+                        p.role
+                    }),
+                seat: person.as_ref().and_then(|p| p.seat),
+                doing,
+                reason,
+                target,
+            }
+        })
+        .collect()
 }
 
 /// The mockup's raised hand, drawn on its 24 unit grid.
