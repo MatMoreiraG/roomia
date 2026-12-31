@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::{DateTime, Local, Utc};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Entity, FollowMode, Font, FontWeight,
     InteractiveElement, IntoElement, LineCap, LineJoin, ListAlignment, ListOffset, ListState,
@@ -703,13 +704,18 @@ fn entrance_motion(style: Effect) -> Option<(f32, f32, f32, [f32; 4])> {
     match style {
         Effect::Off => None,
         Effect::Calm => Some((135.0, 0.66, 0.0, motion::EASE_OUT)),
-        // GPUI has no subtree transforms, so Orbit's tilt and Prism's ink wave rise too.
-        Effect::Kinetic | Effect::Orbit | Effect::Prism => Some((520.0, 0.0, 45.0, motion::SPRING)),
+        Effect::Orbit => Some((520.0, 0.0, 0.0, motion::SPRING)),
+        Effect::Kinetic | Effect::Prism => Some((520.0, 0.0, 45.0, motion::SPRING)),
     }
 }
 
 /// Draws a message row that arrived `at`. Only its paint moves: the list's row height stays.
-fn entrance(row: gpui::Div, at: Instant, style: Effect) -> gpui::Div {
+pub(in crate::views) fn entrance(
+    row: gpui::Div,
+    at: Instant,
+    style: Effect,
+    background: Color,
+) -> gpui::Div {
     let Some((ms, from, fall, curve)) = entrance_motion(style) else {
         return row;
     };
@@ -720,6 +726,19 @@ fn entrance(row: gpui::Div, at: Instant, style: Effect) -> gpui::Div {
     row.relative()
         .top(px(fall * (1.0 - t)))
         .opacity((from + (1.0 - from) * t).clamp(0.0, 1.0))
+        // GPUI has no subtree transforms. As in the picker, reveal the projected
+        // face without changing the measured width or rewrapping selectable text.
+        .when(style != Effect::Calm && t < 1., |el| {
+            el.child(motion::cover(background, move |w, h| {
+                let (x, y) = if style == Effect::Orbit {
+                    (0., h * 0.5 * (1. - (85_f32.to_radians() * (1. - t)).cos()))
+                } else {
+                    let inset = (1. - (0.88 + 0.12 * t)) * 0.5;
+                    (w * inset, h * inset)
+                };
+                vec![[x, y], [w - x, y], [w - x, h - y], [x, h - y]]
+            }))
+        })
         .child(motion::frames())
 }
 
@@ -797,6 +816,7 @@ fn chat_message_row(
     ctx: &ChatCtx,
     author: ChatAuthor,
     note: Option<&str>,
+    recorded: Option<DateTime<Utc>>,
     body: impl IntoElement,
 ) -> AnyElement {
     let theme = ctx.theme;
@@ -833,6 +853,15 @@ fn chat_message_row(
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .child(SharedString::from(small.to_owned())),
+            )
+        })
+        .when_some(recorded, |el, at| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(hsla(c.faint))
+                    .child(at.with_timezone(&Local).format("%H:%M").to_string()),
             )
         });
     let program = match author {
@@ -1008,6 +1037,12 @@ fn task_list(ctx: &ChatCtx, key: &str, ids: Vec<String>) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct MessageTiming {
+    recorded: Option<DateTime<Utc>>,
+    wave: Option<Instant>,
+}
+
 /// A prompt or reply: the person's own on a tinted bubble, the others as plain prose.
 fn message(
     ctx: &ChatCtx,
@@ -1016,7 +1051,7 @@ fn message(
     author: ChatAuthor,
     item: &ChatItem,
     text: &str,
-    wave: Option<Instant>,
+    timing: MessageTiming,
 ) -> AnyElement {
     let theme = ctx.theme;
     let s = &theme.sizes;
@@ -1040,7 +1075,7 @@ fn message(
         text: text.to_owned(),
         theme: prose_theme.clone(),
         fonts: ctx.fonts.clone(),
-        wave,
+        wave: timing.wave,
     };
     let own = author == ChatAuthor::You;
     // In the leader's chat the jobs a reply names are rows of a list, not tags.
@@ -1072,26 +1107,25 @@ fn message(
                 .bg(hsla(theme.colors.wash))
         })
         .child(prose);
-    let body = div()
-        .w_full()
-        .when_some(cap, |el, ch| el.max_w(px(ch * CH_EM * text_size)))
-        .flex()
-        .flex_col()
-        .gap(px(s.tiny))
-        .child(bubble)
-        .when(!tasks.is_empty(), |el| {
-            el.child(task_list(ctx, &tag_key, tasks))
-        })
-        .when(!targets.is_empty(), |el| {
-            el.child(
-                div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
+    let body =
+        div()
+            .w_full()
+            .when_some(cap, |el, ch| el.max_w(px(ch * CH_EM * text_size)))
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .child(bubble)
+            .when(!tasks.is_empty(), |el| {
+                el.child(task_list(ctx, &tag_key, tasks))
+            })
+            .when(!targets.is_empty(), |el| {
+                el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
                     targets.into_iter().enumerate().map(|(n, target)| {
                         link_tag(ctx, format!("chat-tag-{tag_key}-{n}"), target)
                     }),
-                ),
-            )
-        });
-    chat_message_row(ctx, author, None, body)
+                ))
+            });
+    chat_message_row(ctx, author, None, timing.recorded, body)
 }
 
 /// Lines of a `design.js` icon, in its 24 px box.
@@ -1099,7 +1133,10 @@ type Lines = &'static [&'static [(f32, f32)]];
 
 const DOWN: Lines = &[&[(6., 9.), (12., 15.), (18., 9.)]];
 const RIGHT: Lines = &[&[(9., 6.), (15., 12.), (9., 18.)]];
-const ARROW: Lines = &[&[(5., 12.), (19., 12.)], &[(13., 6.), (19., 12.), (13., 18.)]];
+const ARROW: Lines = &[
+    &[(5., 12.), (19., 12.)],
+    &[(13., 6.), (19., 12.), (13., 18.)],
+];
 
 /// The mockup's chevron (`design.js` paths `down` and `right`).
 fn chevron(folded: bool, size_px: f32, color: Color) -> impl IntoElement {
@@ -1143,6 +1180,7 @@ fn additions_row(
     key: String,
     folded: bool,
     parts: Option<&[PromptPartView]>,
+    recorded: Option<DateTime<Utc>>,
 ) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
@@ -1198,7 +1236,13 @@ fn additions_row(
             })
         }
     };
-    chat_message_row(ctx, ChatAuthor::Roomia, Some(words::added_context()), body)
+    chat_message_row(
+        ctx,
+        ChatAuthor::Roomia,
+        Some(words::added_context()),
+        recorded,
+        body,
+    )
 }
 
 /// A run of commands and file changes, folded.
@@ -1476,10 +1520,9 @@ fn live_line(
             for (i, color) in colors.into_iter().enumerate() {
                 // Spread like CSS `space-between`, each growing about its own centre.
                 let resting = i as f32 * 8.5 - 8.5;
-                let (x, y, width, height) = state
-                    .map_or((resting, 0.0, 4.0, 4.0), |(phase, _)| {
-                        particle(style, phase + i as f32 * lead, resting)
-                    });
+                let (x, y, width, height) = state.map_or((resting, 0.0, 4.0, 4.0), |(phase, _)| {
+                    particle(style, phase + i as f32 * lead, resting)
+                });
                 let x = bounds.origin.x + px(10.5 + x - width * 0.5);
                 let y = middle + px(y - height * 0.5);
                 let dot = Bounds::new(point(x, y), size(px(width), px(height)));
@@ -1553,12 +1596,7 @@ fn live_line(
 }
 
 /// The live line of the thinking row `id`, with the last three steps since the newest message.
-fn thinking(
-    ctx: &ChatCtx,
-    timeline: &ChatTimeline,
-    hide_content: bool,
-    id: &str,
-) -> AnyElement {
+fn thinking(ctx: &ChatCtx, timeline: &ChatTimeline, hide_content: bool, id: &str) -> AnyElement {
     let mut steps = Vec::new();
     let mut own = false;
     let end = timeline.row_index_for_id(id).unwrap_or(0);
@@ -1611,7 +1649,7 @@ fn chat_row(
     job_id: &str,
     hide_content: bool,
     row: &ChatRow,
-    wave: Option<Instant>,
+    timing: MessageTiming,
 ) -> AnyElement {
     match row {
         ChatRow::Summary { items, .. } => fold_rows(ctx, timeline, items),
@@ -1620,7 +1658,7 @@ fn chat_row(
                 // The theme is part of the key: a new one draws the text anew.
                 let key = prose_key(room, job_id, id, ctx.theme);
                 let author = timeline.author_of(item);
-                let drawn = message(ctx, rich, key, author, item, text, wave);
+                let drawn = message(ctx, rich, key, author, item, text, timing);
                 let added = (*id == format!("task-{}", item.job_id))
                     .then(|| timeline.additions_for(&item.job_id, hide_content))
                     .flatten();
@@ -1628,7 +1666,7 @@ fn chat_row(
                     Some(parts) => {
                         let key = format!("context:{}", item.job_id);
                         let folded = timeline.is_expanded(&key);
-                        let context = additions_row(ctx, key, folded, parts);
+                        let context = additions_row(ctx, key, folded, parts, timing.recorded);
                         div()
                             .w_full()
                             .flex()
@@ -1975,6 +2013,7 @@ impl ChatViewport {
 
 #[derive(IntoElement)]
 struct ChatBodyList {
+    recorded: HashMap<usize, DateTime<Utc>>,
     room: PathBuf,
     job_id: String,
     timeline: Arc<ChatTimeline>,
@@ -2044,6 +2083,7 @@ impl RenderOnce for ChatBodyList {
         let room = self.room;
         let job_id = self.job_id;
         let timeline = self.timeline;
+        let recorded = self.recorded;
         let hide_content = self.hide_content;
         let earlier_history = self.earlier_history;
         let fonts = self.fonts;
@@ -2056,7 +2096,35 @@ impl RenderOnce for ChatBodyList {
         let emit = self.emit;
         let theme_for_rows = rich.theme.clone();
 
-        let virtual_list = list(list_state.clone(), move |ix, _, cx| {
+        // Read list geometry before GPUI borrows it to draw the rows. Only the
+        // seven messages above a new tail message move, for at most 350 ms.
+        let entering = entering.and_then(|(id, at)| {
+            if !self.follow_tail
+                || cx.reduce_motion()
+                || !motion::moving()
+                || motion::since(at) >= 920.
+            {
+                return None;
+            }
+            let index = timeline.row_index_for_id(&id)?;
+            let style = motion::cue("message");
+            let slide = if matches!(style, Effect::Off | Effect::Calm) || motion::since(at) >= 350.
+            {
+                0.
+            } else {
+                let height = list_state
+                    .bounds_for_item(index + usize::from(earlier_history))
+                    .map_or(ESTIMATED_ROW_HEIGHT_PX, |bounds| {
+                        f32::from(bounds.size.height)
+                    });
+                let scrollable = f32::from(list_state.max_offset_for_scrollbar().y).max(0.);
+                height.min(scrollable).min(140.)
+                    * (1. - motion::eased(at, 0., 350., motion::EASE_OUT))
+            };
+            Some((index, at, style, slide))
+        });
+
+        let virtual_list = list(list_state.clone(), move |ix, _, _| {
             let ctx = ChatCtx {
                 theme: &theme_for_rows,
                 fonts: &fonts,
@@ -2106,16 +2174,8 @@ impl RenderOnce for ChatBodyList {
                 return div().into_any_element();
             }
             // The entrance of this row, when it is the one that just arrived.
-            let arrived = entering.as_ref().and_then(|(id, at)| {
-                let entry = timeline.entries().get(row_ix)?;
-                (entry.row_id == *id).then(|| {
-                    let style = if cx.reduce_motion() || !motion::moving() {
-                        Effect::Off
-                    } else {
-                        motion::cue("message")
-                    };
-                    (*at, style)
-                })
+            let arrived = entering.and_then(|(index, at, style, _)| {
+                (index == row_ix).then_some((at, style))
             });
             // Prism's ink wave colours the words of a short message instead of moving the row.
             let wave = arrived.and_then(|(at, style)| {
@@ -2137,7 +2197,10 @@ impl RenderOnce for ChatBodyList {
                 &job_id,
                 hide_content,
                 row.as_ref(),
-                wave,
+                MessageTiming {
+                    recorded: recorded.get(&row_ix).copied(),
+                    wave,
+                },
             );
             let speaks = matches!(
                 row.as_ref(),
@@ -2157,7 +2220,14 @@ impl RenderOnce for ChatBodyList {
             if let Some((at, style)) = arrived
                 && wave.is_none()
             {
-                body = entrance(body, at, style);
+                body = entrance(body, at, style, ctx.theme.backdrop(ctx.theme.colors.base));
+            } else if speaks
+                && let Some((index, _, _, slide)) = entering
+                && slide > 0.
+                && row_ix < index
+                && index - row_ix <= 7
+            {
+                body = body.relative().top(px(slide)).child(motion::frames());
             }
             div()
                 .w_full()
@@ -2203,6 +2273,33 @@ impl RenderOnce for ChatBodyList {
     }
 }
 
+/// Match the synthetic rows in collect_authored_unmasked. The log itself
+/// supplies no wall clock, so leave its messages untimed.
+fn recorded_times(state: &ChatState) -> HashMap<usize, DateTime<Utc>> {
+    let mut times = HashMap::new();
+    let mut record = |id: String, at: DateTime<Utc>| {
+        if let Some(index) = state.row_index_for_id(&id) {
+            times.insert(index, at);
+        }
+    };
+    for job in state.session_turns() {
+        let entry = &job.entry;
+        record(format!("task-{}", entry.job_id), entry.started);
+        for (n, revision) in entry.revisions.iter().enumerate() {
+            record(format!("revision-{}-{n}", entry.job_id), revision.at);
+        }
+    }
+    for thread in state.threads() {
+        for turn in &thread.turns {
+            record(
+                format!("turn-{}-{}", thread.id.as_str(), turn.id.0),
+                turn.created,
+            );
+        }
+    }
+    times
+}
+
 /// The scrolling list of rows, rendered as a bounded virtualized viewport. It stays pinned to the
 /// end while `follow_tail`, preserves reading position and selection across earlier loads and new
 /// arrivals, and shows "Load earlier" at the top and a "New messages" button over the bottom when
@@ -2210,6 +2307,7 @@ impl RenderOnce for ChatBodyList {
 pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> AnyElement {
     let theme = ctx.theme;
     let body = ChatBodyList {
+        recorded: recorded_times(state),
         room: state.room.clone(),
         job_id: state.job_id.clone(),
         timeline: Arc::clone(state.timeline()),
@@ -2387,21 +2485,21 @@ impl RenderOnce for ChairMenu {
             .mt(px(theme.sizes.tiny))
             .occlude()
             .on_mouse_down_out(move |_, _, cx| close(&outside, cx))
-            .child(
-                item("chat-job-details", words::job_details()).on_click(move |_, window, cx| {
+            .child(item("chat-job-details", words::job_details()).on_click(
+                move |_, window, cx| {
                     close(&details, cx);
                     let target = LinkTarget::Task { id: job_id.clone() };
                     emit(ChatEvent::Open(target), window, cx);
-                }),
-            );
+                },
+            ));
         if let Some(prompt) = self.prompt {
             let copied = state.clone();
-            menu = menu.child(
-                item("chat-copy-prompt", words::copy_prompt()).on_click(move |_, _, cx| {
+            menu = menu.child(item("chat-copy-prompt", words::copy_prompt()).on_click(
+                move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
                     close(&copied, cx);
-                }),
-            );
+                },
+            ));
         }
         menu = menu.child(div().px(px(10.)).py(px(6.)).child(self.hide_content));
         if self.stoppable {
@@ -2592,7 +2690,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_appended_message_of_someone_else_enters() {
+    fn newest_appended_message_including_own_prompt_enters() {
         use crate::state::{
             job_read::ReadOutcome,
             leader_chat::{Earlier, LEADER_JOB},

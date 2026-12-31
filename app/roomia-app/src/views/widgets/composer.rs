@@ -14,19 +14,20 @@ use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
-    TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, canvas, deferred, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point,
+    Render, ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled,
+    TextAlign, TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle,
+    Window, WrappedLine, canvas, deferred, div, fill, point, prelude::FluentBuilder, px, relative,
+    size,
 };
 
 use roomia_i18n::t;
 
-use super::{Fonts, Icon, chat_links, hsla, icon, pill, tip};
+use super::{Fonts, Icon, agent_icon, chat_links, hsla, icon, pill, tip};
 use crate::{
     state::composer::{ComposerAction, ComposerState, KeyModifiers},
-    state::leader_status::ContextReading,
+    state::{icon_style, leader_status::ContextReading},
     theme::{Color, Theme},
     views::motion,
 };
@@ -223,6 +224,14 @@ impl LayoutSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LeaderPopover {
+    Model,
+    Context,
+}
+
+pub struct OpenModelTerminal;
+
 /// Reusable GPUI multiline message composer.
 pub struct Composer {
     focus_handle: FocusHandle,
@@ -234,7 +243,8 @@ pub struct Composer {
     context: ContextReading,
     /// Why the model named here cannot be changed here.
     model_note: Option<&'static str>,
-    context_open: bool,
+    leader: Option<(String, String)>,
+    popover: Option<LeaderPopover>,
     attach_enabled: bool,
     attach_open: bool,
     attach_files: Vec<String>,
@@ -254,6 +264,7 @@ pub struct Composer {
     sent_at: Option<Instant>,
 }
 
+impl EventEmitter<OpenModelTerminal> for Composer {}
 impl EventEmitter<ComposerEvent> for Composer {}
 impl EventEmitter<AttachEvent> for Composer {}
 
@@ -274,7 +285,8 @@ impl Composer {
             model: None,
             context: ContextReading::default(),
             model_note: None,
-            context_open: false,
+            leader: None,
+            popover: None,
             attach_enabled: false,
             attach_open: false,
             attach_files: Vec::new(),
@@ -332,6 +344,24 @@ impl Composer {
             self.context = context;
             cx.notify();
         }
+    }
+
+    pub fn set_leader(&mut self, account: &str, program: &str, cx: &mut Context<Self>) {
+        if !self
+            .leader
+            .as_ref()
+            .is_some_and(|(a, p)| a == account && p == program)
+        {
+            self.leader = Some((account.to_owned(), program.to_owned()));
+            cx.notify();
+        }
+    }
+
+    pub fn open_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.attach_open = false;
+        self.popover = Some(LeaderPopover::Context);
+        cx.notify();
     }
 
     pub fn set_model_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
@@ -392,7 +422,7 @@ impl Composer {
             return false;
         }
         self.attach_open = false;
-        self.context_open = false;
+        self.popover = None;
         self.keep_cursor_visible = true;
         window.notify_text_input_changed(&self.focus_handle);
         window.focus(&self.focus_handle, cx);
@@ -433,7 +463,7 @@ impl Composer {
                 self.state = draft;
             }
             self.sent_at = Some(Instant::now());
-            self.context_open = false;
+            self.popover = None;
             self.attach_open = false;
             self.scroll_y = 0.0;
             self.keep_cursor_visible = true;
@@ -446,8 +476,8 @@ impl Composer {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
-        if self.context_open || self.attach_open {
-            self.context_open = false;
+        if self.popover.is_some() || self.attach_open {
+            self.popover = None;
             self.attach_open = false;
             cx.notify();
             if stroke.key == "escape" {
@@ -525,7 +555,7 @@ impl Composer {
         if !self.state.is_disabled() {
             window.request_virtual_keyboard();
         }
-        self.context_open = false;
+        self.popover = None;
         self.attach_open = false;
         self.is_selecting = true;
         let offset = self
@@ -1202,10 +1232,41 @@ impl Composer {
             .child(t("composer.context", "Context window"))
             .child(div().text_color(hsla(c.muted)).child(model.to_owned()))
             .child(context_counts(self.context))
-            .children(
-                self.model_note
-                    .map(|note| div().text_color(hsla(c.muted)).child(note)),
+    }
+
+    fn model_popover(&self, model: &str, cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let hover = c.hover;
+        super::menu_surface(&self.theme)
+            .id("leader-model-menu")
+            .absolute()
+            .left_0()
+            .bottom(relative(1.))
+            .max_w_full()
+            .occlude()
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_color(hsla(c.muted))
+                    .child(model.to_owned()),
             )
+            .when_some(self.model_note, |el, note| {
+                el.child(
+                    div()
+                        .id("leader-model-terminal")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hsla(hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.popover = None;
+                            cx.emit(OpenModelTerminal);
+                            cx.notify();
+                        }))
+                        .child(note),
+                )
+            })
     }
 
     fn attach_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1525,7 +1586,7 @@ impl Render for Composer {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.focus_handle, cx);
-                                this.context_open = false;
+                                this.popover = None;
                                 this.attach_open = !open;
                                 if this.attach_open {
                                     cx.emit(AttachEvent::Open);
@@ -1559,11 +1620,11 @@ impl Render for Composer {
             .as_deref()
             .unwrap_or_else(|| t("composer.model_unknown", "Unknown model"));
         let percent = self.context.usage.map(|usage| usage.percent);
-        let toggle = || {
-            cx.listener(|this, _, window, cx| {
+        let toggle = |kind| {
+            cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
                 this.attach_open = false;
-                this.context_open = !this.context_open;
+                this.popover = (this.popover != Some(kind)).then_some(kind);
                 cx.notify();
             })
         };
@@ -1575,8 +1636,13 @@ impl Render for Composer {
             .items_center()
             .gap(px(3.))
             .children(attach_menu)
-            .when(self.context_open, |el| {
-                el.child(deferred(self.context_popover(model)).with_priority(1))
+            .when_some(self.popover, |el, popover| match popover {
+                LeaderPopover::Context => {
+                    el.child(deferred(self.context_popover(model)).with_priority(1))
+                }
+                LeaderPopover::Model => {
+                    el.child(deferred(self.model_popover(model, cx)).with_priority(1))
+                }
             })
             .children(attach_button)
             .when(self.chair, |el| {
@@ -1624,18 +1690,26 @@ impl Render for Composer {
                 div()
                     .id("composer-model")
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
                     .rounded(px(theme.radii.button))
-                    .bg(hsla(c.hover))
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
+                    .px(px(7.))
+                    .py(px(5.))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.text))
                     .cursor_pointer()
-                    .on_click(toggle())
-                    .child(model.to_owned())
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .on_click(toggle(LeaderPopover::Model))
+                    .when_some(self.leader.as_ref(), |el, (account, program)| {
+                        el.child(agent_icon(
+                            icon_style::icon(theme, account, program),
+                            15.,
+                            c.text,
+                        ))
+                    })
+                    .child(div().min_w_0().truncate().child(model.to_owned()))
+                    .child(icon(Icon::Down, 12., c.muted))
             }))
             .when_some(disabled_reason, |el, reason| {
                 el.child(
@@ -1674,7 +1748,7 @@ impl Render for Composer {
                     .text_color(hsla(c.muted))
                     .cursor_pointer()
                     .hover(|style| style.text_color(hsla(c.text)))
-                    .on_click(toggle())
+                    .on_click(toggle(LeaderPopover::Context))
                     .when_some(percent, |el, percent| {
                         el.child(context_ring(percent, c.line, c.accent_2))
                             .child(format!("{percent}%"))
@@ -1709,9 +1783,9 @@ impl Render for Composer {
                     BoxShadow::new(px(0.), px(4.), hsla(c.shadow.alpha(0.08))).blur_radius(px(14.)),
                 ])
             })
-            .when(self.context_open, |el| {
+            .when(self.popover.is_some(), |el| {
                 el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.context_open = false;
+                    this.popover = None;
                     cx.notify();
                 }))
             })
@@ -1776,10 +1850,7 @@ mod tests {
             "Unknown used · Unknown of 200k tokens"
         );
         context.used = Some(0);
-        assert_eq!(
-            context_counts(context),
-            "0% used · 0 of 200k tokens"
-        );
+        assert_eq!(context_counts(context), "0% used · 0 of 200k tokens");
     }
 
     #[test]
@@ -1787,10 +1858,7 @@ mod tests {
         let mut context = ContextReading::default();
         context.used = Some(76000);
         context.window = Some(200000);
-        assert_eq!(
-            context_counts(context),
-            "38% used · 76k of 200k tokens"
-        );
+        assert_eq!(context_counts(context), "38% used · 76k of 200k tokens");
     }
 
     #[test]

@@ -4,13 +4,13 @@
 //! backticks and fence lines included). Colours, sizes and fonts come from the theme.
 #![allow(dead_code)]
 
-use std::{sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    App, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, RenderOnce, SharedString, Styled, StyledText, TextLayout, Window, div,
-    prelude::FluentBuilder, px,
+    ParentElement, Pixels, Render, RenderOnce, SharedString, Styled, StyledText, TextLayout,
+    Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 
 use super::{Fonts, hsla};
@@ -270,6 +270,65 @@ fn merge_highlights(
     merged
 }
 
+/// GPUI shapes one size per block. Keep its advances for selection and wrapping
+/// and draw smaller code glyphs on the same baseline, inside their original cells.
+fn inline_code(
+    layout: TextLayout,
+    ranges: Vec<(Range<usize>, Hsla)>,
+    height: Pixels,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let origin = layout.bounds().origin;
+            let mut top = origin.y;
+            let mut start = 0;
+            let mut spans = ranges.iter().peekable();
+            for line in layout.line_layouts() {
+                let text = &line.unwrapped_layout;
+                let baseline = (height + text.ascent - text.descent) * 0.5;
+                let mut wraps = line.wrap_boundaries.iter().peekable();
+                let mut left = origin.x;
+                for (run_ix, run) in text.runs.iter().enumerate() {
+                    for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                        if wraps
+                            .next_if(|b| b.run_ix == run_ix && b.glyph_ix == glyph_ix)
+                            .is_some()
+                        {
+                            top += height;
+                            left = origin.x - glyph.position.x;
+                        }
+                        let index = start + glyph.index;
+                        while spans.next_if(|(span, _)| span.end <= index).is_some() {}
+                        let Some((span, color)) = spans.peek() else {
+                            return;
+                        };
+                        // GPUI paints colour emoji independently of the text colour.
+                        if glyph.is_emoji || index < span.start {
+                            continue;
+                        }
+                        let at = point(
+                            left + glyph.position.x + text.font_size * 0.035,
+                            top + baseline + glyph.position.y,
+                        );
+                        let _ = window.paint_glyph(
+                            at,
+                            run.font_id,
+                            glyph.id,
+                            text.font_size * 0.88,
+                            *color,
+                        );
+                    }
+                }
+                start += text.len + 1;
+                top += height;
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 impl Render for ChatProse {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
@@ -368,7 +427,32 @@ impl Render for ChatProse {
                 },
             ));
         }
-        let highlights = merge_highlights(highlights);
+        let mut highlights = merge_highlights(highlights);
+        let mut code = Vec::new();
+        let mut inline = self
+            .runs
+            .iter()
+            .filter(|run| matches!(run.kind, SpanKind::InlineCode { .. }))
+            .peekable();
+        for (range, style) in &mut highlights {
+            while inline
+                .next_if(|run| run.display.end <= range.start)
+                .is_some()
+            {}
+            if inline
+                .peek()
+                .is_some_and(|run| run.display.start <= range.start)
+            {
+                code.push((range.clone(), style.color.unwrap_or_else(|| hsla(c.cyan))));
+                style.fade_out = Some(1.);
+            } else if let Some(color) = style.color
+                && color.a < 1.
+            {
+                // Highlight colours blend with the inherited text. Fade the
+                // resulting glyph as well during the first part of the ink wave.
+                style.fade_out = Some(1. - color.a);
+            }
+        }
 
         let text = StyledText::new(self.display.clone())
             .with_highlights(highlights)
@@ -389,6 +473,13 @@ impl Render for ChatProse {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(text)
+            .when(!code.is_empty(), |el| {
+                el.child(inline_code(
+                    self.layout.clone(),
+                    code,
+                    px(theme.chat.line_height),
+                ))
+            })
             .when(wave.is_some(), |el| el.child(motion::frames()))
     }
 }

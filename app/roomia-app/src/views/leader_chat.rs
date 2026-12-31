@@ -34,20 +34,20 @@ use super::{
             AttachPathError, list_workspace_files, validate_workspace_file,
             validate_workspace_files,
         },
-        composer::{AttachEvent, Composer, ComposerEvent},
+        composer::{AttachEvent, Composer, ComposerEvent, OpenModelTerminal},
         menu_surface, tip, toggle as switch, wrapped_tip,
     },
 };
 use crate::state::{
     Details,
     chat::{ChatRow, ChatState, MASK, TranscriptStatus, row_id},
-    jobs::state_colors,
-    room::JobState,
     chat_drafts::{ChatDrafts, DraftKey, SendId},
+    jobs::state_colors,
     leader_chat::{
         Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, capabilities, view_mode,
     },
     leader_status::{LeaderStatus, MessageStage},
+    room::JobState,
     settings_view::Tab as SettingsTab,
 };
 use crate::theme::{Color, Theme};
@@ -380,8 +380,7 @@ impl RoomiaApp {
             let mut first = true;
             loop {
                 if !first {
-                    let Ok((every, presence)) =
-                        this.read_with(cx, |app, _| app.poll_wait(POLL_MS))
+                    let Ok((every, presence)) = this.read_with(cx, |app, _| app.poll_wait(POLL_MS))
                     else {
                         return;
                     };
@@ -481,6 +480,15 @@ impl RoomiaApp {
                         editor.set_attach_enabled(true, cx);
                         editor
                     });
+                    let model_room = room.clone();
+                    cx.subscribe_in(
+                        &editor,
+                        window,
+                        move |app, _, _: &OpenModelTerminal, window, cx| {
+                            app.set_leader_view(&model_room, LeaderViewMode::Terminal, window, cx);
+                        },
+                    )
+                    .detach();
                     let key_for_attach = key.clone();
                     let key = key.clone();
                     cx.subscribe(&editor, move |app, editor, event, cx| match event {
@@ -527,6 +535,7 @@ impl RoomiaApp {
                 (!capabilities(&pane.program).selects_model).then(words::model_in_terminal);
             editor.update(cx, |editor, cx| {
                 editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+                editor.set_leader(&pane.launch.account, &pane.program, cx);
                 editor.set_model_note(model_note, cx);
                 editor.set_attach_enabled(true, cx);
                 editor.set_attach_files(attach_files, attach_loading, cx);
@@ -1012,10 +1021,7 @@ impl RoomiaApp {
             .chain(&details.jobs)
             .map(|job| {
                 let row = TaskRow {
-                    name: job.chair.map_or_else(
-                        || job.agent.clone(),
-                        words::chair,
-                    ),
+                    name: job.chair.map_or_else(|| job.agent.clone(), words::chair),
                     account: job.agent.clone(),
                     program: job.program.clone(),
                     title: if hide_content {
@@ -1259,6 +1265,7 @@ impl RoomiaApp {
         }
         let hide_content = self.leader_chats.panes.get(room)?.visible().hide_content;
         let menu = LeaderMenu {
+            editor: self.leader_chats.editors.get(room)?.clone(),
             theme: self.theme.clone(),
             font: self.fonts.ui.clone(),
             room: room.to_owned(),
@@ -1454,6 +1461,7 @@ type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// The "more" button of the leader pane's header and its menu.
 #[derive(IntoElement)]
 struct LeaderMenu {
+    editor: Entity<Composer>,
     theme: Arc<Theme>,
     font: Font,
     room: PathBuf,
@@ -1507,6 +1515,8 @@ impl RenderOnce for LeaderMenu {
             });
         };
         let outside = state.clone();
+        let context = state.clone();
+        let editor = self.editor;
         let settings = state.clone();
         let room_settings = self.room_settings;
         let toggle_hide = self.toggle_hide;
@@ -1518,6 +1528,21 @@ impl RenderOnce for LeaderMenu {
             .mt(px(theme.sizes.tiny))
             .occlude()
             .on_mouse_down_out(move |_, _, cx| close(&outside, cx))
+            .child(
+                div()
+                    .id("leader-context-window")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(radius))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(move |style| style.bg(hsla(hover)))
+                    .on_click(move |_, window, cx| {
+                        close(&context, cx);
+                        editor.update(cx, |editor, cx| editor.open_context(window, cx));
+                    })
+                    .child(words::context_window()),
+            )
             .child(
                 div()
                     .id("leader-room-settings")
@@ -1712,6 +1737,9 @@ mod words {
     }
     pub fn incomplete() -> &'static str {
         t("leader_chat.incomplete", "Transcript read incomplete")
+    }
+    pub fn context_window() -> &'static str {
+        t("composer.context", "Context window")
     }
     pub fn options() -> &'static str {
         t("leader_chat.options", "Leader options")

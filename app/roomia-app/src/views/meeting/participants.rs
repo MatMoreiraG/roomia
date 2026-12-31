@@ -159,21 +159,19 @@ impl RoomiaApp {
         let mut seat_button = None;
         let cards = match self.meetings.tab(room)?.active_view() {
             ActiveView::Overview => return None,
-            ActiveView::Setup { draft, .. } => draft_cards(draft),
-            // Only the live view has the role dialog.
+            ActiveView::Setup { draft, slot, .. } => draft_cards(room, slot, draft),
             ActiveView::Live { meeting, .. } => {
                 if meeting.status() == Status::Running {
                     let key = (room.to_owned(), meeting.id().to_owned());
                     seat_button = Some((key, meeting.person_joined()));
                 }
-                meeting_cards(room, meeting, true, cx)
+                meeting_cards(room, meeting, cx)
             }
-            ActiveView::Archive { meeting, .. } => meeting_cards(room, meeting, false, cx),
+            ActiveView::Archive { meeting, .. } => meeting_cards(room, meeting, cx),
         };
         let theme = &self.theme;
         let c = &theme.colors;
         let count = cards.len();
-        let opens_roles = cards.iter().any(|card| card.target.is_some());
         let cards = cards
             .into_iter()
             .enumerate()
@@ -233,19 +231,17 @@ impl RoomiaApp {
                     .child(count.to_string()),
             )
             .child(div().flex_1().min_w_0())
-            .when(opens_roles, |header| {
-                header.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme.sizes.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(t(
-                            "meeting.participants_hint",
-                            "Choose a role to read its instructions",
-                        )),
-                )
-            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(t(
+                        "meeting.participants_hint",
+                        "Choose a role to read its instructions",
+                    )),
+            )
             .children(seat);
         let body = div()
             .id("meeting-participants")
@@ -318,9 +314,7 @@ impl RoomiaApp {
                     .replace("{model}", &model)
                     .replace("{effort}", &effort)
             }
-            None if speaker == Speaker::Person => {
-                t("meeting.chat_priority", "Priority").to_owned()
-            }
+            None if speaker == Speaker::Person => t("meeting.chat_priority", "Priority").to_owned(),
             // A draft whose room has no leader yet.
             None => String::new(),
         };
@@ -406,19 +400,17 @@ impl RoomiaApp {
                     theme.sizes.chair_tooltip_width,
                 ))
             })
-            .when_some(target, |el, target| {
-                el.cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(hsla(c.hover))
-                            .border_color(hsla(c.accent_2))
-                            .top(px(-2.))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.meetings.role = Some(target.clone());
-                        cx.notify();
-                    }))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(hsla(c.hover))
+                    .border_color(hsla(c.accent_2))
+                    .top(px(-2.))
             })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.meetings.role = Some(target.clone());
+                cx.notify();
+            }))
             .into_any_element()
     }
 }
@@ -433,7 +425,7 @@ struct Card<'a> {
     /// Why the hand is raised; only while running.
     reason: Option<String>,
     /// The role dialog a click opens, where the view on screen has one.
-    target: Option<(PathBuf, String, Speaker)>,
+    target: (PathBuf, String, Speaker),
 }
 
 /// The leader, the guests and, when seated, the person.
@@ -443,7 +435,7 @@ fn speakers(guests: &[Guest], joined: bool) -> impl Iterator<Item = Speaker> + '
         .chain(joined.then_some(Speaker::Person))
 }
 
-fn draft_cards(draft: &SetupDraft) -> Vec<Card<'_>> {
+fn draft_cards<'a>(room: &Path, slot: &str, draft: &'a SetupDraft) -> Vec<Card<'a>> {
     speakers(&draft.guests, draft.include_person)
         .map(|speaker| {
             let (name, role, seat) = match speaker {
@@ -473,18 +465,13 @@ fn draft_cards(draft: &SetupDraft) -> Vec<Card<'_>> {
                 seat,
                 doing: Activity::Ready,
                 reason: None,
-                target: None,
+                target: (room.to_owned(), slot.to_owned(), speaker),
             }
         })
         .collect()
 }
 
-fn meeting_cards<'a>(
-    room: &Path,
-    meeting: &'a Meeting,
-    opens_roles: bool,
-    cx: &Context<RoomiaApp>,
-) -> Vec<Card<'a>> {
+fn meeting_cards<'a>(room: &Path, meeting: &'a Meeting, cx: &Context<RoomiaApp>) -> Vec<Card<'a>> {
     let state = MeetingActivity::read(meeting);
     // The status every card shows outside a run.
     let idle = match meeting.status() {
@@ -516,9 +503,7 @@ fn meeting_cards<'a>(
                 Speaker::Guest(n) if idle.is_none() => state.hand_reason(n).map(str::to_owned),
                 _ => None,
             };
-            // The person has no instructions to open.
-            let target = (opens_roles && person.is_some())
-                .then(|| (room.to_owned(), meeting.id().to_owned(), speaker));
+            let target = (room.to_owned(), meeting.id().to_owned(), speaker);
             Card {
                 speaker,
                 name: person
