@@ -189,6 +189,7 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     meeting.leader = field(&mut object, "leader", &mut damage).unwrap_or_default();
     meeting.setup = setup(&mut object, &mut damage);
     meeting.round = field(&mut object, "round", &mut damage).unwrap_or_default();
+    meeting.replies = field(&mut object, "replies", &mut damage).unwrap_or_default();
     meeting.incomplete = field(&mut object, "incomplete", &mut damage).unwrap_or_default();
     meeting.running_since = field(&mut object, "running_since", &mut damage).unwrap_or_default();
     meeting.ran_seconds = field(&mut object, "ran_seconds", &mut damage).unwrap_or_default();
@@ -226,7 +227,11 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     if meeting.status == Status::Running
         && damage
             .iter()
-            .any(|note| note.starts_with("limits:") || note.starts_with("setup:"))
+            .any(|note| {
+                ["limits:", "setup:", "replies:"]
+                    .iter()
+                    .any(|budget| note.starts_with(budget))
+            })
     {
         meeting.status = Status::Concluded;
         meeting.incomplete = true;

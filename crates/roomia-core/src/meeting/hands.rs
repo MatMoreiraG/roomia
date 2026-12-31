@@ -75,7 +75,8 @@ impl Meeting {
                     speaker: Speaker::Guest(seat),
                     ..
                 }
-                | EventKind::Skip { seat, .. } => {
+                | EventKind::Skip { seat, .. }
+                | EventKind::Pass { seat } => {
                     hands.retain(|hand| hand.seat != *seat || hand.state != HandState::Admitted)
                 }
                 _ => {}

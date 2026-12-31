@@ -386,6 +386,10 @@ fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
                 Cow::Borrowed(text.as_str()),
                 tag(TurnKind::Decision).map(str::to_owned),
             ),
+            EventKind::Pass { seat } => {
+                admitted.remove(seat);
+                continue;
+            }
             EventKind::Usage { .. } => continue,
         };
         if priority

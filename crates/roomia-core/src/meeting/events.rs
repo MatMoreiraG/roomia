@@ -62,6 +62,11 @@ pub enum EventKind {
         seat: u8,
         reason: String,
     },
+    /// The guest with the floor had nothing to add. It is not shown in the meeting and uses no
+    /// reply.
+    Pass {
+        seat: u8,
+    },
     CheckRequest {
         speaker: Speaker,
         command: String,

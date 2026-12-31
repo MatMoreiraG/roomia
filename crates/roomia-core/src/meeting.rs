@@ -193,6 +193,9 @@ pub struct Meeting {
     status: Status,
     setup: Setup,
     round: u32,
+    /// Messages each guest may post in the meeting, as the leader set it; `None` is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replies: Option<u32>,
     /// Concluded before the last round was over.
     incomplete: bool,
     running_since: Option<DateTime<Utc>>,
@@ -223,6 +226,7 @@ impl Meeting {
             status: Status::Draft,
             setup: Setup::default(),
             round: 0,
+            replies: None,
             incomplete: false,
             running_since: None,
             ran_seconds: 0,

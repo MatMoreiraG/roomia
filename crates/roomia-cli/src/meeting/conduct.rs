@@ -70,6 +70,9 @@ struct Decision {
     check: Option<checks::CheckReport>,
     #[serde(default)]
     next: Option<Next>,
+    /// How many replies each guest has in the meeting.
+    #[serde(default)]
+    replies: Option<u32>,
     /// What a conclusion puts up for the person's approval.
     #[serde(default)]
     plan: Option<PlanAnswer>,
@@ -540,12 +543,18 @@ fn request_text(room: &Path, meeting: &Meeting, id: &str, now: DateTime<Utc>) ->
          {task}\n\n\
          \"message\" is always required: the whole meeting reads it. You may conclude at any time \
          with \"next\": \"conclude\"; before the end of a round the meeting is kept as incomplete.\n\n\
+         With \"replies\": 3 you set how many messages each guest may post in the whole meeting, \
+         counting those already posted; {}. A guest passes without using one.\n\n\
          {PLAN_HELP}\n\n\
          Answer with this command, with your decision in place of the example:\n\n\
          roomia --room {} {} decide {} {id} <<'JSON'\n{example}\nJSON",
         meeting.id(),
         cut(&quote(meeting.topic()), MAX_TOPIC),
         said(meeting),
+        meeting.replies().map_or_else(
+            || "there is no limit now".to_owned(),
+            |replies| format!("it is {replies} now")
+        ),
         shell_quote(&room.display().to_string()),
         super::NAME,
         meeting.id(),
@@ -604,8 +613,14 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, String) {
                 .rounds
                 .is_some_and(|limit| round >= limit);
             let hands = meeting.hands_for_review();
+            let spent = !has_replies(meeting);
             if !hands.is_empty() {
                 task.push_str(&format!("The regular turns in round {round} are over."));
+            } else if spent && !last {
+                task.push_str(
+                    "No guest has a reply left: set \"next\" to \"conclude\", or raise \
+                     \"replies\" to go on.",
+                );
             } else if last {
                 task.push_str(&format!(
                     "Round {round} is over and it was the last one: set \"next\" to \"conclude\"."
@@ -649,7 +664,7 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, String) {
                     serde_json::json!({"message": "Go ahead.", "hands": answers}).to_string(),
                 );
             }
-            if last {
+            if last || spent {
                 r#"{"message": "We ship the preview.", "next": "conclude"}"#
             } else {
                 r#"{"message": "Now compare the costs.", "next": "round"}"#
@@ -658,6 +673,15 @@ fn task(meeting: &Meeting, now: DateTime<Utc>) -> (String, String) {
         Some(Phase::Guest(_)) | None => "{}",
     };
     (task, example.to_owned())
+}
+
+/// Whether any guest still has a reply.
+fn has_replies(meeting: &Meeting) -> bool {
+    meeting
+        .setup()
+        .guests
+        .iter()
+        .any(|guest| meeting.replies_left(guest.seat) != Some(0))
 }
 
 /// The discussion since the leader's last message; the newest entries when it is too long.
@@ -884,6 +908,14 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
     if decision.next == Some(Next::Round) {
         meeting.open_round(Actor::Leader, meeting.round().saturating_add(1), now)?;
     }
+    // After the round opens: raised first, a guest would get the floor in the finished round.
+    if let Some(replies) = decision.replies {
+        meeting.set_replies(Actor::Leader, replies)?;
+    }
+    ensure!(
+        decision.next != Some(Next::Round) || has_replies(meeting),
+        "no guest has a reply left: raise \"replies\" or set \"next\" to \"conclude\""
+    );
     let turn = NewTurn {
         speaker: Speaker::Leader,
         kind: TurnKind::Message,
@@ -1293,6 +1325,30 @@ mod tests {
         let meeting = Meeting::load(room, &id)?;
         assert_eq!((meeting.status(), meeting.round()), (Status::Concluded, 2));
         assert!(!meeting.incomplete());
+        Ok(())
+    }
+
+    #[test]
+    fn the_leader_sets_how_many_replies_each_guest_has() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let id = started(room, Limits::default())?;
+        let opening = question(room, &id)?;
+        assert!(opening.text.contains("there is no limit now"));
+        let none = r#"{"message": "Open.", "replies": 0}"#;
+        assert!(decide(room, &id, &opening.id, none).is_err());
+        decide(room, &id, &opening.id, r#"{"message": "Open.", "replies": 1}"#)?;
+        reply(room, &id, 1, "Point.")?;
+        reply(room, &id, 2, "Point.")?;
+
+        let over = question(room, &id)?;
+        assert!(over.text.contains("No guest has a reply left"));
+        let next = r#"{"message": "Again.", "next": "round"}"#;
+        assert!(decide(room, &id, &over.id, next).is_err());
+        let more = r#"{"message": "Again.", "next": "round", "replies": 2}"#;
+        let saved = decide(room, &id, &over.id, more)?;
+        assert_eq!((saved.round(), saved.replies()), (2, Some(2)));
+        assert_eq!(saved.phase(), Some(Phase::Guest(1)));
         Ok(())
     }
 

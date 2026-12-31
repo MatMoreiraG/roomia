@@ -58,6 +58,8 @@ A guest whose call fails or returns nothing is skipped for that turn, and the re
 
 The leader's answer to a question is a JSON object. `message` is required and everyone reads it. `next` is `round` or `conclude`. `finish` answers a guest that asked to go on, and `hands` answers raised hands.
 
+With `replies` the leader sets how many messages each guest may post in the whole meeting, counting those already posted; without it there is no limit. A guest with none left gets no regular turn, but an admitted hand or an allowed finish request still gives it the floor. A guest with nothing to add answers `pass`: the turn is over, the pass is not shown in the meeting and it uses no reply.
+
 ## Raised hands
 
 A raised hand is a request for one extra turn, with a reason of at most two lines. After the normal turns the leader can `admit`, `defer` or `decline` each hand. Admitted guests speak again before the round closes, and a deferred hand stays up.
