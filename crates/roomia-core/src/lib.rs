@@ -73,6 +73,7 @@ pub mod thread;
 pub mod toml_diagnostic;
 pub mod trust;
 pub mod updates;
+pub mod usage;
 pub mod vault;
 pub mod view;
 pub mod wake;

@@ -3,13 +3,15 @@
 //! sessions; a missing or unreadable room, job record or cost line counts as zero, never a panic.
 //! Pure state — no GPUI.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use roomia_core::{leader_usage, registry::RoomPaths, view};
+pub use roomia_core::usage::abbreviate_tokens;
+use roomia_core::{
+    leader_usage,
+    registry::RoomPaths,
+    usage::{Owners, records_of},
+};
 
 /// One room's token use over every account and agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,70 +56,20 @@ fn usage_of(
         day_tokens: 0,
         total_tokens: 0,
     };
-    let Ok(room) = super::read::open_room(room_path, paths) else {
-        return usage;
-    };
-    if let Some(dir) = sessions {
-        let file = leader_usage::sessions_file(dir, &room);
-        for session in leader_usage::ended_sessions(&file, &room) {
-            let tokens = session
-                .usage
-                .input_tokens
-                .saturating_add(session.usage.output_tokens);
-            usage.total_tokens = usage.total_tokens.saturating_add(tokens);
-            if session.ended_at >= day_start {
-                usage.day_tokens = usage.day_tokens.saturating_add(tokens);
-            }
-        }
-    }
-    let Ok(jobs) = view::job_history(&room, Utc::now()) else {
-        return usage;
-    };
-    let mut by_job: HashMap<&str, u64> = HashMap::new();
-    let costs = room.cost_history().unwrap_or_default();
-    for entry in &costs {
-        let Some(id) = entry.job.as_deref() else {
-            continue;
-        };
-        let tokens = by_job.entry(id).or_default();
-        *tokens = tokens.saturating_add(entry.input_tokens.saturating_add(entry.output_tokens));
-    }
-    for job in &jobs {
-        let Some(tokens) = by_job.get(job.id.as_str()) else {
-            continue;
-        };
-        usage.total_tokens = usage.total_tokens.saturating_add(*tokens);
-        if in_window(job, day_start) {
-            usage.day_tokens = usage.day_tokens.saturating_add(*tokens);
-        }
+    // Accounts play no part in a room's line, so none are read.
+    let found = records_of(
+        room_path,
+        Utc::now(),
+        day_start,
+        paths,
+        sessions,
+        &Owners::default(),
+    );
+    for record in found.records {
+        usage.day_tokens = usage.day_tokens.saturating_add(record.spans.day.tokens);
+        usage.total_tokens = usage.total_tokens.saturating_add(record.spans.all.tokens);
     }
     usage
-}
-
-/// A job counts for a window when its start or its finish is at or after the window's start.
-pub(super) fn in_window(job: &view::JobView, start: DateTime<Utc>) -> bool {
-    job.started >= start || job.finished.is_some_and(|finished| finished >= start)
-}
-
-/// `950`, `950K`, `1.2M`, `48M`, `1.3B`: K/M/B steps, one decimal under 10.
-pub fn abbreviate_tokens(tokens: u64) -> String {
-    if tokens < 1_000 {
-        return tokens.to_string();
-    }
-    let units = [(1e3, 'K'), (1e6, 'M'), (1e9, 'B')];
-    for (ix, (size, suffix)) in units.iter().enumerate() {
-        let value = tokens as f64 / size;
-        let text = if value < 9.95 {
-            format!("{value:.1}")
-        } else {
-            format!("{value:.0}")
-        };
-        // Three digits at most: 999_999 (1000K) and 1_200_000 (1200K) step up to the next unit.
-        if ix + 1 == units.len() || value < 999.5 {
-            return format!("{text}{suffix}");
-        }
-    }
-    unreachable!("the last unit always returns")
 }
 
 /// `24h 1.2M · total 48M`.
