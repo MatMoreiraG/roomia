@@ -455,6 +455,12 @@ impl Jobs {
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
         atomic_write_private(&self.path(id, "md")?, text.as_bytes())?;
+        // Best effort: what the agent used, for the memory its next job reserves.
+        let mut peak_mb = None;
+        update_cli(|cli| peak_mb = cli.peak_mb.take());
+        if let (Some(peak_mb), Some(room), Ok(job)) = (peak_mb, self.0.parent(), self.read(id)) {
+            let _ = crate::admission_costs::record_agent(room, &job.agent, peak_mb);
+        }
         let _lock = self.lock()?;
         if let Ok(mut job) = self.read(id)
             && job.stages.record_agent_finished(Utc::now())

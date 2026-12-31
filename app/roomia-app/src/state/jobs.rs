@@ -12,6 +12,7 @@ use std::{
 
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
+    admission::MEMORY_WAIT,
     jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
     vault::explain_reply::display_report,
@@ -90,6 +91,9 @@ mod words {
     }
     pub fn status_queued() -> &'static str {
         t("room_state.queued", "queued")
+    }
+    pub fn waiting_for_memory() -> &'static str {
+        t("jobs_state.waiting_for_memory", "waiting for memory")
     }
     pub fn status_handoff() -> &'static str {
         t("room_state.handoff", "handoff")
@@ -684,8 +688,17 @@ impl JobRow {
     }
 
     /// What the row shows as the job's state: `provisional`, with the phase text of a merging
-    /// job; `landed`; else the phase text of a merging job or the status's word.
+    /// job; `landed`; else the phase text of a merging job or the status's word. A queued job
+    /// that waits for memory says so.
     pub fn state_text(&self) -> Cow<'_, str> {
+        let waits_for_memory = self.status == Status::Queued
+            && self
+                .phase
+                .as_deref()
+                .is_some_and(|phase| phase.starts_with(MEMORY_WAIT));
+        if waits_for_memory {
+            return words::waiting_for_memory().into();
+        }
         let merge_phase = self
             .phase
             .as_deref()
@@ -2074,6 +2087,11 @@ mod tests {
         job.phase = None;
         let row = JobRow::from_view(&job);
         assert_eq!(row.state_text(), "merging");
+
+        let mut job = view("a2", Status::Queued, None);
+        assert_eq!(JobRow::from_view(&job).state_text(), "queued");
+        job.phase = Some("waiting for memory: needs 1536 MB".into());
+        assert_eq!(JobRow::from_view(&job).state_text(), "waiting for memory");
     }
 
     #[test]

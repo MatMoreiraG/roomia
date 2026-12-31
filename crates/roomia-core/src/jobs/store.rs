@@ -100,6 +100,7 @@ impl Jobs {
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
         )?;
+        self.sync_reservation(job);
         if let Some(room) = self.0.parent() {
             // Best effort: the status lines of other rooms read this registry.
             let _ = registry::record(room, &[job.registry_event()], Utc::now());
@@ -113,6 +114,7 @@ impl Jobs {
 
     // The caller holds the jobs lock and passes the ID it just reserved.
     pub(super) fn discard_start(&self, id: &str, mut error: anyhow::Error) -> anyhow::Error {
+        self.release_memory(id);
         for extension in ["json", "run"] {
             if let Err(cleanup) = fs::remove_file(self.0.join(format!("{id}.{extension}")))
                 && cleanup.kind() != io::ErrorKind::NotFound

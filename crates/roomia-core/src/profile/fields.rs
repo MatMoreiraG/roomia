@@ -688,7 +688,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(true),
-        help: "Make test and check commands wait for free memory and CPU.",
+        help: "Make test and check commands wait for free memory and CPU, and agent jobs for free memory.",
     },
     RoomField {
         key: "admission.reserve_desktop_mb",

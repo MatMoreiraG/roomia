@@ -204,6 +204,21 @@ pub fn learned_cost(
     )
 }
 
+fn agent_key(agent: &str) -> String {
+    format!("job|{agent}")
+}
+
+/// What a job of `agent` reserves: the peak its CLI and everything it started reached in this
+/// room, else the default.
+pub(crate) fn agent_cost(room_state: &Path, agent: &str) -> Cost {
+    cost_for(&load(room_state), &agent_key(agent), "agent")
+}
+
+/// Stores the peak one finished run of `agent` reached.
+pub(crate) fn record_agent(room_state: &Path, agent: &str, peak_mb: u64) -> Result<()> {
+    record(room_state, &agent_key(agent), peak_mb)
+}
+
 /// Where a running command writes what it learns: the room state folder and the command's
 /// folder as the room lists it.
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +338,18 @@ mod tests {
         assert_eq!(cost.learned_runs, 0);
         record(dir.path(), "k", 100).unwrap();
         assert_eq!(cost_for(&load(dir.path()), "k", "go").learned_runs, 3);
+    }
+
+    #[test]
+    fn an_agent_job_uses_its_learned_peak_or_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(agent_cost(dir.path(), "codex"), default_cost("agent"));
+        for _ in 0..3 {
+            record_agent(dir.path(), "codex", 1000).unwrap();
+        }
+        let cost = agent_cost(dir.path(), "codex");
+        assert_eq!((cost.peak_mb, cost.learned_runs), (1100, 3));
+        assert_eq!(agent_cost(dir.path(), "claude"), default_cost("agent"));
     }
 
     #[test]

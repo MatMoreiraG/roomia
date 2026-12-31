@@ -296,6 +296,17 @@ impl Job {
         self.status.seated() || (self.status == Status::Merging && self.parent_wait.is_none())
     }
 
+    /// An agent runs, or is about to, for this job, so its memory stays reserved: a seated job, or
+    /// a merging one that took a chair for a helper. A job that keeps its chair for the leader
+    /// runs nothing.
+    pub(super) fn uses_memory(&self) -> bool {
+        self.status.seated()
+            || self.stopping
+            || (self.status == Status::Merging
+                && self.chair.is_some()
+                && self.wants_chair_since.is_none())
+    }
+
     /// Whether queued jobs on the declared files of this one wait for it (#227), when either of
     /// the two writes the room checkout (see `isolated`). A merging job's changes are not on the
     /// room branch yet, so its files stay declared although it holds no chair. One that waits

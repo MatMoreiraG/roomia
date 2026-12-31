@@ -575,7 +575,7 @@ impl WorktreeFixture {
             format!(
                 // MCP and CLI calls share this room; with `[calls] runner = "detached"` the CLI
                 // meets the unread lock too, which `leader_call_limit_*` tests on its own.
-                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
+                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[admission]\nenabled = false\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
                 serde_json::to_string(&project)?,
             ),
         )?;

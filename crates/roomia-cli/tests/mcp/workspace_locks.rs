@@ -6,7 +6,10 @@ fn workspace_lock_fixture(root: &Path) -> Result<Room> {
     // The chair count is automatic when unset; these jobs need three at once.
     let toml = room.path().join("room.toml");
     let text = fs::read_to_string(&toml)?;
-    fs::write(&toml, format!("[room]\nchairs = 4\n{text}"))?;
+    fs::write(
+        &toml,
+        format!("[admission]\nenabled = false\n[room]\nchairs = 4\n{text}"),
+    )?;
     fs::write(
         room.path().join("routing.toml"),
         r#"[codex]

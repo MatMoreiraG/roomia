@@ -1,5 +1,6 @@
 use super::{Turn, env_allowed, passed_value};
 use crate::activity;
+use crate::admission_costs;
 use crate::jobs;
 use anyhow::Context;
 use anyhow::Result;
@@ -413,6 +414,8 @@ fn spawn_watched(
     }
     let pid = group.child().id();
     spawned(pid);
+    // What the agent of a job uses is what its next job reserves (`Jobs::save_reply` stores it).
+    let sampler = (limits.cli && jobs::active()).then(|| admission_costs::Sampler::start(pid));
     let started = Instant::now();
     let mut stdout = group.child().stdout.take().expect("piped stdout");
     let mut stderr = group.child().stderr.take().expect("piped stderr");
@@ -633,8 +636,12 @@ fn spawn_watched(
         Ok((output, _)) => output.status.success(),
         Err(_) => terminate(&mut group).is_ok_and(|status| status.success()),
     };
+    let peak_mb = sampler.and_then(admission_costs::Sampler::finish);
     if limits.cli && succeeded {
-        jobs::update_cli(|cli| cli.succeeded = true);
+        jobs::update_cli(|cli| {
+            cli.succeeded = true;
+            cli.peak_mb = cli.peak_mb.max(peak_mb);
+        });
     }
     result
 }

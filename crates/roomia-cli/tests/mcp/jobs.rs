@@ -202,7 +202,8 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
     let room = Room::init(fixture.join("room"))?;
     fs::write(
         room.path().join("room.toml"),
-        "[room]\nchairs = 4\n[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
+        // Four jobs at once must not depend on the free memory of a small machine.
+        "[room]\nchairs = 4\n[admission]\nenabled = false\n[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
     )?;
     fs::write(
         room.path().join("routing.toml"),
