@@ -939,16 +939,6 @@ impl ChatTheme {
 }
 
 impl Theme {
-    /// Fill of the leader's bubble: `accent_2` over `card_base`.
-    pub fn leader_bubble(&self) -> Color {
-        let fill = self
-            .colors
-            .accent_2
-            .alpha(self.chat.leader_fill_alpha)
-            .over(self.colors.card_base);
-        Color::rgb(fill)
-    }
-
     /// Text colour inside both bubbles.
     pub fn bubble_text(&self) -> Color {
         self.colors.text

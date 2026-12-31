@@ -2221,6 +2221,8 @@ impl RoomiaApp {
             usable_width: width,
             agent_name: &chat.info.agent,
             prompt_name: None,
+            model: None,
+            tasks: Default::default(),
             frame: self.motion_frame.clone(),
             emit,
         };

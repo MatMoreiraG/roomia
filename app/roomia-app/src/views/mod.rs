@@ -12,6 +12,7 @@ mod graph_scene;
 mod jobs;
 mod leader_chat;
 mod login;
+mod logo;
 mod marquee;
 mod meeting;
 mod memory;

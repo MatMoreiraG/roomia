@@ -4,19 +4,20 @@
 //! backticks and fence lines included). Colours, sizes and fonts come from the theme.
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use gpui::{
     App, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Render, RenderOnce, SharedString, Styled, StyledText, TextLayout, Window, div,
-    px,
+    prelude::FluentBuilder, px,
 };
 
 use super::{Fonts, hsla};
 use crate::{
     state::chat_format::{SpanKind, parse},
     theme::Theme,
+    views::motion,
 };
 
 /// One block of prose. `key` must be unique on screen: the selection lives under it for as long
@@ -27,7 +28,14 @@ pub struct Prose {
     pub text: String,
     pub theme: Arc<Theme>,
     pub fonts: Fonts,
+    /// When the message arrived, to draw its words in with Prism's ink wave.
+    pub wave: Option<Instant>,
 }
+
+/// The ink wave: how long one word takes, the delay from a word to the next and its cap, in ms.
+const WORD_MS: f32 = 360.0;
+const WORD_STEP_MS: f32 = 16.0;
+const WORD_DELAY_CAP_MS: f32 = 560.0;
 
 impl RenderOnce for Prose {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -36,6 +44,7 @@ impl RenderOnce for Prose {
             text,
             theme,
             fonts,
+            wave,
         } = self;
         let prose = window.use_keyed_state(key, cx, |_, cx| {
             ChatProse::new(&text, theme.clone(), fonts.clone(), cx)
@@ -44,6 +53,7 @@ impl RenderOnce for Prose {
             // The block outlives a change of theme or font.
             prose.theme = theme;
             prose.fonts = fonts;
+            prose.wave = wave;
             prose.set_text(&text, cx);
         });
         prose
@@ -65,6 +75,7 @@ pub struct ChatProse {
     runs: Vec<Run>,
     theme: Arc<Theme>,
     fonts: Fonts,
+    wave: Option<Instant>,
     /// Selection anchor and head, in display byte offsets.
     anchor: Option<usize>,
     head: Option<usize>,
@@ -82,6 +93,7 @@ impl ChatProse {
             runs,
             theme,
             fonts,
+            wave: None,
             anchor: None,
             head: None,
             dragging: false,
@@ -316,6 +328,37 @@ impl Render for ChatProse {
                 SpanKind::Prose => {}
             }
         }
+        // Words go from a clear cyan through purple to the text colour, one after another.
+        let wave = self
+            .wave
+            .filter(|at| motion::since(*at) < WORD_DELAY_CAP_MS + WORD_MS);
+        if let Some(at) = wave {
+            let words = self
+                .display
+                .split_whitespace()
+                .scan(0, |from, word| {
+                    let start = *from + self.display[*from..].find(word)?;
+                    *from = start + word.len();
+                    Some(start..*from)
+                })
+                .enumerate();
+            for (i, range) in words {
+                let delay = (i as f32 * WORD_STEP_MS).min(WORD_DELAY_CAP_MS);
+                let t = motion::eased(at, delay, WORD_MS, motion::EASE_OUT);
+                let color = if t < 0.45 {
+                    c.purple.mix(c.cyan, t / 0.45).alpha(t / 0.45)
+                } else {
+                    c.text.mix(c.purple, (t - 0.45) / 0.55)
+                };
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        color: Some(hsla(color)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
         if let Some((start, end)) = self.selection() {
             highlights.push((
                 start..end,
@@ -346,6 +389,7 @@ impl Render for ChatProse {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(text)
+            .when(wave.is_some(), |el| el.child(motion::frames()))
     }
 }
 

@@ -1,8 +1,5 @@
 //! The retractable sidebar: rooms, account quotas and a shortcut to the vault.
 
-#[path = "logo.rs"]
-mod logo;
-
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -15,7 +12,7 @@ use std::{
 use super::{
     MOTION_FRAME, RoomiaApp,
     center::RoomPaneDrag,
-    globe,
+    globe, logo,
     new_room_dialog::Dialog,
     widgets::{Icon, button, disabled, focus_ring, hsla, icon, menu_surface, pressable, tip},
 };
