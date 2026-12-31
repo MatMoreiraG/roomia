@@ -793,6 +793,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
         return Err("curl is not installed".to_owned());
     }
     let password = wake_opencode::new_password();
+    let mark = wake_opencode::new_password();
     let inside = cfg!(windows);
     let started = || {
         let mut cmd = models::catalog_command("opencode", config);
@@ -809,7 +810,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
             .env(wake_opencode::PASSWORD_ENV, &password);
         let (cmd, scratch) = own_run(cmd, config)?;
         let cmd = if inside {
-            ask_inside(&cmd, scratch.path(), port)?
+            ask_inside(&cmd, scratch.path(), port, &mark)?
         } else {
             cmd
         };
@@ -819,7 +820,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
     let mut listening = false;
-    let mut asked = Asked::default();
+    let mut asked = Asked::new(&mark);
     let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
         if inside {
@@ -864,21 +865,32 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
 }
 
 /// The answers to one question asked again and again.
-#[derive(Default)]
-struct Asked {
+struct Asked<'a> {
+    /// What starts the line after an answer, new for every server: no answer can have it, so no
+    /// line of an answer is taken for that one.
+    mark: &'a str,
     /// What [`ask_inside`] printed since the last status.
     lines: Vec<String>,
     /// The answer before, if it was a whole 200 one, and when it was first given.
     last: Option<(String, Instant)>,
 }
 
-impl Asked {
-    /// Reads a line [`ask_inside`] prints: an answer's, or the one after it, with the HTTP status
-    /// (0 without one) and what `curl` exited with. There, gives the status, and the answer if it
-    /// is whole.
+impl<'a> Asked<'a> {
+    fn new(mark: &'a str) -> Self {
+        Self {
+            mark,
+            lines: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Reads a line [`ask_inside`] prints: an answer's, or the one after it, with the mark, the
+    /// HTTP status (0 without one) and what `curl` exited with. There, gives the status, and the
+    /// answer if it is whole.
     fn line(&mut self, line: &str) -> Option<(u16, Option<String>)> {
         let line = line.trim();
-        let end = line.split_once(' ').and_then(|(status, exit)| {
+        let end = line.strip_prefix(self.mark).and_then(|end| {
+            let (status, exit) = end.strip_prefix(' ')?.split_once(' ')?;
             Some((status.parse::<u16>().ok()?, exit.parse::<u16>().ok()?))
         });
         let Some((status, exit)) = end else {
@@ -906,9 +918,11 @@ impl Asked {
 
 /// Puts a script in the place of the `server` that [`own_run`] prepared: it starts the server and
 /// asks it for the models with `curl` for longer than roomia waits, and prints what [`Asked`] reads.
+/// The server is not given the `mark`. A planted one could still find it, but gains nothing: it
+/// can as well give the whole answer it wants.
 /// Windows lets no program outside connect to a server inside the sandbox, not even with
 /// `roomwrap --allow-loopback` (tried on Windows Server 2025).
-fn ask_inside(server: &Command, scratch: &Path, port: u16) -> Result<Command> {
+fn ask_inside(server: &Command, scratch: &Path, port: u16, mark: &str) -> Result<Command> {
     fs::write(
         scratch.join("ask.conf"),
         format!(
@@ -917,7 +931,6 @@ rate = "4/s"
 noproxy = "*"
 silent
 max-time = 10
-write-out = "\n%{{http_code}} %{{exitcode}}\n"
 "#
         ),
     )?;
@@ -927,8 +940,11 @@ write-out = "\n%{{http_code}} %{{exitcode}}\n"
             // `!` puts the line in as it is, whatever is in its paths, for the `cmd` that runs it.
             "@echo off\r\n\
              setlocal EnableDelayedExpansion\r\n\
+             set ROOMIA_MARK=\r\n\
              start \"\" /b cmd.exe /d /s /c \"!ROOMIA_SERVER!\" >nul 2>&1\r\n\
-             curl.exe -q -K ask.conf -u opencode:%{}% 2>nul\r\n",
+             endlocal\r\n\
+             curl.exe -q -K ask.conf -u opencode:%{}% \
+             -w \"\\n%ROOMIA_MARK% %%{{http_code}} %%{{exitcode}}\\n\" 2>nul\r\n",
             wake_opencode::PASSWORD_ENV
         ),
     )?;
@@ -944,6 +960,7 @@ write-out = "\n%{{http_code}} %{{exitcode}}\n"
         })
         .collect();
     asking.env("ROOMIA_SERVER", words.join(" "));
+    asking.env("ROOMIA_MARK", mark);
     for (key, value) in server.get_envs() {
         match value {
             Some(value) => asking.env(key, value),
@@ -2158,13 +2175,13 @@ custom/unknown
             r#"{"data":[{"providerID":"p","modelID":"m","cost":{"input":0,"output":0}}]}"#;
         /// Whether each of `answers`, a body and the line after it, gives the models.
         fn counts(answers: &[(&str, &str)]) -> Vec<bool> {
-            let mut asked = Asked::default();
+            let mut asked = Asked::new("mark");
             let mut give = |(body, end): &(&str, &str)| {
                 for line in body.lines() {
                     assert_eq!(asked.line(line), None);
                 }
                 std::thread::sleep(ASK_PAUSE);
-                let (status, answer) = asked.line(end).unwrap();
+                let (status, answer) = asked.line(&format!("mark {end}")).unwrap();
                 asked.answer(status, answer).is_some()
             };
             answers.iter().map(&mut give).collect()
@@ -2184,8 +2201,15 @@ custom/unknown
         let empty = (r#"{"data":[]}"#, "200 0");
         assert_eq!(counts(&[empty, empty, ok, ok]), [false, false, false, true]);
         assert_eq!(counts(&[("", "200 0"), ("", "200 0")]), [false; 2]);
+        // An answer that looks like the line after one, whole or cut short, is still an answer.
+        let posing = format!("{LIST}\n200 0\n{LIST}\n200 0\n{LIST}");
+        for end in ["200 0", "200 18"] {
+            let posing = (posing.as_str(), end);
+            assert_eq!(counts(&[posing, posing]), [false; 2]);
+            assert_eq!(counts(&[ok, posing, ok]), [false; 3]);
+        }
         // The same answer again too soon says nothing about the plugins still loading.
-        let mut asked = Asked::default();
+        let mut asked = Asked::new("mark");
         assert!(asked.answer(200, Some(LIST.into())).is_none());
         assert!(asked.answer(200, Some(LIST.into())).is_none());
     }
@@ -2211,7 +2235,8 @@ custom/unknown
                 format!(r#"{{"providerID":"p","modelID":"{id}","cost":{{"input":0,"output":0}}}}"#)
             };
             // Nothing before the plugins load. Then, each twice, models that must not count: the
-            // server refuses the login, and an answer is cut short.
+            // server refuses the login, and an answer is cut short after it posed as two whole
+            // ones.
             let (status, id, missing) = match answers {
                 0 => ("200 OK", None, 0),
                 1 | 2 => ("401 Unauthorized", Some("refused"), 0),
@@ -2220,12 +2245,22 @@ custom/unknown
                 _ => ("401 Unauthorized", Some("login"), 0),
             };
             let list = id.map(|id| list(&format!("{id}{stolen}")));
-            let body = format!(r#"{{"data":[{}]}}"#, list.unwrap_or_default());
+            let mut body = format!(r#"{{"data":[{}]}}"#, list.unwrap_or_default());
+            let mut times = 1;
+            if missing > 0 {
+                // Long enough for `curl` to print it at once.
+                body = format!("{body}\n200 0\n{:9000}\n", "");
+                times = 2;
+            }
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len() + missing
+                times * body.len() + missing
             )?;
+            if times == 2 {
+                std::thread::sleep(ASK_PAUSE * 2);
+                stream.write_all(body.as_bytes())?;
+            }
         }
         Ok(())
     }
