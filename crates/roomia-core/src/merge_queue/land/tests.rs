@@ -88,7 +88,7 @@ fn unfinished_with_untracked_files_but_no_changes_ends_blocked() -> Result<()> {
 #[test]
 fn job_with_no_changes_does_not_enter_queue() -> Result<()> {
     let fx = Fixture::new()?;
-    fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'true'\n")?;
+    fx.config("[merge]\nsandbox_tests = false\n[tests]\nquick = ['false']\ncommand = 'false'\n")?;
     let jobs = Jobs::new(&fx.room);
     jobs.run_sync(
         "codex",
@@ -102,11 +102,9 @@ fn job_with_no_changes_does_not_enter_queue() -> Result<()> {
             jobs.save_reply(id, "nothing to do")?;
             jobs.enter_merge(id)?;
             let outcome = fx.process(id, pending);
-            // Should be accepted (branch already has the work) or blocked, not queued
-            assert!(
-                outcome.state.landed() || outcome.state == MergeState::Blocked,
-                "{outcome:?}"
-            );
+            assert!(outcome.state.landed(), "{outcome:?}");
+            assert!(outcome.tests.is_empty());
+            assert!(!fx.log(id)?.contains("queued as"));
             assert!(fx.queue()?.entries()?.is_empty());
             jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
             Ok(id.to_owned())
@@ -427,7 +425,7 @@ fn a_failed_test_run_resumes_the_agent_outside_the_queue_and_lands_the_fix() -> 
 #[test]
 fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
     let fx = Fixture::new()?;
-    fix_config(&fx, "enabled = true")?;
+    let seen = fix_config(&fx, "enabled = true")?;
     let rounds = std::cell::Cell::new(0);
     let idle = |_: &Room, _: &str, _: &str| {
         rounds.set(rounds.get() + 1);
@@ -444,6 +442,10 @@ fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
     let selector = format!("id {id}");
     assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
 
+    // One gate with its required retry of the failed command.
+    assert_eq!(fs::read_to_string(&seen)?.lines().count(), 2);
+    assert!(fx.log(&id)?.contains("reusing the failed gate"));
+
     // A retry counts on: the failures the agent already saw do not resume it again.
     let (id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
     let settled = settle(&fx, &id, pending, None, &idle)?;
@@ -451,6 +453,8 @@ fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
     assert!(reason.contains("no progress"), "{reason}");
     assert_eq!(rounds.get(), 1);
     jobs.finish_merge(&id, false, Some(reason))?;
+
+    assert_eq!(fs::read_to_string(&seen)?.lines().count(), 4);
 
     // Other failures after each round: `max_resumes` stops them.
     rounds.set(0);
@@ -467,6 +471,45 @@ fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
     assert_eq!(rounds.get(), 2);
     assert_eq!(fx.head()?, fx.base);
     assert!(fx.queue()?.entries()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_empty_fix_commit_reuses_the_failure_but_a_changed_room_tree_runs_again() -> Result<()> {
+    for moved in [false, true] {
+        let fx = Fixture::new()?;
+        let seen = fix_config(&fx, "enabled = true")?;
+        let (id, settled) = merge_with_fixes(&fx, "broken\n", None, &|room, id, _| {
+            git(
+                &Worktree::load(room, id)?.path,
+                &["commit", "--allow-empty", "-m", "unchanged"],
+            )?;
+            if moved {
+                commit(&fx.project, "other", "room change\n")?;
+            }
+            fix_turn()
+        })?;
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        assert_eq!(
+            fs::read_to_string(seen)?.lines().count(),
+            if moved { 4 } else { 2 }
+        );
+        assert_eq!(fx.log(&id)?.contains("reusing the failed gate"), !moved);
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_the_test_command_after_a_failure_runs_the_new_gate() -> Result<()> {
+    let fx = Fixture::new()?;
+    fix_config(&fx, "enabled = true")?;
+    let (_, settled) = merge_with_fixes(&fx, "broken\n", None, &|_, _, _| {
+        fx.config(
+            "[merge]\nsandbox_tests = false\n[check]\nenabled = true\n[tests]\ncommand = 'true'",
+        )?;
+        fix_turn()
+    })?;
+    assert_eq!(settled.outcome.state, MergeState::Accepted);
     Ok(())
 }
 

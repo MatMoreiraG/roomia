@@ -38,6 +38,52 @@ impl Partner {
     }
 }
 
+/// A confirmed failure can stop an unchanged fix round, but can never authorize landing.
+pub(super) struct FailedGate {
+    commit: String,
+    tests: crate::call_policy::TestPolicy,
+    merge: MergePolicy,
+    run: TestOutcome,
+}
+
+impl FailedGate {
+    pub(super) fn new(commit: String, policy: &RoomPolicy, run: TestOutcome) -> Self {
+        Self {
+            commit,
+            tests: policy.tests.clone(),
+            merge: policy.merge.clone(),
+            run,
+        }
+    }
+
+    fn matches(&self, room: &Room, sha: &str, policy: &RoomPolicy, normal: &[TestCmd]) -> bool {
+        if self.tests != policy.tests
+            || self.merge != policy.merge
+            || !self
+                .run
+                .commands
+                .iter()
+                .map(|cmd| (&cmd.folder, &cmd.command))
+                .eq(policy
+                    .tests
+                    .quick
+                    .iter()
+                    .chain(normal)
+                    .map(|cmd| (&cmd.folder, &cmd.command)))
+        {
+            return false;
+        }
+        // Rebuilding a merge or sealing an empty commit can change the SHA alone.
+        let tree = |commit: &str| {
+            git_text(
+                &room.workspace(),
+                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+            )
+        };
+        self.commit == sha || matches!((tree(&self.commit), tree(sha)), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
 pub(super) enum Tested {
     /// The room branch already holds the job's work; there is nothing new to test.
     Nothing,
@@ -47,6 +93,7 @@ pub(super) enum Tested {
     Unavailable(String),
     Ran {
         run: TestOutcome,
+        reused_from: Option<String>,
         sandboxed: bool,
         timeout: Duration,
     },
@@ -347,7 +394,7 @@ impl Step<'_> {
         for line in checkout.prune_build(workspace::build_cache::INTEGRATION_BUILD_CAP) {
             self.line(line);
         }
-        let (cmds, closure_note, covered) = if no_normal.is_none() {
+        let (mut cmds, closure_note, covered) = if no_normal.is_none() {
             test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed)
         } else {
             Default::default()
@@ -361,6 +408,32 @@ impl Step<'_> {
             && let Some(outcome) = no_normal
         {
             return Ok(outcome);
+        }
+        // A quick command also listed in the normal plan counts toward verification.
+        // The root folder is "." in quick checks and empty in the normal plan.
+        cmds.retain(|cmd| {
+            !policy.tests.quick.iter().any(|quick| {
+                quick.command == cmd.command
+                    && Path::new(".").join(&quick.folder) == Path::new(".").join(&cmd.folder)
+            })
+        });
+        if self.partners.is_empty()
+            && !self.entry.must_test
+            && self.entry.probe.is_none()
+            && policy.check.enabled
+            && let Some(failed) = &self.pending.failed_gate
+            && failed.matches(self.room, sha, policy, &cmds)
+        {
+            self.line(format!(
+                "same tree and test plan as {}; reusing the failed gate",
+                failed.commit
+            ));
+            return Ok(Tested::Ran {
+                run: failed.run.clone(),
+                reused_from: Some(failed.commit.clone()),
+                sandboxed: policy.merge.sandbox_tests,
+                timeout: policy.merge.test_timeout,
+            });
         }
         let plan = test_runner::CommandPlan {
             quick: &policy.tests.quick,
@@ -578,6 +651,7 @@ impl<'a> GateProgress<'a> {
             opts.timeout
         };
         Tested::Ran {
+            reused_from: None,
             sandboxed: sandbox.is_some()
                 && run
                     .commands
@@ -700,6 +774,7 @@ fn test_outcome(
         run,
         sandboxed,
         timeout,
+        ..
     } = tested
     {
         if policy.check.enabled && !run.out_of_memory() && !run.killed() {
