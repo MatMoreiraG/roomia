@@ -387,6 +387,13 @@ impl RoomiaApp {
                     presence.pause(every, cx.background_executor()).await;
                 }
                 first = false;
+                // A hidden window's chats are read when it returns, which also ends the pause.
+                let Ok(visible) = this.read_with(cx, |app, _| app.presence.visible()) else {
+                    return;
+                };
+                if !visible {
+                    continue;
+                }
                 let jobs = this.update(cx, |app, _| {
                     let any = app.sync_leader_chats();
                     app.leader_chats.running = any;
