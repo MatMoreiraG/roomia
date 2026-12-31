@@ -43,6 +43,7 @@ use super::{
             validate_workspace_files,
         },
         composer::{AttachEvent, Composer, ComposerEvent},
+        modal_backdrop, modal_card, modal_title,
     },
 };
 use crate::state::{
@@ -273,6 +274,9 @@ impl ChatController {
         self.info = meta.info.clone();
         self.started = Some(meta.started);
         self.finished = meta.finished;
+        if !cancellable(meta.status) {
+            self.confirm_stop = false;
+        }
         (self.status.replace(meta.status) != Some(meta.status)).then_some(meta.status)
     }
 
@@ -341,10 +345,8 @@ fn resendable<'a>(thread: &'a Thread, facts: &chair_reply::Facts) -> Option<&'a 
             )
         })
         .filter(|turn| {
-            matches!(
-                turn.state,
-                DeliveryState::Failed | DeliveryState::Ambiguous
-            ) && matches!(turn.author, Author::Person)
+            matches!(turn.state, DeliveryState::Failed | DeliveryState::Ambiguous)
+                && matches!(turn.author, Author::Person)
         })
 }
 
@@ -430,11 +432,7 @@ fn read_earlier(
             if job_id != own {
                 scope_events(&mut items, job_id);
             }
-            items.retain(|item| {
-                item.event_id
-                    .as_deref()
-                    .is_none_or(|id| !ids.contains(id))
-            });
+            items.retain(|item| item.event_id.as_deref().is_none_or(|id| !ids.contains(id)));
             if !items.is_empty() {
                 // Bounded like the live read; the next page reads what this one drops.
                 let mut page = Vec::new();
@@ -1549,9 +1547,9 @@ impl RoomiaApp {
                 cx.spawn(async move |this, cx| {
                     let files = cx
                         .background_executor()
-                        .spawn(async move {
-                            list_workspace_files(&workspace, &[], ATTACH_FILE_CAP)
-                        })
+                        .spawn(
+                            async move { list_workspace_files(&workspace, &[], ATTACH_FILE_CAP) },
+                        )
                         .await;
                     let _ = this.update(cx, |_, cx| {
                         editor.update(cx, |editor, cx| editor.set_attach_files(files, false, cx));
@@ -1573,9 +1571,7 @@ impl RoomiaApp {
                         .await;
                     let _ = this.update_in(cx, |app, window, cx| match validated {
                         Ok(path) => app.insert_chair_files(&editor, &[path], None, window, cx),
-                        Err(error) => {
-                            app.insert_chair_files(&editor, &[], Some(error), window, cx)
-                        }
+                        Err(error) => app.insert_chair_files(&editor, &[], Some(error), window, cx),
                     });
                 })
                 .detach();
@@ -1604,9 +1600,7 @@ impl RoomiaApp {
                         Ok(Ok(Some(paths))) => {
                             let (valid, rejected) = cx
                                 .background_executor()
-                                .spawn(async move {
-                                    validate_workspace_files(&workspace, &paths)
-                                })
+                                .spawn(async move { validate_workspace_files(&workspace, &paths) })
                                 .await;
                             (valid, rejected, false)
                         }
@@ -1847,35 +1841,11 @@ impl RoomiaApp {
             .as_ref()
             .is_some_and(|history| !history.new_messages)
         {
-            rows.push(
-                div().flex().justify_center().child(
-                    button(theme, "chat-latest", text::latest(), false).on_click(cx.listener(
-                        |this, _, _, cx| this.chat_event(ChatEvent::ScrollToBottom, cx),
-                    )),
+            rows.push(div().flex().justify_center().child(
+                button(theme, "chat-latest", text::latest(), false).on_click(
+                    cx.listener(|this, _, _, cx| this.chat_event(ChatEvent::ScrollToBottom, cx)),
                 ),
-            );
-        }
-        if chat.confirm_stop && !running && chat.status.is_some_and(cancellable) {
-            held_back |= busy;
-            rows.push(
-                row(text::stop_question(job_id), c.text)
-                    .when(!busy, |el| {
-                        el.child(
-                            button(theme, "chat-stop-confirm", text::stop_job(), true)
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_chat_job(cx))),
-                        )
-                    })
-                    .child(
-                        button(theme, "chat-stop-keep", text::keep_running(), false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(chat) = this.chat.as_mut() {
-                                    chat.confirm_stop = false;
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    ),
-            );
+            ));
         }
         if running {
             rows.push(row(text::cancelling().to_owned(), c.muted));
@@ -1897,9 +1867,7 @@ impl RoomiaApp {
                             text::cancel_turn(),
                             false,
                         )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.cancel_chat_turn(id, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_chat_turn(id, cx))),
                     )
                 }));
             }
@@ -2130,6 +2098,7 @@ impl RoomiaApp {
             ChatEvent::LoadEarlier => self.load_earlier_messages(cx),
             ChatEvent::StopJob => {
                 chat.confirm_stop = true;
+                chat.focus_pending = true;
                 cx.notify();
             }
             ChatEvent::Open(_) => {}
@@ -2168,7 +2137,14 @@ impl RoomiaApp {
         if self.dropdown.open().is_some() {
             self.close_dropdown(cx);
         } else if !self.chat_modal_open() {
-            self.close_chat(cx);
+            if let Some(chat) = self.chat.as_mut()
+                && chat.confirm_stop
+            {
+                chat.confirm_stop = false;
+                cx.notify();
+            } else {
+                self.close_chat(cx);
+            }
         }
     }
 
@@ -2180,10 +2156,52 @@ impl RoomiaApp {
             return false;
         };
         chat.focus_pending = false;
-        if !typing {
+        if !typing || chat.confirm_stop {
             chat.focus.focus(window, cx);
         }
         true
+    }
+
+    fn stop_dialog(&self, chat: &ChatController, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let name = if chat.info.chair.is_empty() {
+            &chat.info.agent
+        } else {
+            &chat.info.chair
+        };
+        let busy = self.jobs.busy_elsewhere(&chat.state.job_id);
+        let card = modal_card(theme, 380.)
+            .max_w(gpui::relative(0.95))
+            .child(modal_title(theme, text::stop_question(name)))
+            .child(text::stop_notice())
+            .when(busy, |el| el.child(text::other_command_running()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(theme.sizes.pad_small))
+                    .child(
+                        button(theme, "chat-stop-keep", text::keep_running(), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(chat) = this.chat.as_mut() {
+                                    chat.confirm_stop = false;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .when(!busy, |el| {
+                        el.child(
+                            button(theme, "chat-stop-confirm", text::stop_job(), true)
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_chat_job(cx))),
+                        )
+                    }),
+            );
+        modal_backdrop(theme, "chat-stop-dialog")
+            .occlude()
+            .child(card)
+            .into_any_element()
     }
 
     /// The open chat, `None` while no chat is open. A docked one is drawn beside the rail of
@@ -2296,7 +2314,10 @@ impl RoomiaApp {
                     .text_size(px(theme.sizes.text_small))
                     .text_color(hsla(c.text))
                     .child(SharedString::from(text.clone()))
-            }));
+            }))
+            .when(chat.confirm_stop && header.stoppable, |el| {
+                el.child(self.stop_dialog(chat, cx))
+            });
         let young = chat.opened_at.elapsed().as_millis() as u64;
         let slide_ms = theme.motion.select_ms;
         // The clip keeps the sliding chat inside the center area.
@@ -2435,12 +2456,15 @@ mod text {
         t("chat.latest", "Latest messages")
     }
 
-    pub fn stop_question(job_id: &str) -> String {
+    pub fn stop_question(name: &str) -> String {
+        t("chat.stop_chair", "Stop {name}?").replace("{name}", name)
+    }
+
+    pub fn stop_notice() -> &'static str {
         t(
-            "chat.stop_question",
-            "Stop job {job_id}? Messages still waiting are cancelled too.",
+            "chat.stop_notice",
+            "The transcript will remain available in read-only mode. Messages still waiting are cancelled too.",
         )
-        .replace("{job_id}", job_id)
     }
 
     pub fn stop_job() -> &'static str {
@@ -2915,12 +2939,8 @@ mod tests {
         assert_eq!(texts(&before, 2), ["second", "third"]);
 
         let second = waiting_turns(&before, 3)[1].id;
-        let command = super::super::jobs::cancel_turn_command(
-            Path::new("roomia"),
-            &path,
-            "j0002",
-            second,
-        );
+        let command =
+            super::super::jobs::cancel_turn_command(Path::new("roomia"), &path, "j0002", second);
         let args: Vec<_> = command.get_args().skip(2).collect();
         assert_eq!(args, ["jobs", "cancel", "j0002", &second.0.to_string()]);
 

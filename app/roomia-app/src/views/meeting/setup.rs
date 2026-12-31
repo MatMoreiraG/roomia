@@ -2,9 +2,7 @@
 //!
 //! Layout:
 //! - One card with the topic input over the fixed room leader
-//! - Guest list (1 to 3 guests): agent mark, guest, model and effort columns (unavailable
-//!   choices stay visible and disabled with their reason), role and remove control. The role moves
-//!   under the columns when the row is narrow
+//! - Guest list with the model above the account and effort, then role and remove controls.
 //! - Role button per guest, opening the editor in [`super::instructions`]
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
@@ -21,9 +19,9 @@ use chrono::{Local, Utc};
 use gpui::{
     AnyElement, AvailableSpace, Context, Div, ElementId, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, ListSizingBehavior,
-    MouseButton, ParentElement, PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas, div, point,
-    prelude::FluentBuilder, px, relative, size, uniform_list,
+    MouseButton, ParentElement, PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas,
+    div, point, prelude::FluentBuilder, px, relative, size, uniform_list,
 };
 use roomia_core::{
     adapter::{self, Effort},
@@ -65,14 +63,6 @@ use crate::{
 const SETUP_MAX_WIDTH: f32 = 704.0;
 const CARD_RADIUS: f32 = 9.0;
 const BUTTON_RADIUS: f32 = 6.5;
-// Columns of a guest row. The model takes what the others leave and is never the narrowest
-// while the row has `SEAT_COLUMNS_WIDTH`.
-const GUEST_WIDTH: f32 = 104.0;
-const MODEL_WIDTH: f32 = 190.0;
-const EFFORT_WIDTH: f32 = 120.0;
-const ROLE_WIDTH: f32 = 132.0;
-const COLUMN_GAP: f32 = 10.0;
-const SEAT_COLUMNS_WIDTH: f32 = GUEST_WIDTH + MODEL_WIDTH + EFFORT_WIDTH + 2.0 * COLUMN_GAP;
 const SPINNER_PERIOD_S: f32 = 1.25;
 const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
@@ -447,9 +437,9 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move {
-                    EditRoom::load(&load_path).map_err(|error| format!("{error:#}"))
-                })
+                .spawn(
+                    async move { EditRoom::load(&load_path).map_err(|error| format!("{error:#}")) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
@@ -986,35 +976,29 @@ impl RoomiaApp {
             |entry| entry.program.clone(),
         );
 
-        let column = || div().flex().flex_col().items_start().min_w_0();
-        let columns = div()
+        let details = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(COLUMN_GAP))
-            .text_size(px(13.0))
+            .gap_x(px(9.))
+            .text_size(px(13.))
             .text_color(hsla(c.muted))
-            .child(
-                // Grows with a long name, which is never clipped.
-                column()
-                    .flex_none()
-                    .min_w(px(GUEST_WIDTH))
-                    .child(account_selector),
-            )
-            .child(column().flex_1().child(model_selector))
-            .child(
-                column()
-                    .flex_none()
-                    .w(px(EFFORT_WIDTH))
-                    .child(effort_selector),
+            .child(account_selector)
+            .when(
+                current_entry.is_some_and(ParticipantOption::takes_effort),
+                |el| {
+                    el.child(div().text_color(hsla(c.faint)).child("·"))
+                        .child(effort_selector)
+                },
             );
-
         let mut config = div()
             .flex_1()
-            .flex_basis(px(SEAT_COLUMNS_WIDTH))
             .min_w_0()
             .flex()
             .flex_col()
-            .child(columns);
+            .items_start()
+            .child(model_selector)
+            .child(details);
 
         let files = self.setup_room_files(room);
         let account = &guest.runs_on.account;
@@ -1050,24 +1034,6 @@ impl RoomiaApp {
             }
         }
 
-        // The role wraps under the columns when both do not fit.
-        let body = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(COLUMN_GAP))
-            .gap_y(px(4.0))
-            .child(config)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(ROLE_WIDTH))
-                    .flex()
-                    .child(self.setup_instructions_button(room, slot, guest, cx)),
-            );
-
         div()
             .w_full()
             .flex()
@@ -1082,7 +1048,15 @@ impl RoomiaApp {
                 23.0,
                 theme.tint(&program),
             ))
-            .child(body)
+            .child(config)
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .w(relative(0.36))
+                    .flex()
+                    .child(self.setup_instructions_button(room, slot, guest, cx)),
+            )
             .child(remove_btn)
     }
 
@@ -1206,8 +1180,8 @@ impl RoomiaApp {
                         },
                     );
                 } else {
-                    let reason = refusal
-                        .unwrap_or_else(|| account_unavailability_reason(catalog, account));
+                    let reason =
+                        refusal.unwrap_or_else(|| account_unavailability_reason(catalog, account));
                     menu.row(disabled_menu_row(theme, row_id, account, &reason));
                 }
             }
@@ -1576,43 +1550,49 @@ impl RoomiaApp {
                 }
             }));
 
-        div().child(trigger).when_some(popup, |el, popup| {
-            el.on_children_prepainted(move |bounds, window, cx| {
-                let Some((trigger, popup)) = bounds.first().zip(popup.borrow_mut().take()) else {
-                    return;
-                };
-                let viewport = window.viewport_size();
-                let margin = px(8.0);
-                let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
-                let width = (viewport.width - margin * 2.0).clamp(px(1.0), px(SEAT_MENU_MAX_WIDTH));
-                let mut popup = popup
-                    .min_w(width.min(px(180.0)))
-                    .max_w(width)
-                    .max_h(cap)
-                    .into_any_element();
-                let measured = popup.layout_as_root(
-                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                    window,
-                    cx,
-                );
-                let gap = px(3.0);
-                let max_x = (viewport.width - measured.width - margin).max(margin);
-                let max_y = (viewport.height - measured.height - margin).max(margin);
-                let below = trigger.bottom() + gap;
-                let above = trigger.top() - gap - measured.height;
-                let left = trigger.left();
-                let right = trigger.right() - measured.width;
-                let x = if left <= max_x { left } else { right }.clamp(margin, max_x);
-                let y = if below <= max_y || above < margin {
-                    below
-                } else {
-                    above
-                }
-                .clamp(margin, max_y);
-                // Draw across the setup page's scroll clip while keeping the trigger's position.
-                window.defer_draw(popup, point(x, y), 1, None);
+        div()
+            .min_w_0()
+            .max_w_full()
+            .child(trigger)
+            .when_some(popup, |el, popup| {
+                el.on_children_prepainted(move |bounds, window, cx| {
+                    let Some((trigger, popup)) = bounds.first().zip(popup.borrow_mut().take())
+                    else {
+                        return;
+                    };
+                    let viewport = window.viewport_size();
+                    let margin = px(8.0);
+                    let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
+                    let width =
+                        (viewport.width - margin * 2.0).clamp(px(1.0), px(SEAT_MENU_MAX_WIDTH));
+                    let mut popup = popup
+                        .min_w(width.min(px(180.0)))
+                        .max_w(width)
+                        .max_h(cap)
+                        .into_any_element();
+                    let measured = popup.layout_as_root(
+                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                        window,
+                        cx,
+                    );
+                    let gap = px(3.0);
+                    let max_x = (viewport.width - measured.width - margin).max(margin);
+                    let max_y = (viewport.height - measured.height - margin).max(margin);
+                    let below = trigger.bottom() + gap;
+                    let above = trigger.top() - gap - measured.height;
+                    let left = trigger.left();
+                    let right = trigger.right() - measured.width;
+                    let x = if left <= max_x { left } else { right }.clamp(margin, max_x);
+                    let y = if below <= max_y || above < margin {
+                        below
+                    } else {
+                        above
+                    }
+                    .clamp(margin, max_y);
+                    // Draw across the setup page's scroll clip while keeping the trigger's position.
+                    window.defer_draw(popup, point(x, y), 1, None);
+                })
             })
-        })
     }
 
     fn setup_footer(
@@ -2263,7 +2243,7 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
         .bg(hsla(if checked { c.accent_2 } else { c.raised }))
         .text_size(px(s.text_small))
         .text_color(hsla(c.text))
-        .when(checked, |el| el.child("✓"))
+        .when(checked, |el| el.child(glyph(Glyph::Check, 14., c.text)))
 }
 
 /// How a [`seat_pick`] shows its label.
@@ -2724,9 +2704,8 @@ fn pick_default_participant<'a>(
     used_accounts: &[String],
     room: Option<&EditRoom>,
 ) -> Option<&'a ParticipantOption> {
-    let can_guest = |entry: &&ParticipantOption| {
-        guest_refusal(room, &entry.account, &entry.program).is_none()
-    };
+    let can_guest =
+        |entry: &&ParticipantOption| guest_refusal(room, &entry.account, &entry.program).is_none();
     catalog
         .selectable()
         .filter(can_guest)
@@ -2747,8 +2726,8 @@ fn default_guest(
         .map(|guest| guest.runs_on.account.clone())
         .collect();
     let participant = pick_default_participant(catalog, &used, room)?;
-    let seat = (1..=MAX_GUESTS as u8)
-        .find(|&n| draft.guests.iter().all(|guest| guest.seat != n))?;
+    let seat =
+        (1..=MAX_GUESTS as u8).find(|&n| draft.guests.iter().all(|guest| guest.seat != n))?;
     let (role, instructions) = words::guest_default_brief(seat);
     Some(Guest {
         seat,
@@ -2784,11 +2763,10 @@ fn guest_block_reason(
 ) -> Option<String> {
     draft.guests.iter().find_map(|guest| {
         let account = &guest.runs_on.account;
-        let reason =
-            guest_refusal(room, account, &program_of(catalog, account)).or_else(|| {
-                room.is_some_and(|room| room.needs_conversation(account))
-                    .then(|| words::needs_conversation(account))
-            })?;
+        let reason = guest_refusal(room, account, &program_of(catalog, account)).or_else(|| {
+            room.is_some_and(|room| room.needs_conversation(account))
+                .then(|| words::needs_conversation(account))
+        })?;
         Some(words::blocker_guest_seat(guest.seat, &reason))
     })
 }

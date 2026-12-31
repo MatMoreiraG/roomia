@@ -99,6 +99,9 @@ pub enum Icon {
     Plug,
     Person,
     Token,
+    Book,
+    Stop,
+    Down,
     Hand,
 }
 
@@ -272,6 +275,27 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                 .collect();
             poly(&mut p, &hub);
         }
+        Icon::Down => poly(&mut p, &[(3.5, 5.25), (7., 8.75), (10.5, 5.25)]),
+        Icon::Stop => poly(
+            &mut p,
+            &[
+                (3.5, 3.5),
+                (10.5, 3.5),
+                (10.5, 10.5),
+                (3.5, 10.5),
+                (3.5, 3.5),
+            ],
+        ),
+        Icon::Book => {
+            p.move_to(o(7., 3.5));
+            p.cubic_bezier_to(o(1.2, 2.9), o(5.5, 2.3), o(3.6, 2.1));
+            p.line_to(o(1.2, 11.1));
+            p.cubic_bezier_to(o(7., 11.7), o(3.6, 10.3), o(5.5, 10.5));
+            p.cubic_bezier_to(o(12.8, 11.1), o(8.5, 10.5), o(10.4, 10.3));
+            p.line_to(o(12.8, 2.9));
+            p.cubic_bezier_to(o(7., 3.5), o(10.4, 2.1), o(8.5, 2.3));
+            p.line_to(o(7., 11.7));
+        }
         Icon::Token => {
             // The mockup's database cylinder (design.js `token`), drawn in its 24px
             // viewBox scaled into the 14px icon space.
@@ -306,11 +330,7 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
             p.line_to(o(18. * k, 14. * k));
             p.arc_to(radius(7.), px(0.), false, true, o(6. * k, 19. * k));
             p.line_to(o(2. * k, 13. * k));
-            p.cubic_bezier_to(
-                o(4. * k, 11. * k),
-                o(1. * k, 11. * k),
-                o(3. * k, 10. * k),
-            );
+            p.cubic_bezier_to(o(4. * k, 11. * k), o(1. * k, 11. * k), o(3. * k, 10. * k));
             p.line_to(o(6. * k, 13. * k));
         }
     }

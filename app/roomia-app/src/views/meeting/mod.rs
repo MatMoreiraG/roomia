@@ -427,6 +427,7 @@ impl RoomiaApp {
             .children(self.conductor_notices(room, cx))
             .child(self.planning_rooms_view(room, cx))
             .children(self.guest_edits(room, cx))
+            .children(self.planning_role(room, cx))
             .into_any_element()
     }
 }

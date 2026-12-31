@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use chrono::{DateTime, Local, Utc};
@@ -27,18 +28,16 @@ use roomia_core::{
 };
 use roomia_i18n::t;
 
-use super::{
-    super::{
-        RoomiaApp, hsla,
-        widgets::{
-            Fonts, Icon, button, chat,
-            composer::{Composer as Editor, ComposerEvent},
-            icon, modal_backdrop, modal_card, modal_title,
-        },
+use super::super::{
+    RoomiaApp, hsla, motion,
+    widgets::{
+        Fonts, Icon, button, chat,
+        composer::{Composer as Editor, ComposerEvent},
+        icon, modal_backdrop, modal_card, modal_title,
     },
 };
 use crate::{
-    state::{chat::ChatAuthor, line_input::LineInput, memory::thousands},
+    state::{chat::ChatAuthor, line_input::LineInput, meeting::ActiveView, memory::thousands},
     theme::{Color, Theme},
 };
 
@@ -109,6 +108,7 @@ struct Composer {
     /// Saved `(max_y, offset_y)` while prepending earlier rows so reading position stays put.
     anchor: Option<(f32, f32)>,
     opened_at_tail: bool,
+    entered_at: Option<Instant>,
     /// The live minutes show in place of the discussion.
     minutes: bool,
     /// The guest spending dialog is open.
@@ -226,7 +226,9 @@ fn tiny(
         .font_weight(FontWeight::NORMAL)
         .text_color(hsla(color))
         .hover(move |s| s.bg(hsla(hover)))
-        .when_some(glyph, |el, (glyph, size)| el.child(icon(glyph, size, color)))
+        .when_some(glyph, |el, (glyph, size)| {
+            el.child(icon(glyph, size, color))
+        })
         .child(label.into())
 }
 
@@ -504,6 +506,7 @@ fn ensure_composer(
             scroll: ScrollHandle::new(),
             anchor: None,
             opened_at_tail: false,
+            entered_at: None,
             minutes: false,
             spending: false,
         };
@@ -514,18 +517,26 @@ fn ensure_composer(
 }
 
 fn participant(meeting: &Meeting, speaker: Speaker) -> Option<Participant<'_>> {
+    agent_participant(meeting.leader(), &meeting.setup().guests, speaker)
+}
+
+fn agent_participant<'a>(
+    leader: Option<&'a Seat>,
+    guests: &'a [Guest],
+    speaker: Speaker,
+) -> Option<Participant<'a>> {
     match speaker {
         Speaker::Leader => {
             let role = t("meeting.setup_leader", "Leader");
             Some(Participant {
-                name: meeting.leader().map_or(role, |s| &s.account),
+                name: leader.map_or(role, |s| &s.account),
                 role,
-                seat: meeting.leader(),
+                seat: leader,
                 guest: None,
             })
         }
         Speaker::Guest(n) => {
-            let guest = meeting.setup().guests.iter().find(|g| g.seat == n)?;
+            let guest = guests.iter().find(|g| g.seat == n)?;
             Some(Participant {
                 name: &guest.runs_on.account,
                 role: &guest.role,
@@ -549,7 +560,7 @@ impl RoomiaApp {
         let key = (room.to_owned(), meeting.id().to_owned());
         ensure_composer(&key, &self.theme, &self.fonts, cx);
         let messages = discussion(meeting);
-        let (window, scroll, anchor, should_scroll_bottom, minutes) = {
+        let (window, scroll, anchor, should_scroll_bottom, minutes, entered_at) = {
             let composer = cx.default_global::<Composers>().0.get_mut(&key).unwrap();
             // The minutes do not move the discussion's handle, so they keep the window as it is.
             let at_bottom = !composer.minutes
@@ -558,6 +569,11 @@ impl RoomiaApp {
                         f32::from(composer.scroll.offset().y),
                         f32::from(composer.scroll.max_offset().y),
                     ));
+            if !at_bottom || composer.anchor.is_some() || messages.len() < composer.window.total {
+                composer.entered_at = None;
+            } else if composer.opened_at_tail && messages.len() > composer.window.total {
+                composer.entered_at = Some(Instant::now());
+            }
             composer.opened_at_tail = true;
             let anchor = composer.anchor.take();
             composer
@@ -569,6 +585,7 @@ impl RoomiaApp {
                 anchor,
                 anchor.is_none() && at_bottom,
                 composer.minutes,
+                composer.entered_at,
             )
         };
         let (start, hidden) = window.slice();
@@ -615,7 +632,16 @@ impl RoomiaApp {
                 round = Some(message.round);
                 column = column.child(round_rule(&self.theme, message.round));
             }
-            column = column.child(self.discussion_row(room, meeting, start + offset, message, cx));
+            let index = start + offset;
+            let mut row = self.discussion_row(room, meeting, index, message, cx);
+            if index + 1 == messages.len()
+                && let Some(at) = entered_at
+                && !cx.reduce_motion()
+                && motion::moving()
+            {
+                row = chat::entrance(row, at, motion::cue("message"), self.theme.backdrop(c.base));
+            }
+            column = column.child(row);
         }
         if meeting.round() > 0 && round != Some(meeting.round()) {
             column = column.child(round_rule(&self.theme, meeting.round()));
@@ -631,7 +657,7 @@ impl RoomiaApp {
                 t("meeting.live_conversation", "Conversation"),
             )
         } else {
-            (None, t("meeting.minutes", "Minutes"))
+            (Some((Icon::Book, 14.)), t("meeting.minutes", "Minutes"))
         };
         let toggle = tiny(&self.theme, "meeting-live-minutes", glyph, label, c.muted);
         let toggle = toggle.on_click(cx.listener(move |_, _, _, cx| {
@@ -686,7 +712,7 @@ impl RoomiaApp {
             let end = tiny(
                 &self.theme,
                 "meeting-end",
-                None,
+                Some((Icon::Stop, 14.)),
                 t("meeting.live_end", "End"),
                 c.bad,
             )
@@ -750,13 +776,6 @@ impl RoomiaApp {
                 pane = pane.child(self.meeting_floor(meeting));
             }
             pane = pane.child(self.meeting_composer(room, meeting, cx));
-        }
-        if let Some((path, id, speaker)) = &self.meetings.role
-            && path == room
-            && id == meeting.id()
-            && let Some(person) = participant(meeting, *speaker)
-        {
-            pane = pane.child(self.role_dialog(meeting, *speaker, person, cx));
         }
         if cx.global::<Composers>().0[&key].spending {
             pane = pane.child(self.spending_dialog(meeting, &key, cx));
@@ -837,7 +856,10 @@ impl RoomiaApp {
                     .map(|turn| turn.text.as_str())
             });
         let mut column = column
-            .child(heading(17., t("meeting.live_minutes_title", "Meeting minutes")))
+            .child(heading(
+                17.,
+                t("meeting.live_minutes_title", "Meeting minutes"),
+            ))
             .child(
                 section()
                     .child(heading(
@@ -1011,8 +1033,12 @@ impl RoomiaApp {
 
     /// The raised hands the leader is deciding on, one row each; `None` outside a review.
     fn hand_review(&self, room: &Path, meeting: &Meeting) -> Option<Div> {
-        let hands = meeting.hands_for_review();
-        if hands.is_empty() {
+        // Keep the decisions visible while an admitted guest has the floor.
+        let hands = meeting.hands();
+        if hands.is_empty()
+            || (!hands.iter().any(|hand| hand.state == HandState::Admitted)
+                && meeting.phase() != Some(Phase::Complete))
+        {
             return None;
         }
         let theme = &self.theme;
@@ -1049,7 +1075,14 @@ impl RoomiaApp {
             .text_size(px(13.))
             .text_color(hsla(c.text))
             .child(header);
-        Some(hands.into_iter().fold(card, |card, hand| {
+        // Hands carry a reason but no topic id. Only identical requests can be
+        // matched to an admitted request without guessing what the leader meant.
+        let admitted: HashSet<_> = hands
+            .iter()
+            .filter(|hand| hand.state == HandState::Admitted)
+            .map(|hand| hand.reason.trim())
+            .collect();
+        Some(hands.iter().fold(card, |card, hand| {
             let person = participant(meeting, Speaker::Guest(hand.seat));
             let agent = person
                 .as_ref()
@@ -1059,7 +1092,10 @@ impl RoomiaApp {
                 || guest_name(meeting, hand.seat),
                 |person| person.name.to_owned(),
             );
+            let covered =
+                hand.state != HandState::Admitted && admitted.contains(hand.reason.trim());
             let verdict = match hand.state {
+                _ if covered => Some(t("meeting.hands_state_covered", "Covered")),
                 HandState::Admitted => Some(t("meeting.hands_state_admitted", "Admitted")),
                 HandState::Deferred => Some(t("meeting.hands_state_held", "Held")),
                 HandState::Raised => None,
@@ -1075,14 +1111,22 @@ impl RoomiaApp {
                     .border_color(hsla(c.line))
                     .child(chat::avatar(theme, ChatAuthor::Agent, agent, 17., 17.))
                     .child(div().flex_none().font_weight(FontWeight::BOLD).child(name))
-                    .child(div().flex_1().min_w_0().line_clamp(2).child(hand.reason))
-                    .when_some(verdict, |el, verdict| {
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
+                            .child(hand.reason.clone()),
+                    )
+                    .when(covered, |el| {
                         el.child(
                             div()
-                                .flex_none()
                                 .text_color(hsla(c.muted))
-                                .child(verdict),
+                                .child(t("meeting.hands_lower", "Lower if covered")),
                         )
+                    })
+                    .when_some(verdict, |el, verdict| {
+                        el.child(div().flex_none().text_color(hsla(c.muted)).child(verdict))
                     }),
             )
         }))
@@ -1230,12 +1274,7 @@ impl RoomiaApp {
                 .mb(px(14.))
                 .child(editor)
                 .when_some(error, |el, error| {
-                    el.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(hsla(bad))
-                            .child(error),
-                    )
+                    el.child(div().text_size(px(12.)).text_color(hsla(bad)).child(error))
                 }),
         )
     }
@@ -1455,19 +1494,54 @@ impl RoomiaApp {
         chat::message_row(badge, sender, body, 11., 4.).flex_none()
     }
 
+    pub(super) fn planning_role(&self, room: &Path, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, id, speaker) = self.meetings.role.as_ref()?;
+        if path != room {
+            return None;
+        }
+        let (meeting, leader, guests) = match self.meetings.tab(room)?.active_view() {
+            ActiveView::Setup { slot, draft, .. } if slot == id.as_str() => {
+                (None, draft.leader.as_ref(), &draft.guests)
+            }
+            ActiveView::Live { meeting, .. } | ActiveView::Archive { meeting, .. }
+                if meeting.id() == id.as_str() =>
+            {
+                (Some(meeting), meeting.leader(), &meeting.setup().guests)
+            }
+            _ => return None,
+        };
+        let person = match speaker {
+            Speaker::Person => Participant {
+                name: t("leader_chat.you", "You"),
+                role: t("meeting.participants_person_role", "Participant"),
+                seat: None,
+                guest: None,
+            },
+            _ => agent_participant(leader, guests, *speaker)?,
+        };
+        Some(self.role_dialog(meeting, leader, *speaker, person, cx))
+    }
+
     fn role_dialog(
         &self,
-        meeting: &Meeting,
+        meeting: Option<&Meeting>,
+        leader: Option<&Seat>,
         speaker: Speaker,
         person: Participant<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let (subtitle, brief) = if let Some(guest) = person.guest {
-            let leader = meeting
-                .leader()
-                .map_or(t("meeting.setup_leader", "Leader"), |s| s.account.as_str());
+        let (subtitle, brief) = if speaker == Speaker::Person {
+            (
+                t("meeting.priority_seat", "Priority seat").to_owned(),
+                t(
+                    "meeting.priority_brief",
+                    "You can speak at any time. Your messages take priority and go straight into the minutes.",
+                ),
+            )
+        } else if let Some(guest) = person.guest {
+            let leader = leader.map_or(t("meeting.setup_leader", "Leader"), |s| s.account.as_str());
             (
                 t(
                     "meeting.chat_instructions",
@@ -1518,7 +1592,9 @@ impl RoomiaApp {
             let mut info = t("meeting.chat_model", "{model} · {effort} effort")
                 .replace("{model}", &model)
                 .replace("{effort}", &effort);
-            if let Some(usage) = meeting.token_usage().of(speaker).and_then(|s| s.exact()) {
+            if let Some(meeting) = meeting
+                && let Some(usage) = meeting.token_usage().of(speaker).and_then(|s| s.exact())
+            {
                 let count = usage.input_tokens.saturating_add(usage.output_tokens);
                 let tokens = if count == 1 {
                     t("meeting.chat_tokens_one", "{count} token")
