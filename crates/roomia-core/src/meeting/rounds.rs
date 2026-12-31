@@ -242,6 +242,11 @@ impl Meeting {
             self.round
         );
         self.expect_priority_answered()?;
+        ensure!(!self.has_pending_checks(), "a check still awaits a result");
+        ensure!(
+            self.hands_for_review().is_empty(),
+            "hands still await review"
+        );
         self.next_round(now)
     }
 
@@ -252,7 +257,10 @@ impl Meeting {
         if actor == Actor::Leader {
             self.expect_priority_answered()?;
         }
-        let incomplete = self.phase() != Some(Phase::Complete);
+        let incomplete = self.phase() != Some(Phase::Complete)
+            || self.has_pending_priority()
+            || self.has_pending_checks()
+            || !self.hands_for_review().is_empty();
         self.conclude(incomplete, now)?;
         Ok(incomplete)
     }
