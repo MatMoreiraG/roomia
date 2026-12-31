@@ -12,3 +12,4 @@ summary: Gemini via Antigravity: ~10k tokens of fixed overhead per call (about 1
 - Do not keep agy open in a terminal while roomia calls it: both use the same login and the call hangs with no usage counted until the terminal session is closed.
 - Never touch its login. Never use it as a raw model proxy.
 - A senior call takes `expected_shell` or `shell_free`. agy cannot run as junior, so a senior call without either stays senior and the reply says no list was given. Its shell commands are not seen, so nothing is recorded.
+- Writes: a senior writing call works in the job's checkout (the shared workspace with `worktrees = false`). A headless intern has no tools, so it writes no file.

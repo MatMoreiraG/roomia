@@ -288,7 +288,10 @@ pub fn parse(text: &str) -> HardwareConfig {
         Ok(table) => table,
         Err(error) => {
             let mut config = HardwareConfig::default();
-            config.warnings.push(syntax_warning(text, &error));
+            config.warnings.push(format!(
+                "{}; file ignored, using the built-in defaults",
+                syntax_warning(text, &error)
+            ));
             return config;
         }
     };
@@ -397,10 +400,16 @@ pub fn parse(text: &str) -> HardwareConfig {
 }
 
 /// Loads the file at `path`. A missing file returns the defaults with no warnings; any
-/// other read error returns the defaults plus one warning.
+/// other read error returns the defaults plus one warning. Every warning names the file.
 pub fn load(path: &Path) -> HardwareConfig {
     match fs::read_to_string(path) {
-        Ok(text) => parse(&text),
+        Ok(text) => {
+            let mut config = parse(&text);
+            for warning in &mut config.warnings {
+                *warning = format!("{}: {warning}", path.display());
+            }
+            config
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HardwareConfig::default(),
         Err(error) => {
             let mut config = HardwareConfig::default();
@@ -1182,6 +1191,26 @@ mod tests {
         assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
         assert!(
             config.warnings[0].contains("line 2"),
+            "{:?}",
+            config.warnings
+        );
+        let expected = HardwareConfig {
+            warnings: config.warnings.clone(),
+            ..Default::default()
+        };
+        assert_eq!(config, expected);
+    }
+
+    #[test]
+    fn a_broken_file_is_the_defaults_and_the_warning_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware.toml");
+        fs::write(&path, "level = [broken\n").unwrap();
+        let config = load(&path);
+        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+        assert!(
+            config.warnings[0].starts_with(&format!("{}: line 1: ", path.display()))
+                && config.warnings[0].contains("file ignored"),
             "{:?}",
             config.warnings
         );
