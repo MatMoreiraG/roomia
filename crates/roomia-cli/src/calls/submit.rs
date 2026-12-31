@@ -215,7 +215,9 @@ pub fn worker_call(
 fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Value> {
     let id = started["id"].as_str().context("submitted job has no ID")?;
     let selector = format!("id {id}");
-    let finished = jobs.wait_finish(&selector, None)?;
+    // A worker timeout returns before any result read or acknowledgement. The detached
+    // runner keeps its job and the backlog can move on to the next task.
+    let finished = jobs.wait_finish(&selector, roomia_core::worker::job_wait_timeout())?;
     if matches!(
         finished["status"].as_str(),
         Some("done" | "blocked" | "review")

@@ -1,4 +1,8 @@
 use super::*;
+use roomia_i18n::t;
+use std::time::Instant;
+
+const PARENT_WAIT_CAP: Duration = Duration::from_secs(3600);
 
 pub(super) type ResolveConflict<'a> = dyn Fn(&Room, &str, &MergePolicy, &str) -> Result<()> + 'a;
 
@@ -15,7 +19,15 @@ pub(super) fn process_with(
         id,
         own: true,
     };
-    match queue_and_run(room, jobs, id, &mut pending, &log, &cancel, resolve) {
+    match queue_and_run(
+        room,
+        jobs,
+        &mut pending,
+        &log,
+        &cancel,
+        resolve,
+        Instant::now() + PARENT_WAIT_CAP,
+    ) {
         Ok(outcome) => outcome,
         // The recovery of this job's dead process can land the work and remove the checkout
         // before a retry is queued. The landing stands; the missing checkout is no failure.
@@ -28,12 +40,13 @@ pub(super) fn process_with(
 fn queue_and_run(
     room: &Room,
     jobs: &Jobs,
-    id: &str,
     pending: &mut PendingMerge,
     log: &MergeLog,
     cancel: &Cancel<'_>,
     resolve: &ResolveConflict<'_>,
+    parent_deadline: Instant,
 ) -> Result<MergeOutcome> {
+    let id = cancel.id;
     ensure!(valid_id(id), "invalid job id {id:?}");
     let queue = loop {
         if asks_for_review(room, jobs, id, &pending.worktree)?
@@ -54,8 +67,12 @@ fn queue_and_run(
             let outcome = finish_unchanged(room, jobs, id, pending, log, cancel);
             return Ok(finish(jobs, log, pending, cancel, outcome, false));
         }
-        match wait_parents(room, jobs, &pending.worktree, log, cancel)? {
+        match wait_parents(room, jobs, &pending.worktree, log, cancel, parent_deadline)? {
             Parents::Landed => break queue,
+            Parents::TimedOut(reason) => {
+                let outcome = MergeOutcome::new(MergeState::Parked, reason);
+                return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+            }
             Parents::Stopped => {
                 if let Some(outcome) = jobs.finished_landing(id) {
                     return Ok(outcome);
@@ -206,6 +223,7 @@ enum Parents {
     Landed,
     /// The job itself was cancelled or closed.
     Stopped,
+    TimedOut(String),
     /// None of those missing on the room branch will land as the job knew it.
     Ended {
         /// The room commit that showed it.
@@ -217,14 +235,14 @@ enum Parents {
 
 /// Waits until the room branch holds the work of every pending job this one started from (#350),
 /// or until each one still missing has ended, with the reason in the job's phase. The job has no
-/// queue entry meanwhile, so it holds nobody back. There is no time limit: a parent that is
-/// blocked or parked can still be fixed or retried.
+/// queue entry meanwhile. At the deadline it parks with its original sealed commit.
 fn wait_parents(
     room: &Room,
     jobs: &Jobs,
     worktree: &Worktree,
     log: &MergeLog,
     cancel: &Cancel<'_>,
+    deadline: Instant,
 ) -> Result<Parents> {
     let parents = worktree.parents();
     if parents.is_empty() {
@@ -291,12 +309,19 @@ fn wait_parents(
         } else {
             format!("waiting for the room checkout to be on {target} again")
         };
+        if Instant::now() >= deadline {
+            let _ = jobs.set_parent_wait(cancel.id, None);
+            return Ok(Parents::TimedOut(t(
+                "merge.parent_wait_timeout",
+                "Timed out {reason}. The job is parked with its commit saved. Retry the merge when ready.",
+            ).replace("{reason}", &reason)));
+        }
         if shown.as_ref() != Some(&reason) {
             let _ = jobs.set_parent_wait(cancel.id, Some(&reason));
             log.line(&reason);
             shown = Some(reason);
         }
-        thread::sleep(PARENT_POLL);
+        thread::sleep(PARENT_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -632,3 +657,50 @@ pub(super) fn finish_saved(
 #[cfg(test)]
 #[cfg(unix)]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[test]
+fn parent_deadline_parks_the_child_with_its_sealed_commit() -> Result<()> {
+    use super::test_support::{Config, Fixture};
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "parent",
+        |id| {
+            let parent = fx.pending(id, "seed", "changed")?;
+            let parents = [Parent {
+                job: id.into(),
+                commit: parent.head,
+                base: fx.base.clone(),
+            }];
+            let child = Worktree::create_with(&fx.room, "child", None, &parents)?;
+            fs::write(child.path.join("own.txt"), "child")?;
+            let head = child.seal("child", &["own.txt".into()])?;
+            let mut pending = PendingMerge::new(child, head.clone());
+            let log = MergeLog::new(&fx.room, "child");
+            let cancel = Cancel {
+                room: fx.room.path(),
+                id: "child",
+                own: true,
+            };
+            let outcome = queue_and_run(
+                &fx.room,
+                &jobs,
+                &mut pending,
+                &log,
+                &cancel,
+                &|_, _, _, _| unreachable!(),
+                Instant::now(),
+            )?;
+            assert_eq!(outcome.state, MergeState::Parked);
+            assert!(outcome.reason.unwrap().contains(id));
+            assert_eq!(outcome.head.as_ref(), Some(&head));
+            assert_eq!(pending.worktree.sealed_head()?, head);
+            assert_eq!(fx.head()?, fx.base);
+            Ok(())
+        },
+        |_| json!({"text":"done"}),
+    )
+}

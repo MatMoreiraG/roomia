@@ -892,7 +892,17 @@ impl Jobs {
             Status::Queued | Status::Running | Status::Waiting | Status::Handoff => {
                 ParentState::Open("its agent is changing it")
             }
-            Status::Blocked if job.dismissed.is_none() => ParentState::Open("it is blocked"),
+            Status::Blocked if job.dismissed.is_none() => {
+                if job
+                    .merge
+                    .as_ref()
+                    .is_some_and(|merge| merge["state"] == "parked")
+                {
+                    ended(roomia_i18n::t("merge.parent_parked", "it was parked"))
+                } else {
+                    ParentState::Open("it is blocked")
+                }
+            }
             _ if job.error.as_deref() == Some(CANCELLED_ERROR) => ended("it was cancelled"),
             _ if job.dismissed.is_some() => ended("the leader dismissed it"),
             _ => ended("it ended without landing"),
@@ -939,6 +949,29 @@ impl Jobs {
 mod tests {
     use super::*;
     use crate::thread::{Author, DeliveryState, NewTurn, OperationId};
+
+    #[test]
+    fn only_parked_merges_end_an_undismissed_blocked_parent_wait() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "h0001", 1)?;
+        let parent = Parent {
+            job: "h0001".into(),
+            base: "base".into(),
+            commit: "head".into(),
+        };
+        assert!(matches!(jobs.parent_state(&parent), ParentState::Open(_)));
+        let mut job = jobs.read(&parent.job)?;
+        job.merge = Some(json!({"state":"parked"}));
+        jobs.save(&job)?;
+        assert!(matches!(
+            jobs.parent_state(&parent),
+            ParentState::Ended { landed: None, .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn session_thread_includes_later_jobs_and_only_their_threads() -> Result<()> {
