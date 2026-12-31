@@ -348,7 +348,6 @@ pub(super) fn call_tool(
             Ok(json!({"ok": true}))
         }
         "open_command" => Ok(json!(open_command(cx.string("agent")?, room)?)),
-        "profile_change" => tool_profile_change(cx),
         "session_note" => tool_session_note(cx),
         "vault_find" => Ok(json!(vault::find(room, cx.string("term")?)?)),
         "vault_log" => tool_vault_log(cx),
