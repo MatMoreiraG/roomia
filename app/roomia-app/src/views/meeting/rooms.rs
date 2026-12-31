@@ -8,9 +8,9 @@ use std::{
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent,
-    LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, SharedString,
-    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
+    AnyElement, App, Context, Div, FontWeight, Global, InteractiveElement, IntoElement,
+    KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle,
+    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, relative,
 };
 use roomia_core::meeting::{
@@ -34,13 +34,25 @@ use crate::{
 const RAIL_WIDTH_FRACTION: f32 = 0.20;
 const RAIL_MIN_WIDTH: f32 = 124.0;
 const OVERVIEW_MAX_WIDTH: f32 = 800.0;
-const RECENT_PAGE: usize = 20;
+const ROW_TEXT_MIN_WIDTH: f32 = 160.0;
+const PAGE_ROWS: usize = 20;
+/// The overview lists shown in pages, by the name used in their keys.
+const RECENT: &str = "recent";
+const DAMAGED: &str = "damaged";
 
-/// The page of recent minutes shown for each workspace room, from 0.
+/// The page shown of each paged overview list of a workspace room, from 0.
 #[derive(Default)]
-struct RecentPages(HashMap<PathBuf, usize>);
+struct ListPages(HashMap<(PathBuf, &'static str), usize>);
 
-impl Global for RecentPages {}
+impl Global for ListPages {}
+
+/// The page to show of a list with `count` rows: the chosen one, or the last if the list shrank.
+fn list_page(room: &Path, list: &'static str, count: usize, cx: &App) -> usize {
+    cx.try_global::<ListPages>()
+        .and_then(|pages| pages.0.get(&(room.to_owned(), list)).copied())
+        .unwrap_or(0)
+        .min(count.saturating_sub(1) / PAGE_ROWS)
+}
 
 impl RoomiaApp {
     /// Renders the Planning room rail on the left and the active Planning page on the right.
@@ -509,7 +521,7 @@ impl RoomiaApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(s.text_title))
+                    .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
                     .overflow_hidden()
@@ -532,7 +544,7 @@ impl RoomiaApp {
         let loaded = tab.is_loaded();
         if !loaded {
             header = div()
-                .text_size(px(s.text_title))
+                .text_size(px(s.h2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla(c.text))
                 .child(words::rooms_title());
@@ -547,6 +559,9 @@ impl RoomiaApp {
                     words::new_meeting(),
                     true,
                 )
+                // The label is already in the button, so the icon is added after and shown first.
+                .flex_row_reverse()
+                .child(icon(Icon::Plus, 15., c.button_text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(tab) = this.meetings.tab_mut(&room_path)
                         && tab.select_first_empty_slot().is_some()
@@ -665,14 +680,9 @@ impl RoomiaApp {
             recent_section = recent_section.child(note(theme, words::no_recent_minutes()));
         } else {
             let count = recent.len();
-            let page = cx
-                .try_global::<RecentPages>()
-                .and_then(|pages| pages.0.get(room).copied())
-                .unwrap_or(0)
-                .min((count - 1) / RECENT_PAGE);
-            let first = page * RECENT_PAGE;
-            let last = count.min(first + RECENT_PAGE);
-            for (index, meeting) in recent.into_iter().enumerate().take(last).skip(first) {
+            let page = list_page(room, RECENT, count, cx);
+            let rows = recent.into_iter().enumerate();
+            for (index, meeting) in rows.skip(page * PAGE_ROWS).take(PAGE_ROWS) {
                 let meta = match meeting.slot() {
                     Some(slot_name) => words::slot_ended(slot_name),
                     None => words::ended().to_owned(),
@@ -696,32 +706,9 @@ impl RoomiaApp {
                     })),
                 );
             }
-            if count > RECENT_PAGE {
-                let newer = self.recent_page_button(
-                    room,
-                    "planning-recent-newer",
-                    words::newer(),
-                    page.checked_sub(1),
-                    cx,
-                );
-                let older = self.recent_page_button(
-                    room,
-                    "planning-recent-older",
-                    words::older(),
-                    (last < count).then_some(page + 1),
-                    cx,
-                );
-                recent_section = recent_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(s.pad_small))
-                        .child(newer)
-                        .child(note(theme, words::page_range(first + 1, last, count)))
-                        .child(older),
-                );
-            }
+            let labels = [words::newer(), words::older()];
+            recent_section =
+                recent_section.children(self.list_pager(room, RECENT, labels, page, count, cx));
         }
 
         let mut content = div()
@@ -734,13 +721,42 @@ impl RoomiaApp {
             .flex_col()
             .child(header);
 
-        for error in [tab.load_error(), tab.room_warning()].into_iter().flatten() {
+        if let Some(error) = tab.load_error() {
+            let room_path = room.to_owned();
+            content = content.child(
+                div()
+                    .pt(px(s.pad_small))
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.bad))
+                            .child(error.to_owned()),
+                    )
+                    .child(
+                        button(
+                            theme,
+                            SharedString::from(format!("planning-retry-{}", room.display())),
+                            words::retry(),
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_planning(&room_path, cx);
+                        })),
+                    ),
+            );
+        }
+        if let Some(warning) = tab.room_warning() {
             content = content.child(
                 div()
                     .pt(px(s.pad_small))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
-                    .child(error.to_owned()),
+                    .child(warning.to_owned()),
             );
         }
 
@@ -761,7 +777,9 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(words::damaged_records(damaged.len())),
             );
-            for record in damaged {
+            let count = damaged.len();
+            let page = list_page(room, DAMAGED, count, cx);
+            for record in damaged.into_iter().skip(page * PAGE_ROWS).take(PAGE_ROWS) {
                 let problems = if record.problems.is_empty() {
                     words::unreadable().to_owned()
                 } else {
@@ -789,6 +807,8 @@ impl RoomiaApp {
                         ),
                 );
             }
+            let labels = [words::previous(), words::next()];
+            section = section.children(self.list_pager(room, DAMAGED, labels, page, count, cx));
             content = content.child(section);
         }
 
@@ -805,11 +825,45 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// A button that shows page `target` of the recent minutes, disabled without one.
-    fn recent_page_button(
+    /// The page buttons and row range under a list of `count` rows, or nothing if one page holds
+    /// them all. `labels` name the page before and the page after.
+    fn list_pager(
         &self,
         room: &Path,
-        id: &str,
+        list: &'static str,
+        labels: [&'static str; 2],
+        page: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if count <= PAGE_ROWS {
+            return None;
+        }
+        let theme = &self.theme;
+        let first = page * PAGE_ROWS;
+        let last = count.min(first + PAGE_ROWS);
+        let [before, after] = labels;
+        let before = self.page_button(room, list, "before", before, page.checked_sub(1), cx);
+        let next_page = (last < count).then_some(page + 1);
+        let after = self.page_button(room, list, "after", after, next_page, cx);
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme.sizes.pad_small))
+                .child(before)
+                .child(note(theme, words::page_range(first + 1, last, count)))
+                .child(after),
+        )
+    }
+
+    /// A button that shows page `target` of `list`, disabled without one.
+    fn page_button(
+        &self,
+        room: &Path,
+        list: &'static str,
+        side: &str,
         label: &'static str,
         target: Option<usize>,
         cx: &mut Context<Self>,
@@ -817,18 +871,18 @@ impl RoomiaApp {
         let theme = &self.theme;
         let element = button(
             theme,
-            SharedString::from(format!("{id}-{}", room.display())),
+            SharedString::from(format!("planning-{list}-{side}-{}", room.display())),
             label,
             false,
         );
         let Some(target) = target else {
             return disabled(element, theme, false);
         };
-        let room = room.to_owned();
+        let key = (room.to_owned(), list);
         element.on_click(cx.listener(move |_, _, _, cx| {
-            cx.default_global::<RecentPages>()
+            cx.default_global::<ListPages>()
                 .0
-                .insert(room.clone(), target);
+                .insert(key.clone(), target);
             cx.notify();
         }))
     }
@@ -903,9 +957,14 @@ impl RoomiaApp {
             .leader()
             .into_iter()
             .chain(meeting.setup().guests.iter().map(|guest| &guest.runs_on));
+        // On a narrow row the icons that do not fit wrap out of sight, so that the topic keeps
+        // its room.
         let attendees = div()
-            .flex_none()
+            .min_w_0()
+            .h(px(17.))
+            .overflow_hidden()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(9.))
             .children(seats.map(|seat| {
@@ -926,7 +985,7 @@ impl RoomiaApp {
 
         let mut body = div()
             .flex_1()
-            .min_w_0()
+            .min_w(px(ROW_TEXT_MIN_WIDTH))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -1019,14 +1078,14 @@ fn status_dot(color: Color) -> Div {
         .bg(hsla(color))
 }
 
-enum PlanningIcon {
+pub(super) enum PlanningIcon {
     Grid,
     Book,
     Chat,
     Right,
 }
 
-fn planning_icon(kind: PlanningIcon, size: f32, color: Color) -> impl IntoElement {
+pub(super) fn planning_icon(kind: PlanningIcon, size: f32, color: Color) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -1219,6 +1278,15 @@ mod words {
     }
     pub fn older() -> &'static str {
         t("meeting.recent_older", "Older")
+    }
+    pub fn previous() -> &'static str {
+        t("meeting.damaged_previous", "Previous")
+    }
+    pub fn next() -> &'static str {
+        t("meeting.damaged_next", "Next")
+    }
+    pub fn retry() -> &'static str {
+        t("meeting.rooms_retry", "Retry")
     }
     pub fn page_range(first: usize, last: usize, total: usize) -> String {
         t("meeting.recent_range", "{first}–{last} of {total}")
