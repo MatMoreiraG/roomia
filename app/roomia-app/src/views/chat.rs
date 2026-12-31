@@ -2113,6 +2113,7 @@ impl RoomiaApp {
             || !matches!(self.closing, Closing::Open)
             || self.login.is_some()
             || self.takeover.is_some()
+            || self.usage.is_some()
     }
 
     /// The chat opened from the Leader tab, shown in the raised chairs dock instead of over

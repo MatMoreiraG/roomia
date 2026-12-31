@@ -35,6 +35,7 @@ pub mod settings_controls;
 mod settings_models;
 mod sidebar;
 mod terminal;
+mod usage;
 mod widgets;
 mod wiki_parts;
 
@@ -533,6 +534,8 @@ pub struct RoomiaApp {
     room_menu_focus: gpui::FocusHandle,
     /// The Sign in screen while it is open (`login`).
     login: Option<login::LoginScreen>,
+    /// The Usage screen while it is open (`usage`).
+    usage: Option<usage::UsagePanel>,
     /// "Resume here and end the other" in progress.
     takeover: Option<existing::Takeover>,
     /// Call approval requests that leaders' calls wait on (`views::approvals`).
@@ -810,6 +813,7 @@ impl RoomiaApp {
             new_room_focus: cx.focus_handle(),
             room_menu_focus: cx.focus_handle(),
             login: None,
+            usage: None,
             takeover: None,
             approvals: Default::default(),
             crash_notice,
@@ -2805,7 +2809,12 @@ impl Render for RoomiaApp {
         let overlay_above_settings = self.has_overlay_above_settings();
         let room_menu_focused =
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
-        if self.focus_pending && !room_menu_focused && !self.free_tokens_open {
+        // Like the free tokens dialog, the Usage screen keeps the keyboard until it closes.
+        if self.focus_pending
+            && !room_menu_focused
+            && !self.free_tokens_open
+            && self.usage.is_none()
+        {
             match settings::resolve_app_focus(
                 overlay_above_settings,
                 self.settings_overlay.is_some(),
@@ -2914,6 +2923,7 @@ impl Render for RoomiaApp {
                     .then(|| self.vault_dialog(cx))
                     .flatten(),
             )
+            .children(self.usage_overlay(cx))
             .children(self.settings_overlay(cx))
             .children(self.login_overlay(cx))
             .children(self.bottom_notices_overlay(cx))

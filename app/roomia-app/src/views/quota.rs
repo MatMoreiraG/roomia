@@ -777,7 +777,7 @@ impl RoomiaApp {
     }
 }
 
-fn window_name(reading: &QuotaWindow) -> String {
+pub(super) fn window_name(reading: &QuotaWindow) -> String {
     match reading.name.as_str() {
         "5 h" => text::five_hours().to_owned(),
         "Weekly" => text::week().to_owned(),

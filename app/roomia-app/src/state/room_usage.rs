@@ -95,7 +95,7 @@ fn usage_of(
 }
 
 /// A job counts for a window when its start or its finish is at or after the window's start.
-fn in_window(job: &view::JobView, start: DateTime<Utc>) -> bool {
+pub(super) fn in_window(job: &view::JobView, start: DateTime<Utc>) -> bool {
     job.started >= start || job.finished.is_some_and(|finished| finished >= start)
 }
 
