@@ -235,11 +235,11 @@ fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
     fs::write(
         &codex,
         r#"#!/bin/sh
-test "$CODEX_HOME" = "$HOME/codex2" || exit 2
 test -z "$OPENAI_API_KEY" || exit 3
 if [ "$1" = "login" ]; then
     printf 'login\n' > "$CODEX_HOME/config.toml"
 else
+    test "$CODEX_HOME" = "$HOME/codex2" || exit 2
     printf 'call\n' >> "$CODEX_HOME/config.toml"
     printf '%s\n' '{"type":"thread.started","thread_id":"second-codex"}'
     printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
@@ -250,11 +250,11 @@ fi
     fs::write(
         &claude,
         r#"#!/bin/sh
-test "$CLAUDE_CONFIG_DIR" = "$HOME/claude2" || exit 2
 test -z "$CLAUDE_CODE_OAUTH_TOKEN" || exit 3
 if [ "$1" = "auth" ]; then
     printf 'login\n' > "$CLAUDE_CONFIG_DIR/settings.json"
 else
+    test "$CLAUDE_CONFIG_DIR" = "$HOME/claude2" || exit 2
     printf 'call\n' >> "$CLAUDE_CONFIG_DIR/settings.json"
     printf '%s\n' '{"type":"result","session_id":"second-claude","result":"ok"}'
 fi
@@ -543,10 +543,22 @@ fn open_refuses_claude_and_codex_agent_sessions_in_a_user_terminal() -> Result<(
     let home = fixture.path();
     let room = Room::init(home.join("room"))?;
     write_quota_fixture(&room, home, 50)?;
-    for agent in ["claude", "codex"] {
+    let routing = room.path().join("routing.toml");
+    let mut settings = fs::read_to_string(&routing)?;
+    for (agent, alias) in [("claude", "writer"), ("codex", "reader")] {
+        fs::create_dir(home.join(alias))?;
+        fs::write(home.join(alias).join(".env"), "untrusted")?;
+        settings.push_str(&format!(
+            "[{alias}]\nadapter = '{agent}'\nconfig_dir = '~/{alias}'\n"
+        ));
+        write_fixture_script(&home.join(agent), "#!/bin/sh\n: > \"$HOME/launched\"\n")?;
+    }
+    fs::write(routing, settings)?;
+    for agent in ["claude", "codex", "writer", "reader"] {
         room.set_session(agent, "fixture")?;
         let output = terminal_output(cli(&room, home).args(["open", agent, "--run"]))?;
         assert!(!output.status.success());
+        assert!(!home.join("launched").exists(), "{agent}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
             stderr.contains(&format!("roomia call {agent} \"...\" --continue JOB")),
