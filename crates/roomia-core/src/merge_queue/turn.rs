@@ -1,4 +1,21 @@
+use std::time::Instant;
+
 use super::*;
+
+/// The first entry, when its recovery left it in the queue.
+struct Held {
+    path: PathBuf,
+    tries: u32,
+    since: Instant,
+}
+
+impl Held {
+    /// Whether it is too early to recover `head` again. The pause doubles with each try, up to
+    /// about 13 s: what holds the entry can be a file that somebody has to repair.
+    fn pauses(&self, head: &Path) -> bool {
+        self.path == head && self.since.elapsed() < POLL * (1_u32 << self.tries.min(8))
+    }
+}
 
 /// How the wait for the turn ended.
 pub(super) enum Waited {
@@ -30,6 +47,9 @@ pub(super) fn wait_turn(
     };
     let mut behind = None;
     let mut recovered_repairs = false;
+    let mut held: Option<Held> = None;
+    // The entry whose room could not be located, once the merge log says so.
+    let mut unplaced: Option<PathBuf> = None;
     loop {
         let state = match read_entry(mine) {
             // A landing is recorded before the entry goes.
@@ -102,16 +122,50 @@ pub(super) fn wait_turn(
                             {
                                 break;
                             }
-                            Err(_) => {
+                            Err(_) if entry.room.is_gone(head) => {
                                 // A vanished room with no live runner must not stall the FIFO.
                                 queue.remove(head)?;
                                 continue;
                             }
+                            // The room may be back later, and its job still needs an outcome.
+                            Err(error) => {
+                                if unplaced.as_ref() != Some(head) {
+                                    MergeLog::new(room, cancel.id).line(format!(
+                                        "waiting behind job {}, whose process died: its room \
+                                         cannot be located: {error:#}",
+                                        entry.id
+                                    ));
+                                    unplaced = Some(head.clone());
+                                }
+                                break;
+                            }
                         };
-                        if entry.holder_alive(&location) {
+                        if entry.holder_alive(&location)
+                            || held.as_ref().is_some_and(|held| held.pauses(head))
+                        {
                             break;
                         }
+                        let id = entry.id.clone();
                         recover(queue, &turn, head, entry, &location)?;
+                        if head.try_exists()? {
+                            let tries = held
+                                .take()
+                                .filter(|held| held.path == *head)
+                                .map_or(1, |held| held.tries.saturating_add(1));
+                            // A split of its batch also leaves an entry, but only a few times.
+                            if tries == 4 {
+                                MergeLog::new(room, cancel.id).line(format!(
+                                    "waiting behind job {id}, whose process died and cannot be \
+                                     finished yet; its merge log says why"
+                                ));
+                            }
+                            held = Some(Held {
+                                path: head.clone(),
+                                tries,
+                                since: Instant::now(),
+                            });
+                            break;
+                        }
                     }
                 }
                 if cancel.requested() {
@@ -208,38 +262,157 @@ pub(super) fn landed_before_death(unverified: Option<&str>) -> MergeOutcome {
 }
 
 /// Finishes the head entry of a process that died (section (e) of the design). Called with the
-/// turn held. The entry is gone afterwards; the outcome is recorded on that job.
+/// turn held. The entry goes once the outcome is recorded on that job, or when its room is gone. It
+/// stays while neither is so, and after a split of its batch. An error of the recovery is an outcome
+/// of the dead job, not of the one that waits behind it.
 pub(super) fn recover(
     queue: &Queue,
     turn: &Turn,
     path: &Path,
-    mut entry: Entry,
+    entry: Entry,
     location: &Path,
 ) -> Result<()> {
-    let mut guard = EntryGuard {
-        queue,
-        path: path.to_owned(),
-        keep: false,
+    let room = match Room::open(location) {
+        Ok(room) => room,
+        // Without its room there is nobody to report to.
+        Err(_) if no_room_at(location) => return queue.remove(path),
+        Err(error) => {
+            MergeLog::at(location, &entry.id).line(format!(
+                "the queue process {} died, and the room cannot be opened to finish this job: \
+                 {error:#}; its queue entry stays",
+                entry.pid
+            ));
+            return Ok(());
+        }
     };
-    // Without its room there is nobody to report to.
-    let Ok(room) = Room::open(location) else {
-        return Ok(());
-    };
-    queue.verify_room(&room)?;
+    // No job can have such an id, so there is no record either.
     if !valid_id(&entry.id) {
-        return Ok(());
+        return queue.remove(path);
     }
-    let id = entry.id.clone();
-    let log = MergeLog::new(&room, &id);
-    let jobs = Jobs::new(&room);
-    // A previous queue entry may survive a crash between requesting another review and
-    // removing the entry. Its recovery must not take over a later approval.
-    if jobs.waiting_for_review(&id)
+    let dead = entry.clone();
+    let settled = recover_dead(queue, turn, path, entry, &room)
+        .unwrap_or_else(|error| block_dead(&room, &dead, &error));
+    if settled {
+        return queue.remove(path);
+    }
+    // An entry that still names this process would look alive, and the queue would wait for it.
+    // The boot stays this one, so that a reboot excuses only one more run.
+    let pid = process::id();
+    queue.rewrite(path, |entry| {
+        if entry.pid != pid {
+            return false;
+        }
+        (entry.pid, entry.birth) = (dead.pid, dead.birth);
+        true
+    })?;
+    Ok(())
+}
+
+/// Refuses a job record that exists but cannot be read: it could not take an outcome, and it does
+/// not say whether the job was approved, closed or retried.
+fn ensure_readable_record(jobs: &Jobs, id: &str) -> Result<()> {
+    match fs::read(jobs.path(id, "json")?) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map(drop)
+            .with_context(|| format!("the record of job {id} is not valid")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("reading the record of job {id}")),
+    }
+}
+
+/// Whether the job waits for a review, or got another approval than the one it was queued with.
+/// Its entry then says nothing any more.
+fn reviewed_since(jobs: &Jobs, entry: &Entry) -> bool {
+    jobs.waiting_for_review(&entry.id)
         || entry
             .approved_at
-            .is_some_and(|at| jobs.review_approved_at(&id) != Some(at))
+            .is_some_and(|at| jobs.review_approved_at(&entry.id) != Some(at))
+}
+
+/// Records what a recovery found on the job. Returns whether the job holds it now, or has no
+/// record left to hold it.
+fn save_recovered(
+    room: &Room,
+    jobs: &Jobs,
+    log: &MergeLog,
+    id: &str,
+    outcome: &MergeOutcome,
+) -> bool {
+    log.line(format!(
+        "recovered outcome: {}{}",
+        outcome.state.as_str(),
+        outcome
+            .reason
+            .as_deref()
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default()
+    ));
+    let saved = jobs.record_merge(id, outcome.to_value());
+    if let Err(error) = &saved {
+        log.line(format!(
+            "could not record the outcome on the job: {error:#}"
+        ));
+    }
+    crate::workspace::build_cache::release(room, id);
+    saved.is_ok() || record_is_gone(jobs, id)
+}
+
+/// Blocks the dead job whose recovery ended with `error`, unless its record already says how it
+/// goes on. Returns whether its entry can go.
+fn block_dead(room: &Room, dead: &Entry, error: &anyhow::Error) -> bool {
+    let id = &dead.id;
+    let jobs = Jobs::new(room);
+    let log = MergeLog::new(room, id);
+    log.line(format!("the recovery failed: {error:#}"));
+    if ensure_readable_record(&jobs, id).is_err() {
+        return false;
+    }
+    if reviewed_since(&jobs, dead)
+        || jobs.merge_taken_over(id, dead.pid, dead.birth)
+        || jobs::closed_record(room.path(), id)
+        || jobs
+            .recorded_landing(id)
+            .is_some_and(|done| done.head.as_deref() == Some(dead.head.as_str()))
     {
-        return Ok(());
+        return true;
+    }
+    let mut reason = format!("the merge queue process died and its recovery failed: {error:#}");
+    if dead.state == EntryState::Landing {
+        reason.push_str(&format!(
+            ". The process was landing the job: look for commit {} on the room branch before a \
+             retry",
+            dead.head
+        ));
+    }
+    let mut outcome = MergeOutcome::new(MergeState::Blocked, reason);
+    outcome.recovered = true;
+    outcome.head = Some(dead.head.clone());
+    outcome.source = dead.source.clone();
+    outcome.recovery = Worktree::load(room, id)
+        .ok()
+        .map(|worktree| worktree.recovery());
+    outcome.log = Some(log.path.clone());
+    save_recovered(room, &jobs, &log, id, &outcome)
+}
+
+/// The work of [`recover`] in the opened room. Returns whether the entry can go: the job's record
+/// says how it ended or goes on. After false the entry stays for the next look at the queue.
+fn recover_dead(
+    queue: &Queue,
+    turn: &Turn,
+    path: &Path,
+    mut entry: Entry,
+    room: &Room,
+) -> Result<bool> {
+    let id = entry.id.clone();
+    let log = MergeLog::new(room, &id);
+    let jobs = Jobs::new(room);
+    ensure_readable_record(&jobs, &id)?;
+    queue.verify_room(room)?;
+    // A previous queue entry may survive a crash between requesting another review and
+    // removing the entry. Its recovery must not take over a later approval.
+    if reviewed_since(&jobs, &entry) {
+        return Ok(true);
     }
     // A reboot stops every queue process. That says nothing about this job, so it costs it no
     // recovery.
@@ -259,21 +432,7 @@ pub(super) fn recover(
     ));
     let record = |mut outcome: MergeOutcome| {
         outcome.source = entry.source.clone();
-        log.line(format!(
-            "recovered outcome: {}{}",
-            outcome.state.as_str(),
-            outcome
-                .reason
-                .as_deref()
-                .map(|reason| format!(": {reason}"))
-                .unwrap_or_default()
-        ));
-        if let Err(error) = jobs.record_merge(&id, outcome.to_value()) {
-            log.line(format!(
-                "could not record the outcome on the job: {error:#}"
-            ));
-        }
-        crate::workspace::build_cache::release(&room, &id);
+        save_recovered(room, &jobs, &log, &id, &outcome)
     };
     // `roomia merge retry` has an entry of its own behind this one. Running both would test the
     // job twice, and the second would find its checkout gone.
@@ -283,13 +442,13 @@ pub(super) fn recover(
     let closed = jobs::closed_record(room.path(), &id);
     let drop_closed = || {
         log.line("dropped the dead entry; the leader already closed or dismissed this job");
-        crate::workspace::build_cache::release(&room, &id);
+        crate::workspace::build_cache::release(room, &id);
     };
 
     if entry.state == EntryState::Resolving {
         let mut reason =
             "the merge runner stopped during conflict resolution; nothing landed".to_owned();
-        let worktree = Worktree::load(&room, &id).ok();
+        let worktree = Worktree::load(room, &id).ok();
         if let Some(worktree) = &worktree
             && let Some(parent) = &entry.tested_parent
             && let Err(error) = worktree
@@ -300,12 +459,12 @@ pub(super) fn recover(
         }
         if taken_over {
             log.line(reason);
-            return Ok(());
+            return Ok(true);
         }
         if closed {
             log.line(reason);
             drop_closed();
-            return Ok(());
+            return Ok(true);
         }
         let mut outcome = MergeOutcome::new(MergeState::Conflict, reason);
         outcome.recovery = worktree.as_ref().map(Worktree::recovery);
@@ -313,21 +472,20 @@ pub(super) fn recover(
         outcome.conflicts = entry.resolution.clone().unwrap_or_default();
         outcome.log = Some(log.path.clone());
         outcome.recovered = true;
-        record(outcome);
-        return Ok(());
+        return Ok(record(outcome));
     }
 
     // Check the queue candidate itself. An ancestor job head alone could be a manual merge.
     if entry.state == EntryState::Landing
         && let Some(candidate) = entry.candidate.as_ref().and_then(Candidate::commit)
-        && on_branch(&room, entry.target(), candidate).unwrap_or(false)
+        && on_branch(room, entry.target(), candidate).unwrap_or(false)
     {
         // It died between recording the landing and removing the entry.
         if jobs
             .finished_landing(&id)
             .is_some_and(|done| done.to.as_deref() == Some(candidate))
         {
-            return Ok(());
+            return Ok(true);
         }
         let mut outcome = landed_before_death(entry.unverified.as_deref());
         outcome.head = Some(entry.head.clone());
@@ -338,29 +496,28 @@ pub(super) fn recover(
             .and_then(Candidate::commit)
             .map(str::to_owned);
         outcome.log = Some(log.path.clone());
-        match Worktree::load(&room, &id) {
+        match Worktree::load(room, &id) {
             Ok(worktree) => {
-                clean_up_landed(&room, &worktree, &id, &log, &entry.head, &mut outcome);
+                clean_up_landed(room, &worktree, &id, &log, &entry.head, &mut outcome);
             }
             Err(error) => {
                 outcome.warning = Some(format!("could not remove the job worktree: {error:#}"));
             }
         }
-        record(outcome);
-        return Ok(());
+        return Ok(record(outcome));
     }
 
     if taken_over {
         log.line("dropped the dead entry; a retry merges this job");
-        return Ok(());
+        return Ok(true);
     }
     if closed {
         drop_closed();
-        return Ok(());
+        return Ok(true);
     }
     let previous = previous_outcome(&jobs, &id, entry.state.as_str());
     if let Some(landing) = landed_outside::detect(
-        &room,
+        room,
         &id,
         &entry.head,
         entry.source.as_ref(),
@@ -369,11 +526,10 @@ pub(super) fn recover(
         let mut outcome = landing.outcome(&entry.head);
         outcome.recovered = true;
         outcome.log = Some(log.path.clone());
-        record(outcome);
-        return Ok(());
+        return Ok(record(outcome));
     }
 
-    let mut pending = match PendingMerge::load(&room, &id) {
+    let mut pending = match PendingMerge::load(room, &id) {
         Ok(pending) if rebooted || entry.recovered < MAX_RECOVERIES => pending,
         Ok(pending) => {
             let mut outcome = MergeOutcome::new(
@@ -384,8 +540,7 @@ pub(super) fn recover(
             outcome.head = Some(pending.head.clone());
             outcome.recovery = Some(pending.worktree.recovery());
             outcome.log = Some(log.path.clone());
-            record(outcome);
-            return Ok(());
+            return Ok(record(outcome));
         }
         Err(error) => {
             let mut outcome = MergeOutcome::new(
@@ -398,8 +553,7 @@ pub(super) fn recover(
             outcome.recovered = true;
             outcome.head = Some(entry.head.clone());
             outcome.log = Some(log.path.clone());
-            record(outcome);
-            return Ok(());
+            return Ok(record(outcome));
         }
     };
 
@@ -407,7 +561,7 @@ pub(super) fn recover(
     let original = (entry.pid, entry.birth, entry.boot, entry.recovered);
     let pid = process::id();
     let birth = jobs::process_birth(pid);
-    entry.room = EntryRoom::for_room(&room)?;
+    entry.room = EntryRoom::for_room(room)?;
     entry.pid = pid;
     entry.birth = birth;
     entry.boot = jobs::current_boot();
@@ -422,7 +576,7 @@ pub(super) fn recover(
     // Running the job again tests and lands it under this turn.
     let _awake = crate::power::keep_awake(room.path(), |line| log.line(line));
     // This process owns the entry now, also for what is recorded about its end.
-    also_watch(&room, &id);
+    also_watch(room, &id);
     let _beat = heartbeat(path.to_owned());
     // A cancellation signal for this process belongs to its own job, not to the adopted one.
     let cancel = Cancel {
@@ -434,7 +588,7 @@ pub(super) fn recover(
     // recovery, so after a reboot it is asked here.
     let recheck = rebooted && entry.resolution.is_some();
     let mut step = Step {
-        room: &room,
+        room,
         pending: &mut pending,
         log: &log,
         cancel: &cancel,
@@ -444,20 +598,27 @@ pub(super) fn recover(
         partners: Vec::new(),
         resolve: &adapter::resolve_merge_conflict,
     };
+    // A part of a failed batch stays together, also when the processes of its jobs died.
     if step.entry.must_test && step.entry.part.is_some() {
         match run_batch(queue, turn, &mut step, &jobs) {
-            Ok(Batched::Landed(_)) => return Ok(()),
+            // It removed the entry, or left the batch record that says how to finish it.
+            Ok(Batched::Landed(_)) => return Ok(false),
             Ok(Batched::Again) | Err(_) => {
                 // A further split leaves the entry to be picked up in its new position. A batch
                 // record left by an error also needs to keep its entries for replay.
-                guard.keep = true;
-                queue.rewrite(path, |entry| {
+                let restored = queue.rewrite(path, |entry| {
                     (entry.pid, entry.birth, entry.boot, entry.recovered) = original;
                     true
-                })?;
-                batch::recover(queue, turn, &room)?;
-                restart_repairs(queue, &room, &id);
-                return Ok(());
+                });
+                // The record says whether the job landed, so nothing else is recorded without
+                // it. The next look at the queue meets the same error and stops there.
+                if let Err(error) = batch::recover(queue, turn, room) {
+                    log.line(format!("could not finish the batch: {error:#}"));
+                    return Ok(false);
+                }
+                restart_repairs(queue, room, &id);
+                restored?;
+                return Ok(false);
             }
             Ok(Batched::No) => {}
         }
@@ -487,15 +648,14 @@ pub(super) fn recover(
         log.line(format!(
             "the recovery did not land ({why}); a retry merges this job"
         ));
-        return Ok(());
+        return Ok(true);
     }
     if !landed && jobs::closed_record(room.path(), &id) {
         drop_closed();
-        return Ok(());
+        return Ok(true);
     }
-    finish(&jobs, &log, &pending, &cancel, outcome, true);
-    drop(guard);
-    Ok(())
+    let (_, saved) = finish_saved(&jobs, &log, &pending, &cancel, outcome, true);
+    Ok(saved)
 }
 
 #[cfg(test)]

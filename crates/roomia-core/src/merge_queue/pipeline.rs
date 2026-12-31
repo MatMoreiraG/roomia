@@ -538,6 +538,12 @@ pub(super) fn clean_up_landed(
     }
 }
 
+/// Whether the job has no record left that could hold an outcome.
+pub(super) fn record_is_gone(jobs: &Jobs, id: &str) -> bool {
+    jobs.path(id, "json")
+        .is_ok_and(|path| path.try_exists().is_ok_and(|exists| !exists))
+}
+
 /// Turns an error into an outcome, adds the common fields, logs and records it.
 pub(super) fn finish(
     jobs: &Jobs,
@@ -547,6 +553,19 @@ pub(super) fn finish(
     outcome: Result<MergeOutcome>,
     recovered: bool,
 ) -> MergeOutcome {
+    finish_saved(jobs, log, pending, cancel, outcome, recovered).0
+}
+
+/// [`finish`], which also says whether the outcome is on the job. It counts as such when the job
+/// has no record left to hold it.
+pub(super) fn finish_saved(
+    jobs: &Jobs,
+    log: &MergeLog,
+    pending: &PendingMerge,
+    cancel: &Cancel<'_>,
+    outcome: Result<MergeOutcome>,
+    recovered: bool,
+) -> (MergeOutcome, bool) {
     let mut outcome = outcome.unwrap_or_else(|error| {
         if cancel.requested() {
             MergeOutcome::new(
@@ -558,7 +577,8 @@ pub(super) fn finish(
         }
     });
     if outcome.state == MergeState::WaitingForReview {
-        return outcome;
+        // The review request is on the record already.
+        return (outcome, true);
     }
     outcome.head = Some(pending.head.clone());
     outcome.source = Some(pending.worktree.merge_source());
@@ -598,14 +618,15 @@ pub(super) fn finish(
                 None
             }
         });
-    if let Err(error) = jobs.record_queue_run(cancel.id, outcome.to_value(), run) {
+    let saved = jobs.record_queue_run(cancel.id, outcome.to_value(), run);
+    if let Err(error) = &saved {
         log.line(format!(
             "could not record the outcome on the job: {error:#}"
         ));
     }
     // #232: a job that can no longer return to its checkout drops its build output.
     crate::workspace::build_cache::release_at(cancel.room, cancel.id);
-    outcome
+    (outcome, saved.is_ok() || record_is_gone(jobs, cancel.id))
 }
 
 #[cfg(test)]

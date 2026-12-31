@@ -625,6 +625,84 @@ fn recover_first(fx: &Fixture) -> Result<()> {
     recover(&queue, &turn, &path, entry, fx.room.path())
 }
 
+/// Somebody saved a room.toml with a syntax error, or the job record is damaged. The job keeps its
+/// place until its outcome can be recorded.
+#[test]
+fn a_dead_entry_stays_while_its_outcome_cannot_be_recorded() -> Result<()> {
+    for broken in ["room.toml", "record"] {
+        let fx = Fixture::new()?;
+        let runs = count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let file = match broken {
+            "record" => jobs.path(INTERRUPTED, "json")?,
+            name => fx.room.path().join(name),
+        };
+        let good = fs::read(&file)?;
+        let before = entry_of(&fx.queue()?, INTERRUPTED).context("the dead entry")?;
+        fs::write(&file, "[merge")?;
+
+        recover_first(&fx)?;
+
+        let kept = entry_of(&fx.queue()?, INTERRUPTED).context("the entry is gone")?;
+        assert_eq!((kept.pid, kept.birth), (before.pid, before.birth));
+        assert_eq!(kept.recovered, before.recovered, "{broken}");
+        assert!(!runs.exists(), "{broken}: nothing was tested");
+        assert_eq!(fx.head()?, fx.base, "{broken}");
+        let log = fx.log(INTERRUPTED)?;
+        let why = if broken == "record" {
+            "the recovery failed"
+        } else {
+            "could not parse room.toml"
+        };
+        assert!(log.contains(why), "{log}");
+
+        fs::write(&file, good)?;
+        recover_first(&fx)?;
+        assert_landed_and_done(&fx, &jobs, &kept.head)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dead_entry_goes_when_its_room_is_gone() -> Result<()> {
+    let fx = Fixture::new()?;
+    interrupted_merge(&fx)?;
+    let queue = fx.queue()?;
+    let path = queue.entries()?.remove(0);
+    let entry = read_entry(&path)?.context("the entry is gone")?;
+    let turn = queue.try_turn()?.context("the turn is taken")?;
+
+    recover(&queue, &turn, &path, entry, &fx.dir.join("gone"))?;
+
+    assert!(queue.entries()?.is_empty());
+    assert!(!fx.dir.join("gone").exists());
+    Ok(())
+}
+
+/// The room moved to another workspace, whose queue is another one.
+#[test]
+fn an_error_of_a_recovery_blocks_the_dead_job_and_not_the_waiting_one() -> Result<()> {
+    let fx = Fixture::new()?;
+    interrupted_merge(&fx)?;
+    let other = fx.dir.join("other");
+    fs::create_dir(&other)?;
+    git(&other, &["init", "-q", "-b", "main"])?;
+    fx.config(&format!("[workspace]\npath = {other:?}\n"))?;
+
+    recover_first(&fx)?;
+
+    let jobs = Jobs::new(&fx.room);
+    let merge = jobs.merge_value(INTERRUPTED).context("no outcome")?;
+    assert_eq!(merge["state"], "blocked", "{merge}");
+    assert_eq!(merge["recovered"], true, "{merge}");
+    let reason = merge["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("its recovery failed"), "{reason}");
+    assert!(fx.queue()?.entries()?.is_empty());
+    assert_eq!(fx.head()?, fx.base);
+    Ok(())
+}
+
 /// Lands `pending` and leaves its entry as a process does that died before it recorded that.
 fn die_after_landing(fx: &Fixture, id: &str, pending: &PendingMerge) -> Result<()> {
     let candidate = pending.worktree.candidate(&fx.head()?)?;
