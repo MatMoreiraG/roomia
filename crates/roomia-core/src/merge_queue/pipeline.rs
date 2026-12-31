@@ -670,12 +670,12 @@ fn parent_deadline_parks_the_child_with_its_sealed_commit() -> Result<()> {
         "parent",
         |id| {
             let parent = fx.pending(id, "seed", "changed")?;
-            let parents = [Parent {
-                job: id.into(),
-                commit: parent.head,
-                base: fx.base.clone(),
-            }];
+            // Pinning imports the sealed commit from the parent's isolated checkout.
+            let parents = workspace::pin_parents(&fx.room, &[id.into()], &["seed".into()], None)?;
+            assert_eq!(parents.len(), 1);
+            assert_eq!(parents[0].commit, parent.head);
             let child = Worktree::create_with(&fx.room, "child", None, &parents)?;
+            assert_eq!(child.parents(), parents.as_slice());
             fs::write(child.path.join("own.txt"), "child")?;
             let head = child.seal("child", &["own.txt".into()])?;
             let mut pending = PendingMerge::new(child, head.clone());
