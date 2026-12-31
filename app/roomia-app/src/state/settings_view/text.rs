@@ -68,3 +68,23 @@ pub fn stage_label(stage: roomia_core::stage::Stage) -> &'static str {
 pub fn about_version(version: &str) -> String {
     format!("{} {version}", app_name())
 }
+pub fn about_version_meaning(version: &str) -> String {
+    t(
+        "settings.about.version_meaning",
+        "{version} is the version number of the program itself.",
+    )
+    .replace("{version}", version)
+}
+pub fn about_release_tag_meaning() -> &'static str {
+    t(
+        "settings.about.release_tag_meaning",
+        "Release tags, such as p3.11.0, name published releases. They are numbered separately from the program version: p, then product area, milestone and fix.",
+    )
+}
+pub fn about_build_release_tag(tag: &str) -> String {
+    t(
+        "settings.about.build_release_tag",
+        "Latest release tag in this build: {tag}",
+    )
+    .replace("{tag}", tag)
+}
