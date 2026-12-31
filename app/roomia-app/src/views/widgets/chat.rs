@@ -1837,6 +1837,8 @@ pub struct HeaderInfo<'a> {
     pub agent: &'a str,
     pub role: &'a str,
     pub elapsed_secs: u64,
+    /// The job can still be stopped.
+    pub stoppable: bool,
 }
 
 /// The labelled "Hide content" switch.
@@ -1911,10 +1913,12 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
                 .child(SharedString::from(format_elapsed(info.elapsed_secs))),
         )
         .child(hide_content_toggle(ctx, state.hide_content))
-        .child(
-            super::button(theme, "chat-stop-job", words::stop_job(), false)
-                .on_click(ctx.click(ChatEvent::StopJob)),
-        )
+        .when(info.stoppable, |el| {
+            el.child(
+                super::button(theme, "chat-stop-job", words::stop_job(), false)
+                    .on_click(ctx.click(ChatEvent::StopJob)),
+            )
+        })
         .into_any_element()
 }
 
