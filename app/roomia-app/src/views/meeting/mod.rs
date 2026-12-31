@@ -4,6 +4,7 @@
 
 mod conductor;
 mod conversation;
+mod edit_review;
 mod instructions;
 mod proposal;
 mod records;
@@ -37,6 +38,7 @@ use crate::state::{
 pub(super) struct MeetingViews {
     /// Rooms whose leader pane currently shows the Planning view.
     open: HashSet<PathBuf>,
+    edits: HashMap<edit_review::Key, edit_review::State>,
     /// Pure Planning tab state per workspace room.
     tabs: HashMap<PathBuf, PlanningTab>,
     /// The open participant details dialog, scoped to its room and meeting.
@@ -87,6 +89,8 @@ impl MeetingViews {
 
     pub(super) fn leave(&mut self, room: &Path) -> bool {
         self.close_role(room);
+        self.edits
+            .retain(|key, state| key.room != room || matches!(state, edit_review::State::Busy));
         if self.refresh_tasks.remove(room).is_some()
             && let Some(tab) = self.tabs.get_mut(room)
         {
@@ -344,6 +348,7 @@ impl RoomiaApp {
 
     /// Reads the rooms of `room` again, repainting only when they changed.
     fn poll_planning(&mut self, room: &Path, cx: &mut Context<Self>) {
+        self.recover_guest_edits(room, cx);
         let Some(tab) = self.meetings.tab_mut(room) else {
             return;
         };
@@ -383,6 +388,7 @@ impl RoomiaApp {
             .flex_col()
             .children(self.conductor_notices(room, cx))
             .child(self.planning_rooms_view(room, cx))
+            .children(self.guest_edits(room, cx))
             .into_any_element()
     }
 }

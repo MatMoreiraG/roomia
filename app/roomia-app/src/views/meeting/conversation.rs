@@ -174,17 +174,14 @@ fn tag(kind: TurnKind) -> Option<&'static str> {
     })
 }
 
-fn guest_name(meeting: &Meeting, seat: u8) -> String {
+pub(super) fn guest_name(meeting: &Meeting, seat: u8) -> String {
     meeting
         .setup()
         .guests
         .iter()
         .find(|guest| guest.seat == seat)
         .map_or_else(
-            || {
-                t("meeting.setup_guest_default_role", "Guest {n}")
-                    .replace("{n}", &seat.to_string())
-            },
+            || t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &seat.to_string()),
             |guest| guest.role.clone(),
         )
 }
@@ -290,7 +287,10 @@ fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
                     ),
                     FinishAction::Decline => (
                         Speaker::Leader,
-                        t("meeting.finish_declined", "The floor passes on from {name}."),
+                        t(
+                            "meeting.finish_declined",
+                            "The floor passes on from {name}.",
+                        ),
                     ),
                 };
                 (
@@ -688,10 +688,8 @@ impl RoomiaApp {
             participant(meeting, speaker).map_or_else(
                 || match speaker {
                     Speaker::Leader => t("meeting.setup_leader", "Leader").to_owned(),
-                    Speaker::Guest(seat) => {
-                        t("meeting.setup_guest_default_role", "Guest {n}")
-                            .replace("{n}", &seat.to_string())
-                    }
+                    Speaker::Guest(seat) => t("meeting.setup_guest_default_role", "Guest {n}")
+                        .replace("{n}", &seat.to_string()),
                     Speaker::Person => t("leader_chat.you", "You").to_owned(),
                     Speaker::Roomia => "roomia".to_owned(),
                 },
@@ -726,8 +724,11 @@ impl RoomiaApp {
                     false,
                 ),
                 Phase::Complete if !meeting.hands_for_review().is_empty() => (
-                    t("meeting.round_state_review", "Leader is deciding on raised hands")
-                        .to_owned(),
+                    t(
+                        "meeting.round_state_review",
+                        "Leader is deciding on raised hands",
+                    )
+                    .to_owned(),
                     true,
                 ),
                 Phase::Complete => (
@@ -1173,13 +1174,10 @@ impl RoomiaApp {
                     .child(brief.to_owned()),
             );
         if let Some(seat) = person.seat {
-            let model = seat
-                .model
-                .as_deref()
-                .map_or_else(
-                    || t("meeting.setup_default_model", "Default").to_owned(),
-                    display_name,
-                );
+            let model = seat.model.as_deref().map_or_else(
+                || t("meeting.setup_default_model", "Default").to_owned(),
+                display_name,
+            );
             let effort = seat.effort.map_or_else(
                 || t("meeting.setup_default_effort", "Default").to_owned(),
                 |effort| effort_name(effort).to_owned(),

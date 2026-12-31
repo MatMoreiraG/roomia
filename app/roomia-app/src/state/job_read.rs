@@ -18,6 +18,10 @@ use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
     jobs::{self, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
+    meeting::{
+        Actor,
+        edits::{self, EditReview},
+    },
     registry::RoomPaths,
     room::Room,
     thread::{DeliveryState, Thread, ThreadId, TurnId},
@@ -381,6 +385,79 @@ pub fn answer_unanswered(binary: Result<PathBuf, String>, path: &Path) {
         // A job that could not be answered keeps waiting, and the list shows it.
         let _ = Jobs::new(&room).answer_unanswered(&room, Utc::now(), Some(&binary));
     }
+}
+
+/// Keep core's receipt with the complete lines shown in the meeting. DiffDoc::line
+/// shortens long lines, which would hide part of what the person is signing off on.
+pub struct GuestDiff {
+    pub shown: EditReview,
+    pub lines: Vec<String>,
+    pub longest: usize,
+}
+
+pub enum GuestCommand {
+    Recover,
+    Open,
+    Answer {
+        diff: Arc<GuestDiff>,
+        approve: bool,
+        binary: Result<PathBuf, String>,
+    },
+}
+
+/// Blocking. Only Open can issue a receipt. Recovery only reconciles an existing verdict.
+pub fn guest_edit(
+    path: &Path,
+    meeting: &str,
+    request: &str,
+    command: GuestCommand,
+) -> anyhow::Result<Option<GuestDiff>> {
+    let room = Room::open(path)?;
+    match command {
+        GuestCommand::Recover => {
+            edits::recover(&room, meeting, request)?;
+        }
+        GuestCommand::Open => {
+            let shown = edits::review(&room, meeting, request)?;
+            let lines: Vec<_> = shown.diff().lines().map(str::to_owned).collect();
+            let longest = lines
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, line)| line.chars().count())
+                .map(|(index, _)| index)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(roomia_i18n::t(
+                        "meeting.edit_empty",
+                        "The guest diff is empty."
+                    ))
+                })?;
+            return Ok(Some(GuestDiff {
+                shown,
+                lines,
+                longest,
+            }));
+        }
+        GuestCommand::Answer {
+            diff,
+            approve,
+            binary,
+        } => {
+            let program = if approve {
+                Some(std::path::absolute(binary.map_err(anyhow::Error::msg)?)?)
+            } else {
+                None
+            };
+            edits::answer(
+                &room,
+                meeting,
+                Actor::Person,
+                &diff.shown,
+                approve,
+                program.as_deref(),
+            )?;
+        }
+    }
+    Ok(None)
 }
 
 /// The diff of job `id`, waiting for review or landed, split into lines. Core records its
