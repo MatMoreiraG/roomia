@@ -306,6 +306,7 @@ impl RoomiaApp {
                 draft.leader = leader;
             }
         }
+        self.setup_seed_guests(room);
     }
 
     fn refresh_planning(&mut self, room: &Path, cx: &mut Context<Self>) {
