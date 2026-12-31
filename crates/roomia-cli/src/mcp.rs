@@ -29,7 +29,7 @@ use roomia_core::{
     quota::{Quota, Reading},
     roles,
     room::Room,
-    route::{Settings, Tier},
+    route::Settings,
     statusline::Config as StatuslineConfig,
     trust,
     view::{

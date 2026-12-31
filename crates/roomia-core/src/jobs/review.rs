@@ -20,6 +20,10 @@ impl Jobs {
         self.read(id).is_ok_and(|job| !job.reviews.is_empty())
     }
 
+    pub(crate) fn is_meeting_guest(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| job.meeting_guest)
+    }
+
     pub(crate) fn waiting_for_review(&self, id: &str) -> bool {
         self.read(id).is_ok_and(|job| job.status == Status::Review)
     }
@@ -364,7 +368,7 @@ impl Jobs {
         let child = runner_command(&runner, room, id, log)?
             .spawn()
             .context("could not start job runner")?;
-        let spawned = SpawnedRunner(Some(child));
+        let spawned = SpawnedRunner(Some(child), room.path().to_owned(), id.to_owned());
         // The record names this pid next; its scoped lock must exist first so a status reader
         // in another PID namespace sees the startup grace rather than a dead runner.
         create_handoff_lock(&self.0, id, spawned.id())?;

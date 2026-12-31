@@ -224,7 +224,6 @@ impl RoutingSummary {
             } else {
                 match row.field.key {
                     "weight" if !value.is_empty() => details.push(format!("weight: {value}")),
-                    "tiers" if !value.is_empty() => details.push(format!("tiers: {value}")),
                     "chairs_total" if !value.is_empty() => {
                         details.push(format!("all-room chairs: {value}"));
                     }
@@ -234,7 +233,9 @@ impl RoutingSummary {
                     "limits.weekly" if !value.is_empty() => {
                         details.push(format!("weekly cap: {value}"));
                     }
-                    "models" if !value.is_empty() => details.push(format!("models: {value}")),
+                    "models" if !value.is_empty() => {
+                        details.push(format!("models: {}", model_list_summary(value)));
+                    }
                     "conversation" if value == "true" => details.push("conversation".to_owned()),
                     "allow_connected_apps" if value == "true" => {
                         details.push("connected apps".to_owned());
@@ -254,6 +255,22 @@ impl RoutingSummary {
             details,
             custom_count,
         }
+    }
+}
+
+/// The most models an agent's routing summary names before it counts the rest.
+const SUMMARY_MODELS: usize = 3;
+
+/// A saved `models` value for the routing summary: a long list keeps its first names, so the
+/// line and its tooltip stay short.
+pub(super) fn model_list_summary(value: &str) -> String {
+    match serde_json::from_str::<Vec<String>>(value) {
+        Ok(models) if models.len() > SUMMARY_MODELS => format!(
+            "{}, {}",
+            models[..SUMMARY_MODELS].join(", "),
+            words::more_models(models.len() - SUMMARY_MODELS)
+        ),
+        _ => value.to_owned(),
     }
 }
 

@@ -13,10 +13,14 @@ use std::{
 
 use gpui::SharedString;
 use roomia_core::vault::pages::WIKI_FOLDER;
+use roomia_i18n::t;
 
 use super::graph_map::label_propagate;
 use super::memory::{FOLDERS, folder_group, note_folder};
+use super::room::capitalize;
 
+/// Most lands the legend lists beside each other; the others go behind one entry.
+pub const LEGEND_SLOTS: usize = 8;
 /// Most lands the wiki is divided into.
 const MAX_LANDS: usize = 14;
 /// A wiki with fewer pages than this is one land.
@@ -45,6 +49,65 @@ pub struct Lands {
     pub list: Vec<Land>,
     /// Per note, its land in `list`.
     of: Vec<u32>,
+    /// Per land of `list`, how many notes of the vault it holds.
+    counts: Vec<usize>,
+}
+
+/// Splits legend entries holding `counts` notes into the ones listed, at most `slots` of the
+/// largest, and the others. Both keep their order.
+pub fn legend_split(counts: &[usize], slots: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut listed: Vec<usize> = (0..counts.len()).collect();
+    if listed.len() <= slots {
+        return (listed, Vec::new());
+    }
+    listed.sort_by_key(|&entry| (Reverse(counts[entry]), entry));
+    let mut others = listed.split_off(slots);
+    listed.sort_unstable();
+    others.sort_unstable();
+    (listed, others)
+}
+
+/// A path as text to read: `dot_github` is `.github`, `my-app/src` is `My app / src`.
+fn readable(path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.strip_prefix("dot_") {
+            Some(rest) => format!(".{rest}"),
+            None => part.replace(['_', '-'], " ").trim().to_owned(),
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        path.to_owned()
+    } else {
+        capitalize(&parts.join(" / "))
+    }
+}
+
+/// The name shown for the top folder `folder`.
+fn folder_name(folder: &str) -> String {
+    let known = match folder {
+        "modules" => t("lands.modules", "Modules"),
+        "files" => t("lands.files", "Files"),
+        "commands" => t("lands.commands", "Commands"),
+        "settings" => t("lands.settings", "Settings"),
+        "screens" => t("lands.screens", "Screens"),
+        "programs" => t("lands.programs", "Programs"),
+        "agents" => t("lands.agents", "Agents"),
+        "concepts" => t("lands.concepts", "Concepts"),
+        "decisions" => t("lands.decisions", "Decisions"),
+        "problems" => t("lands.problems", "Problems"),
+        "sessions" => t("lands.sessions", "Sessions"),
+        "bulletin" => t("lands.bulletin", "Bulletin"),
+        "knowledge" => t("lands.knowledge", "Knowledge"),
+        "open" => t("lands.open", "Open questions"),
+        "log" => t("lands.log", "Log"),
+        "user" => t("lands.user", "User"),
+        "" | "other" => t("lands.other", "Other"),
+        _ => return readable(folder),
+    };
+    known.to_owned()
 }
 
 /// Whether `key` is a land of the wiki.
@@ -83,9 +146,16 @@ impl Lands {
             .chain(folders.iter().copied().filter(|f| !FOLDERS.contains(f)))
             .map(|folder| Land {
                 key: folder.to_owned().into(),
-                name: folder.to_owned().into(),
+                name: folder_name(folder).into(),
             })
             .collect();
+        // Two folders that read alike (`a-b`, `a_b`) keep the later one as written.
+        let mut shown = BTreeSet::new();
+        for land in &mut list {
+            if !shown.insert(land.name.clone()) {
+                land.name = land.key.clone();
+            }
+        }
         let slots: HashMap<String, u32> = (list.iter().zip(0..))
             .map(|(land, slot)| (land.key.to_string(), slot))
             .collect();
@@ -106,7 +176,13 @@ impl Lands {
                 name: name.into(),
             });
         }
-        Self { list, of }
+        let mut counts = vec![0; list.len()];
+        for &land in &of {
+            if let Some(count) = counts.get_mut(land as usize) {
+                *count += 1;
+            }
+        }
+        Self { list, of, counts }
     }
 
     /// The land of note `note`, as an index into `list`.
@@ -131,6 +207,15 @@ impl Lands {
             .map_or_else(|| key.to_owned().into(), |land| land.name.clone())
     }
 
+    /// How many notes the land `key` holds, whatever the filter shows.
+    pub fn count(&self, key: &str) -> usize {
+        self.list
+            .iter()
+            .position(|land| land.key.as_ref() == key)
+            .and_then(|land| self.counts.get(land).copied())
+            .unwrap_or(0)
+    }
+
     fn first_wiki(&self) -> usize {
         self.list.partition_point(|land| !is_wiki(&land.key))
     }
@@ -150,12 +235,12 @@ impl Lands {
 
     pub fn group_name(&self, group: usize) -> SharedString {
         if let Some(folder) = FOLDERS.get(group) {
-            return SharedString::from(*folder);
+            return folder_name(folder).into();
         }
         (group - FOLDERS.len())
             .checked_sub(1)
             .and_then(|wiki| self.list.get(self.first_wiki() + wiki))
-            .map_or_else(|| "other".into(), |land| land.name.clone())
+            .map_or_else(|| folder_name("other").into(), |land| land.name.clone())
     }
 }
 
@@ -526,10 +611,10 @@ fn names(others: &[Land], wiki: &[WikiLand]) -> Vec<String> {
     let name = |land: usize, taken: usize| -> String {
         let path = &segments[land];
         match taken.checked_sub(path.len()) {
-            Some(0) if path.is_empty() => WIKI_FOLDER.to_owned(),
-            None | Some(0) => path[path.len() - taken..].join("/"),
-            Some(1) if path.is_empty() => format!("{WIKI_FOLDER}/files"),
-            Some(1) => format!("{WIKI_FOLDER}/{}", path.join("/")),
+            Some(0) if path.is_empty() => readable(WIKI_FOLDER),
+            None | Some(0) => readable(&path[path.len() - taken..].join("/")),
+            Some(1) if path.is_empty() => readable(&format!("{WIKI_FOLDER}/files")),
+            Some(1) => readable(&format!("{WIKI_FOLDER}/{}", path.join("/"))),
             Some(_) => wiki[land].key.clone(),
         }
     };
@@ -618,7 +703,7 @@ mod tests {
             files("crates/cli/src", 30),
             files("crates/app/src/state", 30),
             files("crates/app/src/views", 30),
-            files("docs", 10),
+            files("Docs", 10),
             vec![
                 "wiki/files/Cargo.toml.md".into(),
                 "wiki/files/README.md.md".into(),
@@ -638,14 +723,14 @@ mod tests {
         expect(
             &lands,
             &[
-                ("core", 103),
-                ("vault", 122),
-                ("jobs", 100),
-                ("view", 80),
-                ("cli", 30),
-                ("state", 30),
-                ("views", 30),
-                ("docs", 10),
+                ("Core", 103),
+                ("Vault", 122),
+                ("Jobs", 100),
+                ("View", 80),
+                ("Cli", 30),
+                ("State", 30),
+                ("Views", 30),
+                ("Docs", 10),
             ],
         );
         assert!(lands.keys().any(|key| key == "wiki/crates/core/src/vault"));
@@ -655,7 +740,7 @@ mod tests {
     fn a_flat_project_divides_by_its_links_or_not_at_all() {
         let paths = files("src", 300);
         let lands = decide(&paths, &[]);
-        expect(&lands, &[("src", 300)]);
+        expect(&lands, &[("Src", 300)]);
 
         // Three stars of 90 files; the last 30 files have no links and join the largest.
         let links: Vec<(usize, usize)> = (0..270)
@@ -663,7 +748,7 @@ mod tests {
             .map(|i| (i, i / 90 * 90))
             .collect();
         let lands = decide(&paths, &links);
-        expect(&lands, &[("f000", 120), ("f090", 90), ("f180", 90)]);
+        expect(&lands, &[("F000", 120), ("F090", 90), ("F180", 90)]);
         assert_eq!(lands.key_of(0), Some("wiki//src/f000.rs"));
     }
 
@@ -683,10 +768,10 @@ mod tests {
 
     #[test]
     fn a_chain_of_single_folders_is_walked_through() {
-        expect(&decide(&files("a/b/c/d/e", 30), &[]), &[("e", 30)]);
+        expect(&decide(&files("a/b/c/d/e", 30), &[]), &[("E", 30)]);
         let paths = [files("a/b/c/d/e/x", 20), files("a/b/c/d/e/y", 20)].concat();
         let lands = decide(&paths, &[]);
-        expect(&lands, &[("x", 20), ("y", 20)]);
+        expect(&lands, &[("X", 20), ("Y", 20)]);
         assert_eq!(lands.key_of(0), Some("wiki/a/b/c/d/e/x"));
     }
 
@@ -698,8 +783,8 @@ mod tests {
         let lands = decide(&paths, &[]);
         assert_eq!(lands.list.len(), MAX_LANDS);
         let sizes = sizes(&lands);
-        assert_eq!(sizes["p00"], 6);
-        assert_eq!(sizes["packages"], 27 * 6);
+        assert_eq!(sizes["P00"], 6);
+        assert_eq!(sizes["Packages"], 27 * 6);
     }
 
     #[test]
@@ -717,7 +802,48 @@ mod tests {
         let names: BTreeSet<&str> = lands.list.iter().map(|land| land.name.as_ref()).collect();
         assert_eq!(
             names,
-            BTreeSet::from(["files", "a/src", "doc", "b/src", "lib", "wiki/files"])
+            BTreeSet::from(["Files", "A / src", "Doc", "B / src", "Lib", "Wiki / files"])
+        );
+    }
+
+    #[test]
+    fn labels_read_as_text() {
+        for (path, label) in [
+            ("dot_github", ".github"),
+            ("fuzz", "Fuzz"),
+            ("my-app/src_new", "My app / src new"),
+            ("app/dot_config", "App / .config"),
+            ("_", "_"),
+        ] {
+            assert_eq!(readable(path), label);
+        }
+        assert_eq!(folder_name("decisions"), "Decisions");
+        assert_eq!(folder_name("my_notes"), "My notes");
+        let lands = decide(&["a-b/x.md".into(), "a_b/y.md".into()], &[]);
+        let names: Vec<&str> = lands.list.iter().map(|land| land.name.as_ref()).collect();
+        assert_eq!(names, ["A b", "a_b"]);
+    }
+
+    #[test]
+    fn counts_cover_every_note_of_the_vault() {
+        let mut paths = workspace();
+        paths.extend(["decisions/a.md", "decisions/b.md", "zeta/c.md"].map(str::to_owned));
+        let lands = decide(&paths, &[]);
+        assert_eq!(lands.count("decisions"), 2);
+        assert_eq!(lands.count("zeta"), 1);
+        assert_eq!(lands.count("gone"), 0);
+        let total: usize = lands.keys().map(|key| lands.count(key)).sum();
+        assert_eq!(total, paths.len());
+    }
+
+    #[test]
+    fn the_legend_lists_the_largest_groups_and_keeps_the_others_reachable() {
+        assert_eq!(legend_split(&[1, 2], 2), (vec![0, 1], vec![]));
+        assert_eq!(legend_split(&[], 2), (vec![], vec![]));
+        // A tie goes to the earlier group; both parts keep their order.
+        assert_eq!(
+            legend_split(&[1, 9, 3, 9, 3], 3),
+            (vec![1, 2, 3], vec![0, 4])
         );
     }
 
@@ -815,7 +941,7 @@ mod tests {
             assert_eq!(
                 lands.group_name(graph.groups[note]).as_ref(),
                 if region.name == "zeta" {
-                    "other"
+                    "Other"
                 } else {
                     &region.label
                 }

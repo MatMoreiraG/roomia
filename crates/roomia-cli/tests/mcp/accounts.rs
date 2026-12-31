@@ -333,7 +333,7 @@ fn routes_instances_and_requires_opt_in_for_sibling_failover() -> Result<()> {
         "\
         [codex]\nsandbox = 'off'\n\
         [codex2]\nadapter = 'codex'\nconfig_dir = '~/second'\nlabel = 'Work'\nweight = 10\nsandbox = 'off'\n\
-        [codex-review]\nadapter = 'codex'\ntiers = ['heavy']\n",
+        [codex-review]\nadapter = 'codex'\nweight = 1\n",
     )?;
     let codex = home.join("codex");
     fs::write(

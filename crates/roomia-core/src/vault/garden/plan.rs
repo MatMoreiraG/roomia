@@ -4,6 +4,24 @@ use super::*;
 // Plan summary (the Memory tab's "Refresh notes with AI" card)
 // ---------------------------------------------------------------------------------------------
 
+/// The notes [`Vault::garden_plan_selected`] takes; the default is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GardenSelection {
+    /// Empty notes: `stub`s, never written ([`BatchItem::refresh`] is false).
+    pub empty: bool,
+    /// Stale notes: written and queued again ([`BatchItem::refresh`] is true).
+    pub stale: bool,
+}
+
+impl Default for GardenSelection {
+    fn default() -> Self {
+        Self {
+            empty: true,
+            stale: true,
+        }
+    }
+}
+
 /// The packet size of one batch, measured by [`Vault::garden_costs`], so the estimate for the
 /// first `k` notes of it needs no new packet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -259,6 +277,8 @@ pub struct GardenPlan {
     /// The notes as `(batch, item)` in the order a count takes them ([`plan_order`]); empty is
     /// plan order.
     pub order: Vec<(usize, usize)>,
+    /// Notes of the plan already written and queued again; the others are stubs.
+    pub refresh: usize,
 }
 
 /// The plan for the first `count` notes, as [`garden_summary`] reports it.
@@ -363,9 +383,7 @@ pub fn gardeners(settings: &crate::route::Settings) -> Vec<String> {
         .agents()
         .filter(|agent| {
             settings.routes(agent).iter().any(|kind| kind == ROUTE_KIND)
-                && settings
-                    .ranking(agent)
-                    .is_some_and(|(_, enabled, _)| enabled)
+                && settings.ranking(agent).is_some_and(|(enabled, _)| enabled)
         })
         .map(str::to_owned)
         .collect()

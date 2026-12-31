@@ -1,4 +1,181 @@
 use super::*;
+use gpui::relative;
+
+const OVERLAY_WIDTH: f32 = 900.0;
+const OVERLAY_HEIGHT: f32 = 700.0;
+// The share of the window the dialog may take on each axis.
+const OVERLAY_MAX_WIDTH: f32 = 0.92;
+const OVERLAY_MAX_HEIGHT: f32 = 0.9;
+
+/// Active nested layers inside Settings that intercept Escape, focus, or backdrop clicks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SettingsEscapeState {
+    pub untrust_confirm: bool,
+    pub senior_confirm: bool,
+    pub dropdown_open: bool,
+    pub editing: bool,
+    pub room_filter_focused: bool,
+    pub profile_switch_open: bool,
+}
+
+/// What Escape dismisses inside Settings, strictly one topmost layer at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsEscapeAction {
+    DismissUntrustConfirm,
+    DismissSeniorConfirm,
+    CloseDropdown,
+    CancelEditing,
+    LeaveRoomFilter,
+    DismissProfileSwitch,
+    CloseSettings,
+}
+
+pub(super) fn resolve_settings_escape(state: SettingsEscapeState) -> SettingsEscapeAction {
+    if state.untrust_confirm {
+        SettingsEscapeAction::DismissUntrustConfirm
+    } else if state.senior_confirm {
+        SettingsEscapeAction::DismissSeniorConfirm
+    } else if state.dropdown_open {
+        SettingsEscapeAction::CloseDropdown
+    } else if state.editing {
+        SettingsEscapeAction::CancelEditing
+    } else if state.room_filter_focused {
+        SettingsEscapeAction::LeaveRoomFilter
+    } else if state.profile_switch_open {
+        SettingsEscapeAction::DismissProfileSwitch
+    } else {
+        SettingsEscapeAction::CloseSettings
+    }
+}
+
+/// Which focus handle inside Settings owns keyboard focus when Settings is uncovered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsFocusTarget {
+    UntrustModal,
+    SeniorModal,
+    DropdownMenu,
+    EditingInput,
+    Root,
+}
+
+pub(super) fn resolve_settings_focus(state: SettingsEscapeState) -> SettingsFocusTarget {
+    if state.untrust_confirm {
+        SettingsFocusTarget::UntrustModal
+    } else if state.senior_confirm {
+        SettingsFocusTarget::SeniorModal
+    } else if state.dropdown_open {
+        SettingsFocusTarget::DropdownMenu
+    } else if state.editing {
+        SettingsFocusTarget::EditingInput
+    } else {
+        SettingsFocusTarget::Root
+    }
+}
+
+/// What clicking the translucent scrim outside the Settings card does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsBackdropAction {
+    /// A confirmation modal is open inside Settings; require an explicit choice or Escape.
+    Ignore,
+    /// A dropdown menu is open inside Settings; close only that dropdown.
+    CloseDropdown,
+    /// Close the Settings overlay itself.
+    CloseSettings,
+}
+
+pub(super) fn resolve_settings_backdrop_click(
+    state: SettingsEscapeState,
+) -> SettingsBackdropAction {
+    if state.untrust_confirm || state.senior_confirm {
+        SettingsBackdropAction::Ignore
+    } else if state.dropdown_open {
+        SettingsBackdropAction::CloseDropdown
+    } else {
+        SettingsBackdropAction::CloseSettings
+    }
+}
+
+/// Tracks Accounts (Sign in) opening and closing on top of Settings so account state refreshes
+/// once Sign in dismisses back into Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SettingsAccountTransition {
+    pub next_login_open: bool,
+    pub refresh_accounts: bool,
+}
+
+pub(super) fn step_settings_account_transition(
+    settings_open: bool,
+    login_open: bool,
+    was_login_open: bool,
+) -> SettingsAccountTransition {
+    if !settings_open {
+        SettingsAccountTransition {
+            next_login_open: false,
+            refresh_accounts: false,
+        }
+    } else if was_login_open && !login_open {
+        SettingsAccountTransition {
+            next_login_open: false,
+            refresh_accounts: true,
+        }
+    } else {
+        SettingsAccountTransition {
+            next_login_open: login_open,
+            refresh_accounts: false,
+        }
+    }
+}
+
+/// Where `RoomiaApp` sends pending focus when an overlay closes or the view changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::views) enum AppFocusTarget {
+    /// Another overlay sits above Settings; leave focus alone until it closes.
+    Defer,
+    /// Settings is the active overlay; restore focus to its topmost layer.
+    SettingsOverlay,
+    /// Settings just closed and the underlying view did not change; restore the saved handle.
+    SavedFocus,
+    /// Use the default active-pane focus chain (chat, jobs diff, project, leader pane).
+    DefaultPane,
+}
+
+pub(in crate::views) fn resolve_app_focus(
+    overlay_above_settings: bool,
+    settings_open: bool,
+    has_return_focus: bool,
+) -> AppFocusTarget {
+    if overlay_above_settings {
+        AppFocusTarget::Defer
+    } else if settings_open {
+        AppFocusTarget::SettingsOverlay
+    } else if has_return_focus {
+        AppFocusTarget::SavedFocus
+    } else {
+        AppFocusTarget::DefaultPane
+    }
+}
+
+/// One tab of either tab strip; the caller adds the label and the click.
+fn settings_tab(theme: &Theme, id: SharedString, active: bool) -> gpui::Stateful<gpui::Div> {
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .h(px(theme.sizes.row_height))
+        .px(px(9.))
+        .rounded(px(theme.radii.button))
+        .flex()
+        .items_center()
+        .text_size(px(13.))
+        .cursor_pointer()
+        .map(|el| {
+            if active {
+                el.bg(hsla(c.hover)).text_color(hsla(c.ink))
+            } else {
+                el.text_color(hsla(c.muted))
+                    .hover(|style| style.bg(hsla(c.quiet)).text_color(hsla(c.ink)))
+            }
+        })
+}
 
 impl SettingsWindow {
     pub(super) fn toggle_dropdown(
@@ -12,17 +189,222 @@ impl SettingsWindow {
         if self.dropdown.open().is_some() {
             // Escape reaches the dropdown, not the row under it.
             self.menu_focus.focus(window, cx);
+        } else {
+            self.focus_root = true;
         }
         cx.notify();
     }
 
     pub(super) fn close_dropdown(&mut self, cx: &mut Context<Self>) {
         if self.dropdown.close() {
+            self.focus_root = true;
             cx.notify();
         }
     }
 
-    /// While a dropdown is open: an invisible layer over the window that closes it on a click
+    fn room_filter_visible(&self) -> bool {
+        self.view.page == Page::Room
+            && self.view.sub.is_advanced()
+            && matches!(self.room_page, Some(Ok(_)))
+    }
+
+    fn escape_state(&self, window: &Window) -> SettingsEscapeState {
+        SettingsEscapeState {
+            untrust_confirm: self.untrust_confirm.is_some(),
+            senior_confirm: self.view.senior.is_some(),
+            dropdown_open: self.dropdown.open().is_some(),
+            editing: self.view.editing.is_some(),
+            room_filter_focused: self.room_filter_visible()
+                && self.room_filter_focus.is_focused(window),
+            profile_switch_open: self.view.sub == SubTab::ProfileFile
+                && matches!(self.room_page, Some(Ok(_)))
+                && self.view.switch_to.is_some(),
+        }
+    }
+
+    fn backdrop_click_action(&self, window: &Window) -> SettingsBackdropAction {
+        resolve_settings_backdrop_click(self.escape_state(window))
+    }
+
+    pub(in crate::views) fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.focus_root = true;
+        cx.notify();
+    }
+
+    pub(in crate::views) fn set_covered(
+        &mut self,
+        covered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.covered = covered;
+        self.sync_inner_focus(window, cx);
+    }
+
+    fn has_valid_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        if self.untrust_confirm.is_some() {
+            return focused == self.untrust_focus;
+        }
+        if self.view.senior.is_some() {
+            return focused == self.senior_focus;
+        }
+        if self.dropdown.open().is_some() {
+            return focused == self.menu_focus;
+        }
+        if focused == self.settings_input_focus {
+            return self.view.editing.is_some();
+        }
+        if focused == self.room_filter_focus {
+            return self.room_filter_visible();
+        }
+        focused == self.root_focus || self.root_focus.contains_focused(window, cx)
+    }
+
+    fn focus_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match resolve_settings_focus(self.escape_state(window)) {
+            SettingsFocusTarget::UntrustModal => self.untrust_focus.focus(window, cx),
+            SettingsFocusTarget::SeniorModal => self.senior_focus.focus(window, cx),
+            SettingsFocusTarget::DropdownMenu => self.menu_focus.focus(window, cx),
+            SettingsFocusTarget::EditingInput => self.settings_input_focus.focus(window, cx),
+            SettingsFocusTarget::Root => self.root_focus.focus(window, cx),
+        }
+    }
+
+    pub(super) fn sync_inner_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.covered {
+            return;
+        }
+        if self.focus_untrust && self.untrust_confirm.is_some() {
+            self.focus_untrust = false;
+            self.untrust_focus.focus(window, cx);
+            return;
+        }
+        if self.focus_senior && self.view.senior.is_some() {
+            self.focus_senior = false;
+            self.senior_focus.focus(window, cx);
+            return;
+        }
+        if self.focus_root {
+            self.focus_root = false;
+            self.focus_topmost(window, cx);
+            return;
+        }
+        if !self.has_valid_focus(window, cx) {
+            self.focus_topmost(window, cx);
+        }
+    }
+
+    pub(super) fn on_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.covered || event.keystroke.key != "escape" {
+            return;
+        }
+        let action = resolve_settings_escape(self.escape_state(window));
+        self.apply_escape_action(action, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn apply_escape_action(
+        &mut self,
+        action: SettingsEscapeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SettingsEscapeAction::DismissUntrustConfirm => {
+                self.untrust_confirm = None;
+                self.focus_untrust = false;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::DismissSeniorConfirm => {
+                if let Some(prompt) = self.view.senior.as_mut() {
+                    if prompt.dialog.needs_second_confirmation() {
+                        prompt.dialog.confirm_second(false);
+                    } else {
+                        prompt.dialog.choose(SeniorWithoutSandbox::Cancel);
+                    }
+                }
+                if self.view.senior.as_ref().is_some_and(|prompt| {
+                    prompt.dialog.step == Step::Done(SeniorOutcome::Cancelled)
+                }) {
+                    self.view.senior = None;
+                }
+                self.focus_senior = false;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::CloseDropdown => {
+                self.dropdown.close();
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::CancelEditing => {
+                self.view.editing = None;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::LeaveRoomFilter => {
+                if !self.room_filter.text().is_empty() {
+                    self.room_filter = LineInput::new("");
+                }
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::DismissProfileSwitch => {
+                self.view.switch_to = None;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::CloseSettings => {
+                self.close(cx);
+            }
+        }
+    }
+
+    /// Opens Sign in on top of Settings so the user keeps their place and returns here on close.
+    fn open_accounts(&mut self, cx: &mut Context<Self>) {
+        self.dropdown.close();
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |app, cx| app.open_login(cx));
+        }
+        cx.notify();
+    }
+
+    /// Refreshes account-dependent choosers and pages after Sign in closes back into Settings.
+    pub(in crate::views) fn refresh_after_accounts(&mut self, cx: &mut Context<Self>) {
+        self.read_known(cx);
+        match self.view.page {
+            Page::Models => self.read_models_page(false, cx),
+            Page::Misc
+                if !self.view.busy
+                    && self.view.editing.is_none()
+                    && self.dropdown.open().is_none()
+                    && !matches!(self.view.status, Some(Status::MiscConflict(_))) =>
+            {
+                self.read_misc(false, cx);
+            }
+            Page::Room if !self.view.busy => self.read_room_page(false, cx),
+            _ => {}
+        }
+        self.focus_root = true;
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |app, cx| app.close_settings(cx));
+        }
+    }
+
+    /// While a dropdown is open: an invisible layer over Settings that closes it on a click
     /// outside the list or on Escape. The list itself is drawn above it.
     pub(super) fn menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.dropdown.open()?;
@@ -35,11 +417,15 @@ impl SettingsWindow {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
                         this.close_dropdown(cx);
+                        cx.stop_propagation();
                     }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_dropdown(cx)),
+                    cx.listener(|this, _, _, cx| {
+                        this.close_dropdown(cx);
+                        cx.stop_propagation();
+                    }),
                 )
                 .occlude()
                 .into_any_element(),
@@ -72,89 +458,73 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The window's content: the tabs and a close button over the open sub-tab.
+    /// The overlay's content: header with title/close, navigation row, and the open sub-tab.
     pub(super) fn page_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let bar = div()
-            .h(px(s.bar_height))
+        let header = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.tiny))
-            .px(px(s.pad_small))
-            .bg(hsla(theme.backdrop(c.bar)))
+            .gap(px(s.small))
+            .px(px(17.))
+            .py(px(12.))
             .border_b_1()
             .border_color(hsla(c.line))
-            .children(Tab::ALL.into_iter().map(|tab| {
-                let active = tab == self.view.tab;
+            .child(
                 div()
-                    .id(SharedString::from(format!("settings-page-{}", tab.label())))
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_center()
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| {
-                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                    })
+                    .flex_none()
+                    .text_size(px(s.h2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(words::window_title()),
+            )
+            .child(div().flex_1())
+            .child(
+                button(&theme, "settings-accounts", words::accounts(), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_accounts(cx))),
+            )
+            .child(
+                self.icon_button("close-settings", Icon::Close, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            );
+        let subs = self.view.tab.has_strip().then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(3.))
+                .pl(px(s.pad_small))
+                .border_l_1()
+                .border_color(hsla(c.line))
+                .children(self.view.tab.subs().iter().copied().map(|sub| {
+                    let id = SharedString::from(format!("settings-sub-{:?}", sub));
+                    settings_tab(&theme, id, sub == self.view.sub)
+                        .text_size(px(s.text_small))
+                        .child(sub.label())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
+                }))
+        });
+        // One row for both levels: the open tab's sub-tabs follow a divider and wrap with it.
+        let navigation = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(3.))
+            .px(px(FILE_PAGE_INSET))
+            .pt(px(16.))
+            .children(Tab::ALL.into_iter().map(|tab| {
+                let id = SharedString::from(format!("settings-page-{}", tab.label()));
+                settings_tab(&theme, id, tab == self.view.tab)
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let sub = this.view.remembered_sub(tab);
                         this.open_sub(sub, cx);
                     }))
             }))
-            .child(div().flex_1())
-            .child(
-                button(&theme, "settings-accounts", words::accounts(), false).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        // Sign in lives in the main window; closing Settings brings it back.
-                        if this.main.update(cx, |app, cx| app.open_login(cx)).is_ok() {
-                            window.remove_window();
-                        }
-                    }),
-                ),
-            )
-            .child(
-                self.icon_button("close-settings", Icon::Close, cx)
-                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
-            );
-        let strip = self.view.tab.has_strip().then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(s.tiny))
-                .px(px(s.pad_small))
-                .h(px(s.bar_height))
-                .bg(hsla(theme.backdrop(c.bar)))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
-                .children(self.view.tab.subs().iter().copied().map(|sub| {
-                    let active = sub == self.view.sub;
-                    div()
-                        .id(SharedString::from(format!("settings-sub-{:?}", sub)))
-                        .h(px(s.row_height))
-                        .px(px(s.pad_small + s.tiny))
-                        .rounded(px(theme.radii.row))
-                        .flex()
-                        .items_center()
-                        .text_size(px(s.text_label))
-                        .cursor_pointer()
-                        .text_color(hsla(if active { c.text } else { c.faint }))
-                        .when(active, |el| el.bg(hsla(c.raised)))
-                        .when(!active, |el| {
-                            el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                        })
-                        .child(sub.label())
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
-                }))
-        });
+            .children(subs);
         let body = match self.view.sub.page() {
             Page::General | Page::Appearance => self.file_page(self.view.sub, cx),
             Page::Models => self.models_page(cx),
@@ -168,31 +538,40 @@ impl SettingsWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(bar)
-            .children(strip)
+            .child(header)
+            .child(navigation)
             .child(body)
             .into_any_element()
     }
 }
 
 impl RoomiaApp {
-    /// The gear in the sidebar: opens Settings in its own window, or focuses that window when
-    /// it is already open. A closed window's handle fails to update, so a stale one is replaced.
-    /// Either way the Room page shows the room selected now.
-    pub(in crate::views) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.dropdown.close();
-        let room = self.shell.selected().map(Path::to_owned);
-        if let Some(handle) = self.settings_window
-            && handle
-                .update(cx, |settings, window, cx| {
-                    settings.show_room(room.clone(), cx);
-                    window.activate_window();
-                })
-                .is_ok()
-        {
+    pub(in crate::views) fn settings_open(&self) -> bool {
+        self.settings_overlay.is_some()
+    }
+
+    /// The gear in the sidebar: opens Settings as an in-app overlay, or closes it when already
+    /// open and uncovered. Saves the currently focused handle so closing restores focus.
+    pub(in crate::views) fn toggle_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_overlay.is_some() {
+            if !self.has_overlay_above_settings() {
+                self.close_settings(cx);
+            }
             return;
         }
-        self.settings_window = None;
+        let closed_dropdown = self.dropdown.close();
+        self.settings_return_focus = if closed_dropdown {
+            None
+        } else {
+            window
+                .focused(cx)
+                .filter(|handle| handle != &self.menu_focus)
+        };
+        let room = self.shell.selected().map(Path::to_owned);
         let start = SettingsWindowStart {
             room,
             theme: self.theme.clone(),
@@ -210,27 +589,287 @@ impl RoomiaApp {
             settings_source: SettingsSource::new(self.settings_path.clone()),
             main: cx.entity().downgrade(),
         };
-        let bounds = Bounds::centered(None, size(px(1024.), px(700.)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(520.), px(440.))),
-                is_resizable: true,
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(words::window_title())),
-                    ..Default::default()
-                }),
-                // Floating makes GPUI parent the window to the focused one on Wayland, which is
-                // what makes Hyprland float it. The own app id allows a windowrule as well.
-                kind: WindowKind::Floating,
-                app_id: Some("roomia-settings".into()),
-                ..Default::default()
-            },
-            move |_, cx| cx.new(|cx| SettingsWindow::new(start, cx)),
-        );
-        match opened {
-            Ok(window) => self.settings_window = Some(window),
-            Err(error) => eprintln!("could not open the settings window: {error:#}"),
+        let overlay = cx.new(|cx| SettingsWindow::new(start, cx));
+        self.settings_overlay = Some(overlay);
+        self.settings_login_open = false;
+        cx.notify();
+    }
+
+    pub(in crate::views) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_overlay.take().is_some() {
+            self.settings_login_open = false;
+            self.focus_pending = true;
+            self.file_poll_wake.request();
+            cx.notify();
         }
+    }
+
+    /// Synchronizes Settings' covered state, inner focus, and account refreshes after Sign in.
+    pub(in crate::views) fn sync_settings_overlay(
+        &mut self,
+        overlay_above_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transition = step_settings_account_transition(
+            self.settings_overlay.is_some(),
+            self.login.is_some(),
+            self.settings_login_open,
+        );
+        self.settings_login_open = transition.next_login_open;
+        let Some(settings) = self.settings_overlay.clone() else {
+            return;
+        };
+        settings.update(cx, |settings, cx| {
+            if transition.refresh_accounts {
+                settings.refresh_after_accounts(cx);
+            }
+            settings.set_covered(overlay_above_settings, window, cx);
+        });
+    }
+
+    fn on_settings_backdrop_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay_above_settings() {
+            return;
+        }
+        let Some(settings) = self.settings_overlay.clone() else {
+            return;
+        };
+        match settings.read(cx).backdrop_click_action(window) {
+            SettingsBackdropAction::Ignore => {}
+            SettingsBackdropAction::CloseDropdown => {
+                settings.update(cx, |settings, cx| settings.close_dropdown(cx));
+            }
+            SettingsBackdropAction::CloseSettings => self.close_settings(cx),
+        }
+    }
+
+    /// Renders Settings as a centered in-app modal overlay bounded to the usable viewport.
+    pub(in crate::views) fn settings_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let settings = self.settings_overlay.as_ref()?;
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let card = div()
+            .id("settings-overlay-card")
+            .w(px(OVERLAY_WIDTH))
+            .max_w(relative(OVERLAY_MAX_WIDTH))
+            .h(px(OVERLAY_HEIGHT))
+            .max_h(relative(OVERLAY_MAX_HEIGHT))
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(theme.radii.dialog))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .map(|el| card_shadow(el, theme))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(settings.clone());
+        Some(
+            modal_backdrop(theme, "settings-overlay")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.on_settings_backdrop_click(window, cx)),
+                )
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_dismisses_only_the_topmost_settings_layer() {
+        let mut state = SettingsEscapeState {
+            untrust_confirm: true,
+            senior_confirm: true,
+            dropdown_open: true,
+            editing: true,
+            room_filter_focused: true,
+            profile_switch_open: true,
+        };
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::DismissUntrustConfirm
+        );
+
+        state.untrust_confirm = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::DismissSeniorConfirm
+        );
+
+        state.senior_confirm = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::CloseDropdown
+        );
+
+        state.dropdown_open = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::CancelEditing
+        );
+
+        state.editing = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::LeaveRoomFilter
+        );
+
+        state.room_filter_focused = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::DismissProfileSwitch
+        );
+
+        state.profile_switch_open = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::CloseSettings
+        );
+    }
+
+    #[test]
+    fn focus_target_follows_the_topmost_active_settings_layer() {
+        assert_eq!(
+            resolve_settings_focus(SettingsEscapeState {
+                untrust_confirm: true,
+                senior_confirm: true,
+                dropdown_open: true,
+                editing: true,
+                ..Default::default()
+            }),
+            SettingsFocusTarget::UntrustModal
+        );
+        assert_eq!(
+            resolve_settings_focus(SettingsEscapeState {
+                senior_confirm: true,
+                dropdown_open: true,
+                editing: true,
+                ..Default::default()
+            }),
+            SettingsFocusTarget::SeniorModal
+        );
+        assert_eq!(
+            resolve_settings_focus(SettingsEscapeState {
+                dropdown_open: true,
+                editing: true,
+                ..Default::default()
+            }),
+            SettingsFocusTarget::DropdownMenu
+        );
+        assert_eq!(
+            resolve_settings_focus(SettingsEscapeState {
+                editing: true,
+                ..Default::default()
+            }),
+            SettingsFocusTarget::EditingInput
+        );
+        assert_eq!(
+            resolve_settings_focus(SettingsEscapeState::default()),
+            SettingsFocusTarget::Root
+        );
+    }
+
+    #[test]
+    fn backdrop_click_respects_confirmations_and_dropdowns() {
+        assert_eq!(
+            resolve_settings_backdrop_click(SettingsEscapeState {
+                untrust_confirm: true,
+                dropdown_open: true,
+                ..Default::default()
+            }),
+            SettingsBackdropAction::Ignore
+        );
+        assert_eq!(
+            resolve_settings_backdrop_click(SettingsEscapeState {
+                senior_confirm: true,
+                ..Default::default()
+            }),
+            SettingsBackdropAction::Ignore
+        );
+        assert_eq!(
+            resolve_settings_backdrop_click(SettingsEscapeState {
+                dropdown_open: true,
+                ..Default::default()
+            }),
+            SettingsBackdropAction::CloseDropdown
+        );
+        assert_eq!(
+            resolve_settings_backdrop_click(SettingsEscapeState {
+                editing: true,
+                room_filter_focused: true,
+                profile_switch_open: true,
+                ..Default::default()
+            }),
+            SettingsBackdropAction::CloseSettings
+        );
+    }
+
+    #[test]
+    fn account_dialog_closing_above_settings_triggers_account_refresh() {
+        // Login opens on top of Settings.
+        let opened = step_settings_account_transition(true, true, false);
+        assert_eq!(
+            opened,
+            SettingsAccountTransition {
+                next_login_open: true,
+                refresh_accounts: false,
+            }
+        );
+
+        // Login closes while Settings stays open -> refresh account state once.
+        let closed = step_settings_account_transition(true, false, opened.next_login_open);
+        assert_eq!(
+            closed,
+            SettingsAccountTransition {
+                next_login_open: false,
+                refresh_accounts: true,
+            }
+        );
+
+        // Subsequent frame does not re-trigger refresh.
+        let steady = step_settings_account_transition(true, false, closed.next_login_open);
+        assert_eq!(
+            steady,
+            SettingsAccountTransition {
+                next_login_open: false,
+                refresh_accounts: false,
+            }
+        );
+
+        // Login closing when Settings is not open never requests a Settings refresh.
+        assert_eq!(
+            step_settings_account_transition(false, false, true),
+            SettingsAccountTransition {
+                next_login_open: false,
+                refresh_accounts: false,
+            }
+        );
+    }
+
+    #[test]
+    fn app_focus_restoration_defers_under_higher_overlays_and_restores_saved_handle() {
+        assert_eq!(resolve_app_focus(true, true, true), AppFocusTarget::Defer);
+        assert_eq!(resolve_app_focus(true, false, true), AppFocusTarget::Defer);
+        assert_eq!(
+            resolve_app_focus(false, true, true),
+            AppFocusTarget::SettingsOverlay
+        );
+        assert_eq!(
+            resolve_app_focus(false, false, true),
+            AppFocusTarget::SavedFocus
+        );
+        assert_eq!(
+            resolve_app_focus(false, false, false),
+            AppFocusTarget::DefaultPane
+        );
     }
 }

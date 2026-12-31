@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+snapshots = ["gpui/test-support", "gpui_platform/test-support"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

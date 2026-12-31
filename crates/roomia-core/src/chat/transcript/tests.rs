@@ -79,29 +79,128 @@ fn a_session_becomes_chat_items() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn classify(record: Value) -> RecordClass {
+    let line = format!("{record}\n");
+    classify_line(&mut ChatParseState::new("s"), line.as_bytes(), 0)
+}
+
+fn shown(record: Value) -> Vec<ChatKind> {
+    match classify(record) {
+        RecordClass::Shown(items) => kinds(&items),
+        other => panic!("not shown: {other:?}"),
+    }
+}
+
+fn user(content: Value) -> Value {
+    json!({"type":"user","message":{"content":content}})
+}
+
+fn reply(content: Value) -> Value {
+    json!({"type":"assistant","uuid":"a","message":{"content":content}})
+}
+
 #[test]
-fn unknown_malformed_and_generated_records_are_skipped() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("session.jsonl");
-    let user = |content: &str| json!({"type":"user","message":{"content":content}});
-    let mut text = String::from("{broken\n\n[1]\nnull\n\"user\"\n");
-    text += &jsonl(&[
-        json!({"type":"new-kind","message":{"content":"x"}}),
-        json!({"type":"user"}),
-        json!({"type":"assistant","message":{"content":"not blocks"}}),
+fn records_the_chat_is_not_meant_to_draw_are_left_out() {
+    let text = |text: &str| user(json!(text));
+    for record in [
+        json!({"type":"file-history-snapshot"}),
+        json!({"type":"data-flow-incomplete"}),
+        json!({"type":"declined-call"}),
+        json!({"type":"system","subtype":"turn_duration"}),
+        json!({"type":"attachment","attachment":{"type":"date"}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"prompt":"x"}}),
         json!({"type":"user","isMeta":true,"message":{"content":"meta"}}),
         json!({"type":"user","isSidechain":true,"message":{"content":"subagent"}}),
         json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}),
-        user("<local-command-stdout>out</local-command-stdout>"),
-        user("<task-notification>done</task-notification>"),
-        user("[Request interrupted by user]"),
-        user(
-            "<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>5m x</command-args>",
+        text("<local-command-stdout>out</local-command-stdout>"),
+        text("<task-notification>done</task-notification>"),
+        text("[Request interrupted by user]"),
+        reply(json!([{"type":"tool_use","id":"r","name":"Read","input":{}}])),
+    ] {
+        assert_eq!(classify(record.clone()), RecordClass::LeftOut, "{record}");
+    }
+}
+
+#[test]
+fn what_cannot_be_shown_faithfully_is_unsupported() {
+    use Unsupported::*;
+    let tool = |name: &str| reply(json!([{"type":"tool_use","id":"t","name":name,"input":{}}]));
+    for (record, reason) in [
+        (json!([1]), Malformed),
+        (json!({"type":"user"}), Malformed),
+        (reply(json!("not blocks")), Malformed),
+        (tool("Bash"), Malformed),
+        (json!({"type":"new-kind"}), UnknownRecord),
+        (reply(json!([{"type":"new-block"}])), UnknownContent),
+        (tool("AskUserQuestion"), Interactive),
+        (user(json!("<bash-input>ls</bash-input>")), ShellCommand),
+        (user(json!([{"type":"image"}])), Attachment),
+        (
+            user(json!("<system-reminder>a</system-reminder> and this")),
+            Mismatch,
         ),
-    ]);
-    fs::write(&path, text)?;
-    let chunk = read_transcript(&path, &mut ChatParseState::new("s"), 0)?;
-    assert_eq!(kinds(&chunk.items), [asked("/loop 5m x")]);
+        // Trimming would take the indentation the message starts with.
+        (reply(json!([{"type":"text","text":"    code"}])), Mismatch),
+        // The second of two equal blocks would replace the first.
+        (
+            reply(json!([{"type":"text","text":"a"},{"type":"text","text":"a"}])),
+            Mismatch,
+        ),
+    ] {
+        assert_eq!(
+            classify(record.clone()),
+            RecordClass::Unsupported(reason),
+            "{record}"
+        );
+    }
+    let mut state = ChatParseState::new("s");
+    assert_eq!(
+        classify_line(&mut state, b"{broken\n", 0),
+        RecordClass::Unsupported(Malformed)
+    );
+}
+
+#[test]
+fn a_record_being_written_is_incomplete() {
+    let mut state = ChatParseState::new("s");
+    assert_eq!(
+        classify_line(&mut state, br#"{"type":"us"#, 0),
+        RecordClass::Incomplete
+    );
+}
+
+#[test]
+fn what_the_user_typed_is_shown_whole() {
+    assert_eq!(
+        shown(user(json!(
+            "<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>5m x</command-args>"
+        ))),
+        [asked("/loop 5m x")]
+    );
+    assert_eq!(shown(user(json!("\n  a\r\n  b\n"))), [asked("  a\n  b")]);
+    assert_eq!(
+        shown(user(
+            json!([{"type":"text","text":"[Image #1] look"},{"type":"image"}])
+        )),
+        [asked("[Image #1] look")]
+    );
+    assert_eq!(
+        shown(
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"and this"}})
+        ),
+        [asked("and this")]
+    );
+}
+
+#[test]
+fn a_reader_starts_at_a_whole_line() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path, "ab\ncd\nef")?;
+    assert_eq!(line_start(&path, 0)?, Some(0));
+    assert_eq!(line_start(&path, 3)?, Some(3));
+    assert_eq!(line_start(&path, 4)?, Some(6));
+    assert_eq!(line_start(&path, 7)?, None);
     Ok(())
 }
 
@@ -149,6 +248,7 @@ fn limits_a_call_and_skips_an_oversized_record() -> anyhow::Result<()> {
     let mut state = ChatParseState::new("s");
     let first = read_limited(&path, &mut state, 0, 1, 100)?;
     assert!(first.items.is_empty() && first.more);
+    assert_eq!(first.unsupported, Some(Unsupported::TooLarge));
     let second = read_limited(&path, &mut state, first.next_offset, 1, 100)?;
     assert_eq!(kinds(&second.items), [asked("one")]);
     assert!(second.more);

@@ -37,10 +37,10 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/dropdown.rs` | no | which top card's dropdown is open and the rows each one lists |
 | `src/state/closing.rs` | no | closing with running jobs: rooms to ask about, jobs to cancel, the cancel and wait |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
-| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report. The context meter is the share of the model's whole window in use |
+| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report. The context meter is the share of the model's whole window in use. Also whether a chat message may be submitted in a Claude terminal (`Readiness`) and the transcript check that confirms it |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
-| `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
+| `src/views/terminal.rs` | yes | leader panes, delivery of a chat message to a Claude leader (`deliver_to_claude`), Start control, exit bar, close confirmation, theme to terminal |
 | `src/views/close_jobs.rs` | yes | the running jobs dialog on close and its three choices |
 | `src/views/approvals.rs` | yes | the call approval dialog: polling, Approve and Deny, "apply to all pending" |
 | `src/state/approvals.rs` | no | pending call approval requests of every room, the queue shown one at a time, answers |
@@ -314,7 +314,9 @@ setting and animation time. Views take all of them from it. The defaults use Tok
 - Fonts: the first installed family of `fonts.ui` and `fonts.mono`; the other installed ones are
   fallbacks.
 - `[terminal]`: `background`, `foreground`, `cursor`, `selection` (laid over the background),
-  `ansi` (16 colours), `font` (families, first installed wins; installed Nerd Fonts and CJK fonts
+  `ansi` (16 colours). A colour the file leaves out follows `[colors]`: the surface is
+  `colors.sidebar`, and the derived text, cursor and ANSI colours (all but black) are made
+  lighter or darker until they read on it. A colour the file sets is used as written. `font` (families, first installed wins; installed Nerd Fonts and CJK fonts
   are added as fallbacks), `font_size` and `line_height` (a multiple of the size). The cell width
   is measured from the font. A change reaches running terminals without a restart: rows are
   shaped again and query replies (OSC 10/11) report the new colours.

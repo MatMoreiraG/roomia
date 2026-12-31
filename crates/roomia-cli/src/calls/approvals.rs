@@ -1,7 +1,7 @@
 use super::*;
 
 /// A standing decision applies only to an attended call that passed the ordinary gates.
-fn settled(
+pub(super) fn settled(
     options: &Options<'_>,
     account: &str,
     kind: call_approval::Kind,
