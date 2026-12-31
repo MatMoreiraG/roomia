@@ -310,9 +310,18 @@ pub fn config(
     let mode = match options.background {
         Some(true) => Mode::Background,
         Some(false) => Mode::Sync,
-        // An MCP call returns once its job starts unless calls.mode or a routing mode was set;
-        // the plain CLI keeps the sync default. A reply to a job waits only when sync was asked
-        // for, so `auto` does not hold it.
+        // An MCP continuation waits only when the call passes `background: false`.
+        None if options.mcp
+            && matches!(
+                options.continuation,
+                Some(Continue::Job(_) | Continue::Latest(true))
+            ) =>
+        {
+            Mode::Background
+        }
+        // Another MCP call returns once its job starts unless calls.mode or a routing mode was
+        // set; the plain CLI keeps the sync default. A reply to a job waits only when sync was
+        // asked for, so `auto` does not hold it.
         None => match mode {
             Some(Mode::Auto) if matches!(options.continuation, Some(Continue::Job(_))) => {
                 Mode::Background
@@ -669,6 +678,28 @@ reply_lines = 6
             ..continued
         };
         assert_eq!(mode_for(&foreground)?, Mode::Sync);
+        // A sync mode does not hold an MCP continuation, by job or latest session.
+        fs::write(dir.path().join("routing.toml"), "[codex]\nmode = 'sync'\n")?;
+        assert_eq!(mode_for(&mcp)?, Mode::Sync);
+        for continuation in [Continue::Job("abc123".into()), Continue::Latest(true)] {
+            let omitted = Options {
+                mcp: true,
+                continuation: Some(continuation.clone()),
+                ..Options::default()
+            };
+            assert_eq!(mode_for(&omitted)?, Mode::Background);
+            let foreground = Options {
+                background: Some(false),
+                ..omitted
+            };
+            assert_eq!(mode_for(&foreground)?, Mode::Sync);
+            // The plain CLI still follows the routing mode.
+            let cli = Options {
+                continuation: Some(continuation),
+                ..Options::default()
+            };
+            assert_eq!(mode_for(&cli)?, Mode::Sync);
+        }
         Ok(())
     }
 
