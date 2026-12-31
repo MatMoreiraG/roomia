@@ -1058,6 +1058,147 @@ fn an_unanswered_review_that_lands_reads_not_reviewed() -> Result<()> {
     Ok(())
 }
 
+/// The job `guest` of a meeting guest: it changed `seed` and waits for the user, in a room that
+/// reviews no other job.
+fn waiting_guest(fx: &Fixture, jobs: &Jobs) -> Result<PendingMerge> {
+    let pending = fx.pending("guest", "seed", "guest change\n")?;
+    let record = jobs.path("guest", "json")?;
+    fs::create_dir_all(record.parent().context("no jobs folder")?)?;
+    fs::write(
+        &record,
+        serde_json::to_vec(&json!({
+            "id": "guest", "status": "merging", "agent": "codex", "task": "Edit seed",
+            "started": Utc::now(), "pid": process::id(),
+            "birth": jobs::process_birth(process::id()),
+            "meeting_guest": true,
+        }))?,
+    )?;
+    let outcome = fx.process("guest", pending);
+    assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+    PendingMerge::load(&fx.room, "guest")
+}
+
+fn guest_receipt(fx: &Fixture, jobs: &Jobs) -> Result<String> {
+    let review = jobs.review_diff(&fx.room, "guest")?;
+    Ok(review["receipt"].as_str().context("receipt")?.to_owned())
+}
+
+/// The user approves the guest's work for a runner that exits at once: the test does its work.
+fn hand_off_guest(fx: &Fixture, jobs: &Jobs) -> Result<()> {
+    let receipt = guest_receipt(fx, jobs)?;
+    jobs.hand_off_approval_by(
+        &fx.room,
+        jobs::Reviewer::User,
+        "guest",
+        &receipt,
+        "fine",
+        &[],
+        Some(Path::new("/usr/bin/true")),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn only_the_user_lands_a_meeting_guests_work() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    waiting_guest(&fx, &jobs)?;
+    let receipt = guest_receipt(&fx, &jobs)?;
+
+    let error = approve_review(&fx.room, "guest", &receipt, "fine").unwrap_err();
+    assert!(error.to_string().contains("only the user"), "{error:#}");
+    let handed_off = jobs.hand_off_approval(&fx.room, "guest", &receipt, "fine");
+    assert!(handed_off.is_err());
+    assert!(jobs.waiting_for_review("guest"));
+    assert_eq!(fx.head()?, fx.base);
+
+    let user = jobs::Reviewer::User;
+    approve_review_by(&fx.room, user, "guest", &receipt, "fine", &[])?;
+    assert_eq!(
+        fs::read_to_string(fx.project.join("seed"))?,
+        "guest change\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_guests_commit_made_after_the_users_approval_waits_again() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let approved = waiting_guest(&fx, &jobs)?;
+    hand_off_guest(&fx, &jobs)?;
+    commit(&approved.worktree.path, "seed", "not approved\n")?;
+
+    run_handed_off_approval(&fx.room, "guest")?;
+    assert!(jobs.waiting_for_review("guest"));
+    assert_eq!(fx.head()?, fx.base);
+    let changed = PendingMerge::load(&fx.room, "guest")?.head;
+    assert_ne!(changed, approved.head);
+    assert_eq!(jobs.review_diff(&fx.room, "guest")?["commit"], changed);
+
+    hand_off_guest(&fx, &jobs)?;
+    run_handed_off_approval(&fx.room, "guest")?;
+    assert_eq!(
+        fs::read_to_string(fx.project.join("seed"))?,
+        "not approved\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn silence_does_not_land_a_meeting_guests_work() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nunanswered_review = 'land'\n")?;
+    let jobs = Jobs::new(&fx.room);
+    waiting_guest(&fx, &jobs)?;
+    jobs.answer_unanswered(
+        &fx.room,
+        chrono::Utc::now(),
+        Some(Path::new("/usr/bin/true")),
+    )?;
+    run_handed_off_approval(&fx.room, "guest")?;
+    assert!(jobs.waiting_for_review("guest"));
+    assert_eq!(fx.head()?, fx.base);
+    Ok(())
+}
+
+/// The queue process died after the user's approval, and another one takes its entry over.
+#[test]
+fn a_recovered_entry_of_a_guest_lands_only_the_commit_the_user_approved() -> Result<()> {
+    for case in ["approved", "changed", "leader"] {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let approved = waiting_guest(&fx, &jobs)?;
+        hand_off_guest(&fx, &jobs)?;
+        let mut entry = fx.dead_entry("guest", EntryState::Queued, &approved.head, 0);
+        entry.approved_at = jobs.review_approved_at("guest");
+        let record = jobs.path("guest", "json")?;
+        let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
+        job["pid"] = entry.pid.into();
+        job["birth"] = json!(entry.birth);
+        match case {
+            "changed" => {
+                commit(&approved.worktree.path, "seed", "not approved\n")?;
+            }
+            // As a roomia that let the leader approve a guest recorded it.
+            "leader" => job["marks"] = json!({"leader": job["marks"]["user"]}),
+            _ => {}
+        }
+        fs::write(&record, serde_json::to_vec(&job)?)?;
+
+        let queue = fx.queue()?;
+        let turn = queue.try_turn()?.context("the turn is taken")?;
+        let path = queue.append(&fx.room, &entry)?;
+        recover(&queue, &turn, &path, entry, fx.room.path())?;
+
+        let landed = case == "approved";
+        assert_eq!(fx.landed(&approved.head)?, landed, "{case}");
+        assert_eq!(jobs.waiting_for_review("guest"), !landed, "{case}");
+        assert_eq!(fx.head()? == fx.base, !landed, "{case}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_batch_repair_recovers_before_dispatch_during_a_round_and_after_the_reply() -> Result<()> {
     for state in ["waiting", "running", "answered", "queued"] {

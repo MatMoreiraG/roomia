@@ -260,7 +260,44 @@ struct Selection {
     doctests: Vec<String>,
 }
 
+/// Whether a test program or test name can stand in a nextest filter as it is.
+fn plain(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_alphanumeric() || "_-:/.@".contains(c))
+}
+
 impl Selection {
+    /// The tests of `probe`, or `None` when they cannot all be named to the two steps.
+    fn of(probe: &Probe) -> Option<Self> {
+        let count = probe.cases.len() + probe.doctests.len();
+        let exact = (1..=MAX_RETRIED_TESTS).contains(&count)
+            && probe
+                .cases
+                .iter()
+                .all(|(binary, name)| plain(binary) && plain(name))
+            && probe.doctests.iter().all(|name| !name.contains('\''));
+        exact.then(|| Self {
+            cases: probe.cases.clone(),
+            doctests: probe.doctests.clone(),
+        })
+    }
+
+    /// Whether `ran`, a run of only these tests, failed because some of them did. A run that
+    /// passed, matched nothing, did not build or was cut short says nothing.
+    fn failed_again(&self, ran: &Attempt) -> bool {
+        !ran.success
+            && !ran.timed_out
+            && !ran.killed
+            && ran.failing.as_ref().is_some_and(|failing| {
+                !(failing.cases.is_empty() && failing.doctests.is_empty())
+                    && failing.cases.is_subset(&self.cases)
+                    && failing
+                        .doctests
+                        .iter()
+                        .all(|name| self.doctests.contains(name))
+            })
+    }
+
     fn names(&self) -> String {
         let cases = self
             .cases
@@ -1004,6 +1041,41 @@ impl<C: Fn() -> bool> Runner<'_, C> {
         }
     }
 
+    /// Runs only the tests of `probe`. An outcome means they failed again, twice when failures
+    /// are retried. `None` says nothing about the command, which then has to run in full.
+    pub(super) fn probe(&self, probe: &Probe) -> Option<TestCommandOutcome> {
+        let only = Selection::of(probe)?;
+        let run = || {
+            let ran = self.attempt(Some(&only));
+            (only.failed_again(&ran) && !(self.cancelled)()).then_some(ran)
+        };
+        let mut last = run()?;
+        let mut first_failure = None;
+        if self.opts.retry_failed {
+            first_failure = Some(last.excerpt);
+            last = run()?;
+        }
+        let mut excerpt = last.excerpt;
+        push_line(
+            &mut excerpt,
+            &format!("roomia: ran only the tests that failed before: {}", only.names()),
+        );
+        Some(TestCommandOutcome {
+            folder: self.cmd.folder.clone(),
+            command: self.cmd.command.clone(),
+            state: TestState::Failed,
+            status: last.status,
+            timed_out: false,
+            killed: false,
+            low_memory: false,
+            retried: first_failure.is_some(),
+            first_failure,
+            excerpt,
+            counts: last.counts,
+            skip_reason: None,
+        })
+    }
+
     /// The options of a step that has to end by `deadline`.
     fn until(&self, deadline: Instant) -> RunOpts {
         RunOpts {
@@ -1132,10 +1204,6 @@ impl<C: Fn() -> bool> Runner<'_, C> {
             out.excerpt.push_str(KILLED_NOTE);
             return;
         }
-        let plain = |text: &str| {
-            text.chars()
-                .all(|c| c.is_alphanumeric() || "_-:/.@".contains(c))
-        };
         let exact = failing.len() <= MAX_RETRIED_TESTS
             && failing
                 .iter()

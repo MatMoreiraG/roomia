@@ -1,5 +1,11 @@
 use super::*;
 
+/// Why anyone but the user is refused the approval of a meeting guest's changes, whatever
+/// `[merge] approver` says.
+const GUEST_USER_ONLY: &str = "a meeting guest made these changes, so only the user can approve \
+    them. Ask the user to approve them in the Jobs tab of the Roomia app, or with roomia merge \
+    review and roomia merge approve in their own terminal";
+
 pub(super) fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
     let reason = reason.trim();
     ensure!(!reason.is_empty(), "give a reason for the review decision");
@@ -15,6 +21,20 @@ impl Job {
     pub(super) fn review_approved_at(&self) -> Option<DateTime<Utc>> {
         let verdict = self.reviews.last()?.verdict.as_ref()?;
         (verdict.action == ReviewAction::Approved).then_some(verdict.at)
+    }
+
+    /// Whether the last review is the user's own approval of exactly `commit`. That approval
+    /// leaves the user's mark with the time of the verdict. An approval by the leader, one that
+    /// `[merge] unanswered_review` wrote and a mark made without approving do not.
+    pub(super) fn user_approved(&self, commit: &str) -> bool {
+        self.reviews
+            .last()
+            .is_some_and(|review| review.commit == commit)
+            && self.review_approved_at().is_some_and(|at| {
+                let mut approval = reviewed::Marks::default();
+                approval.set(Reviewer::User, commit, at);
+                json!(self.marks)["user"] == json!(approval)["user"]
+            })
     }
 }
 
@@ -74,7 +94,8 @@ impl Jobs {
         );
         if job.status != Status::Review {
             let room = self.0.parent().context("missing room")?;
-            let user_only = RoomPolicy::load(room)?.merge.approver == Approver::User;
+            let user_only =
+                job.meeting_guest || RoomPolicy::load(room)?.merge.approver == Approver::User;
             job.review_reason = Some(if user_only {
                 format!("{reason}; only the user can approve it")
             } else {
@@ -308,6 +329,7 @@ impl Jobs {
         );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
         let mut job = self.review_job(selector)?;
+        ensure!(by == Reviewer::User || !job.meeting_guest, GUEST_USER_ONLY);
         let (mut pending, changed) = self.review_checkout(room, &mut job)?;
         ensure!(!changed, "job commit changed. {REVIEW_HINT}");
         let review = job.reviews.last_mut().context("missing review request")?;

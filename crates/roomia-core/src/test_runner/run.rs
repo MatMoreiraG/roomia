@@ -67,6 +67,9 @@ pub(crate) struct CommandPlan<'a> {
     pub quick_timeout: Duration,
     /// On a job's own checkout, a timeout or a missing tool is left to the candidate.
     pub defer_unavailable: bool,
+    /// Tests that failed before. They run first, by themselves, when their command is planned and
+    /// can be filtered. If they fail again nothing else runs; otherwise the whole plan runs.
+    pub probe: Option<&'a Probe>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -108,9 +111,83 @@ pub(crate) fn run_plan(
         },
         None => None,
     };
+    // The probed command's place in the plan and its outcome, when its tests failed again.
+    let mut probed: Option<(usize, TestCommandOutcome)> = None;
+    if let Some(probe) = plan.probe
+        && let Some((index, cmd)) = plan
+            .quick
+            .iter()
+            .chain(plan.normal)
+            .enumerate()
+            .find(|(_, cmd)| cmd.folder == probe.folder && cmd.command == probe.command)
+        && !cancelled()
+    {
+        let reservation = match &opts.admission {
+            Some(gate) => match admission::acquire(
+                gate,
+                &command_cost(checkout, cmd, opts, gate),
+                arrived,
+                admission::Snapshot::read,
+                &waiting,
+                &cancelled,
+                (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
+            ) {
+                admission::Admission::Admitted(reservation) => Some(reservation),
+                admission::Admission::Cancelled => None,
+            },
+            None => Some(None),
+        };
+        if let Some(_reservation) = reservation {
+            starting(cmd);
+            let share = opts.admission.as_ref().and_then(|gate| {
+                let cores = std::thread::available_parallelism().ok()?;
+                core_share(cores.get(), admission::held_gate_slots(gate))
+            });
+            let test_threads = nextest::test_threads(opts, share);
+            let opts = RunOpts {
+                timeout: if index < plan.quick.len() {
+                    plan.quick_timeout
+                } else {
+                    opts.timeout
+                },
+                gate_test_threads: opts.gate_test_threads.or(share),
+                ..opts.clone()
+            };
+            let folder = command_folder(checkout, cmd);
+            let root = checkout.join(cargo_root(checkout, &cmd.folder));
+            if let nextest::Choice::Nextest(steps) =
+                nextest::steps(&cmd.command, &folder, &root, &opts, sandbox, &cancelled)
+            {
+                let runner = nextest::Runner {
+                    cmd,
+                    dir: &folder,
+                    steps,
+                    opts: &opts,
+                    threads: test_threads,
+                    sandbox,
+                    cancelled: &cancelled,
+                    // A few tests need less than the whole command, so they teach nothing.
+                    learn: None,
+                };
+                probed = runner.probe(probe).map(|outcome| (index, outcome));
+            }
+            finished(cmd);
+        }
+    }
     let mut commands = Vec::with_capacity(command_count);
     let mut stop_reason: Option<String> = None;
     for (index, cmd) in plan.quick.iter().chain(plan.normal).enumerate() {
+        if let Some((at, outcome)) = &probed {
+            commands.push(if index == *at {
+                outcome.clone()
+            } else {
+                TestCommandOutcome::skipped(
+                    cmd,
+                    format!("tests of `{}` that failed before failed again", outcome.command),
+                )
+            });
+            continue;
+        }
         if let Some(reason) = &stop_reason {
             commands.push(TestCommandOutcome::skipped(cmd, reason.clone()));
             continue;
@@ -576,6 +653,7 @@ mod tests {
                 normal: &[cmd("", "true")],
                 quick_timeout: Duration::from_secs(5),
                 defer_unavailable: false,
+                probe: None,
             },
             &options,
             None,
@@ -1031,6 +1109,38 @@ error: 1 target failed:
         );
         assert_eq!(outcome.state, TestState::Passed);
         assert_eq!(outcome.counts, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_of_a_command_that_cannot_be_filtered_runs_the_whole_plan() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cmds = [cmd("", "echo run >> runs")];
+        let probe = Probe {
+            folder: PathBuf::new(),
+            command: cmds[0].command.clone(),
+            cases: BTreeSet::from([("calc".to_owned(), "adds".to_owned())]),
+            doctests: Vec::new(),
+        };
+        let outcome = run_plan(
+            dir.path(),
+            CommandPlan {
+                normal: &cmds,
+                probe: Some(&probe),
+                ..CommandPlan::default()
+            },
+            &opts(Duration::from_secs(5), true, 40),
+            None,
+            || false,
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("runs"))?.lines().count(),
+            1
+        );
         Ok(())
     }
 
