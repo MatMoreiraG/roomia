@@ -450,7 +450,7 @@ fn turn_refusal(
     let ahead_slots = older.len() + usize::from(merge_mb.is_some());
     delays(ahead_mb, ahead_slots).then(|| {
         format!(
-            "waiting for its turn: {} older `roomia check` runs wait to start",
+            "waiting for its turn: {} ahead in the admission queue",
             older.len()
         )
     })
@@ -675,7 +675,7 @@ fn slot_turn_refusal(gate: &Gate, held: usize, arrived: u64) -> Option<String> {
         .count();
     let ahead = older + usize::from(merge_waiting);
     (held + ahead >= *max_parallel)
-        .then(|| format!("waiting for its turn: {older} older `roomia check` runs wait to start"))
+        .then(|| format!("waiting for its turn: {older} ahead in the admission queue"))
 }
 
 /// Takes this process's gate slot under the ledger lock when fewer than `max_parallel` gates
@@ -1077,7 +1077,10 @@ mod tests {
         let admitted = ask(&check, 14_568);
         end(child);
         let reason = refused.unwrap_err();
-        assert!(reason.contains("1 older `roomia check` runs"), "{reason}");
+        assert!(
+            reason.contains("1 ahead in the admission queue"),
+            "{reason}"
+        );
         assert!(queued.starts_with("4096 "), "{queued}");
         // The arrival stays the fourth field, where older versions read it; the boot follows.
         let fields: Vec<&str> = queued.split_whitespace().collect();

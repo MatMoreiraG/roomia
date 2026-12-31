@@ -3,6 +3,271 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+fn quick_checks_run_in_order_on_the_job_and_candidate_before_normal_tests() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+[tests]
+quick = [
+    'if test -f room-side; then echo candidate-root; else echo job-root; fi >> "$RUNS"',
+    {{ folder = "app", command = 'cat feature >> "$RUNS"' }},
+]
+command = 'echo normal >> "$RUNS"'
+[tests.env]
+RUNS = {runs:?}
+"#
+    ))?;
+    fs::create_dir(fx.project.join("app"))?;
+    commit(&fx.project, "app/seed", "app\n")?;
+    let pending = fx.pending("quick", "app/feature", "app-check\n")?;
+    commit(&fx.project, "room-side", "added after the job started\n")?;
+
+    let outcome = fx.process("quick", pending);
+    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+    assert_eq!(outcome.tests.len(), 3);
+    assert_eq!(outcome.tests[1].folder, Path::new("app"));
+    assert_eq!(
+        fs::read_to_string(runs)?,
+        "job-root\napp-check\ncandidate-root\napp-check\nnormal\n"
+    );
+    let log = fx.log("quick")?;
+    assert!(
+        log.find("before queuing").unwrap() < log.find("queued as").unwrap(),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_candidate_quick_failure_skips_the_rest_of_the_gate() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config(
+        r#"
+[merge]
+sandbox_tests = false
+retry_failed_test = false
+[tests]
+quick = [
+    'if test -f room-side; then echo candidate-broke; exit 1; fi',
+    'echo later-quick',
+]
+command = 'echo normal'
+"#,
+    )?;
+    let pending = fx.pending("quick", "feature", "job\n")?;
+    let before = commit(&fx.project, "room-side", "room\n")?;
+
+    let outcome = fx.process("quick", pending);
+    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+    assert!(outcome.tested.is_some());
+    assert!(outcome.excerpt.contains("candidate-broke"));
+    assert_eq!(
+        outcome
+            .tests
+            .iter()
+            .map(|test| test.state.as_str())
+            .collect::<Vec<_>>(),
+        ["failed", "skipped", "skipped"]
+    );
+    assert!(
+        outcome.tests[2]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("earlier command")
+    );
+    assert_eq!(fx.head()?, before);
+    Ok(())
+}
+
+#[test]
+fn unavailable_job_checks_are_logged_and_decided_on_the_candidate() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config(
+        r#"
+[merge]
+sandbox_tests = false
+[tests]
+quick_timeout = "250ms"
+quick = [
+    'test -f room-side || sleep 5',
+    'test -f room-side || roomia-missing-quick-check-fixture',
+    'echo last-quick',
+]
+command = 'echo normal'
+"#,
+    )?;
+    let pending = fx.pending("quick", "feature", "job\n")?;
+    commit(
+        &fx.project,
+        "room-side",
+        "the candidate can run every check\n",
+    )?;
+
+    let outcome = fx.process("quick", pending);
+    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+    assert_eq!(outcome.tests.len(), 4);
+    let log = fx.log("quick")?;
+    let (pre_queue, _) = log.split_once("queued as").unwrap();
+    assert!(
+        pre_queue.contains("timed out after 0.25 s on the job checkout"),
+        "{log}"
+    );
+    assert!(
+        pre_queue.contains("program not found on the job checkout"),
+        "{log}"
+    );
+    assert!(
+        pre_queue.contains("$ echo last-quick (in .): passed"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_candidate_quick_timeout_uses_the_quick_limit() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config(
+        r#"
+[merge]
+sandbox_tests = false
+[tests]
+quick_timeout = "250ms"
+quick = ['test ! -f room-side || sleep 5']
+command = 'echo normal'
+"#,
+    )?;
+    let pending = fx.pending("quick", "feature", "job\n")?;
+    commit(&fx.project, "room-side", "the candidate times out\n")?;
+
+    let outcome = fx.process("quick", pending);
+    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+    assert_eq!(outcome.tests[0].state, "timed_out");
+    assert_eq!(outcome.tests[1].state, "skipped");
+    assert!(
+        outcome.excerpt.contains("timed out after 0.250 s"),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_program_fails_the_candidate_gate() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config(
+        r#"
+[merge]
+sandbox_tests = false
+retry_failed_test = false
+[tests]
+quick = ['roomia-missing-quick-check-fixture']
+command = 'echo normal'
+"#,
+    )?;
+    let outcome = fx.process("quick", fx.pending("quick", "feature", "job\n")?);
+    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+    assert!(outcome.tested.is_some());
+    assert_eq!(outcome.tests[0].exit, Some(127));
+    assert_eq!(outcome.tests[1].state, "skipped");
+    let log = fx.log("quick")?;
+    let (pre_queue, _) = log.split_once("queued as").unwrap();
+    assert!(
+        pre_queue.contains("program not found on the job checkout"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_quick_pass_alone_leaves_the_candidate_unverified() -> Result<()> {
+    let fx = Fixture::new()?;
+    for (id, command) in [("quick", ""), ("docs", "command = 'exit 1'")] {
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nskip_docs_tests = true\n[tests]\nquick = ['true']\n{command}"
+        ))?;
+        let outcome = fx.process(id, fx.pending(id, &format!("{id}.md"), "new docs\n")?);
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert_eq!(fx.log(id)?.matches("$ true (in .): passed").count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn quick_checks_respect_workspace_trust_and_the_test_sandbox() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n[tests]\nquick = ['false']\ncommand = 'false'")?;
+    trust::set(&fx.project, false)?;
+    let outcome = fx.process(
+        "untrusted",
+        fx.pending("untrusted", "feature", "untrusted\n")?,
+    );
+    assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+    assert!(!fx.log("untrusted")?.contains("$ false"));
+
+    trust::set(&fx.project, true)?;
+    let pending = fx.pending("sandbox", "feature", "trusted\n")?;
+    fx.config(&format!(
+        "[sandbox]\nhide = [{:?}]\n[merge]\nsandbox_tests = true\n[tests]\nquick = ['false']",
+        pending.worktree.path,
+    ))?;
+    let outcome = fx.process("sandbox", pending);
+    assert_eq!(outcome.state, MergeState::Parked, "{outcome:?}");
+    let log = fx.log("sandbox")?;
+    assert!(log.contains("Test sandbox unavailable"), "{log}");
+    assert!(!log.contains("queued as"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_quick_check_stops_it_before_the_job_enters_the_queue() -> Result<()> {
+    let fx = Fixture::new()?;
+    let started = fx.dir.join("quick-started");
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+[tests]
+quick_timeout = "10s"
+quick = ['touch "$STARTED"; sleep 30']
+[tests.env]
+STARTED = {started:?}
+"#
+    ))?;
+    let queue = Queue::locate(&fx.room)?;
+    let jobs = Jobs::new(&fx.room);
+    jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let pending = fx.pending(id, "feature", "job\n")?;
+            jobs.enter_merge(id)?;
+            thread::scope(|scope| -> Result<()> {
+                let cancel = scope.spawn(|| -> Result<()> {
+                    wait_until("the quick check to start", || started.is_file())?;
+                    assert!(!queue.dir.exists());
+                    jobs.cancel(&format!("id {id}"))?;
+                    Ok(())
+                });
+                let outcome = fx.process(id, pending);
+                cancel.join().expect("canceller thread")?;
+                assert_eq!(outcome.state, MergeState::Cancelled, "{outcome:?}");
+                assert!(outcome.excerpt.contains("merge cancelled"));
+                jobs.finish_merge(id, false, outcome.reason)
+            })
+        },
+        |_| json!({"text": "reply"}),
+    )?;
+    assert!(!queue.dir.join("seq").exists());
+    assert!(queue.entries()?.is_empty());
+    assert_eq!(fx.head()?, fx.base);
+    Ok(())
+}
+
+#[test]
 fn a_job_that_only_adds_test_fixture_folders_is_refused() -> Result<()> {
     let fx = Fixture::new()?;
     fx.config("[merge]\nsandbox_tests = false\n")?;
