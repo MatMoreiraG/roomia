@@ -447,6 +447,12 @@ fn finish_unchanged(
             "cancelled before the job finished; nothing landed",
         ));
     }
+    // A retry or a salvage comes here without `park_unfinished` (#412).
+    if deliverables.is_empty()
+        && let Some(outcome) = unfinished_without_changes(&reply)
+    {
+        return Ok(outcome);
+    }
     if let Some(outcome) =
         only_wrote_deliverables(room, jobs, worktree, id, log, &pending.head, &deliverables)?
     {
@@ -480,6 +486,13 @@ fn finish_unchanged(
     outcome.warning = kept_for_newer_work(worktree, &pending.head)
         .or_else(|| worktree.cleanup_with_deliverables(&pending.head, &deliverables));
     Ok(outcome)
+}
+
+/// The outcome of a job that changed nothing and whose `reply` says the work is unfinished
+/// (#412): there is nothing to land, and it must not count as done.
+pub(super) fn unfinished_without_changes(reply: &str) -> Option<MergeOutcome> {
+    crate::vault::declared_unfinished(reply)
+        .map(|left| MergeOutcome::new(MergeState::Blocked, format!("unfinished: {left}")))
 }
 
 /// The outcome of a job told to edit or move files outside `deliverables/` that changed

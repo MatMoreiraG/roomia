@@ -1378,10 +1378,23 @@ impl Jobs {
         self.note_overrun(job);
     }
 
+    /// The merge outcome or the saved reply of `job` says that its work is not finished.
+    fn left_unfinished(&self, job: &Job) -> bool {
+        job.merge
+            .as_ref()
+            .and_then(|merge| merge["reason"].as_str())
+            .is_some_and(|reason| reason.starts_with("unfinished: "))
+            || self
+                .path(&job.id, "md")
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .is_some_and(|reply| crate::vault::declared_unfinished(&reply).is_some())
+    }
+
     /// `roomia merge close` and the no-changes dismissal: closes a parked or blocked job as
     /// accepted with `reason` recorded in its merge outcome. Nothing landed, so the kept checkout
-    /// stays. With `only_unchanged` a job whose branch adds something is left alone (`Ok(None)`);
-    /// otherwise it is an error when the job is not parked or blocked.
+    /// stays. With `only_unchanged` a job that is unfinished or whose branch adds something is
+    /// left alone (`Ok(None)`); otherwise it is an error when the job is not parked or blocked.
     pub fn close_merge(
         &self,
         room: &Room,
@@ -1402,6 +1415,10 @@ impl Jobs {
             return Ok(None);
         }
         ensure!(open, "job {} has no parked or blocked merge", job.id);
+        // Work that is missing is not "no changes": an unfinished job stays blocked (#412).
+        if only_unchanged && self.left_unfinished(&job) {
+            return Ok(None);
+        }
         if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
             return Ok(None);
         }

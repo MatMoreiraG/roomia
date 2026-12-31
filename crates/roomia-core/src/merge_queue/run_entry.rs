@@ -186,6 +186,12 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         "the agent returned an empty reply and changed nothing".to_owned(),
                     ));
                 }
+                if deliverables.is_empty()
+                    && worktree.sealed_paths(&step.pending.head)?.is_empty()
+                    && let Some(outcome) = unfinished_without_changes(&reply)
+                {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) = only_wrote_deliverables(
                     step.room,
                     &jobs,

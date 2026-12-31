@@ -192,22 +192,32 @@ fn a_batch_that_did_not_land_goes_back_and_each_job_lands_alone() -> Result<()> 
     Ok(())
 }
 
+/// #413: the block of an earlier run stays on the record of a job that was queued again, and
+/// must not turn the queue's landing into a hand landing.
 #[test]
 fn a_refresh_after_a_batch_landed_leaves_interrupted_members_for_recovery() -> Result<()> {
-    let fx = Fixture::new()?;
-    let pair = Pair::new(&fx)?;
-    let jobs = Jobs::new(&fx.room);
-    for (id, head) in BATCHED.iter().zip(&pair.heads) {
-        jobs.record_merge(id, json!({"state": "blocked", "head": head}))?;
-        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+    for stage in [batch::Stage::Landing, batch::Stage::Landed] {
+        let fx = Fixture::new()?;
+        let pair = Pair::new(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        for (id, head) in BATCHED.iter().zip(&pair.heads) {
+            let reason = "the merge queue process died again while handling this job; not retried";
+            jobs.record_merge(
+                id,
+                json!({"state": "blocked", "reason": reason, "head": head}),
+            )?;
+            assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+        }
+        pair.stop_at(&fx, stage, true)?;
+        assert!(snapshot(&fx.room)?.landed_outside.is_empty(), "{stage:?}");
+        for id in BATCHED {
+            assert_eq!(jobs.status(Some(id))?["status"], "blocked", "{stage:?}");
+        }
+        pair.recover(&fx)?;
+        pair.assert_landed_and_done(&fx)?;
+        assert!(snapshot(&fx.room)?.landed_outside.is_empty(), "{stage:?}");
     }
-    pair.stop_at(&fx, batch::Stage::Landing, true)?;
-    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
-    for id in BATCHED {
-        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
-    }
-    pair.recover(&fx)?;
-    pair.assert_landed_and_done(&fx)
+    Ok(())
 }
 
 #[test]

@@ -117,6 +117,40 @@ fn job_with_no_changes_does_not_enter_queue() -> Result<()> {
     Ok(())
 }
 
+/// #412: a job that changed nothing and says its work was not completed is never done, also on
+/// the paths that skip `park_unfinished` (a retry, a salvage) and behind an entry that a dead
+/// process left in the queue.
+#[test]
+fn an_unchanged_job_that_was_not_completed_is_never_done() -> Result<()> {
+    for left_behind in [false, true] {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'true'\n")?;
+        // No `run_sync`: the lock of a live runner would make the left entry read as alive.
+        let records = fx.room.path().join("jobs");
+        fs::create_dir_all(&records)?;
+        fs::write(
+            records.join("c.md"),
+            "Done: nothing\nLeft: the task was not completed",
+        )?;
+        let worktree = Worktree::create(&fx.room, "c")?;
+        let head = worktree.seal("c", &[])?;
+        if left_behind {
+            let entry = fx.dead_entry("c", EntryState::Queued, &head, 0);
+            fx.queue()?.append(&fx.room, &entry)?;
+        }
+
+        let outcome = fx.process("c", PendingMerge::new(worktree, head));
+
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        assert_eq!(
+            outcome.reason.as_deref(),
+            Some("unfinished: the task was not completed")
+        );
+        assert!(fx.queue()?.entries()?.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn cancel_while_waiting_removes_the_entry() -> Result<()> {
     let fx = Fixture::new()?;
