@@ -524,6 +524,12 @@ fn run_call(
     );
     let can_commit = capabilities.can.contains(&roles::Action::Commit);
     let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
+    // A meeting guest edits only in a checkout of its own, also when a call resumes its job.
+    let guest_edit = writes_workspace
+        && (config.meeting_guest
+            || jobs.is_meeting_guest(&job)
+            || matches!(&config.sessions.continuation,
+                Continue::Job(parent) if jobs.is_meeting_guest(parent)));
     let mut fallback_warning = None;
     // `from_saved` (C13): the checkout starts from another job's saved work, or the call is
     // refused; it never falls back to a clean checkout.
@@ -584,9 +590,20 @@ fn run_call(
                 }
             }
         };
+        if guest_edit && let Some(reason) = unavailable {
+            bail!("a meeting guest needs an isolated checkout to edit files: {reason}");
+        }
         fallback_warning = unavailable
             .filter(|_| requested.is_some())
             .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
+    }
+    // Also refuses a guest's edit when worktrees are turned off for the call or the room.
+    if guest_edit {
+        let (id, checkout) = match conflict_checkout.as_ref().or(worktree.as_ref()) {
+            Some(own) => (own.id(), own.path.clone()),
+            None => (job.as_str(), room.workspace()),
+        };
+        crate::meeting::edits::require_own_checkout(room, id, "a meeting guest", &checkout)?;
     }
     // The job was queued expecting its own checkout and writes the room's after all: later jobs
     // on its files wait for it.
