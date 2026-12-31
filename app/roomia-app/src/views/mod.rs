@@ -1837,11 +1837,7 @@ impl RoomiaApp {
                     cx.background_executor()
                         .spawn(async {
                             roomia_core::jobs::Jobs::clear_record_cache();
-                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                            // SAFETY: glibc's thread-safe trim accepts any amount of padding.
-                            unsafe {
-                                libc::malloc_trim(0);
-                            }
+                            sysload::trim_heap();
                         })
                         .await;
                 }

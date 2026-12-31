@@ -160,6 +160,15 @@ pub fn memory_pressure() -> Option<f64> {
     None
 }
 
+/// Return free heap pages to the OS after cache eviction where glibc supports it.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's thread-safe trim accepts any amount of padding.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Evict once when stalls reach the admission threshold. Wait for a
 /// substantial recovery before allowing another eviction.
 #[derive(Default)]
