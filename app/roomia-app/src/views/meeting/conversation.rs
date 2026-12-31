@@ -13,11 +13,15 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
 };
-use roomia_core::meeting::{
-    Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
-    events::{EventKind, FinishAction, HandAction},
-    priority::NextAction,
-    rounds::Phase,
+use roomia_core::{
+    adapter::Effort,
+    meeting::{
+        Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
+        events::{EventKind, FinishAction, HandAction},
+        priority::NextAction,
+        rounds::Phase,
+    },
+    models::display_name,
 };
 use roomia_i18n::t;
 
@@ -197,6 +201,17 @@ fn verdict(meeting: &Meeting, seat: u8, action: HandAction, note: &str) -> Strin
         line
     } else {
         format!("{line} · {}", note.trim())
+    }
+}
+
+fn effort_name(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => t("meeting.setup_effort_low", "Low"),
+        Effort::Medium => t("meeting.setup_effort_medium", "Medium"),
+        Effort::High => t("meeting.setup_effort_high", "High"),
+        Effort::Xhigh => t("meeting.setup_effort_xhigh", "Xhigh"),
+        Effort::Max => t("meeting.setup_effort_max", "Max"),
+        Effort::Ultra => t("meeting.setup_effort_ultra", "Ultra"),
     }
 }
 
@@ -1028,7 +1043,9 @@ impl RoomiaApp {
             .gap(px(9.))
             .text_size(px(14.))
             .text_color(hsla(c.text));
-        let name = div().font_weight(FontWeight::BOLD);
+        let name = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(hsla(c.ink));
         if let Some(person) = person {
             let target = (room.to_owned(), meeting.id().to_owned(), speaker);
             sender = sender.child(
@@ -1039,13 +1056,14 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(9.))
                     .cursor_pointer()
-                    .hover(|style| style.underline())
                     .child(name.child(person.name.to_owned()))
                     .child(
                         div()
+                            .id(("meeting-role-link", index))
                             .py(px(2.))
                             .text_color(hsla(c.cyan))
                             .text_size(px(12.))
+                            .hover(|style| style.underline())
                             .child(person.role.to_owned()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1077,11 +1095,11 @@ impl RoomiaApp {
                     .text_color(hsla(c.faint))
                     .child(message.at.with_timezone(&Local).format("%H:%M").to_string()),
             );
-        let size = theme.sizes.text * if speaker == Speaker::Roomia { 0.95 } else { 1. };
+        let size = 16. * if speaker == Speaker::Roomia { 0.95 } else { 1. };
         let body = div()
             .min_w_0()
             .text_size(px(size))
-            .line_height(px(size * 1.58))
+            .line_height(px(size * 1.5))
             .text_color(hsla(c.ink))
             .when(speaker == Speaker::Person, |el| {
                 el.self_start()
@@ -1158,13 +1176,17 @@ impl RoomiaApp {
             let model = seat
                 .model
                 .as_deref()
-                .unwrap_or(t("meeting.setup_default_model", "Default"));
-            let effort = seat
-                .effort
-                .map_or(t("meeting.setup_default_effort", "Default"), |e| e.name());
+                .map_or_else(
+                    || t("meeting.setup_default_model", "Default").to_owned(),
+                    display_name,
+                );
+            let effort = seat.effort.map_or_else(
+                || t("meeting.setup_default_effort", "Default").to_owned(),
+                |effort| effort_name(effort).to_owned(),
+            );
             let mut info = t("meeting.chat_model", "{model} · {effort} effort")
-                .replace("{model}", model)
-                .replace("{effort}", effort);
+                .replace("{model}", &model)
+                .replace("{effort}", &effort);
             if let Some(usage) = meeting.token_usage().of(speaker).and_then(|s| s.exact()) {
                 let count = usage.input_tokens.saturating_add(usage.output_tokens);
                 let tokens = if count == 1 {
@@ -1173,7 +1195,7 @@ impl RoomiaApp {
                     t("meeting.chat_tokens_many", "{count} tokens")
                 };
                 info.push_str(" · ");
-                info.push_str(&tokens.replace("{count}", &count.to_string()));
+                info.push_str(&tokens.replace("{count}", &thousands(count)));
             }
             card = card.child(info);
         }
