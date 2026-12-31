@@ -1277,8 +1277,8 @@ mod tests {
 
         let state = MeetingActivity::read(&meeting);
         assert_eq!(activity(&state, Speaker::Leader), Activity::Speaking);
-        assert_eq!(activity(&state, Speaker::Guest(1)), Activity::Thinking);
-        assert_eq!(activity(&state, Speaker::Guest(2)), Activity::Waiting);
+        assert_eq!(activity(&state, Speaker::Guest(1)), Activity::Working);
+        assert_eq!(activity(&state, Speaker::Guest(2)), Activity::Working);
         assert_eq!(state.hand_reason(2), Some("Follow-up"));
         assert_eq!(state.hand_reason(1), None);
 

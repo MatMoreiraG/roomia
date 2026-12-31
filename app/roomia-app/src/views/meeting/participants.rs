@@ -34,6 +34,7 @@ pub(super) enum Activity {
     Researching,
     Speaking,
     Waiting,
+    Working,
 }
 
 impl Activity {
@@ -45,13 +46,13 @@ impl Activity {
             Self::Researching => t("meeting.activity_researching", "researching"),
             Self::Speaking => t("meeting.activity_speaking", "speaking"),
             Self::Waiting => t("meeting.activity_waiting", "waiting"),
+            Self::Working => t("meeting.activity_working", "Working"),
         }
     }
 }
 
 /// Meeting state read once per render from [`Meeting`] and shared across every participant card.
 pub(super) struct MeetingActivity {
-    phase: Option<Phase>,
     pending_checks: bool,
     pending_priority: bool,
     reviewing: bool,
@@ -74,7 +75,6 @@ impl MeetingActivity {
                 _ => None,
             });
         Self {
-            phase,
             pending_checks: meeting.has_pending_checks(),
             pending_priority: meeting.has_pending_priority(),
             reviewing,
@@ -91,7 +91,9 @@ impl MeetingActivity {
     }
 }
 
-/// What an agent in the meeting is doing, as far as the meeting's record tells.
+/// What an agent in the meeting is doing, from measured records only: a pending check or
+/// priority input, a raised hand after the last round, or the speaker of the latest turn.
+/// Anything else is `Working`; the meeting's phase no longer implies a state.
 pub(super) fn activity(state: &MeetingActivity, speaker: Speaker) -> Activity {
     let leader = speaker == Speaker::Leader;
     if state.pending_checks {
@@ -108,17 +110,10 @@ pub(super) fn activity(state: &MeetingActivity, speaker: Speaker) -> Activity {
             Activity::Waiting
         };
     }
-    let next = match state.phase {
-        Some(Phase::Opening | Phase::FinishRequested(_)) => leader,
-        Some(Phase::Guest(seat)) => speaker == Speaker::Guest(seat),
-        Some(Phase::Complete) | None => false,
-    };
-    if next {
-        Activity::Thinking
-    } else if state.last_speaker == Some(speaker) {
+    if state.last_speaker == Some(speaker) {
         Activity::Speaking
     } else {
-        Activity::Waiting
+        Activity::Working
     }
 }
 
