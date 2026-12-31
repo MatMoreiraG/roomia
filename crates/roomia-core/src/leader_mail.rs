@@ -4,6 +4,9 @@
 //! delivered at once with no batching window. `delivered` keeps the last event `seq` delivered and its message, so a
 //! restart never delivers an event twice and an event the log holds but the mailbox missed is delivered next append.
 //! [`listen`] backs `roomia mail await` and MCP `awaitmail`.
+//!
+//! [`post_meeting`] puts a meeting question into the same mailbox, so that nothing is typed into
+//! the leader's terminal. The leader answers it with MCP `meeting_answer`.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -13,10 +16,12 @@ use std::{
 };
 
 use anyhow::Result;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     events::{Event, Kind},
+    leader_input::{self, Outcome, Request, Store, Target},
     mailbox::{Envelope, Mailbox},
     room::atomic_write,
     state::UnlockOnDrop,
@@ -114,6 +119,59 @@ pub fn mail_for(room: &Path, seq: u64) -> Option<u64> {
     let mailbox = Mailbox::open(dir(room)).ok()?;
     let state = delivered(&mailbox)?;
     (state.seq >= seq && state.mail > mailbox.mark().ok()?).then_some(state.mail)
+}
+
+/// Hands the stored [`leader_input`] request `id` of a meeting to the leader session `target` by
+/// mail, for a leader whose mail channel notifies it. The request counts as acknowledged once it
+/// is in the mailbox: the leader reads it at its next turn, and no other attempt sends it again.
+/// A mailbox that cannot be written leaves it unavailable.
+pub fn post_meeting(
+    room: &Path,
+    id: &str,
+    target: &Target,
+) -> Result<Request, leader_input::Error> {
+    let store = Store::new(room);
+    let request = store.begin(id, target, Utc::now())?;
+    let mut envelope = Envelope::new("1 meeting question");
+    envelope.meeting = vec![meeting_text(id, &request.text)];
+    let outcome = match open(room).and_then(|mailbox| mailbox.deliver(envelope)) {
+        Ok(_) => Outcome::Acknowledged,
+        Err(error) => Outcome::Unavailable(format!("{error:#}")),
+    };
+    store.finish(id, outcome, Utc::now())
+}
+
+/// The request as the mail gives it: the same words, answered with the MCP tool `meeting_answer`
+/// instead of the shell command they end with.
+fn meeting_text(id: &str, text: &str) -> String {
+    let parts = text
+        .rsplit_once("Answer with this command")
+        .and_then(|(question, command)| {
+            let (_, example) = command.split_once("<<'JSON'\n")?;
+            Some((question.trim_end(), example.strip_suffix("\nJSON")?))
+        });
+    let (question, example) = match parts {
+        Some((question, example)) => (question, Some(example)),
+        None => (text, None),
+    };
+    let mut body = format!(
+        "{question}\n\nAnswer with the MCP tool meeting_answer, not with a shell command: set \
+         \"request\" to \"{id}\" and \"answer\" to one JSON object. Do not repeat this question \
+         or your answer in the chat."
+    );
+    if let Some(example) = example {
+        body.push_str("\nPut your answer in place of this example:\n");
+        body.push_str(example);
+    }
+    body
+}
+
+/// The number of the newest unread message with a meeting question, for the channel notice.
+pub fn meeting_mail(room: &Path) -> Option<u64> {
+    if !has_unread(room) {
+        return None;
+    }
+    open(room).ok()?.newest_meeting().ok()?
 }
 
 /// Returns the leader mailbox's highest unread sequence number (if any) and the highest
@@ -375,6 +433,38 @@ mod tests {
         assert_eq!(mail_for(room.path(), seq + 1), None);
         read_text(room.path())?;
         assert_eq!(mail_for(room.path(), seq), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_meeting_question_goes_to_the_mail_once_and_names_the_tool() -> Result<()> {
+        let room = room()?;
+        let target = Target {
+            program: "claude".into(),
+            session_id: "s".into(),
+            generation: 1,
+        };
+        let id = "conduct.m.1.1";
+        let text = "You lead meeting m.\n\nAnswer with this command:\n\nroomia --room /r meeting \
+                    decide m conduct.m.1.1 <<'JSON'\n{\"message\": \"Go.\"}\nJSON";
+        Store::new(room.path()).submit(id, target.clone(), text, Utc::now())?;
+        assert_eq!(meeting_mail(room.path()), None);
+
+        let sent = post_meeting(room.path(), id, &target)?;
+        assert_eq!(sent.state, leader_input::State::Acknowledged);
+        assert_eq!(meeting_mail(room.path()), Some(1));
+        assert!(gates_calls(room.path()));
+        assert!(post_meeting(room.path(), id, &target).is_err());
+        events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
+        assert_eq!(meeting_mail(room.path()), Some(1));
+
+        let mail = read_text(room.path())?;
+        assert!(mail.contains("You lead meeting m."), "{mail}");
+        assert!(mail.contains("meeting_answer"), "{mail}");
+        assert!(mail.contains(&format!("\"{id}\"")), "{mail}");
+        assert!(mail.contains("{\"message\": \"Go.\"}"), "{mail}");
+        assert!(!mail.contains("roomia --room"), "{mail}");
+        assert_eq!(meeting_mail(room.path()), None);
         Ok(())
     }
 

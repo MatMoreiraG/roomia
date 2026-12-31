@@ -7,10 +7,14 @@ mod propose;
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use chrono::Utc;
 use clap::Subcommand;
-use roomia_core::{meeting::Meeting, room::Room};
+use roomia_core::{
+    leader_input::{MAX_TEXT_BYTES, Target},
+    meeting::Meeting,
+    room::Room,
+};
 
 use crate::{human_command, plain_line};
 
@@ -128,6 +132,36 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
     };
     println!("{}", plain_text(&done));
     Ok(())
+}
+
+/// MCP `meeting_answer`: the leader's answer to a question it got by mail. It records what
+/// `decide`, `report-check` and `return-proposal` record, by the kind of the request.
+pub(crate) fn answer(room: &Room, request: &str, answer: &str) -> Result<String> {
+    answer_from(room, request, &propose::calling_leader(room)?, answer)
+}
+
+/// [`answer`] of the leader session `from`.
+fn answer_from(room: &Room, request: &str, from: &Target, answer: &str) -> Result<String> {
+    ensure!(answer.len() <= MAX_TEXT_BYTES, "the answer is too long");
+    // A request id is `KIND.MEETING.` and numbers; a meeting id has no dot.
+    let mut parts = request.split('.');
+    let kind = parts.next().unwrap_or_default();
+    let meeting = parts.next().unwrap_or_default();
+    match kind {
+        "conduct" => {
+            conduct::record_decision(room.path(), meeting, request, from, answer)?;
+        }
+        "check" => {
+            checks::record_report(room.path(), meeting, request, from, answer)?;
+        }
+        "proposal" => {
+            propose::record_proposal(room, meeting, request, from, answer)?;
+        }
+        _ => bail!("{request} is not a meeting request"),
+    }
+    Ok(format!(
+        "Recorded in meeting {meeting}. Do not repeat the answer in the chat."
+    ))
 }
 
 /// Agents' words reach the terminal: [`plain_line`] for each part between line breaks and tabs,

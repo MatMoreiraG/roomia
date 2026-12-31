@@ -307,9 +307,7 @@ pub(super) fn conduct_command(room: &Room, meeting: &str) -> Result<String> {
 
 pub(super) fn decide_command(room: &Room, meeting: &str, request: &str) -> Result<String> {
     let from = calling_leader(room)?;
-    let decision: Decision =
-        serde_json::from_str(&read_answer()?).context("the decision is not valid JSON")?;
-    let decided = store_decision(room.path(), meeting, request, &from, &decision, Utc::now())?;
+    let decided = record_decision(room.path(), meeting, request, &from, &read_answer()?)?;
     Ok(if decided.phase().is_none() {
         let plan = decided.plan().map_or_else(String::new, |plan| {
             format!(" Its plan is version {}.", plan.version)
@@ -322,6 +320,19 @@ pub(super) fn decide_command(room: &Room, meeting: &str, request: &str) -> Resul
             super::NAME,
         )
     })
+}
+
+/// Records `reply`, the leader session `from`'s answer to question `request`.
+pub(super) fn record_decision(
+    room: &Path,
+    meeting: &str,
+    request: &str,
+    from: &Target,
+    reply: &str,
+) -> Result<Meeting> {
+    let decision: Decision =
+        serde_json::from_str(reply).context("the decision is not valid JSON")?;
+    store_decision(room, meeting, request, from, &decision, Utc::now())
 }
 
 /// Takes the steps of meeting `id` until it no longer runs. `call` gives a guest its turn and
@@ -902,7 +913,10 @@ fn apply(meeting: &mut Meeting, id: &str, decision: &Decision, now: DateTime<Utc
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
-    use roomia_core::meeting::{Approval, Guest, Limits, Seat, Setup, Status};
+    use roomia_core::{
+        leader_mail,
+        meeting::{Approval, Guest, Limits, Seat, Setup, Status},
+    };
 
     use super::*;
 
@@ -999,6 +1013,42 @@ mod tests {
         assert_eq!(stopped, None);
         assert!(answers.next().is_none(), "the leader was not asked enough");
         Ok(questions)
+    }
+
+    #[test]
+    fn a_question_sent_by_mail_is_answered_without_the_command() -> Result<()> {
+        let (_dir, _state) = crate::temp_state();
+        let home = tempfile::tempdir()?;
+        let room = Room::init(home.path().join("room"))?;
+        let id = started(room.path(), Limits::default())?;
+        let meeting = Meeting::load(room.path(), &id)?;
+        let live = leader("s");
+        let request = ask_leader(room.path(), &meeting, &live, Utc::now(), |_, ask, to| {
+            leader_mail::post_meeting(room.path(), ask, to)
+        })?;
+        assert_eq!(request.state, State::Acknowledged);
+        let mail = leader_mail::read_text(room.path())?;
+        assert!(mail.contains("meeting_answer"), "{mail}");
+        assert!(mail.contains(&request.id), "{mail}");
+        assert!(
+            mail.contains(r#"{"message": "Look at the risks first."}"#),
+            "{mail}"
+        );
+        assert!(!mail.contains("roomia --room"), "{mail}");
+
+        let reply = r#"{"message": "Open."}"#;
+        let answer = |from: &Target| crate::meeting::answer_from(&room, &request.id, from, reply);
+        assert!(answer(&leader("other")).is_err());
+        answer(&live)?;
+        let saved = Meeting::load(room.path(), &id)?;
+        assert_eq!(
+            saved.events().last().map(|event| &event.kind),
+            Some(&EventKind::Speaker {
+                speaker: Speaker::Leader,
+                text: "Open.".into()
+            })
+        );
+        Ok(())
     }
 
     #[test]

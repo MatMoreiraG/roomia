@@ -116,6 +116,10 @@ fn records_the_chat_is_not_meant_to_draw_are_left_out() {
         text("<task-notification>done</task-notification>"),
         text("[Request interrupted by user]"),
         reply(json!([{"type":"tool_use","id":"r","name":"Read","input":{}}])),
+        // A meeting read from the mail and answered shows in the meeting, not in the chat.
+        reply(json!([{"type":"tool_use","id":"m","name":"mcp__plugin_roomia_room__meeting_answer",
+            "input":{"request":"conduct.m.1.1","answer":{"message":"Go."}}}])),
+        user(json!([{"type":"tool_result","tool_use_id":"m","content":"Recorded."}])),
     ] {
         assert_eq!(classify(record.clone()), RecordClass::LeftOut, "{record}");
     }

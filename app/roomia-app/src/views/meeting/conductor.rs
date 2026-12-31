@@ -1,5 +1,6 @@
 //! Conducts running meetings (plan row F08): one task per meeting repeats
-//! `roomia meeting conduct-step` and forwards each question to the leader of the room.
+//! `roomia meeting conduct-step` and forwards each question to the leader of the room, to its
+//! mail when a Claude Code leader has a mail channel.
 //!
 //! [`Conductors`] lets one task of this app conduct a meeting. Other programs may conduct it
 //! too: every step takes the meeting's session lock and claims its question, so no guest speaks
@@ -23,6 +24,7 @@ use gpui::{
 use roomia_core::{
     adapter::capture,
     leader_input::{self, Delivery, Outcome, Store, Target},
+    leader_mail,
     meeting::{Actor, Meeting, Status, slots::Rooms},
 };
 use roomia_platform::lock;
@@ -505,10 +507,22 @@ async fn send(
     request: &str,
     target: &Target,
 ) -> Option<Sent> {
-    if Delivery::of(&target.program) == Some(Delivery::CodexQueue) {
+    let codex = Delivery::of(&target.program) == Some(Delivery::CodexQueue);
+    // A Claude Code leader with a mail channel gets the question in its mail.
+    let mail = this
+        .update(cx, |app, _| {
+            app.claude_mail_target(room)
+                .is_some_and(|now| now.same_session(target))
+        })
+        .ok()?;
+    if codex || mail {
         let (room, request, target) = (room.to_owned(), request.to_owned(), target.clone());
         let sent = background(cx, move || {
-            memory_read::deliver_codex_pick(&room, &request, &target)
+            if mail {
+                leader_mail::post_meeting(&room, &request, &target)
+            } else {
+                memory_read::deliver_codex_pick(&room, &request, &target)
+            }
         })
         .await;
         return Some(match sent.map(|request| request.state) {

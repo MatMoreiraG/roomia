@@ -266,6 +266,17 @@ pub(super) fn call_tool(
                 Listen::Busy => bail!("another mail waiter is already listening"),
             }
         }
+        "meeting_answer" => {
+            human_command()?;
+            // Some clients send an object argument as its JSON text.
+            let answer = match &args["answer"] {
+                Value::String(text) => text.clone(),
+                object @ Value::Object(_) => object.to_string(),
+                _ => bail!("answer must be a JSON object"),
+            };
+            let request = cx.string("request")?;
+            Ok(Value::String(crate::meeting::answer(room, request, &answer)?))
+        }
         "job_dismiss" => {
             human_command()?;
             let mut result = Jobs::new(room).dismiss(&cx.job()?)?;

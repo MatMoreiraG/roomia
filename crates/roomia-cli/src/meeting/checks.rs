@@ -43,15 +43,27 @@ pub(super) struct CheckReport {
 
 pub(super) fn report_command(room: &Room, meeting: &str, request: &str) -> Result<String> {
     let from = calling_leader(room)?;
-    let report: CheckReport =
-        serde_json::from_str(&read_answer()?).context("the check report is not valid JSON")?;
-    store_result(room.path(), meeting, request, &from, &report, Utc::now())?;
+    let report = record_report(room.path(), meeting, request, &from, &read_answer()?)?;
     Ok(format!(
         "Recorded check result for {}. If you conduct this meeting from your own session, go on with: roomia --room {} {} conduct {meeting}",
         report.request_id.trim(),
         shell_quote(&room.path().display().to_string()),
         super::NAME,
     ))
+}
+
+/// Records `reply`, the leader session `from`'s report on check request `request`.
+pub(super) fn record_report(
+    room: &Path,
+    meeting: &str,
+    request: &str,
+    from: &Target,
+    reply: &str,
+) -> Result<CheckReport> {
+    let report: CheckReport =
+        serde_json::from_str(reply).context("the check report is not valid JSON")?;
+    store_result(room, meeting, request, from, &report, Utc::now())?;
+    Ok(report)
 }
 
 pub(super) fn id_prefix(meeting: &Meeting) -> String {

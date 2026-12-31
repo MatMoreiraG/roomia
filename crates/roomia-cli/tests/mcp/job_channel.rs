@@ -416,6 +416,34 @@ fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
     third.close()
 }
 
+#[test]
+fn a_meeting_question_in_the_mail_gets_one_short_notice() -> Result<()> {
+    use roomia_core::{
+        leader_input::{Store, Target},
+        leader_mail,
+    };
+
+    let dir = fixture_dir()?;
+    let room = channel_room(dir.path().join("room"))?;
+    let mut client = Client::start(&room, dir.path(), &["--claude-channel"], false)?;
+    client.initialize("claude-code")?;
+    client.initialized()?;
+
+    let target = Target {
+        program: "claude".into(),
+        session_id: "s".into(),
+        generation: 1,
+    };
+    Store::new(room.path()).submit("conduct.m.1.1", target.clone(), "Decide.", Utc::now())?;
+    leader_mail::post_meeting(room.path(), "conduct.m.1.1", &target)?;
+
+    let notice = client.receive()?;
+    assert_eq!(notice["method"], "notifications/claude/channel");
+    assert_eq!(notice["params"]["content"], "mail 1");
+    client.expect_quiet();
+    client.close()
+}
+
 /// C13: a job stopped at a limit gets the short channel line; the full ask arrives through
 /// `roomia jobs`, `unread_jobs` of the briefing and the `inbox` event. Neither the notice nor
 /// `--wait-finish` marks it read; only reading its result does.

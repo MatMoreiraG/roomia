@@ -837,6 +837,15 @@ impl RoomiaApp {
         })
     }
 
+    /// The Claude Code session of `room` when its mail channel runs. A meeting reaches it through
+    /// its mail (`leader_mail::post_meeting`), so that nothing is typed into its terminal. `None`
+    /// keeps the way through [`Self::deliver_to_claude`].
+    pub(super) fn claude_mail_target(&self, room: &Path) -> Option<Target> {
+        let record = self.leaders.get(room)?.status_record.as_ref()?;
+        self.claude_target(room)
+            .filter(|_| leader_switch::channel_active(&record.path))
+    }
+
     /// Delivers the stored `leader_input` request `id` to the Claude Code leader of `room`. The
     /// message is submitted only when the terminal is certain to be ready. Otherwise it is left
     /// in the input, the pane shows its terminal, and the request is ambiguous until the person

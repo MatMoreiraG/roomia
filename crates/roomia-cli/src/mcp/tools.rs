@@ -178,6 +178,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &[],
         ),
         tool(
+            "meeting_answer",
+            "Leader only. Answer a meeting question that came in your mail. Pass the request id and your answer as the one JSON object the question shows.",
+            json!({"request": string, "answer": {"type": "object"}}),
+            &["request", "answer"],
+        ),
+        tool(
             "job_cancel",
             "Cancel a queued or running job.",
             json!({"id": job}),

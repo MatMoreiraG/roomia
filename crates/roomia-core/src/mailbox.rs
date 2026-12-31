@@ -64,6 +64,9 @@ pub struct Envelope {
     /// Provisional results: mail that carries only these does not hold back a tool call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provisional: Vec<String>,
+    /// Meeting questions for the leader, each the whole text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meeting: Vec<String>,
 }
 
 impl Envelope {
@@ -77,11 +80,12 @@ impl Envelope {
             quotas: Vec::new(),
             notices: Vec::new(),
             provisional: Vec::new(),
+            meeting: Vec::new(),
         }
     }
 
     /// The message as the reader sees it: number, time, summary, then the non-empty sections in
-    /// the order jobs, quotas, notices, provisional.
+    /// the order jobs, quotas, notices, provisional, meeting.
     pub fn text(&self) -> String {
         let mut text = format!(
             "mail {} {}\n{}\n",
@@ -94,6 +98,7 @@ impl Envelope {
             ("quotas", &self.quotas),
             ("notices", &self.notices),
             ("provisional", &self.provisional),
+            ("meeting", &self.meeting),
         ] {
             if lines.is_empty() {
                 continue;
@@ -231,6 +236,7 @@ impl Mailbox {
                         && mail.jobs.is_empty()
                         && mail.quotas.is_empty()
                         && mail.notices.is_empty()
+                        && mail.meeting.is_empty()
                 })
             else {
                 return Ok(Vec::new());
@@ -239,6 +245,17 @@ impl Mailbox {
             messages.push(mail);
         }
         Ok(messages)
+    }
+
+    /// The number of the newest unread message with a meeting question. Marks nothing read.
+    pub(crate) fn newest_meeting(&self) -> Result<Option<u64>> {
+        let _lock = self.lock()?;
+        Ok(self.inbox_numbers()?.into_iter().rev().find(|&number| {
+            fs::read(self.inbox_path(number))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+                .is_some_and(|mail| !mail.meeting.is_empty())
+        }))
     }
 
     /// Reads the messages up to `last`, which the caller already holds from a peek: moves them
