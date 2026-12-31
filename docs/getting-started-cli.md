@@ -77,7 +77,7 @@ Key flags:
 - `--continue JOB` — resume the latest session or the session of a specific job
 - `--from-saved JOB` — start from the saved work of a job stopped at a limit
 
-If you omit `--model`, the call prints a table of model choices. Choose one by running the same command again with `--model MODEL` (or press the number key if your terminal supports it).
+If you omit `--model`, the call prints a table of model choices. Use `--category build --score 8` to request at least 8 out of 10. Unrated models stay visible. Run one of the commands in the table to pick a model.
 
 ## 5. Wait for the job to finish
 
@@ -150,7 +150,7 @@ This runs the `[tests]` commands for the changed paths and prints a digest of an
 - **Agent not installed**: `roomia doctor` tells you which program is missing. Install the agent's CLI and log in.
 - **Workspace not trusted**: Run `roomia trust` (or `roomia trust PATH`) to allow jobs to write.
 - **Quota refused**: Check `roomia quota` and `roomia limits`. Raise caps or wait for the window to reset.
-- **Model marked ask**: Provide `--model-reason "why this model"` or choose a direct model.
+- **Model marked ask**. Approve it in the app or with `roomia approvals` from another terminal. You can also choose a direct model.
 - **Role above ceiling**: Provide `--role-reason "why senior is needed"` or choose a lower role.
 - **Timeout too long**: Provide `--caps-reason "why longer than role default"`.
 

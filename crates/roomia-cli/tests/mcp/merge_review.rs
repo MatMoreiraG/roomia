@@ -329,7 +329,9 @@ fn a_send_back_does_not_ask_again_for_the_role_of_its_job() -> Result<()> {
         fs::create_dir_all(&config)?;
         fs::write(
             config.join("settings.json"),
-            json!({"above_default": {"chair-a": {"role": mode}}}).to_string(),
+            json!({"above_default": {"chair-a": {"role": mode}}, "model_permissions": {"accounts": {
+                "chair-a": {"models": {"fixture": "direct"}}
+            }}}).to_string(),
         )?;
         let mcp = |name, args| -> Result<Value> {
             Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))

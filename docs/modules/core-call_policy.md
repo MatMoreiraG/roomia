@@ -17,14 +17,14 @@ This module defines how Roomia evaluates and configures a call before it is disp
 ### `CallVerdict`
 Result of `model_verdict`:
 - `Direct` — every value the call names is marked `Direct`; the call runs without a reason.
-- `Ask { reason }` — the call needs a written reason; `reason` names the values that need it.
+- `Ask { reason }` — `reason` names the values that need user approval.
 - `Refuse { reason }` — the call is blocked; `reason` says what is blocked.
 
 ### `model_verdict(settings, account, model, effort)`
 Judges the model and effort a call names by the account's `model_permissions` marks. The stricter mark wins: any `Blocked` refuses; all `Direct` runs; anything else asks. A value the call leaves out is not judged, so a call that names neither is `Direct`.
 
 ### `direct_models(settings, account)`
-The models of the account marked `Direct`, built-in marks included, for the refusal of a call that needs a reason.
+The models of the account marked `Direct`, built-in marks included, for the model menu.
 
 ### `validate_outside_plan_reason(reason)`
 Accepts any non-empty trimmed string as a reason for a call made outside a plan; returns the trimmed reason or an error.
@@ -97,7 +97,7 @@ Settings from `[check]`: `enabled`, `max_resumes`, `stop_without_progress`, `tok
 Settings from `[admission]`: `enabled`, `policy` (memory/CPU limits). `gate(room)` returns a `Gate` or `None`.
 
 ### `LeaderPolicy`
-Settings from `[leader]`: `require_model_reason`, `max_unread`, `card_read_minutes`. The room's
+Settings from `[leader]`: `max_unread`, `card_read_minutes`. The room's
 `[leader] view` (the app's leader pane view) is checked here too and read by
 `settings::room_leader_view`.
 
@@ -118,7 +118,7 @@ Reads `[sandbox]` home and hide lists from a parsed `room.toml`.
 1. A caller provides explicit options (model, effort, timeout, preset, etc.).
 2. `CallPreset::resolve` merges explicit values with the chosen preset, dropping effort for agents that don't take it.
 3. `RoomPolicy::load` reads the room's `room.toml` and builds the full policy, including defaults for missing tables.
-4. `model_verdict` checks `model_permissions` marks and returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`). The caller refuses an `Ask` without a written reason and starts it at once with one.
+4. `model_verdict` checks `model_permissions` marks and returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`). The caller waits for user approval on `Ask` and refuses if nobody answers.
 5. `RoomPolicy` methods (`background`, `report_form`, `worktrees`, `runner`) turn the parsed policy into decisions the dispatcher uses.
 6. `MergePolicy`, `TestPolicy`, `CheckPolicy`, `AdmissionPolicy`, `LeaderPolicy` are sub-policies used by the merge queue, test runner, check and fix rounds, admission gate, and leader logic respectively.
 
@@ -153,7 +153,7 @@ let background = policy.background(mode, values.timeout);
 let verdict = model_verdict(&settings, "codex1", Some("gpt-4"), Some("high"));
 match verdict {
     CallVerdict::Direct => { /* dispatch */ }
-    CallVerdict::Ask { reason } => { /* dispatch with a written reason, else refuse */ }
+    CallVerdict::Ask { reason } => { /* wait for user approval */ }
     CallVerdict::Refuse { reason } => { /* refuse */ }
 }
 ```

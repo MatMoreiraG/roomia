@@ -19,7 +19,7 @@ I, J and S mean intern, junior and senior. Parentheses give the default ceiling 
 ## 2. What works now
 
 - `read_only: true` removes writes. Even private Linux [Codex reviews](https://developers.openai.com/codex/cli/reference/) keep the shell off below senior. [Claude](https://code.claude.com/docs/en/cli-reference), [OpenCode](https://opencode.ai/docs/permissions/) and [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) restrict tools. Cursor trust and force, Copilot blanket approval, Claude's Cargo allowlist and Devin dangerous mode require enforced isolation. Devin uses smart mode for other writes.
-- CLI and MCP warn when they drop explicit effort. OpenCode keeps the chosen variant and checks the base model against the Free list. Unsupported defaults and presets disappear quietly. Typos, disallowed catalog levels and role violations still fail. A model or effort marked ask needs `model_reason`; a role above the agent's highest role needs `role_reason`, in the same way. Room lists outrank caches. The plan check passes unclassified models. It treats unlisted Zen models as paid and only accepts `auto` for Copilot Free (`plans.rs`).
+- CLI and MCP warn when they drop explicit effort. OpenCode keeps the chosen variant and checks the base model against the Free list. Unsupported defaults and presets disappear quietly. Typos, disallowed catalog levels and role violations still fail. A model or effort marked ask needs user approval. A role above the agent's highest role needs `role_reason`. Room lists outrank caches. The plan check passes unclassified models. It treats unlisted Zen models as paid and only accepts `auto` for Copilot Free (`plans.rs`).
 - Dry runs check the sandbox settings for agy senior and for Cursor and Copilot workspace writes before asking for approval. Launch rechecks the actual flags. Read-only and deliverables scopes force isolation. agy senior also requires the configured mode to be required, even for reviews.
 - Either output pipe or watched file activity resets idle time (default 600 s). Wall time stays capped at 900 s for intern and 3600 s otherwise. Only Claude can finish before exit. [agy streaming](https://antigravity.google/docs/cli/headless/) reports progress and the session ID early.
 - Intern starts fresh. Junior and senior can continue by job or latest session. On measured context overflow, Codex and supported Claude versions can compact. Otherwise Roomia starts fresh with a summary when available. Cursor and Devin resume headlessly only.
@@ -68,7 +68,7 @@ Line numbers refer to `crates/roomia-core/agents/` before edits.
 - `local.md` replace 5 with “- Check the server’s context window and speed.”
 - `local.md` replace 7 with “- Intern only. Omit effort and continuation. Pick another agent for workspace edits.”
 - `leader.md` replace 14 with “- Pass estimate in minutes and reason, and a model and effort the account allows.”
-- `leader.md` replace 21 with “- Explain a model or effort marked ask in `model_reason`. Keep the task reason separate.”
+- `leader.md` explains how to pick a model and when the user must approve it.
 - `leader.md` add after 23 “- Check `agent_manual` for allowed roles. Read-only keeps the role's shell permissions. Never raise the role just to bypass a refusal.”
 
 ## 4. Reading a dry run
@@ -108,7 +108,7 @@ Rows use their original order within each section. Tests are in `crates/roomia-c
 | --- | --- | --- |
 | 1 | Codex intern effort above medium and exhausted quota | `a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal` |
 | 2 | Codex junior leaves model and effort unset | `compatibility::preview_defaults` |
-| 3 | A Codex model marked ask requires model_reason | `the_marks_of_model_and_effort_decide_a_call` |
+| 3 | A Codex model marked ask requires user approval | `the_marks_of_model_and_effort_decide_a_call` |
 | 4 | Codex Free refuses ultrafast | `compatibility::preview_plan_limits` |
 | 5 | Claude Free refuses Fable | `compatibility::preview_plan_limits` |
 | 6 | Review kind forces read-only | `compatibility::preview_defaults` |

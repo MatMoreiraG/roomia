@@ -248,6 +248,7 @@ pub(crate) enum Action {
         brief: BriefArgs,
         /// Model to use. Without it nothing starts and the call prints the models to choose from;
         /// --continue with a job and --from-saved take that job's model.
+        /// The menu refreshes stale quota readings (Claude uses a small paid Haiku call).
         #[arg(long)]
         model: Option<String>,
         /// Kind of task the menu of models is for: build, analyze, document or plan.
@@ -257,12 +258,13 @@ pub(crate) enum Action {
         /// or 3 (four hours).
         #[arg(long, value_name = "1|2|3", value_parser = parse_level)]
         level: Option<roomia_core::scores::Level>,
+        /// Minimum score out of 10 for the category. Unrated models remain eligible.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=10))]
+        score: Option<u8>,
         /// Page of the menu to print.
         #[arg(long, value_name = "N", conflicts_with = "model")]
         menu_page: Option<usize>,
-        /// One or two lines explaining why this model and effort are needed. Required when the
-        /// call names a model or an effort (a preset's effort included) not marked direct for the
-        /// account; refused without it. Kept with the job.
+        /// Optional explanation for the user. An ask mark still needs approval.
         #[arg(long)]
         model_reason: Option<String>,
         /// One or two lines explaining why a role above the agent's highest role is needed.

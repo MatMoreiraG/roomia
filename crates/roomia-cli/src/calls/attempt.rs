@@ -11,6 +11,8 @@ pub(super) struct ReplyTarget {
     pub(super) explicit_effort: bool,
     pub(super) allow_unknown_model: bool,
     pub(super) packet: bool,
+    #[serde(default)]
+    pub(super) model_card: bool,
     pub(super) role_card: bool,
     pub(super) caps_card: bool,
 }

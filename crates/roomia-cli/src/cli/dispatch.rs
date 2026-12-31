@@ -204,6 +204,7 @@ pub(crate) fn run(
             model,
             category,
             level,
+            score,
             menu_page,
             model_reason,
             role_reason,
@@ -243,6 +244,7 @@ pub(crate) fn run(
             menu::Ask {
                 category,
                 level,
+                score,
                 page: menu_page,
                 ..Default::default()
             },

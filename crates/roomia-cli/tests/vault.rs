@@ -187,6 +187,18 @@ impl Project {
     fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
         let home = self.dir.path().join("home");
         fs::create_dir_all(home.join("vault-chair"))?;
+        let config = home.join("config/roomia");
+        fs::create_dir_all(&config)?;
+        let path = config.join("settings.json");
+        let mut settings: Value = if path.exists() {
+            serde_json::from_slice(&fs::read(&path)?)?
+        } else {
+            serde_json::json!({})
+        };
+        settings["model_permissions"]["accounts"]["vault-chair"] = serde_json::json!({
+            "models": {"fixture-model": "direct"}, "efforts": {"high": "direct"}
+        });
+        fs::write(path, settings.to_string())?;
         // Keep agents an earlier fixture wrote (the garden tests add `gardener`).
         let routing = self.path().join(".roomia/routing.toml");
         let mut text = fs::read_to_string(&routing).unwrap_or_default();

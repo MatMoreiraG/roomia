@@ -182,7 +182,7 @@ impl RoomiaApp {
                     .unwrap_or_else(|| text::unknown_role()),
             ),
             (Kind::ConversationLimit, _) => text::why_conversation_limit().to_owned(),
-            (Kind::Other, _) => text::why_other(&pending.account),
+            (Kind::Model | Kind::Other, _) => text::why_other(&pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);
         let mono = |text: String| {
