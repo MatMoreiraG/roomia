@@ -646,9 +646,23 @@ impl Menu {
             let rows = if hidden == 1 { "row" } else { "rows" };
             more.push(format!("{hidden} more {rows}: {flag} {other}"));
         }
-        // `agent_manual` is an MCP tool: the command line lists those models instead.
-        let listed = |line: &&String| mcp || !line.contains("agent_manual");
-        more.extend(self.unlisted.iter().filter(listed).cloned());
+        // `agent_manual` is an MCP tool: the command line lists those models with `roomia agents --manual`.
+        for line in &self.unlisted {
+            if mcp {
+                more.push(line.clone());
+            } else if let Some(agent) = line.strip_prefix("1 more model of ").and_then(|s| s.strip_suffix(" needs a reason; see agent_manual")) {
+                more.push(format!("1 more model of {agent} needs a reason; run `roomia agents --manual {agent}`"));
+            } else if let Some(agent) = line.strip_prefix("more models need a reason: ").and_then(|s| s.strip_suffix("; see agent_manual")) {
+                more.push(format!("more models need a reason: {agent}; run `roomia agents --manual AGENT`"));
+            } else if let Some(rest) = line.strip_prefix("more models of ").and_then(|s| s.strip_suffix(" agents need a reason; see agent_manual")) {
+                more.push(format!("{rest} agents need a reason; run `roomia agents --manual AGENT`"));
+            } else if line.contains("agent_manual") {
+                // Fallback: replace agent_manual with the CLI command
+                more.push(line.replace("agent_manual", "`roomia agents --manual AGENT`"));
+            } else {
+                more.push(line.clone());
+            }
+        }
 
         let mut commands = Vec::new();
         if !mcp {
@@ -691,10 +705,19 @@ impl Menu {
                     ""
                 }
             ),
-            (false, _) if commands.is_empty() => {
-                "name the agent, --model and --effort, with --model-reason".to_owned()
+            (false, true) => {
+                // No rows shown - user needs to name agent/model or use roomia agents --manual
+                if self.others.is_empty() {
+                    "name the agent, --model and --effort, with --model-reason; run `roomia agents --manual AGENT` to list models".to_owned()
+                } else {
+                    let agents: Vec<String> = self.others.iter().map(|(a, _)| a.clone()).collect();
+                    format!(
+                        "name the agent, --model and --effort, with --model-reason; available models for {}: run `roomia agents --manual AGENT`",
+                        agents.join(", ")
+                    )
+                }
             }
-            (false, _) => "run one of the commands above".to_owned(),
+            (false, false) => "run one of the commands above".to_owned(),
         };
         if self.kind.guessed && mcp {
             next.push_str("; pass category and level to change the guess");
@@ -1333,5 +1356,52 @@ mod tests {
         assert!(!built(0.0).still_offers(&picked));
         let empty = build(scope("t"), BUILD_TWO, &Inputs::default(), now());
         assert!(!empty.still_offers(&picked));
+    }
+
+    #[test]
+    fn cli_reply_shows_manual_command_not_mcp_tool() {
+        // Build a menu with unmarked models and no rows (so commands is empty)
+        let mut inputs = Inputs {
+            unmarked: vec![("claude".to_owned(), 3), ("codex".to_owned(), 2)],
+            no_model: vec!["local".to_owned()],
+            ..Inputs::default()
+        };
+        let menu = build(scope("t"), BUILD_TWO, &inputs, now());
+
+        // MCP reply should still mention agent_manual
+        let mcp_reply = menu.reply("m1", 1, None, true);
+        let mcp_more = mcp_reply["more"].as_str().unwrap();
+        assert!(mcp_more.contains("agent_manual"), "MCP reply should mention agent_manual: {mcp_more}");
+
+        // CLI reply should mention roomia agents --manual instead
+        let cli_reply = menu.reply("m1", 1, None, false);
+        let cli_more = cli_reply["more"].as_str().unwrap();
+        assert!(!cli_more.contains("agent_manual"), "CLI reply should not mention agent_manual: {cli_more}");
+        assert!(cli_more.contains("roomia agents --manual"), "CLI reply should mention roomia agents --manual: {cli_more}");
+
+        // CLI next message should mention roomia agents --manual when commands is empty
+        let cli_next = cli_reply["next"].as_str().unwrap();
+        assert!(cli_next.contains("roomia agents --manual"), "CLI next should mention roomia agents --manual: {cli_next}");
+
+        // MCP next message should not mention roomia agents --manual
+        let mcp_next = mcp_reply["next"].as_str().unwrap();
+        assert!(!mcp_next.contains("roomia agents --manual"), "MCP next should not mention roomia agents --manual: {mcp_next}");
+    }
+
+    #[test]
+    fn cli_reply_with_others_shows_available_agents() {
+        // Build a menu with others (unmarked models that can be called)
+        let mut inputs = Inputs {
+            unmarked: vec![("claude".to_owned(), 3)],
+            others: vec![("claude".to_owned(), vec!["model1".to_owned(), "model2".to_owned()])],
+            ..Inputs::default()
+        };
+        let menu = build(scope("t"), BUILD_TWO, &inputs, now());
+
+        // CLI reply should list the agents in others
+        let cli_reply = menu.reply("m1", 1, None, false);
+        let cli_next = cli_reply["next"].as_str().unwrap();
+        assert!(cli_next.contains("claude"), "CLI next should mention available agent: {cli_next}");
+        assert!(cli_next.contains("roomia agents --manual"), "CLI next should mention roomia agents --manual: {cli_next}");
     }
 }
