@@ -115,6 +115,8 @@ pub struct SetupDraft {
     pub proposal_pending: bool,
     /// True when the user has local edits not yet saved to disk.
     pub dirty: bool,
+    /// Whether the starting guests were added, so that removed ones do not come back.
+    pub seeded: bool,
 }
 
 impl SetupDraft {
@@ -133,6 +135,7 @@ impl SetupDraft {
             editing_instructions: None,
             proposal_pending: false,
             dirty: false,
+            seeded: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl SetupDraft {
             editing_instructions: None,
             proposal_pending: false,
             dirty: false,
+            seeded: false,
         }
     }
 
