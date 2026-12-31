@@ -529,6 +529,24 @@ fi
     }
 
     #[test]
+    fn the_hint_question_does_not_get_the_room_env() -> anyhow::Result<()> {
+        let fake = Fake::new()?;
+        let room = Room::init(fake.dir.path().join("room"))?;
+        let mut config = String::from("[tests]\ncommand = \"cargo test\"\n[tests.env]\n");
+        for (name, value) in &fake.options.env {
+            config += &format!("{name} = {value:?}\n");
+        }
+        fs::write(room.path().join("room.toml"), config)?;
+        let policy = crate::call_policy::RoomPolicy::load(room.path())?;
+        assert_eq!(policy.tests.env, fake.options.env);
+
+        nextest_hint_wanted(&room);
+        // The room's `PATH` leads to the fake cargo, which logs every call.
+        assert!(!fake.dir.path().join("args").exists());
+        Ok(())
+    }
+
+    #[test]
     fn totals_cover_nextest_and_the_doctests() -> std::io::Result<()> {
         let fake = Fake::new()?;
         fake.nextest(1, &[("calc", "a", None), ("calc::it", "b", None)], 3)?;

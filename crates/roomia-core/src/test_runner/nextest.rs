@@ -168,13 +168,9 @@ pub fn nextest_hint_wanted(room: &Room) -> bool {
     if !cargo {
         return false;
     }
-    let opts = RunOpts {
-        env: tests.env,
-        ..RunOpts::default()
-    };
-    // Asked in `/`, so that no cargo configuration of the project takes part: opening a room
-    // must not run what the project set up.
-    let (status, found) = installed(Path::new("/"), &opts, None, &|| false);
+    // Asked in `/` and without `[tests] env`, so that neither a cargo configuration of the
+    // project nor a `PATH` of the room takes part: opening a room must not run what it set up.
+    let (status, found) = installed(Path::new("/"), &RunOpts::default(), None, &|| false);
     // No status: the question did not end. 127: there is no cargo to install it with.
     status.is_some_and(|status| status != 127) && found.is_none_or(|found| found < OLDEST)
 }
