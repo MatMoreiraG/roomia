@@ -1,6 +1,7 @@
 //! Per-room token use over all agents, so the sidebar can show one short line per room: the
-//! last 24 hours and all time. Reads go through core's job history and cost log; a missing or
-//! unreadable room, job record or cost line counts as zero, never a panic. Pure state — no GPUI.
+//! last 24 hours and all time. Reads go through core's job history, cost log and ended leader
+//! sessions; a missing or unreadable room, job record or cost line counts as zero, never a panic.
+//! Pure state — no GPUI.
 
 use std::{
     collections::HashMap,
@@ -8,7 +9,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use roomia_core::{registry::RoomPaths, view};
+use roomia_core::{leader_usage, registry::RoomPaths, view};
 
 /// One room's token use over every account and agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,24 +17,38 @@ pub struct RoomUsage {
     /// The room path, as passed to [`usage_by_room`].
     pub room: PathBuf,
     /// `input + output` tokens of the room's jobs whose start or finish is at or after
-    /// `day_start`.
+    /// `day_start`, and of its leader sessions that ended at or after it.
     pub day_tokens: u64,
-    /// The same for every job the room ever ran.
+    /// The same for every job the room ever ran and every counted leader session.
     pub total_tokens: u64,
 }
 
 /// The tokens each of `rooms` spent on all accounts: all time, and inside the window that starts
 /// at `day_start`. One entry per room, in order. A job counts for the window when its start or
-/// finish falls at or after `day_start`.
+/// finish falls at or after `day_start`, a leader session when its last log entry does.
 pub fn usage_by_room(rooms: &[PathBuf], day_start: DateTime<Utc>) -> Vec<RoomUsage> {
+    usage_in(rooms, day_start, leader_usage::sessions_dir().ok().as_deref())
+}
+
+/// [`usage_by_room`] with the leader sessions kept in `sessions`.
+fn usage_in(
+    rooms: &[PathBuf],
+    day_start: DateTime<Utc>,
+    sessions: Option<&Path>,
+) -> Vec<RoomUsage> {
     let paths = RoomPaths::read();
     rooms
         .iter()
-        .map(|room| usage_of(room, day_start, &paths))
+        .map(|room| usage_of(room, day_start, &paths, sessions))
         .collect()
 }
 
-fn usage_of(room_path: &Path, day_start: DateTime<Utc>, paths: &RoomPaths) -> RoomUsage {
+fn usage_of(
+    room_path: &Path,
+    day_start: DateTime<Utc>,
+    paths: &RoomPaths,
+    sessions: Option<&Path>,
+) -> RoomUsage {
     let mut usage = RoomUsage {
         room: room_path.to_owned(),
         day_tokens: 0,
@@ -42,6 +57,19 @@ fn usage_of(room_path: &Path, day_start: DateTime<Utc>, paths: &RoomPaths) -> Ro
     let Ok(room) = super::read::open_room(room_path, paths) else {
         return usage;
     };
+    if let Some(dir) = sessions {
+        let file = leader_usage::sessions_file(dir, &room);
+        for session in leader_usage::ended_sessions(&file, &room) {
+            let tokens = session
+                .usage
+                .input_tokens
+                .saturating_add(session.usage.output_tokens);
+            usage.total_tokens = usage.total_tokens.saturating_add(tokens);
+            if session.ended_at >= day_start {
+                usage.day_tokens = usage.day_tokens.saturating_add(tokens);
+            }
+        }
+    }
     let Ok(jobs) = view::job_history(&room, Utc::now()) else {
         return usage;
     };
@@ -248,6 +276,50 @@ mod tests {
         let usage = usage_by_room(&[corrupt], at(0));
         assert_eq!(usage[0].day_tokens, 0);
         assert_eq!(usage[0].total_tokens, 0);
+    }
+
+    #[test]
+    fn ended_leader_sessions_join_the_jobs_and_job_sessions_count_once() {
+        let (dir, a) = room("a");
+        job(&a, "w1", Some("work"), "done", at(0), Some(at(30)));
+        cost(&a, "w1", Some("work"), 100, 50);
+        let room = roomia_core::room::Room::open(&a).unwrap();
+        let project = dir.path().join("claude/projects/p");
+        fs::create_dir_all(&project).unwrap();
+        let line = |id: &str, time: DateTime<Utc>| {
+            serde_json::json!({
+                "type": "assistant",
+                "cwd": room.workspace(),
+                "timestamp": iso(time),
+                "message": {"id": id, "usage": {"input_tokens": 1_000, "output_tokens": 1}}
+            })
+            .to_string()
+                + "\n"
+        };
+        fs::write(project.join("old.jsonl"), line("m1", at(-100))).unwrap();
+        fs::write(project.join("new.jsonl"), line("m2", at(10))).unwrap();
+        // `cost` records the job's calls in session `s`: not a leader's.
+        fs::write(project.join("s.jsonl"), line("m3", at(10))).unwrap();
+        let store = dir.path().join("sessions");
+        let logs = leader_usage::LogDirs {
+            claude: [dir.path().join("claude")].into(),
+            ..Default::default()
+        };
+        let file = leader_usage::sessions_file(&store, &room);
+        leader_usage::catch_up_from(&file, &room, &logs, &[]).unwrap();
+
+        let rooms = std::slice::from_ref(&a);
+        let usage = usage_in(rooms, at(0), Some(&store));
+        assert_eq!(usage[0].day_tokens, 150 + 1_001);
+        assert_eq!(usage[0].total_tokens, 150 + 2 * 1_001);
+
+        // Resumed: the longer log replaces its record.
+        let resumed = line("m1", at(-100)) + &line("m4", at(20));
+        fs::write(project.join("old.jsonl"), resumed).unwrap();
+        leader_usage::catch_up_from(&file, &room, &logs, &[]).unwrap();
+        let usage = usage_in(rooms, at(0), Some(&store));
+        assert_eq!(usage[0].day_tokens, 150 + 3 * 1_001);
+        assert_eq!(usage[0].total_tokens, 150 + 3 * 1_001);
     }
 
     #[test]

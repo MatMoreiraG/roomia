@@ -4,11 +4,14 @@
 //! assistant token counts (one line per session, rewritten at most once a minute) in
 //! `$XDG_CACHE_HOME/roomia/leader-usage.jsonl`. Prompt text, transcript file paths and credentials
 //! are never stored.
+//!
+//! The room total is apart from the hook: [`catch_up`] reads the Claude Code and Codex logs of the
+//! sessions that ended in the room's workspace and keeps one [`EndedSession`] per session id.
 
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use roomia_platform::fs::FileLock as _;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -17,7 +20,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::adapter::tokens;
+use crate::{
+    accounts,
+    adapter::{Usage, tokens},
+    leaders,
+    room::Room,
+};
 
 /// Minimum interval between rewrites of one session's line.
 pub const THROTTLE_SECONDS: i64 = 60;
@@ -50,6 +58,18 @@ impl TokenTotals {
                 .cache_creation_input_tokens
                 .saturating_add(other.cache_creation_input_tokens),
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
+
+    /// As a job counts them: the input holds the cache reads and writes too.
+    fn as_job_usage(self) -> Usage {
+        Usage {
+            input_tokens: self
+                .input_tokens
+                .saturating_add(self.cache_creation_input_tokens)
+                .saturating_add(self.cache_read_input_tokens),
+            cached_tokens: self.cache_read_input_tokens,
+            output_tokens: self.output_tokens,
         }
     }
 
@@ -468,10 +488,528 @@ pub fn record_transcript(
     )
 }
 
+/// One ended leader session as its log last showed it: a line of the room's sessions file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedSession {
+    pub session_id: String,
+    pub adapter: String,
+    /// The same kinds as a job's: `input_tokens` holds every prompt token, cache reads and cache
+    /// writes included.
+    #[serde(flatten)]
+    pub usage: Usage,
+    /// The time of the log's last entry.
+    pub ended_at: DateTime<Utc>,
+    /// The log's size when read. Only a longer log is read again.
+    pub log_bytes: u64,
+}
+
+/// The config folders whose session logs are read.
+#[derive(Clone, Debug, Default)]
+pub struct LogDirs {
+    pub claude: BTreeSet<PathBuf>,
+    pub codex: BTreeSet<PathBuf>,
+}
+
+impl LogDirs {
+    /// The primary logins' folders and every registered account's.
+    pub fn registered() -> Self {
+        let mut dirs = Self::default();
+        for (service, found) in [("claude", &mut dirs.claude), ("codex", &mut dirs.codex)] {
+            found.extend(
+                [
+                    crate::quota::primary_dir(service),
+                    crate::quota::default_dir(service),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|dir| accounts::canonical(&dir)),
+            );
+        }
+        for account in accounts::all() {
+            let found = match account.service.as_str() {
+                "claude" => &mut dirs.claude,
+                "codex" => &mut dirs.codex,
+                _ => continue,
+            };
+            found.extend(account.session_dirs());
+        }
+        dirs
+    }
+}
+
+/// The folder of the rooms' sessions files. It is state, not cache: a record outlives its log.
+pub fn sessions_dir() -> anyhow::Result<PathBuf> {
+    Ok(crate::state::base_path()?.join("leader-sessions"))
+}
+
+/// The room's file in `dir`, named by its identity so it follows a moved room.
+pub fn sessions_file(dir: &Path, room: &Room) -> PathBuf {
+    let key = room
+        .id()
+        .ok()
+        .flatten()
+        .map_or_else(|| room_key(room.path()), |id| id.to_string());
+    dir.join(format!("{key}.jsonl"))
+}
+
+/// The provider session ids of the room's jobs and calls.
+fn job_sessions(room: &Room) -> BTreeSet<String> {
+    let mut ids = crate::jobs::session_ids(room.path());
+    ids.extend(
+        room.cost_history()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.session),
+    );
+    ids
+}
+
+/// The room's counted sessions in `file`. A job's session is left out even when it was stored
+/// before a job record named it.
+pub fn ended_sessions(file: &Path, room: &Room) -> Vec<EndedSession> {
+    let mut sessions: Vec<EndedSession> = crate::state::read_json_lines(file);
+    if !sessions.is_empty() {
+        let jobs = job_sessions(room);
+        sessions.retain(|session| !jobs.contains(&session.session_id));
+    }
+    sessions
+}
+
+/// Count the sessions that ended in the room's workspace since the last time, those of crashed
+/// leaders and of CLIs started without `roomia lead` included.
+pub fn catch_up(room: &Room) -> anyhow::Result<()> {
+    let running: Vec<_> = leaders::running_in(&leaders::directory()?)
+        .into_values()
+        .flatten()
+        .map(|found| found.record)
+        .collect();
+    let file = sessions_file(&sessions_dir()?, room);
+    catch_up_from(&file, room, &LogDirs::registered(), &running)
+}
+
+/// [`catch_up`] over the logs in `dirs`, into `file`, leaving out what the `running` leaders
+/// may still be writing.
+pub fn catch_up_from(
+    file: &Path,
+    room: &Room,
+    dirs: &LogDirs,
+    running: &[leaders::Record],
+) -> anyhow::Result<()> {
+    let workspace = accounts::canonical(&room.workspace());
+    let stored: BTreeMap<String, u64> = crate::state::read_json_lines::<EndedSession>(file)
+        .into_iter()
+        .map(|session| (session.session_id, session.log_bytes))
+        .collect();
+    let jobs = job_sessions(room);
+    let found: Vec<_> = session_logs(dirs, &workspace)
+        .into_iter()
+        .filter(|log| !jobs.contains(&log.session_id))
+        .filter(|log| {
+            stored
+                .get(&log.session_id)
+                .is_none_or(|&bytes| bytes < log.bytes)
+        })
+        .filter(|log| !running.iter().any(|leader| holds(leader, log, &workspace)))
+        .filter_map(|log| log.read())
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    keep(file, found)
+}
+
+/// Put each session in `file`, in place of the record with its id unless that one was read from
+/// a longer log.
+fn keep(file: &Path, found: Vec<EndedSession>) -> anyhow::Result<()> {
+    let parent = crate::state::parent_or_dot(file);
+    fs::create_dir_all(parent)?;
+    let lock = roomia_platform::fs::open_dir_lock(parent)?;
+    lock.lock_file()?;
+    let _guard = crate::state::UnlockOnDrop(lock);
+    let mut sessions: BTreeMap<String, EndedSession> =
+        crate::state::read_json_lines::<EndedSession>(file)
+            .into_iter()
+            .map(|session| (session.session_id.clone(), session))
+            .collect();
+    for session in found {
+        if sessions
+            .get(&session.session_id)
+            .is_none_or(|old| old.log_bytes <= session.log_bytes)
+        {
+            sessions.insert(session.session_id.clone(), session);
+        }
+    }
+    let mut text = String::new();
+    for session in sessions.values() {
+        text.push_str(&serde_json::to_string(session)?);
+        text.push('\n');
+    }
+    crate::room::atomic_write(file, text.as_bytes())?;
+    Ok(())
+}
+
+/// One session's log on disk.
+struct SessionLog {
+    adapter: &'static str,
+    session_id: String,
+    /// The session's own file, then those of its subagents.
+    files: Vec<PathBuf>,
+    bytes: u64,
+    modified: DateTime<Utc>,
+}
+
+impl SessionLog {
+    fn new(adapter: &'static str, session_id: String, files: Vec<PathBuf>) -> Option<Self> {
+        let mut bytes = 0_u64;
+        let mut modified = None;
+        for meta in files.iter().filter_map(|file| fs::metadata(file).ok()) {
+            bytes = bytes.saturating_add(meta.len());
+            modified = modified.max(meta.modified().ok());
+        }
+        Some(Self {
+            adapter,
+            session_id,
+            files,
+            bytes,
+            modified: modified?.into(),
+        })
+    }
+
+    /// `None` for a log without tokens.
+    fn read(&self) -> Option<EndedSession> {
+        let mut ended_at = None;
+        let mut seen = HashSet::new();
+        let mut claude = TokenTotals::default();
+        let mut usage = Usage::default();
+        for file in &self.files {
+            if self.adapter == "codex" {
+                usage.add(crate::adapters::codex::rollout_usage(file));
+            }
+            let Ok(file) = File::open(file) else {
+                continue;
+            };
+            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                ended_at = ended_at.max(line_time(&line));
+                if self.adapter == "claude" {
+                    observe_line(&mut seen, &mut claude, &line);
+                }
+            }
+        }
+        if self.adapter == "claude" {
+            usage = claude.as_job_usage();
+        }
+        (usage != Usage::default()).then(|| EndedSession {
+            session_id: self.session_id.clone(),
+            adapter: self.adapter.to_owned(),
+            usage,
+            ended_at: ended_at.unwrap_or(self.modified),
+            log_bytes: self.bytes,
+        })
+    }
+}
+
+fn line_time(line: &str) -> Option<DateTime<Utc>> {
+    #[derive(Deserialize)]
+    struct Stamped {
+        timestamp: DateTime<Utc>,
+    }
+    serde_json::from_str::<Stamped>(line)
+        .ok()
+        .map(|line| line.timestamp)
+}
+
+/// Whether a running leader may still be writing `log`. Without its session id, any log of its
+/// program written since it started in this workspace may be its own.
+fn holds(leader: &leaders::Record, log: &SessionLog, workspace: &Path) -> bool {
+    match &leader.session {
+        Some(id) => *id == log.session_id,
+        None => {
+            leader.program == log.adapter
+                && log.modified >= leader.started
+                && accounts::canonical(&leader.workspace) == workspace
+        }
+    }
+}
+
+fn children(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+}
+
+/// The logs of the sessions a person ran in `workspace`.
+fn session_logs(dirs: &LogDirs, workspace: &Path) -> Vec<SessionLog> {
+    let mut logs: Vec<_> = dirs
+        .claude
+        .iter()
+        .flat_map(|dir| children(&dir.join("projects")))
+        .flat_map(|project| children(&project))
+        .filter_map(|path| claude_log(&path, workspace))
+        .collect();
+    for dir in &dirs.codex {
+        let mut files = Vec::new();
+        crate::quota::rollouts(&dir.join("sessions"), &mut files);
+        logs.extend(
+            files
+                .into_iter()
+                .filter_map(|(_, path)| codex_log(path, workspace)),
+        );
+    }
+    logs
+}
+
+/// `projects/PROJECT/SESSION.jsonl`, with the logs in `SESSION/subagents/`.
+fn claude_log(path: &Path, workspace: &Path) -> Option<SessionLog> {
+    if path.extension()? != "jsonl" {
+        return None;
+    }
+    let id = path.file_stem()?.to_str()?;
+    // A subagent's log beside the sessions is not a session.
+    if id.starts_with("agent-") || !claude_started_in(path, workspace) {
+        return None;
+    }
+    let mut files = vec![path.to_owned()];
+    files.extend(
+        children(&path.with_extension("").join("subagents"))
+            .filter(|file| file.extension().is_some_and(|ext| ext == "jsonl")),
+    );
+    SessionLog::new("claude", id.to_owned(), files)
+}
+
+/// Whether the session started in `workspace`, and not through the SDK (`claude -p`).
+fn claude_started_in(path: &Path, workspace: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(cwd) = event["cwd"].as_str() else {
+            continue;
+        };
+        let sdk = event["entrypoint"]
+            .as_str()
+            .is_some_and(|entrypoint| entrypoint.starts_with("sdk"));
+        return !sdk && accounts::canonical(Path::new(cwd)) == workspace;
+    }
+    false
+}
+
+/// An interactive rollout whose `session_meta`, its first line, names `workspace`.
+fn codex_log(path: PathBuf, workspace: &Path) -> Option<SessionLog> {
+    let mut line = String::new();
+    BufReader::new(File::open(&path).ok()?)
+        .read_line(&mut line)
+        .ok()?;
+    let meta: Value = serde_json::from_str(line.trim()).ok()?;
+    let payload = &meta["payload"];
+    if meta["type"] != "session_meta"
+        || !crate::wake_codex::is_interactive(payload)
+        || accounts::canonical(Path::new(payload["cwd"].as_str()?)) != workspace
+    {
+        return None;
+    }
+    SessionLog::new("codex", payload["id"].as_str()?.to_owned(), vec![path])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A room folder with a job that ran in session `job-session`.
+    fn room_with_job(dir: &Path) -> anyhow::Result<Room> {
+        let path = dir.join("room");
+        fs::create_dir_all(path.join("jobs"))?;
+        fs::write(path.join("sessions.json"), "{}")?;
+        fs::write(
+            path.join("jobs").join("j1.json"),
+            r#"{"session":"job-session"}"#,
+        )?;
+        Room::open(&path)
+    }
+
+    fn append(path: &Path, lines: &[Value]) -> anyhow::Result<()> {
+        fs::create_dir_all(crate::state::parent_or_dot(path))?;
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        Ok(())
+    }
+
+    fn claude_line(cwd: &Path, id: &str, time: &str) -> Value {
+        json!({
+            "type": "assistant",
+            "cwd": cwd,
+            "entrypoint": "cli",
+            "timestamp": time,
+            "message": {
+                "id": id,
+                "usage": {
+                    "input_tokens": 1,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 4000
+                }
+            }
+        })
+    }
+
+    fn rollout(cwd: &Path, id: &str, source: &str) -> [Value; 2] {
+        let count = json!({"input_tokens": 50, "cached_input_tokens": 30, "output_tokens": 7});
+        [
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-09T08:00:00Z",
+                "payload": {"id": id, "cwd": cwd, "source": source}
+            }),
+            json!({
+                "type": "event_msg",
+                "timestamp": "2026-12-09T09:00:00Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {"total_token_usage": count, "last_token_usage": count}
+                }
+            }),
+        ]
+    }
+
+    fn counted(file: &Path, room: &Room) -> Vec<(String, u64, u64)> {
+        ended_sessions(file, room)
+            .into_iter()
+            .map(|session| {
+                (
+                    session.session_id,
+                    session.usage.input_tokens,
+                    session.usage.output_tokens,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catch_up_keeps_one_record_per_ended_session_of_the_workspace() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = room_with_job(dir.path())?;
+        let workspace = room.workspace();
+        let dirs = LogDirs {
+            claude: [dir.path().join("claude")].into(),
+            codex: [dir.path().join("codex")].into(),
+        };
+        let project = dir.path().join("claude/projects/p");
+        let first = claude_line(&workspace, "m1", "2026-12-09T10:00:00Z");
+        let log = project.join("lead.jsonl");
+        // The second content block of m1 repeats its usage.
+        append(&log, &[first.clone(), first])?;
+        append(
+            &project.join("lead/subagents/agent-1.jsonl"),
+            &[claude_line(&workspace, "sub", "2026-12-09T10:00:00Z")],
+        )?;
+        append(
+            &project.join("job-session.jsonl"),
+            &[claude_line(&workspace, "j", "2026-12-09T10:00:00Z")],
+        )?;
+        append(
+            &project.join("elsewhere.jsonl"),
+            &[claude_line(dir.path(), "e", "2026-12-09T10:00:00Z")],
+        )?;
+        let mut sdk = claude_line(&workspace, "s", "2026-12-09T10:00:00Z");
+        sdk["entrypoint"] = json!("sdk-cli");
+        append(&project.join("headless.jsonl"), &[sdk])?;
+        let sessions = dir.path().join("codex/sessions/2026/12/09");
+        append(
+            &sessions.join("rollout-a.jsonl"),
+            &rollout(&workspace, "thread", "cli"),
+        )?;
+        append(
+            &sessions.join("rollout-b.jsonl"),
+            &rollout(&workspace, "exec-thread", "exec"),
+        )?;
+        let file = dir.path().join("state/room.jsonl");
+
+        catch_up_from(&file, &room, &dirs, &[])?;
+        catch_up_from(&file, &room, &dirs, &[])?;
+        assert_eq!(
+            counted(&file, &room),
+            [("lead".into(), 642, 8000), ("thread".into(), 50, 7)]
+        );
+
+        // Resumed: the same log, longer, replaces the record.
+        append(
+            &log,
+            &[claude_line(&workspace, "m2", "2026-12-10T10:00:00Z")],
+        )?;
+        catch_up_from(&file, &room, &dirs, &[])?;
+        assert_eq!(
+            counted(&file, &room),
+            [("lead".into(), 963, 12000), ("thread".into(), 50, 7)]
+        );
+        assert_eq!(
+            ended_sessions(&file, &room)[0].ended_at,
+            "2026-12-10T10:00:00Z".parse::<DateTime<Utc>>()?
+        );
+
+        // The record outlives the log.
+        fs::remove_file(&log)?;
+        catch_up_from(&file, &room, &dirs, &[])?;
+        assert_eq!(counted(&file, &room).len(), 2);
+
+        // A session a job record names only later is no longer counted.
+        fs::write(
+            room.path().join("jobs").join("j2.json"),
+            r#"{"session":"thread"}"#,
+        )?;
+        assert_eq!(counted(&file, &room), [("lead".into(), 963, 12000)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_leaders_session_is_counted_only_after_it_ends() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = room_with_job(dir.path())?;
+        let workspace = room.workspace();
+        let dirs = LogDirs {
+            claude: [dir.path().join("claude")].into(),
+            codex: [dir.path().join("codex")].into(),
+        };
+        append(
+            &dir.path().join("claude/projects/p/lead.jsonl"),
+            &[claude_line(&workspace, "m1", "2026-12-09T10:00:00Z")],
+        )?;
+        append(
+            &dir.path().join("codex/sessions/rollout-a.jsonl"),
+            &rollout(&workspace, "thread", "cli"),
+        )?;
+        let leader = |program: &str, session: Option<&str>| leaders::Record {
+            room: room.path().to_owned(),
+            account: program.into(),
+            program: program.into(),
+            pid: 1,
+            birth: None,
+            wrapper: 1,
+            run: "run".into(),
+            session: session.map(str::to_owned),
+            transcript: None,
+            workspace: workspace.clone(),
+            started: Utc::now() - TimeDelta::hours(1),
+            resumed: None,
+            fork: false,
+            picked: false,
+            room_id: None,
+        };
+        let file = dir.path().join("state/room.jsonl");
+        let running = [leader("claude", Some("lead")), leader("codex", None)];
+        catch_up_from(&file, &room, &dirs, &running)?;
+        assert!(counted(&file, &room).is_empty());
+        catch_up_from(&file, &room, &dirs, &[])?;
+        assert_eq!(counted(&file, &room).len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn sums_assistant_tokens_counting_duplicate_message_ids_once() {

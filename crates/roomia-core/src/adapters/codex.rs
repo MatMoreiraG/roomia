@@ -873,6 +873,11 @@ fn rollout(root: &Path, id: &str) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
+/// What a whole rollout used, counted as a job's requests are.
+pub(crate) fn rollout_usage(path: &Path) -> Usage {
+    rollout_requests(path, 0).usage
+}
+
 fn rollout_requests(path: &Path, offset: u64) -> Requests {
     let mut requests = Requests::default();
     if let Ok(mut file) = File::open(path)

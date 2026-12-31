@@ -63,6 +63,54 @@ it. A session that leaves for a folder without a room keeps its previous room.
 The `Leader` section of `roomia cost` ignores `--since` and `--by`, and is not part of the
 table's `TOTAL`. That table covers this room's job costs.
 
+## Leader tokens in the app's room total
+
+The `24h · total` line of a room in the app's sidebar adds the leader's sessions to the job
+tokens. This is separate from `leader-usage.jsonl` above and needs no status line hook.
+
+### Which sessions
+
+Every session found in the logs whose starting folder is the room's workspace, with or without a
+`roomia lead` record:
+
+- **Claude Code**: `projects/*/SESSION.jsonl`, plus `SESSION/subagents/*.jsonl`.
+- **Codex**: `sessions/**/rollout-*.jsonl` of interactive sessions.
+
+Logs are read in the primary login's folder and every registered account's folders. Left out are
+sessions named by the room's job records or `costs.log`, `claude -p` and SDK sessions,
+`codex exec` sessions and Codex subagent sessions.
+
+### When they are counted
+
+`roomia lead` reads the logs before it starts a leader and after the leader exits. A crashed
+leader's session is therefore counted at the latest when the next leader starts in the room.
+Nothing is added while a session of a running leader is open. When a running leader's session id
+is unknown (Codex), every log of its program in the workspace written since it started waits.
+
+Each session id has one record, in `$XDG_STATE_HOME/roomia/leader-sessions/` (default
+`~/.local/state`), one file per room. A resumed session's longer log replaces the record, and the
+record stays after the CLI deletes the log.
+
+A session counts in `24h` with all its tokens when its last log entry is in that window.
+
+### Token kinds
+
+The same as a job's: input, with cache reads and cache writes, plus output (Codex reasoning is
+part of its output).
+
+### Limits
+
+- A CLI started without `roomia lead` cannot be told from an ended one. If a leader starts while
+  it is open, its tokens so far are counted, and a later catch-up replaces them.
+- A session started in a subfolder of the workspace is not counted.
+- A branched (forked) session's log repeats the history it came from, which counts twice.
+- Rooms that share a workspace each count its sessions.
+- **OpenCode is not counted.** It keeps sessions in its own store, not in a log Roomia reads.
+  Roomia uses only `opencode stats --json`, which gives totals over a number of days, not per
+  session or folder. Its CLI also has `opencode session list` and `opencode export`, which may
+  give both; Roomia does not use them and they were not checked.
+- `agy`, Copilot, Devin and Cursor leaders are not counted.
+
 ## Quota
 
 ### What the status line saves and prints
@@ -99,8 +147,9 @@ A window left out does not mean zero.
 
 ## Missing and unsupported sources
 
-- **Other leaders** (Codex, `agy` and the rest): their leader tokens are not recorded. Their
-  quota may still be readable with `--standalone`. A room can still show an older Claude
+- **Other leaders** (Codex, `agy` and the rest): their leader tokens are not recorded in
+  `leader-usage.jsonl` (for Codex in the app's room total, see above). Their quota may still be
+  readable with `--standalone`. A room can still show an older Claude
   session's tokens while another CLI leads, so check which leader those numbers came from.
 - **Claude sessions without the hook**, or whose hook input lacks the fields above: not recorded.
 - **No data**: when no session is recorded for the room, `roomia status` and the app omit the
