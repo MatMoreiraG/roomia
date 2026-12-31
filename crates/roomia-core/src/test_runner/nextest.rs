@@ -336,6 +336,7 @@ impl Steps {
              store-success-output = false\n\
              store-failure-output = true\n\
              END\n\
+             export ROOMIA_NEXTEST_MARKER={marker}\n\
              cargo nextest run {args} {NO_FAIL_FAST} --retries 0 --no-tests pass \
              --ignore-default-filter --run-ignored default --test-threads {threads} \
              --profile {PROFILE} --tool-config-file \"roomia:$roomia_dir/nextest.toml\" \
@@ -450,22 +451,61 @@ impl Capture {
         let Some(id) = &self.run_id else {
             return;
         };
-        let mark = std::ffi::OsString::from(format!("NEXTEST_RUN_ID={id}"));
+        let me = std::process::id();
+        let Ok(ours) = process::terminal(me) else {
+            return;
+        };
+        // The run id comes from command output and may even name an enclosing
+        // nextest run. Require our own marker too. A matching member says
+        // nothing about who started its group, so never sweep the group.
+        let run = std::ffi::OsString::from(format!("NEXTEST_RUN_ID={id}"));
+        let marker = std::ffi::OsString::from(format!("ROOMIA_NEXTEST_MARKER={}", self.marker));
         // A test can start a process while the list is read, so look until none is left.
         for _ in 0..10 {
-            let left: BTreeSet<u32> = process::list()
-                .into_iter()
-                .filter(|process| !process.exited)
-                .filter(|process| {
-                    process::environment(process.pid).is_ok_and(|env| env.contains(&mark))
-                })
-                .filter_map(|process| process.group)
-                .collect();
-            if left.is_empty() {
-                return;
+            let mut found = false;
+            for info in process::list() {
+                let pid = info.pid;
+                if pid <= 1 || pid == me || info.exited || info.group == Some(ours.group as u32) {
+                    continue;
+                }
+                let belongs = || {
+                    process::environment(pid)
+                        .is_ok_and(|env| env.contains(&run) && env.contains(&marker))
+                        && process::terminal(pid).is_ok_and(|term| {
+                            term.group > 1
+                                && term.group != ours.group
+                                && term.session > 0
+                                && term.session != ours.session
+                        })
+                };
+                if !belongs() {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    found |= process::signal_checked(
+                        pid,
+                        || {
+                            if belongs() {
+                                process::Check::Verified
+                            } else {
+                                process::Check::Gone
+                            }
+                        },
+                        process::Stop::Kill,
+                    )
+                    .unwrap_or(false);
+                }
+                #[cfg(not(target_os = "linux"))]
+                if let Some(start) = process::birth(pid)
+                    && belongs()
+                    && process::birth(pid) == Some(start)
+                {
+                    found |= process::stop_process(pid, process::Stop::Kill);
+                }
             }
-            for group in left {
-                let _ = process::stop_group(process::Identity::of(group), process::Stop::Kill);
+            if !found {
+                return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1058,7 +1098,10 @@ impl<C: Fn() -> bool> Runner<'_, C> {
         let mut excerpt = last.excerpt;
         push_line(
             &mut excerpt,
-            &format!("roomia: ran only the tests that failed before: {}", only.names()),
+            &format!(
+                "roomia: ran only the tests that failed before: {}",
+                only.names()
+            ),
         );
         Some(TestCommandOutcome {
             folder: self.cmd.folder.clone(),

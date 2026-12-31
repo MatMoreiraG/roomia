@@ -822,6 +822,45 @@ fi
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_stops_the_marked_member_and_spares_its_group_leader() -> std::io::Result<()> {
+        use roomia_platform::process;
+        use std::io::{BufRead, BufReader};
+        let mut capture = Capture::new();
+        let id = format!("fake-{}", capture.marker);
+        capture.take(&format!("Nextest run ID {id}"));
+        // Only the inner shell has both markers. It blocks on our open pipe.
+        // The outer shell should survive to return success.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "ROOMIA_NEXTEST_MARKER=$1 sh -c 'echo ready; read line'; exit 0",
+            "sh",
+            &capture.marker,
+        ])
+        .env("NEXTEST_RUN_ID", id)
+        .env_remove("ROOMIA_NEXTEST_MARKER")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+        let mut other = process::spawn_group(&mut cmd)?;
+        let mut ready = String::new();
+        BufReader::new(other.child().stdout.take().unwrap()).read_line(&mut ready)?;
+        assert_eq!(ready.trim(), "ready");
+        capture.stop_leftovers();
+        let until = Instant::now() + Duration::from_secs(5);
+        while process::pid_is_running(other.child().id()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = other.child().try_wait()?;
+        other.child().wait()?;
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "the group leader was killed or its child survived"
+        );
+        Ok(())
+    }
+
     /// Nextest gives each test a process group of its own, which the end of the command's group
     /// does not reach.
     #[cfg(target_os = "linux")]
