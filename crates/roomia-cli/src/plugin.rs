@@ -142,7 +142,8 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         Action::Run { id } => {
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
-            // The broker checks this again, but only after the user has answered.
+            // The broker checks these again, but only after the user has answered.
+            broker::check_enabled(&paths, &manifest)?;
             broker::check_not_revoked(&paths, &manifest)?;
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
