@@ -166,6 +166,9 @@ fn fixture_dir() -> std::io::Result<FixtureDir> {
                 "example/codex",
                 "example/cli",
                 "gpt-6-astra",
+                // Auto retries carry the primary's named model to Codex.
+                "auto",
+                "opencode/big-pickle",
             ][..],
         ),
         ("codex2", &["second-model"]),

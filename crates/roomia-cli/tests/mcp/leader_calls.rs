@@ -386,7 +386,20 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
             home.join("ran").display()
         ),
     )?;
-    write_fixture_script(&home.join("claude"), "#!/bin/sh\nexit 1\n")?;
+    // Claude's quota refresh uses Haiku. Refuse any actual job.
+    let reading = json!({"type": "rate_limit_event", "rate_limit_info": {
+        "rateLimitType": "five_hour", "utilization": 0.40,
+        "resetsAt": (Utc::now() + Duration::hours(2)).timestamp()
+    }});
+    write_fixture_script(
+        &home.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+[ "$1" = --model ] && [ "$2" = haiku ] || exit 1
+echo '{reading}'
+"#
+        ),
+    )?;
     Ok(room)
 }
 
@@ -462,7 +475,13 @@ fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result
 
     // `auto`, or no agent, gets the rows of every agent.
     let both = BTreeSet::from(["claude".to_owned(), "codex".to_owned()]);
-    assert_eq!(agents(&menu(json!({"agent": "auto"}))?), both);
+    let auto = menu(json!({"agent": "auto"}))?;
+    assert_eq!(agents(&auto), both);
+    let claude = &auto["rows"][menu_row(&auto, "claude-model")? as usize - 1];
+    assert!(
+        claude["left"].as_str().unwrap().starts_with("60%"),
+        "{claude}"
+    );
     assert_eq!(agents(&menu(json!({}))?), both);
 
     // The command line prints the same rows as a table.
