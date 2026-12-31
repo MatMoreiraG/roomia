@@ -13,10 +13,11 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, FollowMode, FontWeight, InteractiveElement, IntoElement,
-    LineCap, LineJoin, ListAlignment, ListOffset, ListState, ParentElement, PathBuilder, PathStyle,
-    Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, StrokeOptions,
-    Styled, Window, canvas, div, fill, list, point, prelude::FluentBuilder, px, size,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Entity, FollowMode, Font, FontWeight,
+    InteractiveElement, IntoElement, LineCap, LineJoin, ListAlignment, ListOffset, ListState,
+    MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, RenderOnce, ScrollHandle,
+    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, deferred, div,
+    fill, list, point, prelude::FluentBuilder, px, size,
 };
 
 use super::{
@@ -73,6 +74,15 @@ mod words {
     pub fn stop_job() -> &'static str {
         t("widget_chat.stop_job", "Stop job")
     }
+    pub fn chair_options() -> &'static str {
+        t("widget_chat.chair_options", "Chair options")
+    }
+    pub fn job_details() -> &'static str {
+        t("widget_chat.job_details", "Job details")
+    }
+    pub fn copy_prompt() -> &'static str {
+        t("widget_chat.copy_prompt", "Copy prompt")
+    }
     pub fn status_requested() -> &'static str {
         t("widget_chat.status.requested", "requested")
     }
@@ -95,8 +105,15 @@ mod words {
 
 /// Below this usable width messages take the full width and carry a smaller avatar.
 pub const COMPACT_BELOW: f32 = 480.0;
-/// Space between one message and what is above it, in pixels.
-const MESSAGE_GAP: f32 = 20.0;
+/// Space between one message and what is above it in the leader's chat, in pixels.
+const LEADER_GAP: f32 = 20.3;
+/// The same in a chair's chat.
+const CHAIR_GAP: f32 = 14.0;
+/// Widest a line of prose gets, in `ch`: replies, and the person's prompts to the leader.
+const REPLY_CH: f32 = 87.0;
+const PROMPT_CH: f32 = 81.0;
+/// Approximate width of one `ch` as a share of the text size.
+const CH_EM: f32 = 0.55;
 /// Number of thinking particles.
 pub const DOTS: usize = 3;
 /// Time between repaints while the particles move.
@@ -152,6 +169,19 @@ pub struct ChatCtx<'a> {
 impl ChatCtx<'_> {
     fn compact(&self) -> bool {
         is_compact(self.usable_width)
+    }
+
+    /// Only the leader's chat names the person.
+    fn leader_chat(&self) -> bool {
+        self.prompt_name.is_some()
+    }
+
+    fn message_gap(&self) -> f32 {
+        if self.leader_chat() {
+            LEADER_GAP
+        } else {
+            CHAIR_GAP
+        }
     }
 
     pub(in crate::views) fn click(
@@ -885,15 +915,17 @@ fn message(
         fonts: ctx.fonts.clone(),
     };
     let own = author == ChatAuthor::You;
-    // The person's bubble fits its text; other prose keeps the theme's width.
+    // The person's bubble fits its text; other prose takes the column, up to its cap.
+    let cap = if own {
+        ctx.leader_chat().then_some(PROMPT_CH)
+    } else {
+        Some(REPLY_CH)
+    };
     let bubble = div()
         .when(!own, |el| el.w_full())
         .when(own, |el| {
             el.self_start()
                 .max_w_full()
-                .when(!ctx.compact(), |el| {
-                    el.max_w(px(bubble_width(theme, ctx.usable_width)))
-                })
                 .px(px(15.))
                 .py(px(10.))
                 .rounded(px(theme.radii.card))
@@ -901,22 +933,22 @@ fn message(
                 .bg(hsla(theme.colors.wash))
         })
         .child(prose);
-    let body =
-        div()
-            .when(own, |el| el.w_full())
-            .when(!own, |el| el.w(px(bubble_width(theme, ctx.usable_width))))
-            .max_w_full()
-            .flex()
-            .flex_col()
-            .gap(px(s.tiny))
-            .child(bubble)
-            .when(!targets.is_empty(), |el| {
-                el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
+    let body = div()
+        .w_full()
+        .when_some(cap, |el, ch| el.max_w(px(ch * CH_EM * s.text)))
+        .flex()
+        .flex_col()
+        .gap(px(s.tiny))
+        .child(bubble)
+        .when(!targets.is_empty(), |el| {
+            el.child(
+                div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
                     targets.into_iter().enumerate().map(|(n, target)| {
                         link_tag(ctx, format!("chat-tag-{tag_key}-{n}"), target)
                     }),
-                ))
-            });
+                ),
+            )
+        });
     chat_message_row(ctx, author, None, body)
 }
 
@@ -966,8 +998,7 @@ fn additions_row(
     let c = &theme.colors;
     let s = &theme.sizes;
     let body = div()
-        .w(px(bubble_width(theme, ctx.usable_width)))
-        .max_w_full()
+        .w_full()
         .flex()
         .flex_col()
         .px(px(14.))
@@ -1300,7 +1331,7 @@ fn chat_row(
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(MESSAGE_GAP))
+                            .gap(px(ctx.message_gap()))
                             .child(context)
                             .child(drawn)
                             .into_any_element()
@@ -1785,7 +1816,7 @@ impl RenderOnce for ChatBodyList {
                 .px(px(3.))
                 // The first row already has the list's top padding.
                 .when(speaks && ix > 0, |el| {
-                    el.pt(px((MESSAGE_GAP - pad_small).max(0.)))
+                    el.pt(px((ctx.message_gap() - pad_small).max(0.)))
                 })
                 .pb(px(pad_small))
                 .child(drawn);
@@ -1921,24 +1952,181 @@ pub fn hide_content_toggle(ctx: &ChatCtx, on: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// Back arrow, title, elapsed time, "Stop job" and the "Hide content" toggle.
+/// The job's task as written, masked when `hide_content`; `None` while its row is not loaded.
+fn task_text(state: &ChatState, hide_content: bool) -> Option<String> {
+    let timeline = state.timeline();
+    let id = format!("task-{}", state.job_id);
+    let row = timeline.visible_row(timeline.row_index_for_id(&id)?, hide_content)?;
+    let ChatRow::Item { item, .. } = row.as_ref() else {
+        return None;
+    };
+    match &item.kind {
+        ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+            Some(text.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The first line of a task that says something, without heading marks.
+fn job_title(task: &str) -> Option<&str> {
+    task.lines()
+        .map(|line| line.trim_start_matches('#').trim())
+        .find(|line| !line.is_empty())
+}
+
+/// The "more" button of a chair chat's header and its menu.
+#[derive(IntoElement)]
+struct ChairMenu {
+    theme: Theme,
+    font: Font,
+    job_id: String,
+    /// What "Copy prompt" copies; `None` leaves the item out.
+    prompt: Option<String>,
+    stoppable: bool,
+    hide_content: AnyElement,
+    emit: Emit,
+}
+
+impl RenderOnce for ChairMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!("chair-menu-{}", self.job_id));
+        let state = window.use_keyed_state(key, cx, |_, _| false);
+        let open = *state.read(cx);
+        let theme = self.theme;
+        let c = &theme.colors;
+        let radius = theme.radii.button;
+        let hover = c.hover;
+        let muted = c.muted;
+
+        let toggle = state.clone();
+        let button = div()
+            .id("chat-chair-options")
+            .flex_none()
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .rounded(px(radius))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hsla(hover)))
+            .tooltip(super::tip(
+                words::chair_options().into(),
+                Arc::new(theme.clone()),
+                self.font,
+            ))
+            // On mouse down, like the menu's own outside click, so one press cannot reopen it.
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                toggle.update(cx, |value, cx| {
+                    *value = !open;
+                    cx.notify();
+                });
+            })
+            .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(hsla(muted))));
+
+        let anchor = div().relative().flex_none().child(button);
+        if !open {
+            return anchor;
+        }
+
+        let close = |state: &Entity<bool>, cx: &mut App| {
+            state.update(cx, |value, cx| {
+                *value = false;
+                cx.notify();
+            });
+        };
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(radius))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hsla(hover)))
+                .child(label)
+        };
+
+        let outside = state.clone();
+        let details = state.clone();
+        let emit = self.emit.clone();
+        let job_id = self.job_id;
+        let mut menu = super::menu_surface(&theme)
+            .id("chat-chair-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .right_0()
+            .mt(px(theme.sizes.tiny))
+            .occlude()
+            .on_mouse_down_out(move |_, _, cx| close(&outside, cx))
+            .child(
+                item("chat-job-details", words::job_details()).on_click(move |_, window, cx| {
+                    close(&details, cx);
+                    let target = LinkTarget::Task { id: job_id.clone() };
+                    emit(ChatEvent::Open(target), window, cx);
+                }),
+            );
+        if let Some(prompt) = self.prompt {
+            let copied = state.clone();
+            menu = menu.child(
+                item("chat-copy-prompt", words::copy_prompt()).on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
+                    close(&copied, cx);
+                }),
+            );
+        }
+        menu = menu.child(div().px(px(10.)).py(px(6.)).child(self.hide_content));
+        if self.stoppable {
+            let stopped = state.clone();
+            let emit = self.emit;
+            menu = menu.child(item("chat-stop-job", words::stop_job()).on_click(
+                move |_, window, cx| {
+                    close(&stopped, cx);
+                    emit(ChatEvent::StopJob, window, cx);
+                },
+            ));
+        }
+        anchor.child(deferred(menu).with_priority(1))
+    }
+}
+
+/// Back arrow, the job's title, elapsed time and the chair's options menu. Until the task is read
+/// the title names the chair, agent and role.
 pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let title = [info.chair, info.agent, info.role]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let title = task_text(state, state.hide_content)
+        .as_deref()
+        .and_then(job_title)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            [info.chair, info.agent, info.role]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+    let menu = ChairMenu {
+        theme: theme.clone(),
+        font: ctx.fonts.ui.clone(),
+        job_id: state.job_id.clone(),
+        prompt: (!state.hide_content)
+            .then(|| task_text(state, false))
+            .flatten(),
+        stoppable: info.stoppable,
+        hide_content: hide_content_toggle(ctx, state.hide_content),
+        emit: ctx.emit.clone(),
+    };
     div()
         .w_full()
         .flex_none()
+        .min_h(px(36.))
         .flex()
         .items_center()
-        .gap(px(theme.sizes.pad))
+        .gap(px(8.))
         .px(px(theme.sizes.pad))
-        .py(px(theme.sizes.pad_small))
+        .py(px(4.))
         .border_b_1()
         .border_color(hsla(c.line_soft))
         .child(
@@ -1957,11 +2145,10 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
         .child(
             div()
                 .min_w_0()
-                .flex_1()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(theme.sizes.text_label))
+                .text_size(px(theme.sizes.text_label * 13. / 14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(c.text))
                 .child(SharedString::from(title)),
@@ -1974,13 +2161,8 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
                 .text_color(hsla(c.faint))
                 .child(SharedString::from(format_elapsed(info.elapsed_secs))),
         )
-        .child(hide_content_toggle(ctx, state.hide_content))
-        .when(info.stoppable, |el| {
-            el.child(
-                super::button(theme, "chat-stop-job", words::stop_job(), false)
-                    .on_click(ctx.click(ChatEvent::StopJob)),
-            )
-        })
+        .child(div().flex_1())
+        .child(menu)
         .into_any_element()
 }
 
