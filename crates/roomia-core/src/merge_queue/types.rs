@@ -4,11 +4,17 @@ use super::*;
 pub struct PendingMerge {
     pub(crate) worktree: Worktree,
     pub(crate) head: String,
+    /// Only carried across automatic fix rounds. A manual retry starts fresh.
+    pub(super) failed_gate: Option<Box<FailedGate>>,
 }
 
 impl PendingMerge {
     pub(crate) fn new(worktree: Worktree, head: String) -> Self {
-        Self { worktree, head }
+        Self {
+            worktree,
+            head,
+            failed_gate: None,
+        }
     }
 
     /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later

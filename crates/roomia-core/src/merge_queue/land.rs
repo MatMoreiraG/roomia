@@ -148,7 +148,7 @@ pub(super) fn process_and_fix_with(
                 }
             }
         }
-        let mut outcome = process_with(room, jobs, id, pending, resolve);
+        let mut outcome = process_pending(room, jobs, id, &mut pending, resolve);
         if outcome.state == MergeState::TestsFailed
             && jobs
                 .batch_repair(id)
@@ -277,7 +277,9 @@ pub(super) fn process_and_fix_with(
             None => next,
         });
         jobs.enter_merge(id)?;
+        let failed_gate = pending.failed_gate.take();
         pending = PendingMerge::load(room, id)?;
+        pending.failed_gate = failed_gate;
         if let Some(left) = unfinished {
             let outcome = park_unfinished(room, jobs, id, &pending, &left);
             return settled(outcome, turn, None);

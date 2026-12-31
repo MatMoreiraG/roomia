@@ -13,6 +13,16 @@ pub(super) fn process_with(
     mut pending: PendingMerge,
     resolve: &ResolveConflict<'_>,
 ) -> MergeOutcome {
+    process_pending(room, jobs, id, &mut pending, resolve)
+}
+
+pub(super) fn process_pending(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: &mut PendingMerge,
+    resolve: &ResolveConflict<'_>,
+) -> MergeOutcome {
     let log = MergeLog::new(room, id);
     let cancel = Cancel {
         room: room.path(),
@@ -22,7 +32,7 @@ pub(super) fn process_with(
     match queue_and_run(
         room,
         jobs,
-        &mut pending,
+        pending,
         &log,
         &cancel,
         resolve,
@@ -33,7 +43,7 @@ pub(super) fn process_with(
         // before a retry is queued. The landing stands; the missing checkout is no failure.
         Err(error) => jobs
             .finished_landing(id)
-            .unwrap_or_else(|| finish(jobs, &log, &pending, &cancel, Err(error), false)),
+            .unwrap_or_else(|| finish(jobs, &log, pending, &cancel, Err(error), false)),
     }
 }
 

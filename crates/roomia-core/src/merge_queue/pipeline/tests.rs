@@ -3,6 +3,30 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+fn a_normal_command_already_run_as_quick_verifies_the_candidate_once() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    fx.config(&format!(
+        r#"
+[merge]
+sandbox_tests = false
+[tests]
+quick = ['echo ran >> "$RUNS"']
+command = 'echo ran >> "$RUNS"'
+[tests.env]
+RUNS = {runs:?}
+"#
+    ))?;
+    let pending = fx.pending("quick", "feature", "job\n")?;
+    commit(&fx.project, "room-side", "new candidate\n")?;
+    let outcome = fx.process("quick", pending);
+    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+    assert_eq!(outcome.tests.len(), 1);
+    assert_eq!(fs::read_to_string(runs)?, "ran\nran\n");
+    Ok(())
+}
+
+#[test]
 fn quick_checks_run_in_order_on_the_job_and_candidate_before_normal_tests() -> Result<()> {
     let fx = Fixture::new()?;
     let runs = fx.dir.join("runs");
