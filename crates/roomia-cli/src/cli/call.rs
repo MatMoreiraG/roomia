@@ -1,4 +1,8 @@
-use std::{path::Path, time::Duration};
+use std::{
+    io::{self, IsTerminal},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -252,7 +256,15 @@ pub(crate) fn call_command(
     room_path: &Path,
 ) -> Result<()> {
     can_delegate()?;
-    let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
+    let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
+    let plan =
+        calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref()).map_err(|error| {
+            if terminal {
+                cli_error(error, &agent, true)
+            } else {
+                error
+            }
+        })?;
     let room = Room::open(room_path)?;
     let workspace = room.workspace();
     let access = roomia_core::access::JobAccess::declare(workspace.as_path(), edit, moved, read)?;
@@ -326,7 +338,7 @@ pub(crate) fn call_command(
             ..Default::default()
         },
     )
-    .map_err(|error| cli_error(error, &agent))?;
+    .map_err(|error| cli_error(error, &agent, terminal))?;
     if menu::is_menu(&result) {
         println!("{}", menu::table(&result));
     } else if dry_run {
@@ -337,7 +349,11 @@ pub(crate) fn call_command(
         }
         for key in ["role_downgraded", "shell_undeclared"] {
             if let Some(note) = result[key].as_str() {
-                eprintln!("{note}");
+                if terminal {
+                    eprintln!("{}", cli_words(note, &agent, true));
+                } else {
+                    eprintln!("{note}");
+                }
             }
         }
         if let Some(instructions) = result["worker"]["instructions"].as_str() {
@@ -359,7 +375,7 @@ pub(crate) fn call_command(
                 }
             }
         }
-        if let Some(note) = untested_note(&result["merge"], &room) {
+        if let Some(note) = untested_note(&result["merge"], &room, terminal) {
             eprintln!("{note}");
         }
         println!("{text}");
@@ -389,9 +405,9 @@ pub(crate) fn refresh_model_list(room: &Room, agent: &str) {
 }
 
 /// A call's error in the words of the command line: flags and commands, not MCP names.
-fn cli_error(error: anyhow::Error, agent: &str) -> anyhow::Error {
+pub(super) fn cli_error(error: anyhow::Error, agent: &str, terminal: bool) -> anyhow::Error {
     let text = format!("{error:#}");
-    let shown = cli_words(&text, agent);
+    let shown = cli_words(&text, agent, terminal);
     if shown == text {
         error
     } else {
@@ -399,7 +415,7 @@ fn cli_error(error: anyhow::Error, agent: &str) -> anyhow::Error {
     }
 }
 
-fn cli_words(text: &str, agent: &str) -> String {
+pub(super) fn cli_words(text: &str, agent: &str, terminal: bool) -> String {
     if let Some((call, _)) = text.split_once(" call must declare its file access") {
         return format!(
             "{call} call must declare its file access; no job was started. Name the files with \
@@ -409,12 +425,43 @@ fn cli_words(text: &str, agent: &str) -> String {
         );
     }
     let mut text = text.to_owned();
+    if terminal {
+        for (source, command) in [
+            (
+                "plan_dispatch (roomia plan dispatch)",
+                "roomia plan dispatch",
+            ),
+            ("Retry with model: ", "Retry with --model "),
+            ("and omit effort.", "and omit --effort."),
+            ("in job_result.", "in `roomia job ID`."),
+            ("from_saved", "--from-saved"),
+            ("worktree: false", "--worktree false"),
+            ("conversation_reason", "--conversation-reason"),
+        ] {
+            text = text.replace(source, command);
+        }
+        if let Some((before, rest)) = text.split_once("agent_manual for ")
+            && let Some(end) = rest.find([',', '.'])
+            && !rest[..end].contains(char::is_whitespace)
+        {
+            let (name, suffix) = rest.split_at(end);
+            text = format!("{before}`roomia agents --manual {name}`{suffix}");
+        }
+        text = terminal_notice(&text);
+    }
     // A kept checkout with nothing to save: the cause first, then where the checkout is.
     if let Some(start) = text.find("Job worktree retained at ")
         && text[start..].contains(" (nothing to save). Git steps: ")
         && let Some(end) = text[start..].find("`.: ")
     {
         let place = &text[start..start + end + 2];
+        let place = if terminal {
+            place
+                .split_once(". Git steps: ")
+                .map_or(place, |(path, _)| path)
+        } else {
+            place
+        };
         let cause = format!("{}{}", &text[..start], &text[start + end + 4..]);
         text = format!("{cause}\n{place}");
     }
@@ -437,6 +484,13 @@ fn cli_words(text: &str, agent: &str) -> String {
         text = text.replace(mcp, cli);
     }
     text
+}
+
+pub(super) fn terminal_notice(text: &str) -> String {
+    text.replace(
+        "untrusted: ask the user to run",
+        "untrusted: to trust this folder, run",
+    )
 }
 
 pub(crate) fn agents_text(value: &serde_json::Value) -> String {
@@ -463,7 +517,7 @@ pub(crate) fn agents_text(value: &serde_json::Value) -> String {
         ]);
     }
     let mut lines = menu::aligned(&cells);
-    lines.extend(value["trust_notice"].as_str().map(str::to_owned));
+    lines.extend(value["trust_notice"].as_str().map(terminal_notice));
     lines.push("Models and manual of one: roomia agents --manual AGENT (--json: all)".to_owned());
     lines.join("\n")
 }
@@ -513,4 +567,53 @@ pub(crate) fn manual_text(value: &serde_json::Value) -> String {
         lines.push(format!("Efforts (--effort): {}", efforts.join(", ")));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_call_keeps_the_cause_and_path_without_empty_recovery_steps() {
+        let error = "Job worktree retained at '/my work' (nothing to save). Git steps: `roomia job a --recover`.: startup failed";
+        let shown = cli_words(error, "opencode", true);
+        assert_eq!(
+            shown,
+            "startup failed\nJob worktree retained at '/my work' (nothing to save)"
+        );
+        assert!(cli_words(error, "opencode", false).contains("--recover"));
+    }
+
+    #[test]
+    fn terminal_refusal_gives_a_complete_manual_command() {
+        let error = "Retry with model: auto and omit effort. Read the manual first: agent_manual for copilot.";
+        assert_eq!(
+            cli_words(error, "copilot", true),
+            "Retry with --model auto and omit --effort. Read the manual first: `roomia agents --manual copilot`."
+        );
+        assert!(cli_words(error, "copilot", false).contains("Retry with model: auto"));
+    }
+
+    #[test]
+    fn terminal_agents_list_shows_roles_and_reservations() {
+        let value = serde_json::json!({"trust_notice": "untrusted: ask the user to run `roomia trust .`", "agents": [{
+            "agent": "codex2", "adapter": "codex", "default_role": "junior",
+            "max_role": "senior", "reserved": "another room"
+        }]});
+        let shown = agents_text(&value);
+        assert!(
+            shown.lines().any(|line| line.split_whitespace().eq([
+                "codex2",
+                "codex",
+                "junior",
+                "senior",
+                "reserved:",
+                "another",
+                "room"
+            ])),
+            "{shown}"
+        );
+        assert!(shown.contains("roomia agents --manual AGENT"));
+        assert!(shown.contains("to trust this folder, run `roomia trust .`"));
+    }
 }
