@@ -221,6 +221,17 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
             }
         }
     };
+    // A missing field is compatible with older records. An unreadable
+    // budget must never turn a running meeting into an unlimited one.
+    if meeting.status == Status::Running
+        && damage
+            .iter()
+            .any(|note| note.starts_with("limits:") || note.starts_with("setup:"))
+    {
+        meeting.status = Status::Concluded;
+        meeting.incomplete = true;
+        meeting.running_since = None;
+    }
     meeting.damage = damage;
     Ok(meeting)
 }
@@ -266,4 +277,25 @@ fn setup(object: &mut Map<String, Value>, damage: &mut Vec<String>) -> Setup {
         guests: items(&mut object, "guests", damage),
         limits: field(&mut object, "limits", damage).unwrap_or_default(),
     }
+}
+
+#[test]
+fn unreadable_limits_stop_a_running_meeting() -> Result<()> {
+    let mut saved =
+        serde_json::json!({"status":"running", "round":1, "running_since":Utc::now(), "setup":{}});
+    assert_eq!(
+        parse("m", &serde_json::to_vec(&saved)?)?.status,
+        Status::Running
+    );
+    saved["setup"]["limits"] = serde_json::json!({"minutes":"bad"});
+    let meeting = parse("m", &serde_json::to_vec(&saved)?)?;
+    assert_eq!(meeting.status, Status::Concluded);
+    assert!(meeting.incomplete && meeting.running_since.is_none());
+    assert!(
+        meeting
+            .damage
+            .iter()
+            .any(|note| note.starts_with("limits:"))
+    );
+    Ok(())
 }
