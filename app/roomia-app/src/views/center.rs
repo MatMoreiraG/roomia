@@ -302,10 +302,7 @@ impl RoomiaApp {
         // keeps the dock.
         let participants = focused_room
             .filter(|_| self.raised_chair().is_none())
-            .and_then(|room| {
-                let tint = self.pane_tint(Some(room), self.pane_details(room));
-                self.meeting_participants(room, tint, cx)
-            });
+            .and_then(|room| self.meeting_participants(room, cx));
         let panes = match participants {
             Some(participants) => panes
                 .child(
