@@ -19,8 +19,9 @@ use std::{
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Task, Window, div,
+    AnyElement, Context, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
+    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div,
+    point, px,
 };
 use roomia_core::meeting::{Seat, slots::Rooms};
 
@@ -184,7 +185,7 @@ impl RoomiaApp {
         let active = self.shows_planning(room);
         let id = SharedString::from(format!("leader-planning-{}", room.display()));
         let tip = if active {
-            words::back_to_leader()
+            words::all_rooms()
         } else {
             words::open_planning()
         };
@@ -196,11 +197,31 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
                 s.chair_tooltip_width,
             ))
+            .gap(px(6.))
+            .px(px(7.))
+            .text_size(px(12.))
+            .child(planning_chair_glyph())
             .child(words::planning())
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_planning(&room, window, cx);
+                this.click_planning(&room, window, cx);
             }))
             .into_any_element()
+    }
+
+    fn click_planning(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.meetings.is_open(room) {
+            self.toggle_planning(room, window, cx);
+            return;
+        }
+        if let Some(tab) = self.meetings.tab_mut(room)
+            && tab.open_overview()
+        {
+            self.meetings.close_role(room);
+        }
+        if self.shell.selected() == Some(room) {
+            self.focus_leader_pane(window, cx);
+        }
+        cx.notify();
     }
 
     fn toggle_planning(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,6 +387,48 @@ impl RoomiaApp {
     }
 }
 
+/// The mockup's `chair` icon (`design.js`, 24 unit box, stroke 1.7), drawn in the text colour
+/// of the segment so it follows its hover.
+fn planning_chair_glyph() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = 15. / 24.;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            p.move_to(o(6., 13.));
+            p.line_to(o(6., 6.));
+            p.curve_to(o(9., 3.), o(6., 3.));
+            p.line_to(o(15., 3.));
+            p.curve_to(o(18., 6.), o(18., 3.));
+            p.line_to(o(18., 13.));
+            p.move_to(o(5., 13.));
+            p.line_to(o(19., 13.));
+            let seat_radius = point(px(2. * unit), px(2. * unit));
+            p.arc_to(seat_radius, px(0.), false, true, o(19., 17.));
+            p.line_to(o(5., 17.));
+            p.arc_to(seat_radius, px(0.), false, true, o(5., 13.));
+            p.close();
+            p.move_to(o(6., 17.));
+            p.line_to(o(6., 21.));
+            p.move_to(o(18., 17.));
+            p.line_to(o(18., 21.));
+            if let Ok(path) = p.build() {
+                window.paint_path(path, window.text_style().color);
+            }
+        },
+    )
+    .size(px(15.))
+    .flex_none()
+}
+
 mod words {
     use roomia_i18n::t;
 
@@ -375,8 +438,8 @@ mod words {
     pub fn open_planning() -> &'static str {
         t("meeting.open_planning", "Open Planning")
     }
-    pub fn back_to_leader() -> &'static str {
-        t("meeting.back_to_leader", "Back to leader")
+    pub fn all_rooms() -> &'static str {
+        t("meeting.all_rooms", "All rooms")
     }
 }
 
