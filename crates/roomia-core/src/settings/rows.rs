@@ -493,14 +493,6 @@ pub const ABOVE_DEFAULT_FIELDS: &[Row] = &[
 
 pub const ROUTING_FIELDS: &[Row] = &[
     row(
-        "tiers",
-        "Tiers",
-        RowKind::List,
-        "Light, medium, and heavy routing tiers.",
-        "all tiers if omitted from an agent table",
-    )
-    .advanced(),
-    row(
         "enabled",
         "Enabled",
         RowKind::Toggle,
@@ -936,7 +928,7 @@ mod tests {
         for key in [
             "debug.fps_overlay",
             "custom.graph.label_limit",
-            "tiers",
+            "args",
             "limits.weekly",
         ] {
             assert!(

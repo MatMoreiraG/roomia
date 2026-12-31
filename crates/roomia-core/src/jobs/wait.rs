@@ -1,4 +1,5 @@
 use super::*;
+use crate::thread::TurnId;
 
 impl Jobs {
     /// Resolve a wait's selectors once, before a chair can be reassigned.
@@ -44,21 +45,37 @@ impl Jobs {
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
         let started = Instant::now();
         let wait = self.begin_wait([prefix])?;
+        // A queued turn can start before this wait sees the turn it waits for end.
+        let round = wait
+            .ids
+            .first()
+            .and_then(|id| self.read(id).ok()?.conversation)
+            .map(|conversation| conversation.round_trips);
+        let earlier = |job: &Job| round.and_then(|round| self.earlier_reply(job, round));
         let mut jobs = self.wait_jobs(
             &wait,
             timeout,
             Duration::from_millis(50),
             || false,
-            |jobs| jobs.iter().any(|job| job.status.result_ready()),
+            |jobs| {
+                jobs.iter()
+                    .any(|job| job.status.result_ready() || earlier(job).is_some())
+            },
         )?;
         let job = jobs.pop().context("missing job")?;
+        if let Some(reply) = earlier(&job) {
+            return Ok(reply);
+        }
         ensure!(
             job.status.result_ready(),
             "timed out waiting for {} after {:.3}s (job is still pending)",
             job.label(),
             started.elapsed().as_secs_f64()
         );
-        self.result(&format!("id {}", job.id))
+        let result = self.result(&format!("id {}", job.id));
+        // It can also start between the wait and this read.
+        let job = self.read(&job.id)?;
+        earlier(&job).map_or(result, Ok)
     }
 
     /// Wait for one job's result or review request without marking its result read,
@@ -414,14 +431,24 @@ impl Jobs {
     }
 
     pub fn cancel(&self, id: &str) -> Result<Value> {
-        self.cancel_for(id, std::env::var_os("ROOMIA_ROLE").is_none())
+        self.cancel_for(id, std::env::var_os("ROOMIA_ROLE").is_none(), None)
     }
 
-    fn cancel_for(&self, id: &str, leader: bool) -> Result<Value> {
+    /// Cancels the job. With `only` it does so while the job still runs that queued turn, checked
+    /// under the same lock, so a turn that started meanwhile is not stopped in its place.
+    pub(super) fn cancel_for(&self, id: &str, leader: bool, only: Option<TurnId>) -> Result<Value> {
         let lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        if let Some(turn) = only {
+            ensure!(
+                job.status.pending() && running_turn(&job) == Some(turn),
+                "turn {} of {} is no longer running",
+                turn.0,
+                job.label()
+            );
+        }
         if job.merge_landed() {
             bail!("{} already merged", job.label());
         }
@@ -443,6 +470,7 @@ impl Jobs {
             job.stopping = true;
         }
         job.end_conversation_because("cancelled");
+        let turn = running_turn(&job);
         let was_running = job.status == Status::Running;
         let now = Utc::now();
         job.stop_queue_clock(now);
@@ -460,6 +488,7 @@ impl Jobs {
             self.note_overrun(&mut job);
         }
         self.save(&job)?;
+        self.settle_turns(&job, turn);
         if !job.stopping {
             self.note_vault_completion(&mut job);
         }
@@ -504,7 +533,7 @@ mod tests {
         // A live runner holds the job's lock, or the refresh would call the job stale.
         let runner = fs::File::create(jobs.0.join("canc1.run"))?;
         runner.lock_file()?;
-        jobs.cancel_for("canc1", true)?;
+        jobs.cancel_for("canc1", true, None)?;
         let cancelled = jobs.read("canc1")?;
         assert_eq!(cancelled.status, Status::Failed);
         assert!(cancelled.seen_at.is_some());
@@ -727,7 +756,7 @@ mod tests {
         fs::rename(&old, &moved)?;
         let room = Room::open(&moved)?;
         let jobs = Jobs::new(&room);
-        jobs.cancel_for("canc2", true)?;
+        jobs.cancel_for("canc2", true, None)?;
         let cancelled = jobs.read("canc2")?;
         assert_eq!(cancelled.status, Status::Failed);
         assert_eq!(cancelled.error.as_deref(), Some(CANCELLED_ERROR));

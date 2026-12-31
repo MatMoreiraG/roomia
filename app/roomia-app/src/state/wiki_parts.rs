@@ -153,6 +153,11 @@ pub struct WikiParts {
 }
 
 impl WikiParts {
+    #[cfg(feature = "snapshots")]
+    pub fn is_loaded(&self) -> bool {
+        self.read.is_some()
+    }
+
     /// Forgets the read and the picks: another room is shown. A run goes on.
     pub fn clear(&mut self) {
         *self = Self {

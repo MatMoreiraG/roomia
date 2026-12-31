@@ -131,6 +131,11 @@ pub(super) fn project_landed_outside(job: &mut Job, jobs_dir: &Path, now: DateTi
     else {
         return false;
     };
+    // Recovery owns a landing while its candidate is on the branch. Recording
+    // it as external here would prevent record_queue_run from saving the result.
+    if crate::merge_queue::landed_candidate(&room, &job.id).unwrap_or(true) {
+        return false;
+    }
     let mut outcome = landing.outcome(head);
     outcome.log = serde_json::from_value(previous["log"].clone()).ok();
     outcome.source = source;
@@ -662,6 +667,15 @@ impl Jobs {
             .filter(|check| check.state == GateState::Passed)
     }
 
+    /// The rounds of a job to send back because it only wrote under `deliverables/` (#390), or
+    /// `None` when it was sent back before. [`Jobs::begin_fix`] saves them, so a send-back that
+    /// never got a chair does not count.
+    pub(crate) fn send_back_rounds(&self, id: &str) -> Result<Option<Rounds>> {
+        let _lock = self.lock()?;
+        let mut rounds = self.read(id)?.fix_rounds.unwrap_or_default();
+        Ok((!std::mem::replace(&mut rounds.sent_back, true)).then_some(rounds))
+    }
+
     /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
     /// round (#350). It has already left the queue, so waiting for the chair holds up no other
     /// job, and neither the merge nor that wait counts as runtime.
@@ -682,11 +696,15 @@ impl Jobs {
             finish_merge_timing_at(job, Utc::now());
             job.finished = None;
             job.status = Status::Running;
-            job.phase = Some(format!(
-                "fixing round {} ({} tokens spent)",
-                rounds.resumes,
-                rounds.tokens.saturating_add(rounds.fix_tokens)
-            ));
+            job.phase = Some(if rounds.resumes == 0 {
+                "sent back to change the declared files".to_owned()
+            } else {
+                format!(
+                    "fixing round {} ({} tokens spent)",
+                    rounds.resumes,
+                    rounds.tokens.saturating_add(rounds.fix_tokens)
+                )
+            });
             job.provisional = None;
             job.error = None;
             job.seen_at = None;

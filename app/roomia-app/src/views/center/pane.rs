@@ -1,6 +1,26 @@
 use super::*;
+use crate::views::widgets::{disabled, pressable};
 
 impl RoomiaApp {
+    /// The account of the leader running for `room`: this app's live pane, else one running
+    /// elsewhere.
+    pub(in crate::views) fn active_leader_account<'a>(
+        &'a self,
+        room: &Path,
+        details: Option<&'a Details>,
+    ) -> Option<&'a String> {
+        self.leaders
+            .get(room)
+            .filter(|pane| pane.live())
+            .map(|pane| &pane.launch.account)
+            .or_else(|| match details {
+                Some(Details::Ready(details)) => {
+                    details.existing.first().map(|other| &other.record.account)
+                }
+                _ => None,
+            })
+    }
+
     pub(super) fn pane_tint(&self, room: Option<&Path>, details: Option<&Details>) -> Color {
         if let Some(pane) = room.and_then(|room| self.leaders.get(room)) {
             return self.theme.tint(&pane.program);
@@ -31,11 +51,8 @@ impl RoomiaApp {
             .items_center()
             .justify_center()
             .rounded(px(theme.radii.button))
-            .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(theme.colors.hover)))
-            })
-            .when(!enabled, |el| el.opacity(theme.opacity.free_chair))
+            .when(enabled, |el| pressable(el, theme, theme.radii.button))
+            .when(!enabled, |el| disabled(el, theme, false))
             .tooltip(wrapped_tip(
                 label.into(),
                 theme.clone(),
@@ -106,10 +123,7 @@ impl RoomiaApp {
         let other = ready.and_then(|details| details.existing.first());
         let elsewhere = other.is_some() || row.is_some_and(|row| row.leaders > 0);
         let running = row.is_some_and(|row| row.running) || elsewhere || lead == Some(true);
-        let active_account = terminal
-            .filter(|pane| pane.live())
-            .map(|pane| &pane.launch.account)
-            .or_else(|| other.map(|other| &other.record.account));
+        let active_account = self.active_leader_account(selected, details);
         let leader: SharedString = active_account
             .or_else(|| terminal.map(|pane| &pane.launch.account))
             .map(|account| account.clone().into())
@@ -172,7 +186,12 @@ impl RoomiaApp {
             .items_center()
             .gap(px(s.icon_gap))
             .when(split, |el| el.capture_any_mouse_down(focus_header))
-            .child(tint_dot(&theme, tint, running))
+            // The mockup's `.session .dot`: a crisp ring in place of the shared dot's glow.
+            .child(tint_dot(&theme, tint, running).when(running, |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10))).spread_radius(px(3.)),
+                ])
+            }))
             .child(
                 div()
                     .when(split, |el| {
@@ -300,6 +319,10 @@ impl RoomiaApp {
                     .child(folder),
             );
         let style = &theme.card;
+        // A pane with a leader session or Planning open is a plain surface, so the terminal or
+        // Planning view in it does not sit in a tinted frame; the agent's hue stays on the dot and
+        // the pane border.
+        let plain = terminal.is_some() || self.shows_planning(selected);
         let close_room = selected.to_owned();
         let minimize_room = selected.to_owned();
         let head = div()
@@ -310,14 +333,18 @@ impl RoomiaApp {
             .gap(px(s.tiny))
             .pl(px(s.pad))
             .pr(px(s.pad_small))
-            .bg(hsla(tint.alpha(style.pane_head)))
-            .border_b_1()
-            .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            .when(!plain, |el| {
+                el.bg(hsla(tint.alpha(style.pane_head)))
+                    .border_b_1()
+                    .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            })
             .text_size(px(s.text_small))
             .child(head_content)
-            .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
-                el.child(self.leader_view_button(selected, program, cx))
-            })
+            .child(self.leader_view_button(
+                selected,
+                terminal.map(|pane| pane.program.as_str()),
+                cx,
+            ))
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(
@@ -351,27 +378,31 @@ impl RoomiaApp {
                 })),
             );
 
-        let mut last_session = None;
-        let mut show_terminal = true;
-        if let Some(Details::Ready(details)) = details {
-            last_session = details.last_session.as_ref();
-            show_terminal = self.switching.contains_key(selected)
-                || self.leader_state(selected) == Some(true)
-                || details.existing.is_empty();
-        }
-        let terminal_body = show_terminal
-            .then(|| self.terminal_body(selected, last_session, cx))
-            .flatten();
-        let body: AnyElement = match (terminal_body, details) {
-            (Some(terminal), _) => terminal,
-            (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
-                .px(px(s.pad))
-                .into_any_element(),
-            (None, Some(Details::Failed(error))) => {
-                self.load_error_note(error).p(px(s.pad)).into_any_element()
+        let body: AnyElement = if self.shows_planning(selected) {
+            self.planning_view(selected, cx)
+        } else {
+            let mut last_session = None;
+            let mut show_terminal = true;
+            if let Some(Details::Ready(details)) = details {
+                last_session = details.last_session.as_ref();
+                show_terminal = self.switching.contains_key(selected)
+                    || self.leader_state(selected) == Some(true)
+                    || details.existing.is_empty();
             }
-            (None, Some(Details::Ready(details))) => {
-                self.room_body(details, split, cx).into_any_element()
+            let terminal_body = show_terminal
+                .then(|| self.terminal_body(selected, last_session, cx))
+                .flatten();
+            match (terminal_body, details) {
+                (Some(terminal), _) => terminal,
+                (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
+                    .px(px(s.pad))
+                    .into_any_element(),
+                (None, Some(Details::Failed(error))) => {
+                    self.load_error_note(error).p(px(s.pad)).into_any_element()
+                }
+                (None, Some(Details::Ready(details))) => {
+                    self.room_body(details, split, cx).into_any_element()
+                }
             }
         };
         let body = div()
@@ -409,7 +440,7 @@ impl RoomiaApp {
             } else {
                 tint.alpha(style.pane_border)
             }))
-            .bg(hsla(c.card_base))
+            .bg(hsla(if plain { c.base } else { c.card_base }))
             .when(super::motion::shadow(), |el| {
                 let mut shadows = Vec::with_capacity(2);
                 if super::motion::glow() {
@@ -424,28 +455,36 @@ impl RoomiaApp {
                 );
                 el.shadow(shadows)
             })
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(gpui::relative(style.pane_wash_middle))
-                            .bg(gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[0])), 0.),
-                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 1.),
-                            )),
-                    )
-                    .child(div().flex_1().bg(gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
-                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
-                    ))),
-            )
+            .when(!plain, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_none()
+                                .h(gpui::relative(style.pane_wash_middle))
+                                .bg(gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(
+                                        hsla(tint.alpha(style.pane_wash[0])),
+                                        0.,
+                                    ),
+                                    gpui::linear_color_stop(
+                                        hsla(tint.alpha(style.pane_wash[1])),
+                                        1.,
+                                    ),
+                                )),
+                        )
+                        .child(div().flex_1().bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
+                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
+                        ))),
+                )
+            })
             .child(head.relative())
             .children(
                 self.center
@@ -546,7 +585,7 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
             .map(display_name)
             .or_else(|| effort.clone()),
     };
-    let context = status.context.map(|usage| {
+    let context = status.context.usage.map(|usage| {
         let colour = hsla(usage_colour(theme, usage));
         let fill = usage.percent.clamp(0, 100) as f32 / 100.0;
         div()

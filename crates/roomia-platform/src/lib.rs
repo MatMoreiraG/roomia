@@ -304,6 +304,13 @@ pub mod process {
         imp::kill_group(id.pid, stop)
     }
 
+    /// From now on, a catchable signal that would end this process first appends
+    /// `runner PID got signal NN` to `file`. Signals that are ignored or handled stay as they
+    /// are. Returns [`io::ErrorKind::Unsupported`] on Windows, which has no such signals.
+    pub fn record_fatal_signals(file: &std::path::Path) -> io::Result<()> {
+        imp::record_fatal_signals(file)
+    }
+
     /// Send a stop signal to a single process on Unix. Returns false on Windows.
     pub fn stop_process(pid: u32, stop: Stop) -> bool {
         imp::stop_process(pid, stop)

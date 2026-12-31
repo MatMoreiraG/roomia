@@ -1,30 +1,56 @@
-//! Drawing of the chair chat: bubbles, command and file rows, thinking dots, scroll container
-//! and header. Stateless over `ChatState` and theme; clicks emit [`ChatEvent`]s via [`ChatCtx`].
+//! Drawing of the chair chat: message rows, activity folds, command and file rows, thinking
+//! particles, scroll container and header. Stateless over `ChatState` and theme, except for the text
+//! selection of each message; clicks emit [`ChatEvent`]s via [`ChatCtx`].
 
 use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, fill, point, prelude::FluentBuilder, px, size,
+    AnyElement, App, Bounds, ClickEvent, FollowMode, FontWeight, InteractiveElement, IntoElement,
+    ListAlignment, ListOffset, ListState, ParentElement, Pixels, RenderOnce, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, fill, list, point,
+    prelude::FluentBuilder, px, size,
 };
 
-use super::{Fonts, hsla};
+use super::{
+    Fonts, Icon, agent_icon,
+    chat_activity::{ActivityEmit, ActivityEvent, ActivityExpansion, activity_fold},
+    chat_links::{LinkContext, LinkTarget, resolve_message},
+    chat_prose::Prose,
+    hsla, icon,
+};
 use crate::{
-    state::chat::{ChatRow, ChatState},
+    state::{
+        chat::{
+            AuthoredItem, ChatAuthor, ChatRow, ChatState, ChatTimeline, MASK, RowEntry, entry_key,
+            row_id,
+        },
+        chat_activity::{FoldedRow, fold_items},
+        icon_style,
+    },
     theme::{Color, Theme},
     views::{MotionFrame, motion},
 };
-use roomia_core::chat::{ChatItem, ChatKind, CommandStatus, FileOp};
+use roomia_core::{
+    chat::{ChatItem, ChatKind, CommandStatus, FileOp},
+    view::PromptPartView,
+};
 
 mod words {
     use roomia_i18n::t;
 
-    pub fn who_leader() -> &'static str {
-        t("widget_chat.who_leader", "Task")
+    pub fn leader() -> &'static str {
+        t("widget_chat.leader", "Leader")
+    }
+    pub fn added_context() -> &'static str {
+        t("widget_chat.added_context", "Added context")
     }
     pub fn thinking() -> &'static str {
         t("widget_chat.thinking", "thinking")
@@ -67,12 +93,21 @@ mod words {
     }
 }
 
-/// Below this usable width bubbles take the full width and carry a small label.
+/// Below this usable width messages take the full width and carry a smaller avatar.
 pub const COMPACT_BELOW: f32 = 480.0;
-/// Number of typing dots.
+/// Number of thinking particles.
 pub const DOTS: usize = 3;
+/// Time between repaints while the particles move.
+const PARTICLE_FRAME: Duration = Duration::from_millis(33);
 /// Pixels from the end within which the view counts as at the bottom.
 pub const BOTTOM_SLACK: f32 = 2.0;
+/// Extra vertical overdraw rendered above and below the chat viewport so scrolling stays smooth
+/// and nearby messages keep their selection state mounted.
+const VIEWPORT_OVERDRAW_PX: f32 = 320.0;
+/// Initial height hint for unmeasured rows so restoring a saved pixel offset works before layout.
+const ESTIMATED_ROW_HEIGHT_PX: f32 = 48.0;
+/// Stable identity for the synthetic "Load earlier" header row inside the virtualized list.
+const LOAD_EARLIER_ID: &str = "__load_earlier__";
 
 /// What a click in the chat asks for. The owner of the view handles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +123,8 @@ pub enum ChatEvent {
     ToggleHideContent,
     /// The user scrolled the list; call [`report_scroll`].
     Scrolled,
+    /// A tag under a message: show the task or file it names.
+    Open(LinkTarget),
 }
 
 pub type Emit = Rc<dyn Fn(ChatEvent, &mut Window, &mut App)>;
@@ -99,9 +136,9 @@ pub struct ChatCtx<'a> {
     pub fonts: &'a Fonts,
     /// Width of the chat area in pixels.
     pub usable_width: f32,
-    /// Name of the agent shown on compact bubbles.
+    /// Name of the agent shown on its messages.
     pub agent_name: &'a str,
-    /// Name shown on compact prompt bubbles; "Task" when `None`.
+    /// Name shown on the person's own prompts; "Leader" when `None`.
     pub prompt_name: Option<&'a str>,
     pub frame: Rc<MotionFrame>,
     pub emit: Emit,
@@ -112,7 +149,10 @@ impl ChatCtx<'_> {
         is_compact(self.usable_width)
     }
 
-    fn click(&self, event: ChatEvent) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    pub(in crate::views) fn click(
+        &self,
+        event: ChatEvent,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let emit = self.emit.clone();
         move |_, window, cx| emit(event.clone(), window, cx)
     }
@@ -175,17 +215,17 @@ pub fn diff_stat(additions: Option<u64>, deletions: Option<u64>) -> String {
     parts.join(" ")
 }
 
-/// Index of the lit dot after `elapsed`.
-pub fn dot_index(elapsed: Duration, dot_ms: u64) -> usize {
-    let step = dot_ms.max(1) as u128;
-    ((elapsed.as_millis() / step) % DOTS as u128) as usize
-}
-
-/// Time until the lit dot moves on.
-pub fn until_next_dot(elapsed: Duration, dot_ms: u64) -> Duration {
-    let step = dot_ms.max(1) as u128;
-    let left = step - elapsed.as_millis() % step;
-    Duration::from_millis(left as u64)
+/// The lift and scale of a particle at `phase` (0 to 1) of its bounce: the mockup's `beats`
+/// keyframes, eased between each pair.
+pub fn beat(phase: f32) -> (f32, f32) {
+    let (from, to, start, end) = match phase {
+        p if p < 0.3 => (0.0, 0.3, 0.0, 1.0),
+        p if p < 0.65 => (0.3, 0.65, 1.0, 0.0),
+        _ => return (0.0, 1.0),
+    };
+    let eased = motion::bezier(motion::EASE_IN_OUT, (phase - from) / (to - from));
+    let amount = start + (end - start) * eased;
+    (-4.0 * amount, 1.0 + 0.35 * amount)
 }
 
 /// Whether the view shows the end of the content: `offset_y` is the scroll offset (zero or
@@ -194,8 +234,42 @@ pub fn at_bottom(offset_y: f32, max_y: f32) -> bool {
     max_y <= 0.0 || -offset_y >= max_y - BOTTOM_SLACK
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrollReport {
+    offset_y: f32,
+    at_bottom: bool,
+}
+
+thread_local! {
+    static LIVE_SCROLL: RefCell<HashMap<(PathBuf, String), ScrollReport>> =
+        RefCell::new(HashMap::new());
+}
+
+fn record_scroll_report(room: PathBuf, job_id: String, offset_y: f32, at_bottom: bool) {
+    LIVE_SCROLL.with(|map| {
+        map.borrow_mut().insert(
+            (room, job_id),
+            ScrollReport {
+                offset_y,
+                at_bottom,
+            },
+        );
+    });
+}
+
+fn take_scroll_report(room: &Path, job_id: &str) -> Option<ScrollReport> {
+    LIVE_SCROLL.with(|map| {
+        map.borrow_mut()
+            .remove(&(room.to_path_buf(), job_id.to_owned()))
+    })
+}
+
 /// Feeds the scroll container's position into the state; call on [`ChatEvent::Scrolled`].
 pub fn report_scroll(state: &mut ChatState, handle: &ScrollHandle) {
+    if let Some(report) = take_scroll_report(&state.room, &state.job_id) {
+        state.set_scroll(report.offset_y, report.at_bottom);
+        return;
+    }
     let offset = f32::from(handle.offset().y);
     let max = f32::from(handle.max_offset().y);
     state.set_scroll(-offset, at_bottom(offset, max));
@@ -211,52 +285,659 @@ pub fn format_elapsed(secs: u64) -> String {
     }
 }
 
-// ---- rows ----
-
-fn text_div(_ctx: &ChatCtx, size_px: f32, color: Color) -> Div {
-    div().text_size(px(size_px)).text_color(hsla(color))
+/// Stable `Prose` state key for a message row. Depends on stable message identity rather than list
+/// index so text selection survives earlier loads, new arrivals and front eviction.
+fn prose_key(room: &Path, job_id: &str, row_id: &str, theme: &Theme) -> String {
+    format!(
+        "chat-prose-{}-{}-{row_id}-{:?}-{}",
+        room.display(),
+        job_id,
+        theme.colors.text,
+        theme.sizes.text,
+    )
 }
 
-/// A message bubble; leader on the right, agent on the left.
-pub fn bubble(ctx: &ChatCtx, leader: bool, text: &str, final_: bool) -> AnyElement {
+// ---- viewport reconciliation ----
+
+/// One incremental update to apply to the virtualized list without rebuilding unchanged rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewportOp {
+    Splice {
+        old_range: Range<usize>,
+        new_count: usize,
+    },
+    Remeasure(Range<usize>),
+}
+
+/// Operations and optional reading-position anchor produced when the timeline changes.
+#[derive(Debug, Clone, PartialEq)]
+struct ReconcilePlan {
+    ops: Vec<ViewportOp>,
+    anchor: Option<(usize, f32)>,
+}
+
+/// Borrowed view over a timeline's rows with an optional leading "Load earlier" button row.
+#[derive(Clone, Copy)]
+struct ViewportEntries<'a> {
+    earlier_history: bool,
+    timeline: &'a ChatTimeline,
+}
+
+impl<'a> ViewportEntries<'a> {
+    fn len(self) -> usize {
+        usize::from(self.earlier_history) + self.timeline.entries().len()
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn row_id_at(self, ix: usize) -> Option<&'a str> {
+        if self.earlier_history {
+            if ix == 0 {
+                return Some(LOAD_EARLIER_ID);
+            }
+            self.timeline
+                .entries()
+                .get(ix - 1)
+                .map(|entry| entry.row_id.as_str())
+        } else {
+            self.timeline
+                .entries()
+                .get(ix)
+                .map(|entry| entry.row_id.as_str())
+        }
+    }
+
+    fn anchor_id_at(self, ix: usize) -> Option<&'a str> {
+        if self.earlier_history {
+            if ix == 0 {
+                return Some(LOAD_EARLIER_ID);
+            }
+            self.timeline
+                .entries()
+                .get(ix - 1)
+                .map(|entry| entry.anchor_id.as_str())
+        } else {
+            self.timeline
+                .entries()
+                .get(ix)
+                .map(|entry| entry.anchor_id.as_str())
+        }
+    }
+
+    fn fingerprint_at(self, ix: usize) -> Option<u64> {
+        if self.earlier_history {
+            if ix == 0 {
+                return Some(0);
+            }
+            self.timeline
+                .entries()
+                .get(ix - 1)
+                .map(|entry| entry.fingerprint)
+        } else {
+            self.timeline
+                .entries()
+                .get(ix)
+                .map(|entry| entry.fingerprint)
+        }
+    }
+
+    /// O(1) lookup by exact `row_id`.
+    fn index_of_row_id(self, id: &str) -> Option<usize> {
+        if id == LOAD_EARLIER_ID {
+            return self.earlier_history.then_some(0);
+        }
+        let row_ix = self.timeline.row_index_for_id(id)?;
+        let entry: &RowEntry = self.timeline.entries().get(row_ix)?;
+        (entry.row_id == id).then_some(row_ix + usize::from(self.earlier_history))
+    }
+
+    /// O(1) lookup by stable anchor identity (matches both lone items and folded summary members).
+    fn index_of_anchor_id(self, id: &str) -> Option<usize> {
+        if id == LOAD_EARLIER_ID {
+            return self.earlier_history.then_some(0);
+        }
+        let row_ix = self.timeline.row_index_for_id(id)?;
+        Some(row_ix + usize::from(self.earlier_history))
+    }
+}
+
+/// Computes minimal list splices, per-row remeasurements, and a preserved reading-position anchor
+/// between `old` and `new` using O(1) identity lookups.
+fn reconcile_viewport(
+    old: ViewportEntries<'_>,
+    new: ViewportEntries<'_>,
+    old_top: Option<(usize, f32)>,
+    follow_tail: bool,
+) -> ReconcilePlan {
+    if old.is_empty() && new.is_empty() {
+        return ReconcilePlan {
+            ops: Vec::new(),
+            anchor: None,
+        };
+    }
+    if old.is_empty() {
+        return ReconcilePlan {
+            ops: vec![ViewportOp::Splice {
+                old_range: 0..0,
+                new_count: new.len(),
+            }],
+            anchor: None,
+        };
+    }
+    if new.is_empty() {
+        return ReconcilePlan {
+            ops: vec![ViewportOp::Splice {
+                old_range: 0..old.len(),
+                new_count: 0,
+            }],
+            anchor: None,
+        };
+    }
+
+    // Sample candidate pivots in `old` and expand each O(1) identity match to find the longest
+    // contiguous preserved run of rows.
+    let mut probes = Vec::with_capacity(10);
+    probes.push(0);
+    if old.len() > 1 {
+        probes.push(1);
+    }
+    if let Some((top_ix, _)) = old_top
+        && top_ix < old.len()
+    {
+        probes.push(top_ix);
+        if top_ix + 1 < old.len() {
+            probes.push(top_ix + 1);
+        }
+    }
+    probes.push(old.len() / 2);
+    if old.len() > 4 {
+        probes.push(old.len() / 4);
+        probes.push((old.len() * 3) / 4);
+    }
+    if old.len() > 2 {
+        probes.push(old.len() - 2);
+    }
+    probes.push(old.len() - 1);
+
+    let mut tested_deltas: Vec<isize> = Vec::new();
+    let mut best: Option<(usize, usize, usize, usize)> = None; // (old_start, old_end, new_start, new_end)
+    let anchor_ix = old_top.map(|(ix, _)| ix);
+
+    for old_ix in probes {
+        let Some(id) = old.row_id_at(old_ix) else {
+            continue;
+        };
+        let Some(new_ix) = new.index_of_row_id(id) else {
+            continue;
+        };
+        let delta = new_ix as isize - old_ix as isize;
+        if tested_deltas.contains(&delta) {
+            continue;
+        }
+        tested_deltas.push(delta);
+
+        let mut old_start = old_ix;
+        let mut new_start = new_ix;
+        while old_start > 0
+            && new_start > 0
+            && old.row_id_at(old_start - 1) == new.row_id_at(new_start - 1)
+        {
+            old_start -= 1;
+            new_start -= 1;
+        }
+        let mut old_end = old_ix + 1;
+        let mut new_end = new_ix + 1;
+        while old_end < old.len()
+            && new_end < new.len()
+            && old.row_id_at(old_end) == new.row_id_at(new_end)
+        {
+            old_end += 1;
+            new_end += 1;
+        }
+
+        let len = old_end - old_start;
+        let covers_anchor = anchor_ix.is_some_and(|ix| ix >= old_start && ix < old_end);
+        let better = match best {
+            None => true,
+            Some((bo_start, bo_end, _, _)) => {
+                let best_len = bo_end - bo_start;
+                let best_covers = anchor_ix.is_some_and(|ix| ix >= bo_start && ix < bo_end);
+                (len, covers_anchor) > (best_len, best_covers)
+            }
+        };
+        if better {
+            best = Some((old_start, old_end, new_start, new_end));
+            if len == old.len() && len == new.len() {
+                break;
+            }
+        }
+    }
+
+    let mut ops = Vec::new();
+    let (old_start, old_end, new_start, _new_end) = match best {
+        Some(run) => {
+            let (old_start, old_end, new_start, new_end) = run;
+            // Splice suffix first, then prefix, so `old` indices remain valid for both splices.
+            let old_tail = old_end..old.len();
+            let new_tail = new.len() - new_end;
+            if !old_tail.is_empty() || new_tail > 0 {
+                ops.push(ViewportOp::Splice {
+                    old_range: old_tail,
+                    new_count: new_tail,
+                });
+            }
+            let old_head = 0..old_start;
+            let new_head = new_start;
+            if !old_head.is_empty() || new_head > 0 {
+                ops.push(ViewportOp::Splice {
+                    old_range: old_head,
+                    new_count: new_head,
+                });
+            }
+            // Remeasure only rows in the preserved run whose content or expansion changed.
+            let mut dirty_start: Option<usize> = None;
+            for k in 0..(old_end - old_start) {
+                let changed =
+                    old.fingerprint_at(old_start + k) != new.fingerprint_at(new_start + k);
+                let new_pos = new_start + k;
+                match (dirty_start, changed) {
+                    (None, true) => dirty_start = Some(new_pos),
+                    (Some(start), false) => {
+                        ops.push(ViewportOp::Remeasure(start..new_pos));
+                        dirty_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = dirty_start {
+                ops.push(ViewportOp::Remeasure(start..new_end));
+            }
+            run
+        }
+        None => {
+            ops.push(ViewportOp::Splice {
+                old_range: 0..old.len(),
+                new_count: new.len(),
+            });
+            (0, 0, 0, 0)
+        }
+    };
+
+    let anchor = if follow_tail {
+        None
+    } else if let Some((mut target_old_ix, mut target_offset)) = old_top
+        && target_old_ix < old.len()
+    {
+        // When anchored on the leading "Load earlier" button and earlier rows were prepended
+        // beneath it, keep reading position on the first real message that followed it.
+        if old.row_id_at(target_old_ix) == Some(LOAD_EARLIER_ID)
+            && old.len() > 1
+            && new_start > old_start
+        {
+            target_old_ix = 1;
+            target_offset = 0.0;
+        }
+        if target_old_ix >= old_start && target_old_ix < old_end {
+            let new_ix = new_start + (target_old_ix - old_start);
+            (new_ix != target_old_ix || old_top.is_some_and(|(ix, _)| ix != target_old_ix))
+                .then_some((new_ix, target_offset))
+        } else if let Some(anchor_id) = old.anchor_id_at(target_old_ix)
+            && let Some(new_ix) = new.index_of_anchor_id(anchor_id)
+        {
+            let same_row = new.row_id_at(new_ix) == old.row_id_at(target_old_ix);
+            Some((new_ix, if same_row { target_offset } else { 0.0 }))
+        } else {
+            // The anchored row was evicted; land on the nearest surviving row.
+            let forward = ((target_old_ix + 1)..old.len()).find_map(|ix| {
+                let id = old.anchor_id_at(ix)?;
+                new.index_of_anchor_id(id).map(|new_ix| (new_ix, 0.0))
+            });
+            forward.or_else(|| {
+                (0..target_old_ix).rev().find_map(|ix| {
+                    let id = old.anchor_id_at(ix)?;
+                    new.index_of_anchor_id(id).map(|new_ix| (new_ix, 0.0))
+                })
+            })
+        }
+    } else {
+        None
+    };
+
+    ReconcilePlan { ops, anchor }
+}
+
+// ---- rows ----
+
+/// What the message rows share, cached across renders while the timeline and theme are unchanged.
+struct Rich {
+    theme: Arc<Theme>,
+    /// The session's jobs and the files the transcript itself shows as changed.
+    links: LinkContext,
+}
+
+impl Rich {
+    fn new(theme: &Theme, timeline: &ChatTimeline, hide_content: bool) -> Self {
+        let tasks = timeline.link_tasks().clone();
+        let files = if hide_content {
+            HashSet::new()
+        } else {
+            timeline.link_files().clone()
+        };
+        Self {
+            theme: Arc::new(theme.clone()),
+            links: LinkContext::new(tasks, files),
+        }
+    }
+}
+
+pub(in crate::views) fn avatar(
+    theme: &Theme,
+    author: ChatAuthor,
+    agent: Option<(&str, &str)>,
+    size_px: f32,
+    glyph: f32,
+) -> AnyElement {
+    let c = &theme.colors;
+    let slot = div()
+        .flex_none()
+        .size(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full();
+    if let Some((account, program)) = agent {
+        let drawn = icon_style::icon(theme, account, program);
+        return slot
+            .child(agent_icon(drawn, glyph, c.text))
+            .into_any_element();
+    }
+    match author {
+        ChatAuthor::You => {
+            slot.bg(hsla(theme.leader_bubble()))
+                .child(icon(Icon::Person, glyph, c.accent_2))
+        }
+        ChatAuthor::Roomia => slot.child(icon(Icon::Memory, glyph, c.muted)),
+        ChatAuthor::Leader | ChatAuthor::Agent => slot.child(icon(Icon::Chat, glyph, c.muted)),
+    }
+    .into_any_element()
+}
+
+/// The avatar beside the sender line and, under it, `body`.
+fn chat_message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let width = bubble_width(theme, ctx.usable_width);
-    let fill_color = if leader {
-        theme.leader_bubble()
-    } else {
-        theme.agent_bubble()
+    let s = &theme.sizes;
+    let size_px = s.text_label * if ctx.compact() { 1.7 } else { 2.1 };
+    let (name, small) = match author {
+        ChatAuthor::You => (ctx.prompt_name.unwrap_or(words::leader()), None),
+        ChatAuthor::Leader => (
+            words::leader(),
+            ctx.prompt_name.is_some().then_some(ctx.agent_name),
+        ),
+        ChatAuthor::Roomia => ("roomia", Some(words::added_context())),
+        ChatAuthor::Agent => (ctx.agent_name, None),
     };
-    let who = if leader {
-        ctx.prompt_name.unwrap_or(words::who_leader())
-    } else {
-        ctx.agent_name
-    };
-    let body = div()
-        .w(px(width))
-        .max_w_full()
+    let sender = div()
+        .h(px(size_px))
         .flex()
-        .flex_col()
-        .gap(px(theme.sizes.tiny))
-        .px(px(theme.sizes.pad))
-        .py(px(theme.sizes.pad_small))
-        .rounded(px(theme.radii.button))
-        .bg(hsla(fill_color))
-        .border_1()
-        .border_color(hsla(if final_ { c.accent } else { c.line_soft }))
-        .when(ctx.compact(), |el| {
-            el.child(text_div(ctx, theme.sizes.text_small, c.muted).child(who.to_owned()))
-        })
+        .items_center()
+        .gap(px(s.pad_small))
         .child(
-            text_div(ctx, theme.sizes.text_label, theme.bubble_text())
-                .line_height(px(theme.chat.line_height))
-                .child(SharedString::from(text.to_owned())),
-        );
+            div()
+                .text_size(px(s.text_label))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(theme.bubble_text()))
+                .child(SharedString::from(name.to_owned())),
+        )
+        .when_some(small, |el, small| {
+            el.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(SharedString::from(small.to_owned())),
+            )
+        });
+    let program = match author {
+        ChatAuthor::Agent => true,
+        ChatAuthor::Leader => ctx.prompt_name.is_some(),
+        ChatAuthor::You | ChatAuthor::Roomia => false,
+    };
+    let badge = avatar(
+        theme,
+        author,
+        program.then_some((ctx.agent_name, ctx.agent_name)),
+        size_px,
+        size_px * 0.6,
+    );
+    message_row(badge, sender, body, s.pad, s.tiny).into_any_element()
+}
+
+/// Shared avatar column and stacked sender and message, with gaps set by the surface.
+pub(in crate::views) fn message_row(
+    badge: impl IntoElement,
+    sender: impl IntoElement,
+    body: impl IntoElement,
+    column_gap: f32,
+    row_gap: f32,
+) -> gpui::Div {
     div()
         .w_full()
         .flex()
-        .when(leader, |el| el.justify_end())
-        .child(body)
+        .items_start()
+        .gap(px(column_gap))
+        .child(badge)
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(row_gap))
+                .child(sender)
+                .child(body),
+        )
+}
+
+/// The tag under a message for a task or file it names.
+fn link_tag(ctx: &ChatCtx, id: String, target: LinkTarget) -> AnyElement {
+    let theme = ctx.theme;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let open = ctx.click(ChatEvent::Open(target.clone()));
+    let (glyph, label) = match target {
+        LinkTarget::Task { id } => (Icon::Jobs, id),
+        LinkTarget::File { path, line, .. } => (
+            Icon::File,
+            match line {
+                Some(line) => format!("{path}:{line}"),
+                None => path,
+            },
+        ),
+    };
+    div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .hover(|style| style.bg(hsla(c.hover)))
+        .on_click(open)
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(px(s.icon_gap))
+        .px(px(s.pad_small))
+        .py(px(s.tiny))
+        .rounded(px(theme.radii.button))
+        .bg(hsla(c.raised))
+        .font(ctx.fonts.mono.clone())
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.accent))
+        .child(icon(glyph, s.icon_small, c.accent))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(SharedString::from(label)),
+        )
+        .into_any_element()
+}
+
+/// A prompt or reply: the person's own on a tinted bubble, the others as plain prose.
+fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str) -> AnyElement {
+    let theme = ctx.theme;
+    let s = &theme.sizes;
+    let author = AuthoredItem::Item(item.clone()).author();
+    let mut targets = Vec::new();
+    for span in resolve_message(text, &rich.links) {
+        for (_, target) in span.links() {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+    }
+    let tag_key = format!("{}-{}", item.job_id, row_id(item));
+    let prose = Prose {
+        key: key.into(),
+        text: text.to_owned(),
+        theme: rich.theme.clone(),
+        fonts: ctx.fonts.clone(),
+    };
+    let own = author == ChatAuthor::You;
+    // The person's bubble fits its text; other prose keeps the theme's width.
+    let bubble = div()
+        .when(!own, |el| el.w_full())
+        .when(own, |el| {
+            el.self_start()
+                .max_w_full()
+                .px(px(15.))
+                .py(px(10.))
+                .rounded(px(theme.radii.card))
+                .rounded_tl(px(3.))
+                .bg(hsla(theme.colors.wash))
+        })
+        .child(prose);
+    let body =
+        div()
+            .when(own, |el| el.w_full())
+            .when(!own, |el| el.w(px(bubble_width(theme, ctx.usable_width))))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .child(bubble)
+            .when(!targets.is_empty(), |el| {
+                el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
+                    targets.into_iter().enumerate().map(|(n, target)| {
+                        link_tag(ctx, format!("chat-tag-{tag_key}-{n}"), target)
+                    }),
+                ))
+            });
+    chat_message_row(ctx, author, body)
+}
+
+/// The sections added around a job's task, by name and author. It starts open; its summary line
+/// folds it, kept as `key` among the state's toggled rows.
+fn additions_row(
+    ctx: &ChatCtx,
+    key: String,
+    folded: bool,
+    parts: Option<&[PromptPartView]>,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let body = div()
+        .w(px(bubble_width(theme, ctx.usable_width)))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .px(px(14.))
+        .py(px(9.))
+        .rounded(px(theme.radii.card))
+        .bg(hsla(c.quiet))
+        .text_size(px(s.text * 0.95))
+        .text_color(hsla(c.muted));
+    let body = match parts {
+        None => body.child(MASK),
+        Some(parts) => {
+            let names = parts
+                .iter()
+                .map(|part| part.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let summary = div()
+                .id(SharedString::from(format!("chat-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(s.icon_gap))
+                .cursor_pointer()
+                .text_size(px(s.text_label))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(c.text))
+                .on_click(ctx.click(ChatEvent::ToggleRow(key)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(names)),
+                )
+                .child(div().flex_none().child(if folded { "▸" } else { "▾" }));
+            body.child(summary).when(!folded, |el| {
+                el.child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .children(parts.iter().map(|part| {
+                            SharedString::from(format!("{} · {}", part.name, part.author))
+                        })),
+                )
+            })
+        }
+    };
+    chat_message_row(ctx, ChatAuthor::Roomia, body)
+}
+
+/// A run of commands and file changes, folded.
+fn fold_rows(ctx: &ChatCtx, timeline: &ChatTimeline, items: &[ChatItem]) -> AnyElement {
+    let emit = ctx.emit.clone();
+    let toggle: ActivityEmit = Rc::new(move |event, window, cx| {
+        let id = match event {
+            ActivityEvent::ToggleBlock(id) => id,
+            ActivityEvent::ToggleEntry(id) => entry_key(&id),
+        };
+        emit(ChatEvent::ToggleRow(id), window, cx)
+    });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(fold_items(items).into_iter().filter_map(|row| {
+            let FoldedRow::Activity(block) = row else {
+                return None;
+            };
+            let open: HashSet<String> = block
+                .entries
+                .iter()
+                .map(|entry| entry.id())
+                .filter(|id| timeline.is_expanded(&entry_key(id)))
+                .map(str::to_owned)
+                .collect();
+            Some(activity_fold(
+                ctx.theme,
+                ctx.fonts,
+                &block,
+                ActivityExpansion {
+                    block_open: timeline.is_expanded(&block.id),
+                    open_entries: &open,
+                },
+                &toggle,
+            ))
+        }))
         .into_any_element()
 }
 
@@ -385,6 +1066,14 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .when(stand_out, |el| {
             el.bg(hsla(c.raised)).border_1().border_color(hsla(tone))
         })
+        .when(expanded && !stand_out, |el| {
+            el.rounded_none()
+                .px(px(12.))
+                .py(px(6.))
+                .bg(hsla(c.quiet))
+                .border_l_2()
+                .border_color(hsla(c.accent_2))
+        })
         .when(line_toggles(item), |el| {
             el.cursor_pointer()
                 .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
@@ -402,61 +1091,16 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .into_any_element()
 }
 
-/// A folded group such as "3 commands, 2 files"; its items show when expanded.
-fn summary_row(
-    ctx: &ChatCtx,
-    id: &str,
-    label: &str,
-    expanded: bool,
-    items: &[ChatItem],
-) -> AnyElement {
-    let theme = ctx.theme;
-    let c = &theme.colors;
-    let head = div()
-        .id(SharedString::from(format!("chat-group-{id}")))
-        .flex()
-        .items_center()
-        .gap(px(theme.sizes.icon_gap))
-        .px(px(theme.sizes.pad_small))
-        .py(px(theme.sizes.tiny))
-        .rounded(px(theme.radii.button))
-        .cursor_pointer()
-        .text_size(px(theme.sizes.text_small))
-        .text_color(hsla(c.muted))
-        .hover(|style| style.bg(hsla(c.hover)))
-        .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
-        .child(if expanded { "▾" } else { "▸" })
-        .child(SharedString::from(label.to_owned()));
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(head)
-        .when(expanded, |el| {
-            el.child(
-                div()
-                    .pl(px(theme.sizes.pad))
-                    .flex()
-                    .flex_col()
-                    .children(items.iter().map(|item| {
-                        let id = crate::state::chat::row_id(item);
-                        item_line(ctx, &id, item, false)
-                    })),
-            )
-        })
-        .into_any_element()
-}
-
-/// `thinking` and three dots. The lit dot moves every `dot_ms`; the next repaint is only
-/// requested while the dots are on screen and motion is on.
+/// Three bouncing particles and `thinking`. One bounce takes `DOTS * dot_ms`, each particle a
+/// third ahead of the one before; repaints are only requested while they are on screen and
+/// motion is on.
 pub fn thinking(ctx: &ChatCtx) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let dot_ms = theme.chat.dot_ms;
+    let period = Duration::from_millis(theme.chat.dot_ms.max(1) * DOTS as u64);
     let frame = ctx.frame.clone();
-    let diameter = theme.sizes.text_small * 0.5;
-    let (lit, dim) = (c.muted, c.faint);
-    let dots = canvas(
+    let colors = [c.accent_2, c.cyan, c.purple];
+    let particles = canvas(
         move |bounds, window, cx| {
             let visible = !bounds.is_empty()
                 && window.is_visible()
@@ -468,27 +1112,22 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
             let start = window.use_keyed_state("thinking-start", cx, |_, _| Instant::now());
             let now = Instant::now();
             let elapsed = now.duration_since(*start.read(cx));
-            (
-                Some((
-                    dot_index(elapsed, dot_ms),
-                    now + until_next_dot(elapsed, dot_ms),
-                )),
-                visible,
-            )
+            let phase = (elapsed.as_secs_f32() / period.as_secs_f32()).fract();
+            (Some((phase, now + PARTICLE_FRAME)), visible)
         },
         move |bounds, (state, visible), window, _| {
             if !visible {
                 return;
             }
-            let gap = diameter;
-            let y = bounds.origin.y + (bounds.size.height - px(diameter)) * 0.5;
-            for i in 0..DOTS {
-                let color = match state {
-                    Some((index, _)) if index == i => lit,
-                    None if i == DOTS - 1 => lit,
-                    _ => dim,
-                };
-                let x = bounds.origin.x + px(i as f32 * (diameter + gap));
+            let middle = bounds.origin.y + bounds.size.height * 0.5;
+            for (i, color) in colors.into_iter().enumerate() {
+                let (lift, scale) = state.map_or((0.0, 1.0), |(phase, _)| {
+                    beat((phase + i as f32 / DOTS as f32).fract())
+                });
+                let diameter = 4.0 * scale;
+                // Spread like CSS `space-between`, each growing about its own centre.
+                let x = bounds.origin.x + px(2.0 + i as f32 * 8.5 - diameter * 0.5);
+                let y = middle + px(lift - diameter * 0.5);
                 let dot = Bounds::new(point(x, y), size(px(diameter), px(diameter)));
                 window.paint_quad(fill(dot, hsla(color)).corner_radii(px(diameter * 0.5)));
             }
@@ -497,113 +1136,578 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
             }
         },
     )
-    .w(px(DOTS as f32 * diameter * 2.0))
-    .h(px(theme.sizes.text_small));
+    .flex_none()
+    .w(px(21.))
+    .h(px(18.));
     div()
         .flex()
         .items_center()
-        .gap(px(theme.sizes.icon_gap))
+        .gap(px(7.))
         .px(px(theme.sizes.pad_small))
         .text_size(px(theme.sizes.text_small))
-        .text_color(hsla(c.muted))
+        .text_color(hsla(c.highlight))
+        .child(particles)
         .child(words::thinking())
-        .child(dots)
         .into_any_element()
 }
 
 /// One row of the chat.
-pub fn chat_row(ctx: &ChatCtx, state: &ChatState, row: &ChatRow) -> AnyElement {
+fn chat_row(
+    ctx: &ChatCtx,
+    rich: &Rich,
+    timeline: &ChatTimeline,
+    room: &Path,
+    job_id: &str,
+    hide_content: bool,
+    row: &ChatRow,
+) -> AnyElement {
     match row {
-        ChatRow::Summary {
-            id,
-            expanded,
-            items,
-            ..
-        } => {
-            let label = row.label().unwrap_or_default();
-            summary_row(ctx, id, &label, *expanded, items)
-        }
+        ChatRow::Summary { items, .. } => fold_rows(ctx, timeline, items),
         ChatRow::Item { id, item } => match &item.kind {
-            ChatKind::LeaderMessage { text } => bubble(ctx, true, text, false),
-            ChatKind::AgentMessage { text, final_ } => bubble(ctx, false, text, *final_),
+            ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+                // The theme is part of the key: a new one draws the text anew.
+                let key = prose_key(room, job_id, id, ctx.theme);
+                let drawn = message(ctx, rich, key, item, text);
+                let added = (*id == format!("task-{}", item.job_id))
+                    .then(|| timeline.additions_for(&item.job_id, hide_content))
+                    .flatten();
+                match added {
+                    Some(parts) => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ctx.theme.sizes.pad_small))
+                        .child(drawn)
+                        .child({
+                            let key = format!("context:{}", item.job_id);
+                            let folded = timeline.is_expanded(&key);
+                            additions_row(ctx, key, folded, parts)
+                        })
+                        .into_any_element(),
+                    None => drawn,
+                }
+            }
             ChatKind::Thinking => thinking(ctx),
             ChatKind::Command { .. } | ChatKind::FileChange { .. } => {
                 // A lone item opens on click to show its full command or path.
-                item_line(ctx, id, item, state.is_expanded(id))
+                item_line(ctx, id, item, timeline.is_expanded(id))
             }
             ChatKind::Usage { .. } => div().into_any_element(),
         },
     }
 }
 
-/// The scrolling list of rows. It stays pinned to the end while `follow_tail`, and shows
-/// "Load earlier" at the top and a "New messages" button over the bottom when `new_messages`.
-/// Only the newest thinking marker animates; earlier ones are drawn static.
-pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> AnyElement {
-    let theme = ctx.theme;
-    let c = &theme.colors;
-    let rows = state.rows();
-    let thinking_at = if state.is_thinking() {
-        rows.iter().rposition(|row| {
-            matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
-        })
-    } else {
-        None
-    };
-    if state.follow_tail {
-        scroll.scroll_to_bottom();
+/// The centred reading column of the mockup: 62% of the window kept between 660 and 960 px,
+/// never more than 96% of its pane.
+#[derive(IntoElement)]
+struct ReadingColumn(gpui::Div);
+
+impl RenderOnce for ReadingColumn {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
+        self.0.w(gpui::relative(0.96)).max_w(px(width)).mx_auto()
     }
-    let emit = ctx.emit.clone();
-    let list = div()
-        .id("chat-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .on_scroll(move |_, window, cx| emit(ChatEvent::Scrolled, window, cx))
-        .child(
+}
+
+pub fn load_earlier(ctx: &ChatCtx) -> impl IntoElement {
+    super::button(
+        ctx.theme,
+        "leader-load-earlier",
+        words::load_earlier(),
+        false,
+    )
+    .on_click(ctx.click(ChatEvent::LoadEarlier))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ThemeSignature {
+    text: Color,
+    muted: Color,
+    accent: Color,
+    accent_2: Color,
+    base: Color,
+    raised: Color,
+    quiet: Color,
+    wash: Color,
+    hover: Color,
+    text_size: f32,
+    pad_small: f32,
+}
+
+impl ThemeSignature {
+    fn of(theme: &Theme) -> Self {
+        Self {
+            text: theme.colors.text,
+            muted: theme.colors.muted,
+            accent: theme.colors.accent,
+            accent_2: theme.colors.accent_2,
+            base: theme.colors.base,
+            raised: theme.colors.raised,
+            quiet: theme.colors.quiet,
+            wash: theme.colors.wash,
+            hover: theme.colors.hover,
+            text_size: theme.sizes.text,
+            pad_small: theme.sizes.pad_small,
+        }
+    }
+}
+
+struct ScrollBridge {
+    room: PathBuf,
+    job_id: String,
+    scroll: ScrollHandle,
+    emit: Emit,
+    state_follow_tail: bool,
+    last_handle_y: Pixels,
+    last_reported_at_end: Option<bool>,
+    defer_scheduled: bool,
+}
+
+/// Persistent virtualized viewport state for one chat, keyed by `(room, job_id)`.
+struct ChatViewport {
+    list: ListState,
+    bridge: Rc<RefCell<ScrollBridge>>,
+    synced_timeline: Arc<ChatTimeline>,
+    synced_earlier_history: bool,
+    synced_hide_content: bool,
+    last_state_follow_tail: bool,
+    theme_sig: ThemeSignature,
+    rich: Rc<Rich>,
+}
+
+fn list_scroll_metrics(list: &ListState) -> (f32, bool) {
+    let count = list.item_count();
+    if count == 0 {
+        return (0.0, true);
+    }
+    let offset_y = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+    let max_y = f32::from(list.max_offset_for_scrollbar().y).max(0.0);
+    if list.is_following_tail() {
+        return (offset_y, true);
+    }
+    let at_end = match list.is_scrolled_to_end() {
+        Some(end) => end,
+        None => {
+            let viewport = list.viewport_bounds();
+            if viewport.size.height <= px(0.) {
+                at_bottom(-offset_y, max_y)
+            } else {
+                match list.bounds_for_item(count - 1) {
+                    Some(last_bounds) => {
+                        last_bounds.bottom() <= viewport.bottom() + px(BOTTOM_SLACK)
+                    }
+                    None => false,
+                }
+            }
+        }
+    };
+    (offset_y, at_end)
+}
+
+impl ChatViewport {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        room: PathBuf,
+        job_id: String,
+        timeline: Arc<ChatTimeline>,
+        earlier_history: bool,
+        hide_content: bool,
+        follow_tail: bool,
+        scroll: ScrollHandle,
+        theme: &Theme,
+        emit: Emit,
+    ) -> Self {
+        let count = usize::from(earlier_history) + timeline.len();
+        let list = ListState::new(count, ListAlignment::Top, px(VIEWPORT_OVERDRAW_PX))
+            .with_uniform_item_height(px(ESTIMATED_ROW_HEIGHT_PX));
+        if follow_tail {
+            list.set_follow_mode(FollowMode::Tail);
+        }
+        let bridge = Rc::new(RefCell::new(ScrollBridge {
+            room,
+            job_id,
+            scroll,
+            emit,
+            state_follow_tail: follow_tail,
+            last_handle_y: px(0.),
+            last_reported_at_end: Some(follow_tail),
+            defer_scheduled: false,
+        }));
+        let list_for_scroll = list.clone();
+        let bridge_for_scroll = bridge.clone();
+        list.set_scroll_handler(move |_, window, cx| {
+            // Never borrow `list` inside `scroll_handler`: `List::scroll` holds a mutable borrow.
+            {
+                let mut b = bridge_for_scroll.borrow_mut();
+                if b.defer_scheduled {
+                    return;
+                }
+                b.defer_scheduled = true;
+            }
+            let list = list_for_scroll.clone();
+            let bridge = bridge_for_scroll.clone();
+            window.defer(cx, move |window, cx| {
+                let (room, job_id, scroll, emit) = {
+                    let mut b = bridge.borrow_mut();
+                    b.defer_scheduled = false;
+                    (
+                        b.room.clone(),
+                        b.job_id.clone(),
+                        b.scroll.clone(),
+                        b.emit.clone(),
+                    )
+                };
+                let (offset_y, at_end) = list_scroll_metrics(&list);
+                let handle_y = px(-offset_y);
+                scroll.set_offset(point(px(0.), handle_y));
+                {
+                    let mut b = bridge.borrow_mut();
+                    b.last_handle_y = handle_y;
+                    b.last_reported_at_end = Some(at_end);
+                }
+                record_scroll_report(room, job_id, offset_y, at_end);
+                emit(ChatEvent::Scrolled, window, cx);
+            });
+        });
+
+        let rich = Rc::new(Rich::new(theme, &timeline, hide_content));
+        Self {
+            list,
+            bridge,
+            synced_timeline: timeline,
+            synced_earlier_history: earlier_history,
+            synced_hide_content: hide_content,
+            last_state_follow_tail: follow_tail,
+            theme_sig: ThemeSignature::of(theme),
+            rich,
+        }
+    }
+
+    fn synced_len(&self) -> usize {
+        usize::from(self.synced_earlier_history) + self.synced_timeline.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        room: &Path,
+        job_id: &str,
+        timeline: &Arc<ChatTimeline>,
+        earlier_history: bool,
+        hide_content: bool,
+        follow_tail: bool,
+        scroll: &ScrollHandle,
+        theme: &Theme,
+        emit: &Emit,
+    ) {
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.room.clone_from(&room.to_path_buf());
+            b.job_id.clear();
+            b.job_id.push_str(job_id);
+            b.scroll = scroll.clone();
+            b.emit = emit.clone();
+            if b.state_follow_tail != follow_tail {
+                b.state_follow_tail = follow_tail;
+                b.last_reported_at_end = Some(follow_tail);
+            }
+        }
+
+        let timeline_changed = timeline.revision() != self.synced_timeline.revision()
+            || earlier_history != self.synced_earlier_history;
+        let hide_changed = hide_content != self.synced_hide_content;
+        let next_sig = ThemeSignature::of(theme);
+        let theme_changed = next_sig != self.theme_sig;
+        let metrics_changed = next_sig.text_size != self.theme_sig.text_size
+            || next_sig.pad_small != self.theme_sig.pad_small;
+
+        if timeline_changed || hide_changed || theme_changed {
+            self.rich = Rc::new(Rich::new(theme, timeline, hide_content));
+            self.theme_sig = next_sig;
+        }
+
+        if timeline_changed {
+            let old_len = self.synced_len();
+            let new_len = usize::from(earlier_history) + timeline.len();
+            if old_len == 0 && new_len > 0 {
+                self.list
+                    .reset_with_uniform_height(new_len, px(ESTIMATED_ROW_HEIGHT_PX));
+                if follow_tail {
+                    self.list.set_follow_mode(FollowMode::Tail);
+                } else {
+                    self.list.set_follow_mode(FollowMode::Normal);
+                }
+            } else {
+                let old_top = if old_len > 0 {
+                    let top = self.list.logical_scroll_top();
+                    (top.item_ix < old_len).then_some((top.item_ix, f32::from(top.offset_in_item)))
+                } else {
+                    None
+                };
+                let old_entries = ViewportEntries {
+                    earlier_history: self.synced_earlier_history,
+                    timeline: &self.synced_timeline,
+                };
+                let new_entries = ViewportEntries {
+                    earlier_history,
+                    timeline,
+                };
+                let plan = reconcile_viewport(old_entries, new_entries, old_top, follow_tail);
+                for op in plan.ops {
+                    match op {
+                        ViewportOp::Splice {
+                            old_range,
+                            new_count,
+                        } => self.list.splice(old_range, new_count),
+                        ViewportOp::Remeasure(range) => self.list.remeasure_items(range),
+                    }
+                }
+                if !follow_tail {
+                    if self.last_state_follow_tail {
+                        self.list.set_follow_mode(FollowMode::Normal);
+                    }
+                    if let Some((anchor_ix, offset_px)) = plan.anchor {
+                        self.list.scroll_to(ListOffset {
+                            item_ix: anchor_ix,
+                            offset_in_item: px(offset_px.max(0.0)),
+                        });
+                    }
+                } else if !self.last_state_follow_tail {
+                    self.list.set_follow_mode(FollowMode::Tail);
+                }
+            }
+            self.synced_timeline = Arc::clone(timeline);
+            self.synced_earlier_history = earlier_history;
+        } else if follow_tail && !self.last_state_follow_tail {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else if !follow_tail && self.last_state_follow_tail {
+            self.list.set_follow_mode(FollowMode::Normal);
+        }
+
+        if hide_changed || metrics_changed {
+            self.list.remeasure();
+            self.synced_hide_content = hide_content;
+        }
+
+        // Honor an external pixel offset restore on `ScrollHandle` (e.g. reopening a docked chat).
+        let handle_y = scroll.offset().y;
+        let last_handle_y = self.bridge.borrow().last_handle_y;
+        if !follow_tail && handle_y != last_handle_y && self.synced_len() > 0 {
+            let target_y = (-f32::from(handle_y)).max(0.0);
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            if target_y > 0.0 {
+                self.list.scroll_by(px(target_y));
+            }
+            self.bridge.borrow_mut().last_handle_y = handle_y;
+        }
+
+        self.last_state_follow_tail = follow_tail;
+    }
+}
+
+#[derive(IntoElement)]
+struct ChatBodyList {
+    room: PathBuf,
+    job_id: String,
+    timeline: Arc<ChatTimeline>,
+    hide_content: bool,
+    earlier_history: bool,
+    follow_tail: bool,
+    scroll: ScrollHandle,
+    theme: Theme,
+    fonts: Fonts,
+    usable_width: f32,
+    agent_name: String,
+    prompt_name: Option<String>,
+    frame: Rc<MotionFrame>,
+    emit: Emit,
+}
+
+impl RenderOnce for ChatBodyList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!(
+            "chat-viewport-{}-{}",
+            self.room.display(),
+            self.job_id
+        ));
+        let viewport = window.use_keyed_state(key, cx, |_, _| {
+            ChatViewport::new(
+                self.room.clone(),
+                self.job_id.clone(),
+                Arc::clone(&self.timeline),
+                self.earlier_history,
+                self.hide_content,
+                self.follow_tail,
+                self.scroll.clone(),
+                &self.theme,
+                self.emit.clone(),
+            )
+        });
+        let (list_state, rich, bridge) = viewport.update(cx, |vp, _| {
+            vp.sync(
+                &self.room,
+                &self.job_id,
+                &self.timeline,
+                self.earlier_history,
+                self.hide_content,
+                self.follow_tail,
+                &self.scroll,
+                &self.theme,
+                &self.emit,
+            );
+            (vp.list.clone(), vp.rich.clone(), vp.bridge.clone())
+        });
+
+        let pad = self.theme.sizes.pad;
+        let pad_small = self.theme.sizes.pad_small;
+        let room = self.room;
+        let job_id = self.job_id;
+        let timeline = self.timeline;
+        let hide_content = self.hide_content;
+        let earlier_history = self.earlier_history;
+        let fonts = self.fonts;
+        let usable_width = self.usable_width;
+        let agent_name = self.agent_name;
+        let prompt_name = self.prompt_name;
+        let frame = self.frame;
+        let emit = self.emit;
+        let theme_for_rows = rich.theme.clone();
+
+        let virtual_list = list(list_state.clone(), move |ix, _, _| {
+            let ctx = ChatCtx {
+                theme: &theme_for_rows,
+                fonts: &fonts,
+                usable_width,
+                agent_name: &agent_name,
+                prompt_name: prompt_name.as_deref(),
+                frame: frame.clone(),
+                emit: emit.clone(),
+            };
+            if earlier_history && ix == 0 {
+                let c = &ctx.theme.colors;
+                let pill = div().w_full().flex().justify_center().child(
+                    div()
+                        .id("chat-load-earlier")
+                        .px(px(ctx.theme.sizes.pad))
+                        .py(px(ctx.theme.sizes.tiny))
+                        .rounded(px(ctx.theme.radii.pill))
+                        .cursor_pointer()
+                        .text_size(px(ctx.theme.sizes.text_small))
+                        .text_color(hsla(c.muted))
+                        .border_1()
+                        .border_color(hsla(c.line))
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .on_click(ctx.click(ChatEvent::LoadEarlier))
+                        .child(words::load_earlier()),
+                );
+                return div()
+                    .w_full()
+                    .child(ReadingColumn(
+                        div().px(px(3.)).pb(px(pad_small)).child(pill),
+                    ))
+                    .into_any_element();
+            }
+            let row_ix = ix - usize::from(earlier_history);
+            let Some(row) = timeline.visible_row(row_ix, hide_content) else {
+                return div().into_any_element();
+            };
+            if matches!(row.as_ref(), ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Usage { .. }))
+            {
+                return div().into_any_element();
+            }
+            if matches!(row.as_ref(), ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
+                && timeline.thinking_row() != Some(row_ix)
+            {
+                return div().into_any_element();
+            }
+            let drawn = chat_row(
+                &ctx,
+                &rich,
+                &timeline,
+                &room,
+                &job_id,
+                hide_content,
+                row.as_ref(),
+            );
             div()
                 .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(theme.sizes.pad_small))
-                .p(px(theme.sizes.pad))
-                .when(state.earlier_history, |el| {
-                    el.child(
-                        div().w_full().flex().justify_center().child(
-                            div()
-                                .id("chat-load-earlier")
-                                .px(px(theme.sizes.pad))
-                                .py(px(theme.sizes.tiny))
-                                .rounded(px(theme.radii.pill))
-                                .cursor_pointer()
-                                .text_size(px(theme.sizes.text_small))
-                                .text_color(hsla(c.muted))
-                                .border_1()
-                                .border_color(hsla(c.line))
-                                .hover(|style| style.bg(hsla(c.hover)))
-                                .on_click(ctx.click(ChatEvent::LoadEarlier))
-                                .child(words::load_earlier()),
-                        ),
-                    )
-                })
-                .children(rows.iter().enumerate().map(|(i, row)| {
-                    if matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
-                        && thinking_at != Some(i)
-                    {
-                        div().into_any_element()
+                .child(ReadingColumn(
+                    div().px(px(3.)).pb(px(pad_small)).child(drawn),
+                ))
+                .into_any_element()
+        })
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .pt(px(pad))
+        .pb(px((pad - pad_small).max(0.)));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(virtual_list)
+            .on_children_prepainted(move |_, window, cx| {
+                if list_state.item_count() == 0 {
+                    return;
+                }
+                let (offset_y, at_end) = list_scroll_metrics(&list_state);
+                let handle_y = px(-offset_y);
+                let should_notify = {
+                    let mut b = bridge.borrow_mut();
+                    b.scroll.set_offset(point(px(0.), handle_y));
+                    b.last_handle_y = handle_y;
+                    if at_end != b.state_follow_tail && b.last_reported_at_end != Some(at_end) {
+                        b.last_reported_at_end = Some(at_end);
+                        Some((b.room.clone(), b.job_id.clone(), b.emit.clone()))
                     } else {
-                        chat_row(ctx, state, row)
+                        None
                     }
-                })),
-        );
+                };
+                if let Some((room, job_id, emit)) = should_notify {
+                    window.defer(cx, move |window, cx| {
+                        record_scroll_report(room, job_id, offset_y, at_end);
+                        emit(ChatEvent::Scrolled, window, cx);
+                    });
+                }
+            })
+    }
+}
+
+/// The scrolling list of rows, rendered as a bounded virtualized viewport. It stays pinned to the
+/// end while `follow_tail`, preserves reading position and selection across earlier loads and new
+/// arrivals, and shows "Load earlier" at the top and a "New messages" button over the bottom when
+/// `new_messages`. Only the newest thinking marker animates; earlier ones are suppressed.
+pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> AnyElement {
+    let theme = ctx.theme;
+    let body = ChatBodyList {
+        room: state.room.clone(),
+        job_id: state.job_id.clone(),
+        timeline: Arc::clone(state.timeline()),
+        hide_content: state.hide_content,
+        earlier_history: state.earlier_history,
+        follow_tail: state.follow_tail,
+        scroll: scroll.clone(),
+        theme: theme.clone(),
+        fonts: ctx.fonts.clone(),
+        usable_width: ctx.usable_width,
+        agent_name: ctx.agent_name.to_owned(),
+        prompt_name: ctx.prompt_name.map(str::to_owned),
+        frame: ctx.frame.clone(),
+        emit: ctx.emit.clone(),
+    };
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(list)
+        .child(body)
         .when(state.new_messages, |el| {
             el.child(
                 div()
@@ -752,15 +1856,11 @@ mod tests {
     }
 
     #[test]
-    fn dot_index_advances_and_wraps() {
-        let ms = Duration::from_millis;
-        assert_eq!(dot_index(ms(0), 350), 0);
-        assert_eq!(dot_index(ms(349), 350), 0);
-        assert_eq!(dot_index(ms(350), 350), 1);
-        assert_eq!(dot_index(ms(1050), 350), 0);
-        assert_eq!(dot_index(ms(5), 0), 2);
-        assert_eq!(until_next_dot(ms(100), 350), ms(250));
-        assert_eq!(until_next_dot(ms(350), 350), ms(350));
+    fn beat_rises_then_rests() {
+        assert_eq!(beat(0.0), (0.0, 1.0));
+        assert_eq!(beat(0.3), (-4.0, 1.35));
+        assert_eq!(beat(0.65), (0.0, 1.0));
+        assert_eq!(beat(0.9), (0.0, 1.0));
     }
 
     #[test]
@@ -775,5 +1875,341 @@ mod tests {
     fn elapsed_format() {
         assert_eq!(format_elapsed(65), "1:05");
         assert_eq!(format_elapsed(3723), "1:02:03");
+    }
+
+    fn msg(job_id: &str, id: &str, text: &str) -> ChatItem {
+        ChatItem {
+            job_id: job_id.into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::AgentMessage {
+                text: text.into(),
+                final_: false,
+            },
+        }
+    }
+
+    fn cmd(job_id: &str, id: &str, command: &str) -> ChatItem {
+        ChatItem {
+            job_id: job_id.into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::Command {
+                command: command.into(),
+                status: CommandStatus::Completed,
+                exit_code: Some(0),
+                deviation: false,
+            },
+        }
+    }
+
+    fn entries_of(state: &ChatState) -> ViewportEntries<'_> {
+        ViewportEntries {
+            earlier_history: state.earlier_history,
+            timeline: state.timeline(),
+        }
+    }
+
+    #[test]
+    fn reconcile_new_arrivals_while_scrolled_up_keeps_reading_position() {
+        use crate::state::job_read::ReadOutcome;
+
+        let mut old = ChatState::new("/room", "j1", "chairs");
+        old.apply(ReadOutcome {
+            items: (0..20)
+                .map(|i| msg("j1", &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            ..Default::default()
+        });
+        old.set_scroll(120.0, false);
+
+        let mut new = old.clone();
+        new.apply(ReadOutcome {
+            items: (20..25)
+                .map(|i| msg("j1", &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            ..Default::default()
+        });
+
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((5, 18.0)), false);
+        assert_eq!(
+            plan.ops,
+            vec![ViewportOp::Splice {
+                old_range: 20..20,
+                new_count: 5,
+            }]
+        );
+        // Existing scroll anchor at (5, 18.0) stays untouched by a tail splice.
+        assert_eq!(plan.anchor, None);
+
+        // Streaming update to the last row remeasures only that row.
+        let mut streamed = new.clone();
+        streamed.apply(ReadOutcome {
+            items: vec![msg("j1", "m24", "body 24 extended")],
+            ..Default::default()
+        });
+        let stream_plan = reconcile_viewport(
+            entries_of(&new),
+            entries_of(&streamed),
+            Some((5, 18.0)),
+            false,
+        );
+        assert_eq!(stream_plan.ops, vec![ViewportOp::Remeasure(24..25)]);
+        assert_eq!(stream_plan.anchor, None);
+    }
+
+    #[test]
+    fn reconcile_earlier_load_shifts_anchor_and_preserves_offset() {
+        use crate::state::{
+            job_read::ReadOutcome,
+            leader_chat::{Earlier, LEADER_JOB},
+        };
+
+        let mut old = ChatState::new("/room", LEADER_JOB, "");
+        old.apply(ReadOutcome {
+            items: (10..20)
+                .map(|i| msg(LEADER_JOB, &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            ..Default::default()
+        });
+        old.set_scroll(80.0, false);
+
+        let new = old.prepend(Earlier {
+            items: (0..10)
+                .map(|i| msg(LEADER_JOB, &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            before: 0,
+        });
+
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((2, 14.5)), false);
+        assert_eq!(
+            plan.ops,
+            vec![ViewportOp::Splice {
+                old_range: 0..0,
+                new_count: 10,
+            }]
+        );
+        assert_eq!(plan.anchor, Some((12, 14.5)));
+    }
+
+    #[test]
+    fn reconcile_earlier_load_tracks_item_folded_into_summary() {
+        use crate::state::{
+            job_read::ReadOutcome,
+            leader_chat::{Earlier, LEADER_JOB},
+        };
+
+        let mut old = ChatState::new("/room", LEADER_JOB, "");
+        old.apply(ReadOutcome {
+            items: vec![
+                cmd(LEADER_JOB, "current", "cargo check"),
+                msg(LEADER_JOB, "m1", "done"),
+            ],
+            ..Default::default()
+        });
+        old.set_scroll(0.0, false);
+
+        let new = old.prepend(Earlier {
+            items: vec![
+                msg(LEADER_JOB, "m0", "start"),
+                cmd(LEADER_JOB, "previous", "git status"),
+            ],
+            before: 0,
+        });
+
+        // Old: [current, m1]. New: [m0, group:previous(previous, current), m1].
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((0, 0.0)), false);
+        assert_eq!(
+            plan.ops,
+            vec![ViewportOp::Splice {
+                old_range: 0..1,
+                new_count: 2,
+            }]
+        );
+        assert_eq!(plan.anchor, Some((1, 0.0)));
+    }
+
+    #[test]
+    fn reconcile_eviction_and_prepend_truncation_preserve_middle_and_anchor() {
+        use crate::state::job_read::ReadOutcome;
+
+        let make_range = |range: Range<usize>| {
+            let mut s = ChatState::new("/room", "j1", "chairs");
+            s.apply(ReadOutcome {
+                items: range
+                    .map(|i| msg("j1", &format!("m{i}"), &format!("body {i}")))
+                    .collect(),
+                ..Default::default()
+            });
+            s.set_scroll(50.0, false);
+            s
+        };
+
+        // Front eviction + tail append: m0..m10 -> m3..m13.
+        let old = make_range(0..10);
+        let new = make_range(3..13);
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((6, 9.0)), false);
+        assert_eq!(
+            plan.ops,
+            vec![
+                ViewportOp::Splice {
+                    old_range: 10..10,
+                    new_count: 3,
+                },
+                ViewportOp::Splice {
+                    old_range: 0..3,
+                    new_count: 0,
+                },
+            ]
+        );
+        assert_eq!(plan.anchor, Some((3, 9.0)));
+
+        // When the anchored row itself was evicted, land on the nearest surviving row.
+        let evicted_plan =
+            reconcile_viewport(entries_of(&old), entries_of(&new), Some((1, 9.0)), false);
+        assert_eq!(evicted_plan.anchor, Some((0, 0.0)));
+
+        // Prepend + tail truncation: m5..m15 -> m0..m10.
+        let old_window = make_range(5..15);
+        let new_window = make_range(0..10);
+        let trunc_plan = reconcile_viewport(
+            entries_of(&old_window),
+            entries_of(&new_window),
+            Some((2, 7.0)),
+            false,
+        );
+        assert_eq!(
+            trunc_plan.ops,
+            vec![
+                ViewportOp::Splice {
+                    old_range: 5..10,
+                    new_count: 0,
+                },
+                ViewportOp::Splice {
+                    old_range: 0..0,
+                    new_count: 5,
+                },
+            ]
+        );
+        assert_eq!(trunc_plan.anchor, Some((7, 7.0)));
+    }
+
+    #[test]
+    fn reconcile_toggle_remeasures_only_toggled_row() {
+        use crate::state::job_read::ReadOutcome;
+
+        let mut old = ChatState::new("/room", "j1", "chairs");
+        old.apply(ReadOutcome {
+            items: vec![
+                msg("j1", "m0", "start"),
+                cmd("j1", "c1", "ls"),
+                cmd("j1", "c2", "pwd"),
+                msg("j1", "m1", "end"),
+            ],
+            ..Default::default()
+        });
+        let mut new = old.clone();
+        new.toggle("activity:c1");
+
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((0, 4.0)), false);
+        assert_eq!(plan.ops, vec![ViewportOp::Remeasure(1..2)]);
+        assert_eq!(plan.anchor, None);
+    }
+
+    #[test]
+    fn reconcile_earlier_history_header_keeps_anchor_on_first_message() {
+        use crate::state::job_read::ReadOutcome;
+
+        let mut old = ChatState::new("/room", "j1", "chairs");
+        old.apply(ReadOutcome {
+            items: (5..10)
+                .map(|i| msg("j1", &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            gap_before: true,
+            ..Default::default()
+        });
+        let mut new = ChatState::new("/room", "j1", "chairs");
+        new.apply(ReadOutcome {
+            items: (0..10)
+                .map(|i| msg("j1", &format!("m{i}"), &format!("body {i}")))
+                .collect(),
+            gap_before: true,
+            ..Default::default()
+        });
+
+        // Index 0 is the "Load earlier" pill; index 1 is m5. Prepending m0..m5 shifts m5 to 6.
+        let plan = reconcile_viewport(entries_of(&old), entries_of(&new), Some((0, 0.0)), false);
+        assert_eq!(plan.anchor, Some((6, 0.0)));
+    }
+
+    #[test]
+    fn prose_key_is_invariant_across_prepend_and_append() {
+        use crate::state::{
+            job_read::ReadOutcome,
+            leader_chat::{Earlier, LEADER_JOB},
+        };
+
+        let theme = Theme::default();
+        let mut state = ChatState::new("/room", LEADER_JOB, "");
+        state.apply(ReadOutcome {
+            items: vec![msg(LEADER_JOB, "m5", "selected paragraph")],
+            ..Default::default()
+        });
+        let key_initial = prose_key(
+            &state.room,
+            &state.job_id,
+            &state.timeline().entries()[0].row_id,
+            &theme,
+        );
+
+        let prepended = state.prepend(Earlier {
+            items: (0..5)
+                .map(|i| msg(LEADER_JOB, &format!("m{i}"), "earlier"))
+                .collect(),
+            before: 0,
+        });
+        let ix_after_prepend = prepended.row_index_for_id("m5").unwrap();
+        assert_eq!(ix_after_prepend, 5);
+        let key_after_prepend = prose_key(
+            &prepended.room,
+            &prepended.job_id,
+            &prepended.timeline().entries()[ix_after_prepend].row_id,
+            &theme,
+        );
+
+        let mut appended = prepended.clone();
+        appended.apply(ReadOutcome {
+            items: vec![msg(LEADER_JOB, "m6", "new arrival")],
+            ..Default::default()
+        });
+        let ix_after_append = appended.row_index_for_id("m5").unwrap();
+        let key_after_append = prose_key(
+            &appended.room,
+            &appended.job_id,
+            &appended.timeline().entries()[ix_after_append].row_id,
+            &theme,
+        );
+
+        assert_eq!(key_initial, key_after_prepend);
+        assert_eq!(key_initial, key_after_append);
+    }
+
+    #[test]
+    fn report_scroll_consumes_live_viewport_report_and_falls_back_to_handle() {
+        let mut state = ChatState::new("/room", "j-scroll", "chairs");
+        let handle = ScrollHandle::new();
+        state.follow_tail = true;
+
+        record_scroll_report(state.room.clone(), state.job_id.clone(), 240.0, false);
+        report_scroll(&mut state, &handle);
+        assert_eq!(state.scroll, 240.0);
+        assert!(!state.follow_tail);
+
+        // Consuming the report clears it; a second call falls back to the ScrollHandle.
+        state.new_messages = true;
+        report_scroll(&mut state, &handle);
+        assert_eq!(state.scroll, 0.0);
+        assert!(state.follow_tail);
+        assert!(!state.new_messages);
     }
 }

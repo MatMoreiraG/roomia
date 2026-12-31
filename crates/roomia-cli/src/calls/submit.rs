@@ -87,6 +87,7 @@ pub(super) fn start_job(
         leader_waits: options.interactive
             && !background
             && std::env::var_os("ROOMIA_ROLE").is_none(),
+        meeting_guest: options.meeting_guest,
     };
     let result = if background || detached {
         // A sync call through the door is submit + wait: the job outlives a caller that dies

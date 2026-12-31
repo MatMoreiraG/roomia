@@ -3,42 +3,51 @@ use super::*;
 impl ProjectView {
     // ---- the file view ----
 
-    /// Width of the line-number column in cells: wide enough for the last line number.
-    fn number_cols(lines: usize) -> usize {
-        lines.to_string().len().max(3)
-    }
-
-    fn blame_gutter(&self, line: u32, width: f32, now: i64) -> Div {
-        let s = &self.theme.sizes;
+    fn blame_gutter(&self, line: u32, width: f32, now: DateTime<Utc>) -> gpui::Stateful<Div> {
         let c = &self.theme.colors;
         let gutter = div()
+            .id(("project-blame", line as usize))
             .flex()
             .flex_none()
             .items_center()
             .w(px(width))
             .h_full()
-            .gap(px(s.pad_small))
-            .text_size(px(s.text_small));
+            .overflow_hidden()
+            .gap(px(10.))
+            .pl(px(10.))
+            .text_color(hsla(c.muted))
+            .text_size(px(12.));
         let Some((hunk, commit)) = self.listing.blame().map().and_then(|map| map.line(line)) else {
             return gutter;
         };
-        let age = now.saturating_sub(commit.author_time);
+        let age = now.timestamp().saturating_sub(commit.author_time);
+        let author = blame_label(commit, self.attribution.get(&commit.sha));
         let uncommitted = commit.is_uncommitted();
         let color = if uncommitted {
             c.warn
         } else {
-            c.accent
-                .fade([0.18, 0.32, 0.50, 0.72, 1.0][heat_bucket(age)])
+            self.attribution
+                .get(&commit.sha)
+                .map_or(c.faint, |who| who.color(&self.theme))
         };
         gutter
-            .child(div().flex_none().w(px(s.tiny)).h_full().bg(hsla(color)))
+            .border_l_2()
+            .border_color(hsla(color))
+            .tooltip(crate::views::widgets::wrapped_tip(
+                format!("{author} · {} · {}", commit.summary, relative_age(age)).into(),
+                self.theme.clone(),
+                self.code.font.clone(),
+                width,
+            ))
             .when(hunk_starts_at(hunk, line), |el| {
                 el.child(
                     div()
-                        .max_w(px(width * 0.45))
+                        .flex_none()
+                        .w(px(130.))
+                        .font_weight(FontWeight::MEDIUM)
                         .truncate()
-                        .text_color(hsla(c.text))
-                        .child(blame_label(commit, self.attribution.get(&commit.sha))),
+                        .text_color(hsla(c.ink))
+                        .child(author),
                 )
                 .when(!uncommitted, |el| {
                     el.child(
@@ -50,10 +59,11 @@ impl ProjectView {
                             .child(commit.summary.clone()),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(hsla(c.faint))
-                            .child(relative_age(age)),
+                        div().flex_none().w(px(72.)).truncate().child(
+                            DateTime::from_timestamp(commit.author_time, 0)
+                                .map(|time| crate::state::wiki_parts::age(time, now))
+                                .unwrap_or_else(|| relative_age(age)),
+                        ),
                     )
                 })
             })
@@ -76,20 +86,15 @@ impl ProjectView {
             };
         }
         let theme = &self.theme;
-        let s = &theme.sizes;
         let c = &theme.colors;
         let cell = self.code.cell;
-        let number_w = Self::number_cols(data.lines()) as f32 * cell.width;
+        let number_w = 46.;
         let blame_on = self.listing.blame_on();
-        let gutter_w = s.jobs_agent_width + s.jobs_model_width + s.jobs_duration_width;
-        let row_w = s.pad
-            + number_w
-            + s.pad
-            + data.max_cols as f32 * cell.width
-            + s.pad
-            + if blame_on { gutter_w + s.pad } else { 0. };
+        let gutter_w = 340.;
+        let row_w =
+            number_w + data.max_cols as f32 * cell.width + if blame_on { gutter_w } else { 0. };
         let pinned = self.listing.pinned_job();
-        let now = Utc::now().timestamp();
+        let now = Utc::now();
         let colors: [Hsla; 8] = [
             TokenClass::Plain,
             TokenClass::Keyword,
@@ -102,6 +107,7 @@ impl ProjectView {
         ]
         .map(|class| hsla(class_color(class, theme)));
         let cursor = self.listing.cursor() as usize - 1;
+        let selection = self.listing.selection();
         range
             .filter_map(|ix| data.line(ix).map(|line| (ix, line)))
             .map(|(ix, line)| {
@@ -138,6 +144,8 @@ impl ProjectView {
                         .and_then(|attribution| attribution.origin.job_id())
                         == Some(job)
                 });
+                let selected =
+                    selection.is_some_and(|(first, last)| (first..=last).contains(&number));
                 div()
                     .id(("project-line", ix))
                     .flex()
@@ -145,12 +153,13 @@ impl ProjectView {
                     .items_center()
                     .h(px(cell.height))
                     .w(px(row_w))
-                    .px(px(s.pad))
-                    .gap(px(s.pad))
                     .whitespace_nowrap()
                     .when(here, |el| el.bg(hsla(c.raised)))
                     .when(pinned, |el| {
                         el.bg(hsla(c.accent.fade(if here { 0.22 } else { 0.12 })))
+                    })
+                    .when(selected, |el| {
+                        el.bg(hsla(c.accent.fade(if here { 0.3 } else { 0.22 })))
                     })
                     .when(blame_on, |el| {
                         el.child(self.blame_gutter(number, gutter_w, now))
@@ -159,14 +168,37 @@ impl ProjectView {
                         div()
                             .flex_none()
                             .w(px(number_w))
+                            .pr(px(16.))
+                            .text_size(px(theme.sizes.time))
                             .text_right()
-                            .text_color(hsla(if here { c.text } else { c.faint }))
+                            .text_color(hsla(if here { c.ink } else { c.muted }))
                             .child(SharedString::from(number.to_string())),
                     )
                     .child(StyledText::new(row.text).with_highlights(highlights))
-                    .on_click(cx.listener(move |view, _, window, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            view.focus(window, cx);
+                            view.listing.set_tree_keys(false);
+                            view.remember_file_scroll();
+                            view.listing.press_line(number, event.modifiers.shift);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                        let held = event.pressed_button == Some(MouseButton::Left);
+                        if view.listing.drag_to(number, held) {
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                         view.focus(window, cx);
+                        view.listing.set_tree_keys(false);
                         view.remember_file_scroll();
+                        // Shift only selects: the press already did it.
+                        if event.modifiers().shift {
+                            return cx.notify();
+                        }
                         view.listing.set_cursor(number);
                         if view.listing.blame_on() {
                             view.listing.show_card(number);
@@ -188,32 +220,34 @@ impl ProjectView {
         div()
             .flex()
             .flex_none()
-            .h(px(s.button))
-            .rounded(px(theme.radii.button))
-            .overflow_hidden()
-            .border_1()
-            .border_color(hsla(c.line))
+            .p(px(3.))
+            .gap(px(2.))
+            .bg(hsla(c.sidebar))
+            .rounded(px(theme.radii.card))
             .children(
                 [(false, words::mode_code()), (true, words::mode_blame())].map(|(on, label)| {
                     let active = self.listing.blame_on() == on;
-                    div()
-                        .id(("project-blame-mode", usize::from(on)))
-                        .flex()
-                        .items_center()
-                        .px(px(s.pad_small))
-                        .cursor_pointer()
-                        .text_color(hsla(if active { c.text } else { c.muted }))
-                        .bg(hsla(if active { c.raised } else { c.bar }))
-                        .when(on, |el| el.border_l_1().border_color(hsla(c.line)))
-                        .hover(|el| el.bg(hsla(c.hover)))
-                        .child(label)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.focus(window, cx);
-                            if let Action::SetBlame(on) = view.listing.set_blame(on) {
-                                view.apply_blame(on, cx);
-                                cx.notify();
-                            }
-                        }))
+                    crate::views::widgets::pressable(
+                        div().id(("project-blame-mode", usize::from(on))),
+                        theme,
+                        theme.radii.button,
+                    )
+                    .rounded(px(theme.radii.button))
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(if active { c.ink } else { c.muted }))
+                    .when(active, |el| el.bg(hsla(c.hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        if let Action::SetBlame(on) = view.listing.set_blame(on) {
+                            view.apply_blame(on, cx);
+                            cx.notify();
+                        }
+                    }))
                 }),
             )
     }
@@ -266,26 +300,39 @@ impl ProjectView {
         let line = self.listing.cursor().max(1);
         div()
             .flex_none()
-            .h(px(s.bar_height))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .gap(px(10.))
             .text_size(px(s.text_small))
             .child(
                 div()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(s.pad_small))
+                    .gap(px(10.))
+                    .when(self.narrow, |el| {
+                        el.child(
+                            button(theme, "project-back", words::back_to_files(), false)
+                                .flex_none()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.focus(window, cx);
+                                    view.loading = None;
+                                    view.notice = None;
+                                    view.listing.close_file();
+                                    view.drop_file();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(icon(Icon::File, s.icon, c.muted))
                     .child(
                         div()
+                            .text_size(px(s.text))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.text))
+                            .text_color(hsla(c.ink))
                             .child(name),
                     )
                     .child(
@@ -293,7 +340,7 @@ impl ProjectView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.faint))
+                            .text_color(hsla(c.muted))
                             .child(facts.join(" · ")),
                     ),
             )
@@ -302,7 +349,7 @@ impl ProjectView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(s.pad_small))
+                    .gap(px(10.))
                     .children(self.notice.clone().map(|notice| {
                         div()
                             .min_w_0()
@@ -312,6 +359,30 @@ impl ProjectView {
                     }))
                     .when(file.can_blame() && !self.listing.removed(), |el| {
                         el.child(self.blame_toggle(cx))
+                    })
+                    .when(self.listing.selection().is_some(), |el| {
+                        el.child(
+                            button(
+                                theme,
+                                "project-copy-selection",
+                                words::copy_selection(),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.focus(window, cx);
+                                    view.copy_selection(cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(!self.listing.removed(), |el| {
+                        let path = file.path().to_owned();
+                        el.child(
+                            button(theme, "project-copy-file", words::copy_file(), false).on_click(
+                                cx.listener(move |view, _, _, cx| view.copy_file(path.clone(), cx)),
+                            ),
+                        )
                     })
                     .child(
                         button(theme, "project-open-editor", words::open_in_editor(), false)
@@ -415,6 +486,14 @@ impl ProjectView {
                     .text_size(px(cell.font_size))
                     .line_height(px(cell.height))
                     .text_color(hsla(c.text))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.listing.release_line()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.listing.release_line()),
+                    )
                     .children(match self.listing.blame() {
                         BlameState::Loading(_) => Some(self.message(words::blaming())),
                         BlameState::Failed(reason) => {
@@ -535,11 +614,14 @@ impl ProjectView {
     }
 }
 
-/// The code font and its cell, from `terminal.*` in the theme, so code looks as in the leader pane.
+/// Use the terminal family with the Project reader's typography.
+const CODE_SIZE: f32 = 13.;
+const CODE_LEADING: f32 = 1.75;
+
 pub(super) struct Code {
     pub(super) font: Font,
     pub(super) cell: CellMetrics,
-    pub(super) key: (Vec<String>, u32, u32),
+    pub(super) key: Vec<String>,
 }
 
 impl Code {
@@ -558,19 +640,18 @@ impl Code {
             .unwrap_or(&t.font[0]);
         let font = terminal_font(family, cx);
         Self {
-            cell: CellMetrics::measure(&font, t.font_size, t.line_height, cx),
+            cell: CellMetrics {
+                // Terminal measurement rounds to a whole pixel. Keep scrolling in sync with the reader.
+                height: CODE_SIZE * CODE_LEADING,
+                ..CellMetrics::measure(&font, CODE_SIZE, CODE_LEADING, cx)
+            },
             font,
             key: Self::key(theme),
         }
     }
 
-    pub(super) fn key(theme: &Theme) -> (Vec<String>, u32, u32) {
-        let t = &theme.terminal;
-        (
-            t.font.clone(),
-            t.font_size.to_bits(),
-            t.line_height.to_bits(),
-        )
+    pub(super) fn key(theme: &Theme) -> Vec<String> {
+        theme.terminal.font.clone()
     }
 }
 

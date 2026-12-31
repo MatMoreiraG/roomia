@@ -202,6 +202,10 @@ pub(crate) fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Pat
 }
 
 pub(crate) fn room_setting_command(action: RoomSettingAction, room_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        room_path.join("room.toml").is_file(),
+        "there is no room here: run `roomia init` to create one"
+    );
     match action {
         RoomSettingAction::Get { key } => {
             profiles::room_get(&Room::open(room_path)?, key.as_deref())

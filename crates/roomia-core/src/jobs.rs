@@ -44,6 +44,7 @@ mod vault_facts;
 mod wait;
 
 pub use auto_review::AutoReview;
+use conversation::running_turn;
 pub use history::{JobModel, SessionJob};
 pub(crate) use inbox::JobSnapshot;
 pub use inbox::{Inbox, InboxPoll};
@@ -125,7 +126,7 @@ const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
 /// The most jobs of a room that run, are fixed or merge at once (#350): a merging job holds no
 /// chair, so chairs alone would let sealed jobs pile up behind the merge queue.
-const MAX_UNFINISHED: usize = 8;
+const MAX_UNFINISHED: usize = 20;
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -334,6 +335,10 @@ pub(crate) struct Job {
     /// merges alone from then on, also after a fix round or a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_alone: bool,
+    /// The job was launched for a meeting guest (#319): whatever it changed waits for an
+    /// explicit review, whatever the room's review settings say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    meeting_guest: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<Stop>,

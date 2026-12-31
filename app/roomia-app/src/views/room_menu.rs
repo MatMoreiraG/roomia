@@ -12,7 +12,10 @@ use gpui::{
 
 use super::{
     RoomiaApp,
-    widgets::{Fonts, button, card_shadow, hsla, menu_surface},
+    widgets::{
+        Fonts, button, enter, hsla, menu_surface, modal_backdrop, modal_buttons, modal_card,
+        modal_title,
+    },
 };
 use crate::{
     state::{
@@ -188,22 +191,9 @@ pub(super) fn check_box(theme: &Theme, state: Option<bool>) -> gpui::Div {
 
 /// The dialog card shared by Rename and Delete.
 fn dialog_card(theme: &Theme) -> gpui::Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
-        .w(px(s.dialog_width))
+    modal_card(theme, theme.sizes.dialog_width)
         .max_w_full()
-        .p(px(s.pad + s.small))
-        .flex()
-        .flex_col()
-        .gap(px(s.pad_small))
-        .rounded(px(theme.radii.card))
-        .border(px(s.card_border_width))
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
-        .map(|el| card_shadow(el, theme))
-        .text_size(px(s.text_label))
-        .text_color(hsla(c.muted))
+        .max_h_full()
         // A click on the card is not a click outside it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
@@ -223,8 +213,8 @@ impl RoomiaApp {
         self.dropdown.close();
         let sizes = &self.theme.sizes;
         let viewport = window.viewport_size();
-        let height = sizes.row_height * 3.0 + 2.0 * (sizes.tiny + sizes.card_border_width);
-        let last_x = (f32::from(viewport.width) - sizes.room_menu_width).max(0.0);
+        let height = sizes.row_height * 3.0 + 12.;
+        let last_x = (f32::from(viewport.width) - sizes.room_menu_width.clamp(178., 420.)).max(0.0);
         let last_y = (f32::from(viewport.height) - height).max(0.0);
         let at = point(
             px(f32::from(at.x).clamp(0.0, last_x)),
@@ -594,7 +584,7 @@ impl RoomiaApp {
                 .items_center()
                 .px(px(s.pad))
                 .whitespace_nowrap()
-                .text_size(px(s.text_label))
+                .text_size(px(13.))
                 .cursor_pointer()
                 .hover(|style| style.bg(hsla(c.hover)))
                 .child(label)
@@ -604,7 +594,7 @@ impl RoomiaApp {
             .absolute()
             .left(menu.at.x)
             .top(menu.at.y)
-            .w(px(s.room_menu_width))
+            .w(px(s.room_menu_width.clamp(178., 420.)))
             .text_color(hsla(c.text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -649,41 +639,43 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         dialog_card(theme)
+            .child(modal_title(theme, words::rename_title()))
             .child(
                 div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(words::rename_title()),
-            )
-            .child(
-                div()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font(self.fonts.mono.clone())
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.text))
-                    .child(dialog.room.display().to_string()),
-            )
-            .when(!dialog.renamed, |el| {
-                el.child(words::rename_hint())
-                    .child(room_input(theme, &self.fonts, &dialog.input))
-            })
-            .when_some(dialog.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.bad))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .pt(px(s.small))
+                    .id("rename-body")
+                    .min_h_0()
                     .flex()
-                    .justify_end()
+                    .flex_col()
                     .gap(px(s.pad_small))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font(self.fonts.mono.clone())
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.text))
+                            .child(dialog.room.display().to_string()),
+                    )
+                    .when(!dialog.renamed, |el| {
+                        el.child(words::rename_hint()).child(room_input(
+                            theme,
+                            &self.fonts,
+                            &dialog.input,
+                        ))
+                    })
+                    .when_some(dialog.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.bad))
+                                .child(error),
+                        )
+                    }),
+            )
+            .child(
+                modal_buttons(theme)
                     .child(
                         button(
                             theme,
@@ -723,15 +715,8 @@ impl RoomiaApp {
         let theme = &self.theme;
         let card = self.rename_card(dialog, cx);
         Some(
-            div()
-                .id("room-dialog")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop(theme, "room-dialog")
                 .p(px(theme.sizes.pad))
-                .bg(hsla(theme.colors.shadow))
                 .track_focus(&self.room_menu_focus)
                 .on_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.room_menu_key(event, cx)),
@@ -742,13 +727,7 @@ impl RoomiaApp {
                     cx.listener(|this, _, _, cx| this.close_room_dialog(cx)),
                 )
                 .occlude()
-                .child(
-                    div()
-                        .id("room-dialog-scroll")
-                        .max_h_full()
-                        .overflow_y_scroll()
-                        .child(card),
-                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -994,47 +973,46 @@ impl DeleteDialog {
             self.choice.button().into()
         };
         dialog_card(theme)
+            .child(modal_title(theme, words::delete_title_named(&self.name)))
             .child(
                 div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(words::delete_title_named(&self.name)),
-            )
-            .child(
-                div()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font(self.fonts.mono.clone())
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.text))
-                    .child(self.room.display().to_string()),
-            )
-            .child(presets)
-            .children(groups)
-            .when(needs_name, |el| {
-                el.child(words::delete_name_hint()).child(room_input(
-                    theme,
-                    &self.fonts,
-                    &self.typed,
-                ))
-            })
-            .children(steps)
-            .when_some(self.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.bad))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .pt(px(s.small))
+                    .id("delete-body")
+                    .min_h_0()
                     .flex()
-                    .justify_end()
+                    .flex_col()
                     .gap(px(s.pad_small))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font(self.fonts.mono.clone())
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.text))
+                            .child(self.room.display().to_string()),
+                    )
+                    .child(presets)
+                    .children(groups)
+                    .when(needs_name, |el| {
+                        el.child(words::delete_name_hint()).child(room_input(
+                            theme,
+                            &self.fonts,
+                            &self.typed,
+                        ))
+                    })
+                    .children(steps)
+                    .when_some(self.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.bad))
+                                .child(error),
+                        )
+                    }),
+            )
+            .child(
+                modal_buttons(theme)
                     .when(self.steps.is_some(), |el| {
                         el.child(
                             button(theme, "room-delete-close", words::close(), true).on_click(
@@ -1073,6 +1051,6 @@ impl Render for DeleteDialog {
             .font(self.fonts.ui.clone())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(self.card(cx))
+            .child(enter(self.card(cx), "delete-enter", &self.theme))
     }
 }

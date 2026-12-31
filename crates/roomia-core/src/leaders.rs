@@ -1362,6 +1362,8 @@ mod takeover_tests {
         child: Child,
         record: Record,
         helper: u32,
+        /// The helper's start time, read while its parent still ran, so the id was its own.
+        helper_birth: Option<u64>,
         _dir: tempfile::TempDir,
     }
 
@@ -1370,7 +1372,15 @@ mod takeover_tests {
             let _ = self.child.kill();
             let _ = self.child.wait();
             if self.helper != 0 {
-                os::stop_process(self.helper, os::Stop::Kill);
+                // The helper is no child of this process and its parent is gone, so it is
+                // signalled only with the recorded start time and run id.
+                let _ = process::signal_verified(
+                    self.helper,
+                    self.helper_birth,
+                    &self.record.run,
+                    process::Signal::Kill,
+                    &[],
+                );
             }
         }
     }
@@ -1403,6 +1413,7 @@ mod takeover_tests {
             child,
             record,
             helper,
+            helper_birth: os::birth(helper),
             _dir: dir,
         };
         let record = &stand_in.record;

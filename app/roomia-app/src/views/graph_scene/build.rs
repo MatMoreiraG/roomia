@@ -124,10 +124,14 @@ pub(super) fn build_scene_on(
         corners.iter().fold(f32::MIN, |m, c| m.max(c[1])),
     ];
     let indexed = graph.space.indexed();
-    let points = graph
-        .space
-        .count_near(lo, hi)
-        .is_some_and(|count| count > budget.point_limit.min(budget.max_nodes));
+    let detail_limit = budget.point_limit.min(budget.max_nodes);
+    let points = n > detail_limit
+        && graph.space.count_near(lo, hi).unwrap_or_else(|| {
+            (0..n)
+                .filter(|&i| graph.is_visible(i) && inside(at(i), radius(i) + 2.0))
+                .take(detail_limit.saturating_add(1))
+                .count()
+        }) > detail_limit;
     let hover = graph.hover;
 
     // The nodes drawn one by one: every one on screen (in index order for small graphs, in
@@ -137,7 +141,11 @@ pub(super) fn build_scene_on(
     let mut mask = vec![false; if indexed && !points { n } else { 0 }];
     {
         let mut consider = |index: usize| {
-            if index >= n || !graph.is_visible(index) || !inside(at(index), radius(index) + 2.0) {
+            if visible.len() >= detail_limit
+                || index >= n
+                || !graph.is_visible(index)
+                || !inside(at(index), radius(index) + 2.0)
+            {
                 return;
             }
             if let Some(seen) = mask.get_mut(index) {
@@ -151,8 +159,9 @@ pub(super) fn build_scene_on(
             visible.push(index);
         };
         if points {
+            hover.into_iter().for_each(&mut consider);
+            selected.into_iter().for_each(&mut consider);
             if let Some(hover) = hover {
-                consider(hover);
                 for &next in graph
                     .neighbours
                     .get(hover)
@@ -162,7 +171,6 @@ pub(super) fn build_scene_on(
                     consider(next);
                 }
             }
-            selected.into_iter().for_each(&mut consider);
         } else if graph.space.near(lo, hi, &mut consider).is_none() {
             (0..n).for_each(consider);
         } else if let Some((node, _)) = held {
@@ -247,6 +255,15 @@ pub(super) fn build_scene_on(
         let level = (cell / zoom).log2().ceil() as i32;
         let level_clusters = graph.clusters(level);
         level_clusters.near(lo, hi, |cluster| shown_clusters.push(cluster));
+        // Partial cells along the viewport boundary can exceed the target.
+        let cap = budget.point_cells as usize;
+        if shown_clusters.len() > cap {
+            shown_clusters.select_nth_unstable_by_key(cap, |&id| {
+                (graph.importance.rank_of(level_clusters.points[id].best), id)
+            });
+            shown_clusters.truncate(cap);
+            shown_clusters.sort_unstable();
+        }
         clusters = Some((level_clusters, 2f32.powi(level) * zoom));
     }
 
@@ -322,7 +339,11 @@ pub(super) fn build_scene_on(
     let order = |a: &(bool, f32, usize, usize, usize), b: &(bool, f32, usize, usize, usize)| {
         b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2))
     };
-    let limit = budget.edge_limit;
+    let limit = if points {
+        budget.point_edge_limit()
+    } else {
+        budget.edge_limit
+    };
     if limit == 0 {
         pending.clear();
     } else if pending.len() > limit {
@@ -330,6 +351,7 @@ pub(super) fn build_scene_on(
         pending.truncate(limit);
     }
     pending.sort_unstable_by(order);
+    let mut drawn = pending.len();
     let mut curved_drawn = 0;
     for (_, _, _, from, to) in pending {
         let (a, b) = (at(from), at(to));
@@ -344,12 +366,11 @@ pub(super) fn build_scene_on(
         add_link(from, a, b, touches, ghostly, curved);
     }
     if let Some((clusters, _)) = &clusters {
-        let mut drawn = 0;
         'links: for &cluster in &shown_clusters {
             for &(other, node) in clusters.links(cluster) {
                 let other = other as usize;
                 if cluster < other || shown_clusters.binary_search(&other).is_err() {
-                    if drawn >= budget.point_edges {
+                    if drawn >= limit {
                         break 'links;
                     }
                     drawn += 1;

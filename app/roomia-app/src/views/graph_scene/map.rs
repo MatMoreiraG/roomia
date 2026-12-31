@@ -362,7 +362,7 @@ pub(super) fn map_scene(
         links,
         zoom,
         hover,
-        budget.edge_limit.min(budget.point_edges),
+        budget.point_edge_limit(),
         budget.bundle_links,
         theme,
         |id| region_colors[id as usize],
@@ -399,6 +399,8 @@ pub(super) fn map_scene(
             })
             .collect();
     }
+    // The best ranks are last. Keep those when partial cells exceed the target.
+    dots.drain(..dots.len().saturating_sub(budget.point_cells as usize));
     let nodes = dots.into_iter().map(|(_, dot)| dot).collect();
 
     // Region names at their cores, the heaviest first; a name that would touch one already
@@ -408,6 +410,9 @@ pub(super) fn map_scene(
     let order = (level.by_weight().into_iter().map(usize::from))
         .chain((0..every.len()).filter(|&id| !has_notes(id)));
     for id in order {
+        if region_labels.len() >= budget.label_limit {
+            break;
+        }
         let Some(region) = every.get(id) else {
             continue;
         };

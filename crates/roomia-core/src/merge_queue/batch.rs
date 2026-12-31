@@ -320,6 +320,33 @@ pub(super) fn path(queue: &Queue) -> PathBuf {
     queue.dir.join(FILE)
 }
 
+/// The queue entries (file names) of the batch a living process is testing or landing. Empty
+/// without one, also when the record cannot be read: the next merge reports that.
+pub(super) fn running_members(queue: &Queue) -> BTreeSet<String> {
+    let Ok(Some(record)) = read(queue) else {
+        return BTreeSet::new();
+    };
+    // The owner is the process of the first member, whose entry is removed last.
+    let owner_alive = record.members.first().is_some_and(|first| {
+        let path = queue.dir.join(&first.entry);
+        read_entry(&path).ok().flatten().is_some_and(|entry| {
+            entry.pid == record.pid
+                && entry
+                    .room
+                    .path(&path)
+                    .is_ok_and(|room| entry.holder_alive(&room))
+        })
+    });
+    if !owner_alive {
+        return BTreeSet::new();
+    }
+    record
+        .members
+        .into_iter()
+        .map(|member| member.entry)
+        .collect()
+}
+
 fn read(queue: &Queue) -> Result<Option<Record>> {
     let path = path(queue);
     let parse = |bytes: Vec<u8>| -> Result<Record> {

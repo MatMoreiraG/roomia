@@ -182,6 +182,8 @@ pub struct Submission {
     /// The leader waits for this job in the submitting process and can do nothing else
     /// meanwhile (#359): a wait for a chair that only the leader can free ends with an error.
     pub leader_waits: bool,
+    /// The call is a turn of a meeting guest (#319).
+    pub meeting_guest: bool,
 }
 
 pub(super) struct PlanLink {
@@ -311,8 +313,27 @@ pub(super) fn runner_command(runner: &Path, room: &Room, id: &str, log: File) ->
     Ok(command)
 }
 
-/// A runner no saved record names yet. Dropping it kills and reaps the process.
-pub(super) struct SpawnedRunner(pub(super) Option<Child>);
+/// Reaps the runner of job `id` in the background. One that did not end well is recorded for
+/// the recovery of its merge queue entry: only its parent learns of a `SIGKILL`.
+fn reap(mut child: Child, room: PathBuf, id: String) {
+    thread::spawn(move || {
+        let pid = child.id();
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            let why = format!("ended with {status}, seen by its parent");
+            crate::merge_queue::note_runner_end(&room, &id, pid, &why);
+        }
+    });
+}
+
+/// A runner no saved record names yet. Dropping it kills and reaps the process. It also holds
+/// the room and the id of the job it runs.
+pub(super) struct SpawnedRunner(
+    pub(super) Option<Child>,
+    pub(super) PathBuf,
+    pub(super) String,
+);
 
 impl SpawnedRunner {
     pub(super) fn id(&self) -> u32 {
@@ -321,10 +342,8 @@ impl SpawnedRunner {
 
     /// Lets the runner work on its own. Call it once the record names the runner.
     pub(super) fn release(mut self) {
-        if let Some(mut child) = self.0.take() {
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if let Some(child) = self.0.take() {
+            reap(child, self.1.clone(), self.2.clone());
         }
     }
 }
@@ -366,6 +385,10 @@ pub fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<Pat
 }
 
 impl Jobs {
+    pub(crate) fn recorded_prompt_parts(&self, id: &str) -> Result<Option<Vec<PromptPart>>> {
+        Ok(self.read(id)?.prompt_parts)
+    }
+
     pub(crate) fn prompt_parts(&self, id: &str, final_prompt: &str) -> Result<Vec<PromptPart>> {
         let job = self.read(id)?;
         Ok(job.brief.prompt_parts(final_prompt))
@@ -469,6 +492,7 @@ impl Jobs {
             provisional: None,
             merge_retried: false,
             merge_alone: false,
+            meeting_guest: false,
             stop: None,
             work: None,
             from_saved: None,
@@ -545,6 +569,7 @@ impl Jobs {
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
         job.conversation = submission.conversation;
+        job.meeting_guest |= submission.meeting_guest;
         job.leader_call = submission.leader_waits.then(this_process);
         job.role_downgraded = submission.shell.role_downgraded;
         job.shell_undeclared = submission.shell.shell_undeclared;
@@ -584,6 +609,36 @@ impl Jobs {
         plan: Value,
     ) -> Result<Value> {
         self.start_with(room, agent, config, task, plan, Submission::default())
+    }
+
+    pub(crate) fn submit_conversation_turn(
+        &self,
+        room: &Room,
+        selector: &str,
+        message: &str,
+        strict: bool,
+    ) -> Result<String> {
+        let _lock = self.lock()?;
+        let job = self.prepare_conversation_turn(selector, message, strict)?;
+        Ok(self.launch_turn(room, job)?.id)
+    }
+
+    /// Starts the runner of a prepared turn and saves `job` with it. Nothing is saved when the
+    /// runner cannot start. The caller holds the jobs lock.
+    pub(super) fn launch_turn(&self, room: &Room, mut job: Job) -> Result<Job> {
+        let runner = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
+            .context("cannot find an executable roomia job runner")?;
+        let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
+        let mut command = runner_command(&runner, room, &job.id, log)?;
+        let child = command
+            .spawn()
+            .context("could not start conversation runner")?;
+        let runner = SpawnedRunner(Some(child), room.path().to_owned(), job.id.clone());
+        job.pid = runner.id();
+        job.stamp_process();
+        self.save(&job)?;
+        runner.release();
+        Ok(job)
     }
 
     pub fn start_with(
@@ -635,9 +690,7 @@ impl Jobs {
                 return Err(self.discard_start(&job.id, error));
             }
         };
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
+        reap(child, room.path().to_owned(), job.id.clone());
         let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
         if let Some(access) = &job.access {
             receipt["access"] = json!(access);

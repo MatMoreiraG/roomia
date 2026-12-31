@@ -25,8 +25,6 @@ use crate::{
 };
 
 pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota headroom breaks weight ties.
-# Routing tiers describe task difficulty: "light", "medium", and "heavy".
-# An agent table without tiers accepts all three.
 # Omitted settings use defaults.
 # role is the highest role a call gets without asking: intern, junior or senior.
 # A call that asks for more waits for the user's approval in the Roomia app.
@@ -47,7 +45,6 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
-tiers = ["light"]
 # routes = ["review"]  # kinds of work auto routing sends here when asked (kind = "review")
 # enabled = true
 # weight = 3
@@ -57,7 +54,6 @@ tiers = ["light"]
 # role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
-tiers = ["light"]
 # enabled = true
 # weight = 2
 # sandbox = "required"
@@ -73,7 +69,6 @@ tiers = ["light"]
 # role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
-tiers = ["light"]
 # enabled = true
 # weight = 1
 # sandbox = "required"
@@ -84,7 +79,6 @@ tiers = ["light"]
 # role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
-tiers = ["light"]
 # enabled = true
 # weight = 1
 # sandbox = "required"
@@ -98,7 +92,6 @@ tiers = ["light"]
 # url = "http://127.0.0.1:1234"  # an OpenAI-compatible server; omitted: LM Studio on :1234, then llama-server on :8080 and :8085
 # power = "battery_pauses"  # or "always" to use the local model on battery too
 # sandbox = "required"  # otherwise inherits the OpenCode setting
-tiers = ["light"]
 # weight = 2
 
 [codex]
@@ -107,7 +100,6 @@ tiers = ["light"]
 # args = []
 # workspace = "shared"
 # sandbox = "required"
-tiers = ["light", "medium", "heavy"]
 # enabled = true
 # weight = 2
 
@@ -117,7 +109,6 @@ tiers = ["light", "medium", "heavy"]
 # args = []
 # workspace = "shared"
 # sandbox = "required"
-tiers = ["light", "medium", "heavy"]
 # enabled = true
 # weight = 1
 
@@ -127,79 +118,9 @@ tiers = ["light", "medium", "heavy"]
 # args = []
 # workspace = "shared"
 # sandbox = "required"
-tiers = ["heavy"]
 # enabled = true
 # weight = 1
 "#;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier {
-    Light,
-    Medium,
-    Heavy,
-}
-
-impl FromStr for Tier {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "light" | "junior" => Ok(Self::Light),
-            "medium" => Ok(Self::Medium),
-            "heavy" | "senior" => Ok(Self::Heavy),
-            _ => bail!("tier must be light, medium, or heavy"),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Tier {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-impl Tier {
-    pub const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Heavy];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Light => "light",
-            Self::Medium => "medium",
-            Self::Heavy => "heavy",
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        self.as_str()
-    }
-}
-
-pub fn infer_tier(task: &str) -> Tier {
-    let lower = task.to_lowercase();
-    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-    if words.iter().any(|word| {
-        matches!(
-            *word,
-            "design"
-                | "architecture"
-                | "architectural"
-                | "deadlock"
-                | "deadlocks"
-                | "security"
-                | "unclear"
-                | "ambiguous"
-                | "ambiguity"
-        )
-    }) || words.contains(&"debug") && words.contains(&"race")
-        || words.windows(2).any(|pair| pair == ["race", "condition"])
-    {
-        Tier::Heavy
-    } else {
-        Tier::Light
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -265,7 +186,6 @@ struct Strength {
     config_dir: Option<PathBuf>,
     limits: BTreeMap<String, u8>,
     label: Option<String>,
-    tiers: Vec<Tier>,
     routes: Vec<String>,
     enabled: bool,
     /// Named by routing.toml, or a built-in when the file has no tables.
@@ -300,20 +220,19 @@ pub struct Settings(BTreeMap<String, Strength>);
 
 impl Default for Settings {
     fn default() -> Self {
-        use Tier::{Heavy, Light};
         Self(
             [
-                ("opencode", vec![Light], 3),
-                ("copilot", vec![Light], 2),
-                ("cursor", vec![Light], 1),
-                ("devin", vec![Light], 1),
-                ("local", vec![Light], 2),
-                ("codex", Tier::ALL.to_vec(), 2),
-                ("agy", Tier::ALL.to_vec(), 1),
-                ("claude", vec![Heavy], 1),
+                ("opencode", 3),
+                ("copilot", 2),
+                ("cursor", 1),
+                ("devin", 1),
+                ("local", 2),
+                ("codex", 2),
+                ("agy", 1),
+                ("claude", 1),
             ]
             .into_iter()
-            .map(|(name, tiers, weight)| {
+            .map(|(name, weight)| {
                 (
                     name.into(),
                     Strength {
@@ -322,7 +241,6 @@ impl Default for Settings {
                         config_dir: None,
                         limits: BTreeMap::new(),
                         label: None,
-                        tiers,
                         routes: Vec::new(),
                         enabled: true,
                         listed: true,
@@ -370,9 +288,9 @@ impl Settings {
     }
 
     /// The routing defaults or configured values used to rank an agent.
-    pub fn ranking(&self, agent: &str) -> Option<(&[Tier], bool, i64)> {
+    pub fn ranking(&self, agent: &str) -> Option<(bool, i64)> {
         let entry = self.0.get(agent)?;
-        Some((&entry.tiers, entry.enabled, entry.weight))
+        Some((entry.enabled, entry.weight))
     }
 
     /// Whether the room lists the agent and has it enabled.
@@ -832,8 +750,9 @@ impl Settings {
                         "icon must be nonempty and contain no control characters"
                     );
                 }
-                // Older routing.toml files hold `model`; ignore it so they still load.
+                // Older routing.toml files hold `model` and `tiers`; ignore them so they still load.
                 let _ = table.remove("model");
+                let _ = table.remove("tiers");
                 if table.get("models").and_then(toml::Value::as_str) != Some("any") {
                     strength.models = field::<Vec<String>>(&mut table, "models")?;
                 } else {
@@ -877,11 +796,6 @@ impl Settings {
                 }
                 strength.conversation_on_limit = parsed(&mut table, "conversation_on_limit")?
                     .unwrap_or(strength.conversation_on_limit);
-                if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
-                    strength.tiers = tiers;
-                } else {
-                    strength.tiers = Tier::ALL.to_vec();
-                }
                 if let Some(routes) = field::<Vec<String>>(&mut table, "routes")
                     .context("routes must be an array of strings")?
                 {
@@ -1351,7 +1265,6 @@ fn candidate_defaults(
 /// accounts of one service, the earlier one (the primary first) wins.
 pub fn route(
     task: &str,
-    tier: Option<Tier>,
     kind: Option<&str>,
     quotas: &[Quota],
     settings: &Settings,
@@ -1363,9 +1276,6 @@ pub fn route(
     if let Some(kind) = kind {
         ensure!(valid_kind(kind), "invalid kind {kind:?}");
     }
-    // A kind picks agents by the user's `routes` lists, so the inferred tier does not narrow it; an explicit tier still does.
-    let tier_filter = tier.or_else(|| kind.is_none().then(|| infer_tier(task)));
-    let tier = tier_filter.unwrap_or_else(|| infer_tier(task));
     let large = is_large_task(task);
     let mut limited = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -1375,7 +1285,6 @@ pub fn route(
         .filter_map(|(position, quota)| {
             let strength = settings.0.get(&quota.agent)?;
             if !strength.enabled
-                || tier_filter.is_some_and(|tier| !strength.tiers.contains(&tier))
                 || kind.is_some_and(|kind| !strength.routes.iter().any(|route| route == kind))
             {
                 return None;
@@ -1507,7 +1416,7 @@ pub fn route(
             }
             bail!("no agent lists routes = [\"{kind}\"]; add it to an agent in routing.toml");
         }
-        bail!("no eligible installed adapter for a {} task", tier.as_str());
+        bail!("no eligible installed adapter for this task");
     };
     let details = if chosen.free {
         if chosen.agent == "local" {
@@ -1518,11 +1427,8 @@ pub fn route(
     } else {
         chosen.headroom_description()
     };
-    let what = kind.map_or_else(
-        || format!("{} task", tier.as_str()),
-        |kind| format!("{kind} work"),
-    );
-    let mut reason = format!("{}: {what}, {details}", chosen.agent);
+    let what = kind.map_or_else(String::new, |kind| format!("{kind} work, "));
+    let mut reason = format!("{}: {what}{details}", chosen.agent);
     if let (true, Some(pace)) = (chosen.preferred, chosen.pace_credits_per_day) {
         reason.push_str(&format!(
             "; large task and pace {pace:.1} credits/day is above {:.1}",
@@ -1659,15 +1565,9 @@ sandbox = "required"
 
     #[test]
     fn no_installed_agents_are_reported_with_installation_guidance() {
-        let error = route(
-            "task",
-            None,
-            None,
-            &[],
-            &Settings::default(),
-            Utc::now(),
-            || false,
-        )
+        let error = route("task", None, &[], &Settings::default(), Utc::now(), || {
+            false
+        })
         .unwrap_err();
         assert_eq!(error.to_string(), NO_AGENTS_INSTALLED);
     }
@@ -1760,7 +1660,7 @@ sandbox = "required"
         )?;
         let policy = RoomPolicy::load(dir.path())?;
         let settings = Settings::parse(
-            "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[claude]\nrole = 'senior'",
+            "[opencode]\nworkspace = 'exclusive'\n[codex]\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[claude]\nrole = 'senior'",
         )?;
         assert_eq!(
             settings.workspace_access("codex", &policy),
@@ -1835,22 +1735,11 @@ effort = "max"
     }
 
     #[test]
-    fn parses_legacy_tier_names() -> Result<()> {
-        assert_eq!("junior".parse::<Tier>()?, Tier::Light);
-        assert_eq!("senior".parse::<Tier>()?, Tier::Heavy);
-
-        let settings = Settings::parse("[codex]\ntiers = ['junior', 'senior']")?;
-        assert_eq!(settings.0["codex"].tiers, [Tier::Light, Tier::Heavy]);
-        assert!(!settings.0["codex"].tiers.contains(&Tier::Medium));
-        Ok(())
-    }
-
-    #[test]
-    fn routes_medium_tasks_to_a_medium_only_agent() -> Result<()> {
+    fn old_tier_lists_load_and_narrow_nothing() -> Result<()> {
         let settings = Settings::parse(
-            "[opencode]\ntiers = ['medium']\n[codex]\nweight = 1\n[agy]\nweight = 10\ntiers = ['light', 'heavy']",
+            "[opencode]\ntiers = ['medium']\n[codex]\ntiers = ['junior', 'none such']\n[claude]\ntiers = 3",
         )?;
-        let quotas = ["opencode", "codex", "agy"].map(|agent| Quota {
+        let quotas = ["opencode", "codex", "claude"].map(|agent| Quota {
             agent: agent.into(),
             windows: Vec::new(),
             limits: Limits::default(),
@@ -1858,8 +1747,7 @@ effort = "max"
             error: None,
         });
         let decision = route(
-            "Update the storage layer",
-            Some(Tier::Medium),
+            "Design a cache",
             None,
             &quotas,
             &settings,
@@ -1867,37 +1755,13 @@ effort = "max"
             || true,
         )?;
         assert_eq!(decision.agent, "opencode");
-        assert!(decision.reason.starts_with("opencode: medium task"));
-        assert_eq!(settings.0["codex"].tiers, Tier::ALL);
-        assert_eq!(decision.ranked.len(), 2);
-        assert_eq!(decision.ranked[1].agent, "codex");
+        assert_eq!(decision.ranked.len(), 3);
         Ok(())
     }
 
     #[test]
-    fn infers_tiers_from_words_and_phrases() {
-        for task in [
-            "Design a storage layer",
-            "Evaluate the ARCHITECTURE",
-            "Debug a thread race",
-            "Fix the deadlock",
-            "Review security",
-            "The requirements are unclear",
-            "Resolve ambiguous behavior",
-        ] {
-            assert_eq!(infer_tier(task), Tier::Heavy, "{task}");
-        }
-        assert_eq!(
-            infer_tier("Rename designations and format files"),
-            Tier::Light
-        );
-    }
-
-    #[test]
     fn ranks_with_weight_headroom_and_exhaustion() -> Result<()> {
-        let settings = Settings::parse(
-            "[agy]\nweight = 2\n[claude]\nweight = 10\ntiers = ['light', 'medium', 'heavy']",
-        )?;
+        let settings = Settings::parse("[agy]\nweight = 2\n[claude]\nweight = 10")?;
         let now = DateTime::from_timestamp_secs(0).unwrap();
         let window = |name: &str, used, seconds| Window {
             name: name.into(),
@@ -1936,7 +1800,7 @@ effort = "max"
             ),
         ];
         // OpenCode reports `plan = "free"` for any model; only a `-free` model is free.
-        let paid = route("Format files", None, None, &quotas, &settings, now, || true)?;
+        let paid = route("Format files", None, &quotas, &settings, now, || true)?;
         let opencode = paid.ranked.iter().find(|c| c.agent == "opencode").unwrap();
         assert!(!opencode.free);
         assert!(!paid.reason.contains("unlimited"), "{}", paid.reason);
@@ -1956,29 +1820,11 @@ effort = "max"
             ]
         );
 
-        let decision = route(
-            "Format files",
-            Some(Tier::Heavy),
-            None,
-            &quotas,
-            &settings,
-            now,
-            || true,
-        )?;
-        assert_eq!(decision.agent, "codex");
-        assert!(decision.reason.contains("35.0%/day"));
         quotas[2].windows[0].used = Reading::Exact(95.0);
-        let decision = route(
-            "Design a cache",
-            None,
-            None,
-            &quotas,
-            &settings,
-            now,
-            || true,
-        )?;
-        assert_eq!(decision.agent, "agy");
-        assert_eq!(decision.ranked.len(), 1);
+        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
+        assert_eq!(decision.agent, "opencode");
+        let agents: Vec<_> = decision.ranked.iter().map(|c| c.agent.as_str()).collect();
+        assert_eq!(agents, ["opencode", "agy"]);
 
         // A paid agent whose quota was never read ranks after one with known headroom, at equal weight.
         let settings = Settings::parse("[agy]\nweight = 1\n[claude]\nweight = 1")?;
@@ -1990,15 +1836,7 @@ effort = "max"
                 None,
             ),
         ];
-        let decision = route(
-            "Design a cache",
-            None,
-            None,
-            &quotas,
-            &settings,
-            now,
-            || true,
-        )?;
+        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "agy");
         assert!(
             decision.ranked[1]
@@ -2038,11 +1876,8 @@ effort = "max"
             quota("claude", Reading::Range(20.0, 80.0), 30),
             quota("codex", Reading::Exact(40.0), 60),
         ];
-        let pick = |quotas: &[Quota]| {
-            route("Design a cache", None, None, quotas, &settings, now, || {
-                true
-            })
-        };
+        let pick =
+            |quotas: &[Quota]| route("Design a cache", None, quotas, &settings, now, || true);
         let decision = pick(&quotas)?;
         assert_eq!(decision.agent, "codex");
         assert!(
@@ -2085,7 +1920,6 @@ effort = "max"
             let decision = route(
                 task,
                 None,
-                None,
                 &[opencode.clone(), quota],
                 &settings,
                 now,
@@ -2098,7 +1932,6 @@ effort = "max"
         assert_eq!(ranking(rich.clone(), &large)?, ["copilot", "opencode"]);
         let decision = route(
             &large,
-            None,
             None,
             &[opencode.clone(), rich.clone()],
             &settings,
@@ -2169,16 +2002,8 @@ effort = "max"
         };
         let pick = |order: &[&str]| {
             let quotas: Vec<_> = order.iter().map(|agent| quota(agent)).collect();
-            route(
-                "Design a cache",
-                Some(Tier::Heavy),
-                None,
-                &quotas,
-                &settings,
-                now,
-                || true,
-            )
-            .map(|decision| decision.agent)
+            route("Design a cache", None, &quotas, &settings, now, || true)
+                .map(|decision| decision.agent)
         };
         // The input order is the user's preference (primary first); it only breaks ties.
         assert_eq!(pick(&["claude", "claude2"])?, "claude");
@@ -2189,7 +2014,7 @@ effort = "max"
     #[test]
     fn routes_a_kind_only_to_agents_that_list_it() -> Result<()> {
         let settings = Settings::parse(
-            "[opencode]\nroutes = ['review', 'explain']\nweight = 1\ntiers = ['light']\n[codex]\nroutes = ['review']\nweight = 5\ntiers = ['heavy']\n[agy]\nweight = 9",
+            "[opencode]\nroutes = ['review', 'explain']\nweight = 1\n[codex]\nroutes = ['review']\nweight = 5\n[agy]\nweight = 9",
         )?;
         assert_eq!(settings.routes("opencode"), ["review", "explain"]);
         assert!(settings.routes("agy").is_empty());
@@ -2211,34 +2036,30 @@ effort = "max"
                 error: None,
             },
         ];
-        let go = |task, tier, kind| route(task, tier, kind, &quotas, &settings, now, || true);
-        // The kind ignores the inferred tier: a heavy-sounding review still reaches opencode, but weight orders them.
-        let decision = go("Design a cache", None, Some("review"))?;
+        let go = |task, kind| route(task, kind, &quotas, &settings, now, || true);
+        // Only the agents listing the kind are ranked, by weight.
+        let decision = go("Design a cache", Some("review"))?;
         let agents: Vec<_> = decision.ranked.iter().map(|c| c.agent.as_str()).collect();
         assert_eq!(agents, ["codex", "opencode"]);
         assert!(decision.reason.starts_with("codex: review work"));
-        let decision = go("Format files", None, Some("explain"))?;
+        let decision = go("Format files", Some("explain"))?;
         assert_eq!(decision.agent, "opencode");
-        // An explicit tier still narrows the kind.
-        let decision = go("Format files", Some(Tier::Light), Some("review"))?;
-        assert_eq!(decision.agent, "opencode");
-        assert_eq!(decision.ranked.len(), 1);
         // Without a kind every agent stays eligible and `routes` has no effect.
-        let decision = go("Format files", Some(Tier::Light), None)?;
+        let decision = go("Format files", None)?;
         assert!(decision.ranked.iter().any(|c| c.agent == "agy"));
         // A kind nobody lists is an error that names the fix.
-        let error = go("Format files", None, Some("comment")).unwrap_err();
+        let error = go("Format files", Some("comment")).unwrap_err();
         assert!(
             error.to_string().contains("routes = [\"comment\"]"),
             "{error}"
         );
-        assert!(go("x", None, Some("Bad Kind")).is_err());
+        assert!(go("x", Some("Bad Kind")).is_err());
         Ok(())
     }
 
     #[test]
     fn a_configured_kind_reports_unavailable_agents_without_suggesting_a_new_route() -> Result<()> {
-        let settings = Settings::parse("[local]\nroutes = ['review']\ntiers = ['light']")?;
+        let settings = Settings::parse("[local]\nroutes = ['review']")?;
         let mut quota = Quota {
             agent: "local".into(),
             windows: Vec::new(),
@@ -2247,10 +2068,9 @@ effort = "max"
             error: None,
         };
         let now = DateTime::from_timestamp_secs(0).unwrap();
-        let unavailable = |quota: &Quota, tier, local_available| {
+        let unavailable = |quota: &Quota, local_available| {
             route(
                 "Review the plan",
-                tier,
                 Some("review"),
                 std::slice::from_ref(quota),
                 &settings,
@@ -2260,8 +2080,7 @@ effort = "max"
             .unwrap_err()
             .to_string()
         };
-        let closed_power_gate = unavailable(&quota, None, false);
-        let wrong_tier = unavailable(&quota, Some(Tier::Heavy), true);
+        let closed_power_gate = unavailable(&quota, false);
         quota.windows.push(Window {
             name: "5 h".into(),
             used: Reading::Exact(90.0),
@@ -2269,8 +2088,8 @@ effort = "max"
             read_at: None,
             credits: None,
         });
-        let quota_threshold = unavailable(&quota, None, true);
-        for error in [closed_power_gate, wrong_tier, quota_threshold] {
+        let quota_threshold = unavailable(&quota, true);
+        for error in [closed_power_gate, quota_threshold] {
             assert_eq!(error, "no eligible installed agent for kind \"review\"");
         }
         Ok(())
@@ -2319,10 +2138,10 @@ effort = "max"
         ];
         let settings = Settings::default();
         let now = "2026-12-02T12:00:00Z".parse()?;
-        let decision = route("format", None, None, &quotas, &settings, now, || false)?;
+        let decision = route("format", None, &quotas, &settings, now, || false)?;
         assert_eq!(decision.agent, "opencode");
         assert_eq!(decision.ranked.len(), 1);
-        let decision = route("format", None, None, &quotas, &settings, now, || true)?;
+        let decision = route("format", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert_eq!(decision.ranked[1].agent, "local");
         assert!(decision.ranked[1].free);
@@ -2365,7 +2184,6 @@ model = 'example/claude' # Legacy key, ignored
         assert!(!settings.0["opencode"].enabled);
         assert_eq!(settings.default_model("claude", &general), None);
         assert_eq!(settings.0["claude"].weight, 5);
-        assert_eq!(settings.0["claude"].tiers, [Tier::Light, Tier::Heavy]);
         // A file with tables lists only those; an unnamed agent otherwise keeps its defaults.
         assert!(!settings.lists("codex"));
         let mut unlisted = Settings::default().0["codex"].clone();
@@ -2422,15 +2240,7 @@ model = 'example/claude' # Legacy key, ignored
         let settings = Settings::parse("[agy]\nweight = 5\n[codex]\nweight = 1")?;
 
         // An omitted model falls back to the lowest family (5 h Claude at 92%): agy is skipped.
-        let decision = route(
-            "Design a cache",
-            None,
-            None,
-            &quotas,
-            &settings,
-            now,
-            || true,
-        )?;
+        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "codex");
         Ok(())
     }
