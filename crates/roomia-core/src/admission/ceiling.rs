@@ -140,6 +140,7 @@ impl Ceiling {
     }
 }
 
+#[cfg(unix)]
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
