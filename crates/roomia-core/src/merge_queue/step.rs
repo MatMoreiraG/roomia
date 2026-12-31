@@ -48,6 +48,7 @@ pub(super) enum Tested {
     Ran {
         run: TestOutcome,
         sandboxed: bool,
+        timeout: Duration,
     },
 }
 
@@ -255,58 +256,32 @@ impl Step<'_> {
         )
     }
 
+    fn progress(&self) -> GateProgress<'_> {
+        GateProgress {
+            room: self.room,
+            log: self.log,
+            cancel: self.cancel,
+            partners: &self.partners,
+        }
+    }
+
     pub(super) fn phase(&self, phase: &str) {
-        let jobs = Jobs::new(self.room);
-        for id in self.ids() {
-            let _ = jobs.set_phase(id, phase);
-        }
-    }
-
-    /// Records the stage times of a gate command on the jobs it tests. A job without a record
-    /// has none.
-    fn command_started(&self, cmd: &TestCmd, admitted: bool) {
-        let jobs = Jobs::new(self.room);
-        for id in self.ids() {
-            let _ = jobs.record_test_command_started(id, &cmd.folder, &cmd.command, admitted);
-        }
-    }
-
-    fn command_finished(&self, cmd: &TestCmd) {
-        let jobs = Jobs::new(self.room);
-        for id in self.ids() {
-            let _ = jobs.record_test_command_finished(id, &cmd.folder, &cmd.command);
-        }
+        self.progress().phase(phase);
     }
 
     /// The job and those it is in a batch with, in queue order.
     pub(super) fn ids(&self) -> Vec<&str> {
-        let partners = self.partners.iter().map(|partner| &*partner.entry.id);
-        std::iter::once(&*self.entry.id).chain(partners).collect()
+        self.progress().ids().collect()
     }
 
     /// Adds a line to the merge log of the job, and of those it is in a batch with.
     pub(super) fn line(&self, text: impl AsRef<str>) {
-        let text = text.as_ref();
-        self.log.line(text);
-        for partner in &self.partners {
-            partner.log.line(text);
-        }
-    }
-
-    fn raw(&self, text: &str) {
-        self.log.raw(text);
-        for partner in &self.partners {
-            partner.log.raw(text);
-        }
+        self.progress().line(text.as_ref());
     }
 
     /// The job was cancelled, or one it is in a batch with was, or left the queue.
     pub(super) fn stopped(&self) -> bool {
-        self.cancel.requested()
-            || self
-                .partners
-                .iter()
-                .any(|partner| partner.cancel(self.room).requested() || !partner.path.exists())
+        self.progress().stopped()
     }
 
     /// The paths changed by the job, and by those it is in a batch with.
@@ -323,7 +298,7 @@ impl Step<'_> {
     }
 
     pub(super) fn test(&self, policy: &RoomPolicy, sha: &str) -> Result<Tested> {
-        let unverified = |reason: &str| {
+        let make_unverified = |reason: &str| {
             if self.entry.must_test {
                 Tested::Unavailable(format!(
                     "{reason}; the job needs a verified gate after the batch failed; nothing landed"
@@ -332,22 +307,31 @@ impl Step<'_> {
                 Tested::Unverified(format!("{reason}; landed without tests"))
             }
         };
-        if policy.tests.command.trim().is_empty() && policy.tests.folders.is_empty() {
-            return Ok(unverified("no test command is configured in [tests]"));
-        }
-        let changed = self.changed_paths()?;
-        if policy.merge.skip_docs_tests
-            && !self.entry.must_test
-            && self
-                .pending
-                .worktree
-                .candidate_documentation_only(&changed, sha)?
+        let mut no_normal = None;
+        let changed = if policy.tests.command.trim().is_empty() && policy.tests.folders.is_empty() {
+            no_normal = Some(make_unverified("no test command is configured in [tests]"));
+            Vec::new()
+        } else {
+            let changed = self.changed_paths()?;
+            if policy.merge.skip_docs_tests
+                && !self.entry.must_test
+                && self
+                    .pending
+                    .worktree
+                    .candidate_documentation_only(&changed, sha)?
+            {
+                no_normal = Some(Tested::Unverified(DOCUMENTATION_ONLY.into()));
+            }
+            changed
+        };
+        if policy.tests.quick.is_empty()
+            && let Some(outcome) = no_normal
         {
-            return Ok(Tested::Unverified(DOCUMENTATION_ONLY.into()));
+            return Ok(outcome);
         }
         if !trust::is_trusted(self.room)? {
             if self.entry.must_test {
-                return Ok(unverified(&format!(
+                return Ok(make_unverified(&format!(
                     "the workspace is not trusted. {}",
                     trust::notice(self.room)
                 )));
@@ -363,15 +347,115 @@ impl Step<'_> {
         for line in checkout.prune_build(workspace::build_cache::INTEGRATION_BUILD_CAP) {
             self.line(line);
         }
-        let (cmds, closure_note, covered) =
-            test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
+        let (cmds, closure_note, covered) = if no_normal.is_none() {
+            test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed)
+        } else {
+            Default::default()
+        };
         if cmds.is_empty() {
-            return Ok(unverified(
-                "no test command is configured in [tests] for the changed paths",
-            ));
+            no_normal.get_or_insert_with(|| {
+                make_unverified("no test command is configured in [tests] for the changed paths")
+            });
         }
+        if policy.tests.quick.is_empty()
+            && let Some(outcome) = no_normal
+        {
+            return Ok(outcome);
+        }
+        let plan = test_runner::CommandPlan {
+            quick: &policy.tests.quick,
+            normal: &cmds,
+            quick_timeout: policy.tests.quick_timeout,
+            defer_unavailable: false,
+        };
+        let mut tested = self.progress().run(
+            policy,
+            checkout.path(),
+            sha,
+            plan,
+            closure_note.as_deref(),
+            &covered,
+        );
+        if let Tested::Ran { run, .. } = &mut tested {
+            run.covered = covered;
+            if run.is_passed()
+                && let Some(outcome) = no_normal
+            {
+                return Ok(outcome);
+            }
+        }
+        Ok(tested)
+    }
+
+    /// The outcome fields that come from the test step.
+    pub(super) fn tested(
+        &self,
+        state: MergeState,
+        reason: String,
+        tested: &Tested,
+        policy: &RoomPolicy,
+    ) -> MergeOutcome {
+        test_outcome(state, reason, tested, policy)
+    }
+}
+
+/// Test progress shared by a job's pre-queue run and a candidate's gate.
+struct GateProgress<'a> {
+    room: &'a Room,
+    log: &'a MergeLog,
+    cancel: &'a Cancel<'a>,
+    partners: &'a [Partner],
+}
+
+impl<'a> GateProgress<'a> {
+    fn ids(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        std::iter::once(self.cancel.id).chain(
+            self.partners
+                .iter()
+                .map(|partner| partner.entry.id.as_str()),
+        )
+    }
+
+    fn phase(&self, phase: &str) {
+        let jobs = Jobs::new(self.room);
+        for id in self.ids() {
+            let _ = jobs.set_phase(id, phase);
+        }
+    }
+
+    fn line(&self, text: &str) {
+        self.log.line(text);
+        for partner in self.partners {
+            partner.log.line(text);
+        }
+    }
+
+    fn raw(&self, text: &str) {
+        self.log.raw(text);
+        for partner in self.partners {
+            partner.log.raw(text);
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.requested()
+            || self
+                .partners
+                .iter()
+                .any(|partner| partner.cancel(self.room).requested() || !partner.path.exists())
+    }
+
+    fn run(
+        &self,
+        policy: &RoomPolicy,
+        checkout: &Path,
+        subject: &str,
+        plan: test_runner::CommandPlan<'_>,
+        closure_note: Option<&str>,
+        covered: &[CoveredCmd],
+    ) -> Tested {
         let sandbox = if policy.merge.sandbox_tests {
-            match platform::test_sandbox(self.room, checkout.path()) {
+            match platform::test_sandbox(self.room, checkout) {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
                     let reason = format!(
@@ -379,26 +463,44 @@ impl Step<'_> {
                          parked and nothing landed. Fix the sandbox and run `roomia merge retry`"
                     );
                     self.line(&reason);
-                    return Ok(Tested::Unavailable(reason));
+                    return Tested::Unavailable(reason);
                 }
             }
         } else {
             None
         };
-        self.line(format!(
-            "testing {sha} in {} ({} command{}, sandbox {}{})",
-            checkout.path().display(),
-            cmds.len(),
-            if cmds.len() == 1 { "" } else { "s" },
+        let quick_count = plan.quick.len();
+        let count = quick_count + plan.normal.len();
+        let quick_note = if quick_count == 0 {
+            String::new()
+        } else {
+            format!("; {quick_count} quick")
+        };
+        self.line(&format!(
+            "testing {subject} in {} ({count} command{}, sandbox {}{quick_note}{})",
+            checkout.display(),
+            if count == 1 { "" } else { "s" },
             if sandbox.is_some() { "on" } else { "off" },
             closure_note
                 .map(|note| format!("; {note}"))
                 .unwrap_or_default(),
         ));
-        for skipped in &covered {
-            self.line(skipped.line());
+        for skipped in covered {
+            self.line(&skipped.line());
         }
-        let admission = policy.admission.gate(self.room.path());
+        let admission = policy.admission.gate(self.room.path()).map(|gate| {
+            if plan.defer_unavailable {
+                // The pre-queue run has its own slots, memory wait and CPU share.
+                admission::Gate {
+                    dir: self.room.path().join("quick-admission"),
+                    max_parallel: 2,
+                    yields: true,
+                    ..gate
+                }
+            } else {
+                gate
+            }
+        });
         if let Some(gate) = &admission {
             self.hold_gate_for_memory(gate);
         }
@@ -412,9 +514,11 @@ impl Step<'_> {
             admission,
             gate_test_threads: policy.merge.gate_test_threads,
         };
-        let mut run = test_runner::run_with_progress(
-            checkout.path(),
-            &cmds,
+        let jobs = Jobs::new(self.room);
+        let quick_timeout = plan.quick_timeout;
+        let run = test_runner::run_plan(
+            checkout,
+            plan,
             &opts,
             sandbox
                 .as_ref()
@@ -422,19 +526,29 @@ impl Step<'_> {
             || self.stopped(),
             |cmd| {
                 self.phase(&testing_phase(cmd));
-                self.command_started(cmd, opts.admission.is_some());
+                for id in self.ids() {
+                    let _ = jobs.record_test_command_started(
+                        id,
+                        &cmd.folder,
+                        &cmd.command,
+                        opts.admission.is_some(),
+                    );
+                }
             },
-            |cmd| self.command_finished(cmd),
+            |cmd| {
+                for id in self.ids() {
+                    let _ = jobs.record_test_command_finished(id, &cmd.folder, &cmd.command);
+                }
+            },
             |reason| self.phase(reason),
         );
-        run.covered = covered;
         self.phase("merging");
         for command in &run.commands {
             if let Some(first) = &command.first_failure {
                 self.line("first run failed:");
                 self.raw(first);
             }
-            self.line(format!(
+            self.line(&format!(
                 "$ {} (in {}): {}{}{}{}",
                 command.command,
                 display_folder(&command.folder),
@@ -452,14 +566,25 @@ impl Step<'_> {
             ));
             self.raw(&command.excerpt);
         }
-        Ok(Tested::Ran {
+        let timeout = if run
+            .commands
+            .iter()
+            .take(quick_count)
+            .any(|command| command.timed_out)
+        {
+            quick_timeout
+        } else {
+            opts.timeout
+        };
+        Tested::Ran {
             sandboxed: sandbox.is_some()
                 && run
                     .commands
                     .iter()
-                    .any(|command| command.state != TestState::Skipped),
+                    .any(|command| command.state != TestState::Skipped || command.status.is_some()),
             run,
-        })
+            timeout,
+        }
     }
 
     /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
@@ -490,73 +615,144 @@ impl Step<'_> {
             thread::sleep(MEM_HOLD_SLEEP);
         }
     }
+}
 
-    /// The outcome fields that come from the test step.
-    pub(super) fn tested(
-        &self,
-        state: MergeState,
-        reason: String,
-        tested: &Tested,
-        policy: &RoomPolicy,
-    ) -> MergeOutcome {
-        let mut outcome = MergeOutcome::new(state, reason);
-        if let Tested::Ran { run, sandboxed } = tested {
-            if policy.check.enabled && !run.out_of_memory() && !run.killed() {
-                outcome.check = Some(check::from_outcome(
-                    run,
-                    policy.check.error_lines,
-                    policy.merge.test_timeout,
-                ));
-            }
-            outcome.sandboxed = *sandboxed;
-            outcome.skipped.clone_from(&run.covered);
-            outcome.tests = run
-                .commands
-                .iter()
-                .map(|command| TestSummary {
-                    folder: command.folder.clone(),
-                    command: command.command.clone(),
-                    state: state_name(command.state).into(),
-                    exit: command.status,
-                    retried: command.retried,
-                    counts: command.counts.map(|counts| counts.to_string()),
-                    reason: command.skip_reason.clone(),
-                })
-                .collect();
-            outcome.counts = run.counts.map(|counts| counts.to_string());
-            outcome.passed_on_retry = run.is_passed() && run.state == TestState::PassedOnRetry;
-            if !run.is_passed() {
-                let failing = run
-                    .commands
-                    .iter()
-                    .filter(|command| {
-                        !matches!(
-                            command.state,
-                            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
-                        )
-                    })
-                    .map(|command| command.excerpt.trim_end())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let (excerpt, truncated) = excerpt(&failing, policy.merge.excerpt_lines);
-                outcome.excerpt = excerpt;
-                outcome.excerpt_truncated = truncated;
-            }
-            outcome.tests_run = run
-                .commands
-                .iter()
-                .filter(|command| command.state != TestState::Skipped)
-                .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
-                .sum();
-        } else if matches!(tested, Tested::Unverified(_) | Tested::Unavailable(_)) {
-            outcome.tests_run = Some(0);
-        }
-        if outcome.tests_run == Some(0) {
-            outcome.say_no_tests_ran();
-        }
-        outcome
+/// Tests the sealed job without taking a queue entry or an integration checkout.
+pub(super) fn quick_before_queue(
+    room: &Room,
+    pending: &PendingMerge,
+    log: &MergeLog,
+    cancel: &Cancel<'_>,
+    policy: &RoomPolicy,
+) -> Result<Option<MergeOutcome>> {
+    let cancelled = "cancelled during quick checks before queuing; nothing landed";
+    let progress = GateProgress {
+        room,
+        log,
+        cancel,
+        partners: &[],
+    };
+    if progress.stopped() {
+        return Ok(Some(MergeOutcome::new(MergeState::Cancelled, cancelled)));
     }
+    if !trust::is_trusted(room)? {
+        return Ok(None);
+    }
+    let worktree = &pending.worktree;
+    ensure!(
+        worktree.sealed_head()? == pending.head,
+        "the sealed job checkout changed before quick checks"
+    );
+    progress.phase("quick checks before queuing");
+    let tested = progress.run(
+        policy,
+        &worktree.path,
+        &format!("job checkout {} before queuing", pending.head),
+        test_runner::CommandPlan {
+            quick: &policy.tests.quick,
+            normal: &[],
+            quick_timeout: policy.tests.quick_timeout,
+            defer_unavailable: true,
+        },
+        None,
+        &[],
+    );
+    if progress.stopped() {
+        return Ok(Some(test_outcome(
+            MergeState::Cancelled,
+            cancelled.into(),
+            &tested,
+            policy,
+        )));
+    }
+    let (state, reason) = match &tested {
+        Tested::Unavailable(reason) => (MergeState::Parked, reason.clone()),
+        Tested::Ran { run, .. } if run.state == TestState::Failed => (
+            MergeState::TestsFailed,
+            out_of_memory_reason(run, cancel.id).unwrap_or_else(|| {
+                if run.killed() {
+                    "a quick check was killed by SIGKILL on the job checkout; nothing landed".into()
+                } else {
+                    "a quick check failed on the job checkout; nothing landed".into()
+                }
+            }),
+        ),
+        _ => {
+            ensure!(
+                worktree.sealed_head()? == pending.head,
+                "the sealed job checkout changed during quick checks"
+            );
+            return Ok(None);
+        }
+    };
+    Ok(Some(test_outcome(state, reason, &tested, policy)))
+}
+
+/// The outcome fields that come from a test run.
+fn test_outcome(
+    state: MergeState,
+    reason: String,
+    tested: &Tested,
+    policy: &RoomPolicy,
+) -> MergeOutcome {
+    let mut outcome = MergeOutcome::new(state, reason);
+    if let Tested::Ran {
+        run,
+        sandboxed,
+        timeout,
+    } = tested
+    {
+        if policy.check.enabled && !run.out_of_memory() && !run.killed() {
+            outcome.check = Some(check::from_outcome(run, policy.check.error_lines, *timeout));
+        }
+        outcome.sandboxed = *sandboxed;
+        outcome.skipped.clone_from(&run.covered);
+        outcome.tests = run
+            .commands
+            .iter()
+            .map(|command| TestSummary {
+                folder: command.folder.clone(),
+                command: command.command.clone(),
+                state: state_name(command.state).into(),
+                exit: command.status,
+                retried: command.retried,
+                counts: command.counts.map(|counts| counts.to_string()),
+                reason: command.skip_reason.clone(),
+            })
+            .collect();
+        outcome.counts = run.counts.map(|counts| counts.to_string());
+        outcome.passed_on_retry = run.is_passed() && run.state == TestState::PassedOnRetry;
+        if !run.is_passed() {
+            let failing = run
+                .commands
+                .iter()
+                .filter(|command| {
+                    !matches!(
+                        command.state,
+                        TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+                    )
+                })
+                .map(|command| command.excerpt.trim_end())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (excerpt, truncated) = excerpt(&failing, policy.merge.excerpt_lines);
+            outcome.excerpt = excerpt;
+            outcome.excerpt_truncated = truncated;
+        }
+        outcome.tests_run = run
+            .commands
+            .iter()
+            .filter(|command| command.state != TestState::Skipped)
+            .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
+            .sum();
+    } else if matches!(tested, Tested::Unverified(_) | Tested::Unavailable(_)) {
+        outcome.tests_run = Some(0);
+    }
+    if outcome.tests_run == Some(0) {
+        outcome.say_no_tests_ran();
+    }
+    outcome
 }
 
 /// Copies the job's untracked deliverables to the room before the checkout can be cleaned,

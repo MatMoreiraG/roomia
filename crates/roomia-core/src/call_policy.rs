@@ -13,6 +13,7 @@ use crate::{
     adapter::{Config, Effort},
     platform::SandboxHome,
     profile::ROOM_TOML_TABLES,
+    test_runner::TestCmd,
     workspace::Access,
 };
 
@@ -807,12 +808,60 @@ impl MergePolicy {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TestPolicy {
     pub command: String,
     pub always: Vec<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub folders: BTreeMap<PathBuf, String>,
+    pub quick: Vec<TestCmd>,
+    pub quick_timeout: Duration,
+}
+
+impl Default for TestPolicy {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            always: Vec::new(),
+            env: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            quick: Vec::new(),
+            quick_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QuickEntry {
+    Command(String),
+    InFolder(QuickCommand),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuickCommand {
+    command: String,
+    folder: Option<String>,
+}
+
+impl QuickEntry {
+    fn into_command(self) -> Result<TestCmd> {
+        let (command, folder) = match self {
+            Self::Command(command) => (command, None),
+            Self::InFolder(entry) => (entry.command, entry.folder),
+        };
+        ensure!(
+            !command.trim().is_empty(),
+            "tests.quick command must not be empty"
+        );
+        let folder = folder
+            .map(|folder| relative_folder(&folder, "tests.quick folder"))
+            .transpose()?
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(TestCmd { folder, command })
+    }
 }
 
 impl TestPolicy {
@@ -830,6 +879,12 @@ impl TestPolicy {
             .into_iter()
             .map(|(folder, command)| Ok((relative_folder(&folder, "tests.folders")?, command)))
             .collect::<Result<_>>()?;
+        let quick: Vec<QuickEntry> = field(table, "quick")?.unwrap_or_default();
+        policy.quick = quick
+            .into_iter()
+            .map(QuickEntry::into_command)
+            .collect::<Result<_>>()?;
+        policy.quick_timeout = duration(table, "quick_timeout")?.unwrap_or(policy.quick_timeout);
         Ok(policy)
     }
 }
@@ -1748,6 +1803,51 @@ hide = [
         );
         let policy = RoomPolicy::parse("[tests]\nalways = [\".\"]")?;
         assert_eq!(policy.tests.always, [PathBuf::from(".")]);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_checks_accept_commands_and_optional_folders_in_order() -> Result<()> {
+        let defaults = RoomPolicy::parse("")?.tests;
+        assert!(defaults.quick.is_empty());
+        assert_eq!(defaults.quick_timeout, Duration::from_secs(120));
+
+        let tests = RoomPolicy::parse(
+            "[tests]\nquick_timeout = '2s'\nquick = [
+                'style', { command = 'platform', folder = 'app' }, { command = 'catalog' }
+            ]",
+        )?
+        .tests;
+        let commands: Vec<_> = tests
+            .quick
+            .iter()
+            .map(|cmd| (cmd.folder.as_path(), cmd.command.as_str()))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                (Path::new("."), "style"),
+                (Path::new("app"), "platform"),
+                (Path::new("."), "catalog"),
+            ]
+        );
+        assert_eq!(tests.quick_timeout, Duration::from_secs(2));
+        assert!(
+            RoomPolicy::parse("[tests]\nquick = []")?
+                .tests
+                .quick
+                .is_empty()
+        );
+        for invalid in [
+            "quick = 'style'",
+            "quick = [' ']",
+            "quick = [{ command = 'style', folder = '../outside' }]",
+            "quick = [{ command = 'style', folder = '/absolute' }]",
+            "quick = [{ command = 'style', unknown = true }]",
+            "quick_timeout = '0s'",
+        ] {
+            assert!(error(&format!("[tests]\n{invalid}")).contains("quick"));
+        }
         Ok(())
     }
 
