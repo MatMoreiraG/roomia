@@ -1663,16 +1663,6 @@ impl RenderOnce for ReadingColumn {
     }
 }
 
-pub fn load_earlier(ctx: &ChatCtx) -> impl IntoElement {
-    super::button(
-        ctx.theme,
-        "leader-load-earlier",
-        words::load_earlier(),
-        false,
-    )
-    .on_click(ctx.click(ChatEvent::LoadEarlier))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct ThemeSignature {
     text: Color,

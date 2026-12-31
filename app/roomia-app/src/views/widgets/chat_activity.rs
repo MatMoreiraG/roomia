@@ -9,8 +9,9 @@
 use std::{collections::HashSet, rc::Rc};
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement,
+    PathBuilder, PathStyle, SharedString, StatefulInteractiveElement, StrokeOptions, Styled,
+    Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 
 use super::{
@@ -56,9 +57,6 @@ mod words {
     pub fn op_deleted() -> &'static str {
         t("widget_activity.op.deleted", "deleted")
     }
-    pub fn no_timing() -> &'static str {
-        t("widget_activity.no_timing", "no timing observed")
-    }
 }
 
 /// What a click in the activity fold asks for. The owner of the view handles it.
@@ -97,52 +95,64 @@ pub fn activity_fold(
         div()
             .id(SharedString::from(format!("activity-fold-{}", block.id)))
             .flex()
+            .min_w_0()
             .items_center()
-            .gap(px(s.icon_gap))
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
+            .gap(px(5.))
             .rounded(px(theme.radii.button))
             .cursor_pointer()
             .text_size(px(s.text_small))
             .text_color(hsla(tone))
             .hover(|style| style.bg(hsla(c.hover)))
             .on_click(move |_, window, cx| emit(ActivityEvent::ToggleBlock(id.clone()), window, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .child(if expansion.block_open { "▾" } else { "▸" }),
-            )
-            .child(div().flex_none().child(block_glyph(block.status)))
+            .child(line_icon(SPARK, 15., c.purple))
+            // A finished fold needs no mark; the others keep one that does not rely on colour.
+            .when(block.status != ActivityStatus::Completed, |el| {
+                el.child(div().flex_none().child(block_glyph(block.status)))
+            })
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(SharedString::from(fold_label(block))),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(hsla(c.faint))
-                    .child(SharedString::from(match block.elapsed_display() {
-                        Some(elapsed) => elapsed,
-                        None => words::no_timing().to_owned(),
-                    })),
-            )
+            .when_some(block.elapsed_display(), |el, elapsed| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(hsla(c.faint))
+                        .child(SharedString::from(elapsed)),
+                )
+            })
+            .child(line_icon(
+                if expansion.block_open {
+                    CHEVRON_DOWN
+                } else {
+                    CHEVRON_RIGHT
+                },
+                13.,
+                tone,
+            ))
     };
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .child(head)
+        .when(expansion.block_open, |el| {
+            el.px(px(12.))
+                .py(px(6.))
+                .bg(hsla(c.quiet))
+                .border_l_2()
+                .border_color(hsla(c.accent_2))
+        })
+        // The row is only as wide as its content.
+        .child(div().flex().child(head))
         .when(expansion.block_open, |el| {
             el.child(
                 div()
-                    .pl(px(s.pad))
-                    .pt(px(s.pad_small))
+                    .pt(px(5.))
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
@@ -158,6 +168,57 @@ pub fn activity_fold(
             )
         })
         .into_any_element()
+}
+
+/// Strokes of the mockup's `spark` and `right` icons on a 24 unit box.
+type Strokes = &'static [&'static [(f32, f32)]];
+const SPARK: Strokes = &[
+    &[(18., 2.), (18., 8.)],
+    &[(15., 5.), (21., 5.)],
+    &[
+        (10., 4.),
+        (12., 11.),
+        (18., 13.),
+        (12., 15.),
+        (10., 21.),
+        (8., 15.),
+        (2., 13.),
+        (8., 11.),
+        (10., 4.),
+    ],
+];
+const CHEVRON_RIGHT: Strokes = &[&[(9., 6.), (15., 12.), (9., 18.)]];
+/// The chevron turned 90 degrees, for an open fold.
+const CHEVRON_DOWN: Strokes = &[&[(6., 9.), (12., 15.), (18., 9.)]];
+
+fn line_icon(strokes: Strokes, size: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = size / 24.;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut path =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            for line in strokes {
+                path.move_to(o(line[0].0, line[0].1));
+                for &(x, y) in &line[1..] {
+                    path.line_to(o(x, y));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
 
 /// One command or file row. Its head is clickable; when open it shows the full command or path,

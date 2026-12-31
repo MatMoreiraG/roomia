@@ -12,10 +12,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathBuilder, PathPromptOptions, PathStyle, Pixels, ScrollHandle,
-    StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div, point,
-    prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, Focusable, Font, InteractiveElement,
+    IntoElement, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathPromptOptions,
+    PathStyle, Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
+    StrokeOptions, Styled, Task, Window, canvas, deferred, div, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::transcript::Unsupported,
@@ -29,16 +29,13 @@ use super::{
     terminal::words as terminal_words,
     widgets::{
         button,
-        chat::{
-            ChatCtx, ChatEvent, Emit, TaskRow, chat_body, hide_content_toggle, load_earlier,
-            report_scroll,
-        },
+        chat::{ChatCtx, ChatEvent, Emit, TaskRow, chat_body, report_scroll},
         chat_links::{
             AttachPathError, list_workspace_files, validate_workspace_file,
             validate_workspace_files,
         },
         composer::{AttachEvent, Composer, ComposerEvent},
-        wrapped_tip,
+        menu_surface, tip, toggle as switch, wrapped_tip,
     },
 };
 use crate::state::{
@@ -51,8 +48,9 @@ use crate::state::{
         Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, capabilities, view_mode,
     },
     leader_status::{LeaderStatus, MessageStage},
+    settings_view::Tab as SettingsTab,
 };
-use crate::theme::Color;
+use crate::theme::{Color, Theme};
 
 /// Base beat of the transcript read, before the hardware throttling of `poll_every`.
 const POLL_MS: u64 = 500;
@@ -90,19 +88,29 @@ impl Follow {
     fn prepend(&mut self, page: Earlier) {
         self.loading = false;
         if page.items.is_empty() {
-            self.visible_mut().before = page.before;
+            let state = self.visible_mut();
+            state.before = page.before;
+            mark_earlier(state);
             return;
         }
         let old = self.visible();
         let (top, offset) = self.scroll.logical_scroll_top();
         let mut history = old.prepend(page);
         history.drop_thinking(false);
+        mark_earlier(&mut history);
         if let Some(index) = anchor_index(&old.rows(), top, &history.rows()) {
             self.scroll.scroll_to_top_of_item(index);
             self.anchor.set(Some((index, offset)));
         }
         self.history = Some(history);
     }
+}
+
+/// Puts the "Load earlier" row at the top of the column while the transcript has more before
+/// what is shown. Returns whether that changed.
+fn mark_earlier(state: &mut ChatState) -> bool {
+    let more = state.before > 0;
+    std::mem::replace(&mut state.earlier_history, more) != more
 }
 
 /// The first visible item can move into an activity fold when a page joins two runs.
@@ -971,6 +979,7 @@ impl RoomiaApp {
                         changed = true;
                     }
                     changed |= follow.state.drop_thinking(live);
+                    changed |= mark_earlier(&mut follow.state);
                     return changed;
                 }
             }
@@ -1079,27 +1088,20 @@ impl RoomiaApp {
                 .child(text)
         };
         let state = follow.visible();
-        let bar = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .when(follow.loading, |el| el.child(note(words::loading())))
-            .when(!follow.loading && state.before > 0, |el| {
-                el.child(load_earlier(&ctx))
-            })
-            .when(follow.history.is_some(), |el| {
-                el.child(
-                    button(theme, "leader-latest", words::latest(), false)
+        // Only an older window needs a way back; it floats over the bottom of the column.
+        let latest = follow.history.is_some().then(|| {
+            div()
+                .absolute()
+                .bottom(px(s.pad))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    button(theme, "leader-latest", words::latest(), true)
                         .on_click(ctx.click(ChatEvent::ScrollToBottom)),
                 )
-            })
-            .child(div().flex_1())
-            .child(hide_content_toggle(&ctx, state.hide_content));
+        });
         let status = match state.transcript_status(follow.progress) {
             TranscriptStatus::Waiting if follow.path.is_none() => Some(words::waiting()),
             TranscriptStatus::Waiting => Some(words::waiting_file()),
@@ -1116,18 +1118,20 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(bar)
+                .when(follow.loading, |el| el.child(note(words::loading())))
                 .when_some(status, |el, text| el.child(note(text)))
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .when(!state.is_empty(), |el| {
+                        .when(!state.is_empty() || state.earlier_history, |el| {
                             el.child(chat_body(&ctx, state, &follow.scroll))
                         })
+                        .children(latest)
                         .when_some(follow.anchor.take(), |el, (index, offset)| {
                             let scroll = follow.scroll.clone();
                             el.on_children_prepainted(move |_, window, _| {
@@ -1241,6 +1245,46 @@ impl RoomiaApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The "more" button of the pane header and its menu, only while the chat view is on screen.
+    pub(super) fn leader_more_button(
+        &self,
+        room: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.shows_planning(room) || !self.shows_leader_chat(room) {
+            return None;
+        }
+        let hide_content = self.leader_chats.panes.get(room)?.visible().hide_content;
+        let menu = LeaderMenu {
+            theme: self.theme.clone(),
+            font: self.fonts.ui.clone(),
+            room: room.to_owned(),
+            hide_content,
+            room_settings: Rc::new(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_room_settings(window, cx);
+            })),
+            toggle_hide: Rc::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_hide_content();
+                cx.notify();
+            })),
+        };
+        Some(menu.into_any_element())
+    }
+
+    /// Opens Settings on its Room tab.
+    fn open_room_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open() {
+            self.toggle_settings(window, cx);
+        }
+        if let Some(overlay) = self.settings_overlay.clone() {
+            overlay.update(cx, |settings, cx| {
+                settings.view.show_tab(SettingsTab::Room);
+                // Reads what the Room page shows.
+                settings.refresh_after_accounts(cx);
+            });
         }
     }
 
@@ -1405,6 +1449,108 @@ impl RoomiaApp {
     }
 }
 
+type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The "more" button of the leader pane's header and its menu.
+#[derive(IntoElement)]
+struct LeaderMenu {
+    theme: Arc<Theme>,
+    font: Font,
+    room: PathBuf,
+    hide_content: bool,
+    room_settings: Click,
+    toggle_hide: Click,
+}
+
+impl RenderOnce for LeaderMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!("leader-menu-{}", self.room.display()));
+        let state = window.use_keyed_state(key, cx, |_, _| false);
+        let open = *state.read(cx);
+        let theme = self.theme;
+        let c = &theme.colors;
+        let radius = theme.radii.button;
+        let hover = c.hover;
+        let muted = c.muted;
+
+        let toggle = state.clone();
+        let button = div()
+            .id("leader-options")
+            .flex_none()
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .rounded(px(radius))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hsla(hover)))
+            .tooltip(tip(words::options().into(), theme.clone(), self.font))
+            // On mouse down, like the menu's own outside click, so one press cannot reopen it.
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                toggle.update(cx, |value, cx| {
+                    *value = !open;
+                    cx.notify();
+                });
+            })
+            .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(hsla(muted))));
+
+        let anchor = div().relative().flex_none().child(button);
+        if !open {
+            return anchor;
+        }
+
+        let close = |state: &Entity<bool>, cx: &mut App| {
+            state.update(cx, |value, cx| {
+                *value = false;
+                cx.notify();
+            });
+        };
+        let outside = state.clone();
+        let settings = state.clone();
+        let room_settings = self.room_settings;
+        let toggle_hide = self.toggle_hide;
+        let menu = menu_surface(&theme)
+            .id("leader-options-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .right_0()
+            .mt(px(theme.sizes.tiny))
+            .occlude()
+            .on_mouse_down_out(move |_, _, cx| close(&outside, cx))
+            .child(
+                div()
+                    .id("leader-room-settings")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(radius))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(move |style| style.bg(hsla(hover)))
+                    .on_click(move |event, window, cx| {
+                        close(&settings, cx);
+                        room_settings(event, window, cx);
+                    })
+                    .child(words::room_settings()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme.sizes.icon_gap))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .whitespace_nowrap()
+                    .child(words::hide_content())
+                    .child(
+                        switch(&theme, "leader-hide-content", self.hide_content)
+                            .on_click(move |event, window, cx| toggle_hide(event, window, cx)),
+                    ),
+            );
+        anchor.child(deferred(menu).with_priority(1))
+    }
+}
+
 /// `--r` of the mockup: the corner of the segmented switch.
 const SEG_RADIUS: f32 = 9.0;
 /// Side of the switch's icons.
@@ -1566,6 +1712,15 @@ mod words {
     }
     pub fn incomplete() -> &'static str {
         t("leader_chat.incomplete", "Transcript read incomplete")
+    }
+    pub fn options() -> &'static str {
+        t("leader_chat.options", "Leader options")
+    }
+    pub fn room_settings() -> &'static str {
+        t("leader_chat.room_settings", "Room settings")
+    }
+    pub fn hide_content() -> &'static str {
+        t("widget_chat.hide_content", "Hide content")
     }
     pub fn latest() -> &'static str {
         t("leader_chat.latest", "Jump to latest")

@@ -178,7 +178,7 @@ impl RoomiaApp {
                 }
             })
         };
-        let (focus_header, focus_body) = (focus_pane(), focus_pane());
+        let (focus_header, focus_body, focus_more) = (focus_pane(), focus_pane(), focus_pane());
         let head_content = div()
             .flex()
             .flex_1()
@@ -345,6 +345,15 @@ impl RoomiaApp {
                 terminal.map(|pane| pane.program.as_str()),
                 cx,
             ))
+            .when_some(self.leader_more_button(selected, cx), |el, more| {
+                // Room settings reads the selected room, so a press selects this pane first.
+                el.child(
+                    div()
+                        .flex_none()
+                        .when(split, |el| el.capture_any_mouse_down(focus_more))
+                        .child(more),
+                )
+            })
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(
