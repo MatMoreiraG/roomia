@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
+use roomia_i18n::t;
 
 use super::{Actor, Guest, Meeting, check_guests, permissions::Permissions};
 use crate::{adapter::Effort, instances::Agent, roles::Policy, route::Settings};
@@ -34,7 +35,21 @@ impl Meeting {
     ) -> Result<Vec<Permissions>> {
         let guests = &self.setup.guests;
         ensure!(!guests.is_empty(), "the meeting has no guest");
-        check_all(guests, participants, settings, policy)
+        let permissions = check_all(guests, participants, settings, policy)?;
+        for guest in guests {
+            let account = &guest.runs_on.account;
+            ensure!(
+                settings.conversation(account),
+                "{}",
+                t(
+                    "meeting.guest_needs_conversation",
+                    "Guest {seat} cannot speak because {account} does not allow conversations. Set conversation = true in its routing table."
+                )
+                .replace("{seat}", &guest.seat.to_string())
+                .replace("{account}", account)
+            );
+        }
+        Ok(permissions)
     }
 
     /// [`Meeting::start`] after [`Meeting::check_start`]; a refusal leaves the meeting as it was.
@@ -120,6 +135,8 @@ mod tests {
     use super::*;
     use crate::meeting::{Seat, Setup, Status};
 
+    const ROUTING: &str = "[codex]\nconversation = true";
+
     fn guest() -> Guest {
         Guest {
             seat: 1,
@@ -173,10 +190,32 @@ mod tests {
 
     #[test]
     fn an_available_guest_starts_the_meeting() -> Result<()> {
-        assert!(starts(guest(), &[participant()], "")?);
+        assert!(starts(guest(), &[participant()], ROUTING)?);
         let mut editor = guest();
         editor.can_edit = true;
-        assert!(starts(editor, &[participant()], "")?);
+        assert!(starts(editor, &[participant()], ROUTING)?);
+        Ok(())
+    }
+
+    #[test]
+    fn start_explains_why_a_guest_cannot_converse() -> Result<()> {
+        let policy = Policy::from_table(Default::default(), true)?;
+        for routing in ["", "[codex]\nconversation = false"] {
+            let settings = Settings::parse_at(routing, Path::new("."))?;
+            let mut meeting = meeting(vec![guest()])?;
+            let error = meeting
+                .start_checked(
+                    Actor::Person,
+                    &[participant()],
+                    &settings,
+                    &policy,
+                    Utc::now(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("codex"));
+            assert!(error.to_string().contains("conversation = true"));
+            assert_eq!(meeting.status(), Status::Draft);
+        }
         Ok(())
     }
 
@@ -191,25 +230,25 @@ mod tests {
 
     #[test]
     fn availability_effort_and_instructions_are_checked() -> Result<()> {
-        assert!(!starts(guest(), &[], "")?);
+        assert!(!starts(guest(), &[], ROUTING)?);
 
         let mut cooling = participant();
         cooling.unavailable = Some("cooldown".into());
-        assert!(!starts(guest(), &[cooling], "")?);
+        assert!(!starts(guest(), &[cooling], ROUTING)?);
 
         let mut low = participant();
         low.efforts = vec![Effort::Medium];
-        assert!(!starts(guest(), &[low], "")?);
+        assert!(!starts(guest(), &[low], ROUTING)?);
 
         let mut blank = guest();
         blank.instructions = "  ".into();
-        assert!(!starts(blank, &[participant()], "")?);
+        assert!(!starts(blank, &[participant()], ROUTING)?);
         Ok(())
     }
 
     #[test]
     fn the_role_limits_edits_and_effort() -> Result<()> {
-        let intern = "[codex]\nrole = 'intern'";
+        let intern = "[codex]\nconversation = true\nrole = 'intern'";
         // An intern stops at medium effort and edits deliverables only.
         assert!(!starts(guest(), &[participant()], intern)?);
         let mut medium = guest();
