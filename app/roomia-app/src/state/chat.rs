@@ -24,6 +24,7 @@ use roomia_core::{
 
 use super::{
     job_read::{MAX_ITEMS, MAX_TEXT_BYTES, ReadOutcome, text_bytes, trim_items},
+    jobs::plain,
     leader_chat::{Earlier, LEADER_JOB, Progress},
 };
 
@@ -1554,9 +1555,12 @@ fn first_line(text: &str) -> String {
 }
 
 fn balloon_text(text: &str) -> String {
-    let lines: Vec<&str> = text
+    // Markup goes before the cut, so a cut never leaves half of it. A code fence line is all
+    // markup: its language name is not text.
+    let lines: Vec<String> = text
         .lines()
-        .map(str::trim)
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .map(plain)
         .filter(|l| !l.is_empty())
         .collect();
     let more = lines.len() > BALLOON_LINES;
@@ -2162,6 +2166,13 @@ mod tests {
         assert!(s.drop_thinking(false));
         assert!(!s.is_thinking());
         assert_eq!(s.rows().len(), 1);
+    }
+
+    #[test]
+    fn balloon_drops_markup_before_the_cut() {
+        let long = "z".repeat(80);
+        let text = balloon_text(&format!("```rust\n## **{long}**\n- run `it`\n```"));
+        assert_eq!(text, format!("{}\nrun it", ellipsize(&long, BALLOON_LINE_CHARS)));
     }
 
     #[test]
