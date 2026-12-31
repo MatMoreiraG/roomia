@@ -28,9 +28,10 @@ use gpui::{
 use roomia_core::{
     adapter::{self, Effort},
     call_policy::RoomPolicy,
+    contract,
     instances::Agent,
     meeting::{
-        Actor, Guest, MAX_GUESTS, Meeting, slots::RunningUpdate, validate::Participant,
+        Actor, Guest, MAX_GUESTS, Meeting, Seat, slots::RunningUpdate, validate::Participant,
     },
     roles,
     room::Room,
@@ -55,6 +56,7 @@ use crate::{
             self, Availability, EffortOption, ParticipantCatalog, ParticipantOption, SeatRejection,
         },
         room::Leader,
+        settings_view,
     },
     theme::{Color, Theme},
 };
@@ -151,6 +153,8 @@ pub(super) struct SetupUiState {
     edit_room: Option<Result<EditRoom, String>>,
     /// The next render reads the room's files again.
     edit_room_wanted: Cell<bool>,
+    /// The account whose conversations could not be turned on, and why.
+    conversation_error: Option<(String, String)>,
     /// The window height the last frame was drawn in; only drawing knows it.
     window_height: Rc<Cell<f32>>,
 }
@@ -179,6 +183,11 @@ impl EditRoom {
                 |reason| reason.map(str::to_owned),
             ),
         })
+    }
+
+    /// Whether Start would refuse `account` until its conversations are allowed.
+    fn needs_conversation(&self, account: &str) -> bool {
+        !self.routing.conversation(account)
     }
 
     /// Why `guest` cannot edit files, whether or not it is set to; `None` if it can.
@@ -226,6 +235,7 @@ impl SetupUiState {
             instructions: None,
             edit_room: None,
             edit_room_wanted: Cell::new(true),
+            conversation_error: None,
             window_height: Rc::new(Cell::new(f32::MAX)),
         }
     }
@@ -286,6 +296,7 @@ impl RoomiaApp {
             Some(start_waits().to_owned())
         } else {
             start_block_reason(draft, catalog)
+                .or_else(|| guest_block_reason(draft, catalog, self.setup_room_files(room)))
         };
         let start = Operation::Start(room.to_owned());
         let starting = self.meetings.operations.is_pending(&start);
@@ -447,6 +458,16 @@ impl RoomiaApp {
             });
         })
         .detach();
+    }
+
+    /// The room's files as last read; `None` until read, or when they cannot be read.
+    fn setup_room_files(&self, room: &Path) -> Option<&EditRoom> {
+        self.meetings
+            .setup_ui(room)?
+            .edit_room
+            .as_ref()?
+            .as_ref()
+            .ok()
     }
 
     /// Why `guest` cannot be allowed to edit files now; `None` if it can. One rule for the
@@ -767,7 +788,8 @@ impl RoomiaApp {
 
         let pending = self.proposal_pending(room, slot);
         let at_limit = draft.guests.len() >= MAX_GUESTS;
-        let has_selectable = catalog.selectable().next().is_some();
+        let has_selectable =
+            pick_default_participant(catalog, &[], self.setup_room_files(room)).is_some();
         let can_add = has_selectable && !pending;
 
         let room_add = room.to_owned();
@@ -960,9 +982,10 @@ impl RoomiaApp {
             .text_size(px(13.0))
             .text_color(hsla(c.muted))
             .child(
+                // Grows with a long name, which is never clipped.
                 column()
                     .flex_none()
-                    .w(px(GUEST_WIDTH))
+                    .min_w(px(GUEST_WIDTH))
                     .child(account_selector),
             )
             .child(column().flex_1().child(model_selector))
@@ -981,27 +1004,38 @@ impl RoomiaApp {
             .flex_col()
             .child(columns);
 
-        if let Err(rejection) = validation {
+        let files = self.setup_room_files(room);
+        let account = &guest.runs_on.account;
+        let rejected = validation
+            .err()
+            .map(|rejection| seat_rejection_reason(&rejection))
+            .or_else(|| guest_refusal(files, account, &program));
+        if let Some(reason) = rejected {
             config = config.child(
                 div()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
-                    .child(seat_rejection_reason(&rejection)),
+                    .child(reason),
             );
-        } else if guest.can_edit
-            && self
-                .meetings
-                .setup_ui(room)
-                .is_some_and(|ui| ui.edit_room.is_some())
-            && let Some(reason) = self.setup_edit_block(room, guest)
-        {
-            // A saved permission that no longer works is said here, and Start leaves it out.
-            config = config.child(
-                div()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.warn))
-                    .child(words::edit_off(&reason)),
-            );
+        } else {
+            if files.is_some_and(|files| files.needs_conversation(account)) {
+                config = config.child(self.setup_conversation_prompt(room, seat, account, cx));
+            }
+            if guest.can_edit
+                && self
+                    .meetings
+                    .setup_ui(room)
+                    .is_some_and(|ui| ui.edit_room.is_some())
+                && let Some(reason) = self.setup_edit_block(room, guest)
+            {
+                // A saved permission that no longer works is said here, and Start leaves it out.
+                config = config.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(words::edit_off(&reason)),
+                );
+            }
         }
 
         // The role wraps under the columns when both do not fit.
@@ -1040,6 +1074,58 @@ impl RoomiaApp {
             .child(remove_btn)
     }
 
+    /// Says before Start that `account` does not converse yet, with the button that allows it.
+    fn setup_conversation_prompt(
+        &self,
+        room: &Path,
+        seat: u8,
+        account: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let error = self
+            .meetings
+            .setup_ui(room)
+            .and_then(|ui| ui.conversation_error.as_ref())
+            .filter(|(failed, _)| failed == account)
+            .map(|(_, error)| error.clone());
+        let room_allow = room.to_owned();
+        let account_allow = account.to_owned();
+        let allow = button(
+            theme,
+            SharedString::from(format!(
+                "planning-setup-allow-conversation-{seat}-{}",
+                room.display()
+            )),
+            words::allow_conversation(),
+            false,
+        )
+        .text_size(px(s.text_small))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.setup_allow_conversation(&room_allow, &account_allow, cx);
+        }));
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(s.text_small))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(hsla(c.warn))
+                    .child(words::needs_conversation(account)),
+            )
+            .child(allow)
+            .when_some(error, |el, error| {
+                el.child(div().w_full().text_color(hsla(c.bad)).child(error))
+            })
+    }
+
     fn setup_account_selector(
         &self,
         room: &Path,
@@ -1064,7 +1150,7 @@ impl RoomiaApp {
             open,
             has_error,
             true,
-            false,
+            PickLabel::Name,
         );
 
         let menu = open.then(|| {
@@ -1076,10 +1162,13 @@ impl RoomiaApp {
                 SharedString::from(format!("setup-account-menu-{seat}-{}", room.display())),
             );
 
+            let files = self.setup_room_files(room);
             for (index, account) in accounts.into_iter().enumerate() {
-                let selectable = catalog
-                    .for_account(account)
-                    .any(ParticipantOption::is_selectable);
+                let refusal = guest_refusal(files, account, &program_of(catalog, account));
+                let selectable = refusal.is_none()
+                    && catalog
+                        .for_account(account)
+                        .any(ParticipantOption::is_selectable);
                 let selected = account == current_account;
                 let row_id = ElementId::NamedInteger(
                     SharedString::from(format!("setup-acc-{seat}-{}", room.display())),
@@ -1105,7 +1194,8 @@ impl RoomiaApp {
                         },
                     );
                 } else {
-                    let reason = account_unavailability_reason(catalog, account);
+                    let reason = refusal
+                        .unwrap_or_else(|| account_unavailability_reason(catalog, account));
                     menu.row(disabled_menu_row(theme, row_id, account, &reason));
                 }
             }
@@ -1113,8 +1203,6 @@ impl RoomiaApp {
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Account), trigger, menu, cx)
-            .max_w_full()
-            .min_w_0()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1160,7 +1248,7 @@ impl RoomiaApp {
             open && !only_default,
             has_error,
             !only_default,
-            true,
+            PickLabel::Headline,
         );
         if only_default {
             return div().max_w_full().min_w_0().child(trigger);
@@ -1303,27 +1391,11 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let s = &theme.sizes;
         let seat = guest.seat;
 
-        let takes_effort = current_entry.is_some_and(ParticipantOption::takes_effort);
-        if !takes_effort {
-            let pill = seat_pick(
-                theme,
-                SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
-                words::no_effort(),
-                false,
-                false,
-                false,
-                false,
-            )
-            .tooltip(wrapped_tip(
-                words::effort_not_supported().into(),
-                theme.clone(),
-                self.fonts.ui.clone(),
-                s.chair_tooltip_width,
-            ));
-            return div().relative().flex_none().child(pill);
+        // A model without an effort setting shows nothing.
+        if !current_entry.is_some_and(ParticipantOption::takes_effort) {
+            return div();
         }
 
         let shown_label = words::effort_value(
@@ -1348,7 +1420,7 @@ impl RoomiaApp {
             open,
             has_error,
             true,
-            false,
+            PickLabel::Plain,
         );
 
         let menu = open.then(|| {
@@ -1663,34 +1735,46 @@ impl RoomiaApp {
         let Some(catalog) = self.meetings.catalog(room) else {
             return;
         };
-        let existing_accounts: Vec<String> = self
-            .meetings
-            .tab(room)
-            .and_then(|tab| tab.draft(slot))
-            .map(|draft| {
-                draft
-                    .guests
-                    .iter()
-                    .map(|g| g.runs_on.account.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(participant) = pick_default_participant(catalog, &existing_accounts) else {
+        let Some(draft) = self.meetings.tab(room).and_then(|tab| tab.draft(slot)) else {
             return;
         };
-        let seat_value = participant.to_seat(participant.default_effort);
+        let Some(guest) = default_guest(draft, catalog, self.setup_room_files(room)) else {
+            return;
+        };
         if let Some(draft) = self.meetings.tab_mut(room).and_then(|t| t.draft_mut(slot)) {
-            let next_seat = (1..=MAX_GUESTS as u8)
-                .find(|&n| draft.guests.iter().all(|g| g.seat != n))
-                .unwrap_or(1);
-            draft.add_guest(seat_value, words::guest_default_role(next_seat), "");
+            draft.add_guest(guest.runs_on, guest.role, guest.instructions);
         }
-        if let Some(ui) = self.meetings.setup_ui_mut(room) {
-            ui.open_menu = None;
-            ui.topic_focused = false;
-            self.meetings.dismiss_start_error(room);
-        }
+        // The state starts a read of the room's files, which the new row reports on.
+        let ui = self.meetings.ensure_setup_ui(room, cx);
+        ui.open_menu = None;
+        ui.topic_focused = false;
+        self.meetings.dismiss_start_error(room);
         cx.notify();
+    }
+
+    /// Writes `conversation = true` for `account` off the UI thread, then reads the room again.
+    fn setup_allow_conversation(&mut self, room: &Path, account: &str, cx: &mut Context<Self>) {
+        let room_path = room.to_owned();
+        let account = account.to_owned();
+        cx.spawn(async move |this, cx| {
+            let (write_room, write_account) = (room_path.clone(), account.clone());
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    settings_view::allow_conversation(&write_room, &write_account)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                    ui.conversation_error = saved.err().map(|error| (account, error));
+                    ui.reload_edit_room();
+                    this.meetings.dismiss_start_error(&room_path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn setup_remove_guest(&mut self, room: &Path, slot: &str, seat: u8, cx: &mut Context<Self>) {
@@ -2147,7 +2231,17 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
         .when(checked, |el| el.child("✓"))
 }
 
-/// A borderless picker of a guest line; `headline` is the model's larger one.
+/// How a [`seat_pick`] shows its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickLabel {
+    /// The agent's name, whole.
+    Name,
+    /// The model, larger.
+    Headline,
+    Plain,
+}
+
+/// A borderless picker of a guest line.
 fn seat_pick(
     theme: &Theme,
     id: SharedString,
@@ -2155,9 +2249,16 @@ fn seat_pick(
     open: bool,
     has_error: bool,
     enabled: bool,
-    headline: bool,
+    style: PickLabel,
 ) -> Stateful<Div> {
     let c = &theme.colors;
+    let text = div().whitespace_nowrap().child(label.to_owned());
+    // A name never shrinks: in a column as wide as its content, an ellipsis left only "...".
+    let text = if style == PickLabel::Name {
+        text.flex_none()
+    } else {
+        text.min_w_0().overflow_hidden().text_ellipsis()
+    };
     div()
         .id(id.clone())
         .group(id.clone())
@@ -2167,10 +2268,9 @@ fn seat_pick(
         .px(px(5.0))
         .py(px(2.0))
         .mx(px(-5.0))
-        .max_w_full()
-        .min_w_0()
+        .when(style != PickLabel::Name, |el| el.max_w_full().min_w_0())
         .rounded(px(BUTTON_RADIUS))
-        .when(headline, |el| {
+        .when(style == PickLabel::Headline, |el| {
             el.text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla(c.ink))
@@ -2180,14 +2280,7 @@ fn seat_pick(
         .when(enabled, |el| {
             el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
         })
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label.to_owned()),
-        )
+        .child(text)
         .when(enabled, |el| {
             el.child(hover_glyph(id, Glyph::Down, 13.0, c.faint, c.text))
         })
@@ -2564,15 +2657,87 @@ fn catalog_to_participants(catalog: &ParticipantCatalog) -> Vec<Participant> {
         .collect()
 }
 
-/// Picks the first selectable participant, preferring an account not already seated.
+/// Why `account` cannot be a guest, even one that edits nothing; `None` if it can. Before the
+/// room's files are read, only what the CLI itself rules out is known.
+fn guest_refusal(room: Option<&EditRoom>, account: &str, program: &str) -> Option<String> {
+    let adapter = Agent::parse(program).ok()?;
+    if !contract::of(adapter).shell_off {
+        return Some(words::guest_no_shell(program));
+    }
+    let room = room?;
+    let probe = Guest {
+        seat: 1,
+        runs_on: Seat {
+            account: account.to_owned(),
+            model: None,
+            effort: None,
+        },
+        role: String::new(),
+        instructions: String::new(),
+        can_edit: false,
+    };
+    probe
+        .permissions(adapter, &room.routing, &room.policy)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// Picks the first selectable participant that can be a guest, preferring an account not already
+/// seated.
 fn pick_default_participant<'a>(
     catalog: &'a ParticipantCatalog,
     used_accounts: &[String],
+    room: Option<&EditRoom>,
 ) -> Option<&'a ParticipantOption> {
+    let can_guest = |entry: &&ParticipantOption| {
+        guest_refusal(room, &entry.account, &entry.program).is_none()
+    };
     catalog
         .selectable()
+        .filter(can_guest)
         .find(|entry| !used_accounts.iter().any(|acc| acc == &entry.account))
-        .or_else(|| catalog.selectable().next())
+        .or_else(|| catalog.selectable().find(can_guest))
+}
+
+/// The guest "Add guest" seats in `draft`, with what Start needs already filled in; `None` if no
+/// participant can be one.
+fn default_guest(
+    draft: &SetupDraft,
+    catalog: &ParticipantCatalog,
+    room: Option<&EditRoom>,
+) -> Option<Guest> {
+    let used: Vec<String> = draft
+        .guests
+        .iter()
+        .map(|guest| guest.runs_on.account.clone())
+        .collect();
+    let participant = pick_default_participant(catalog, &used, room)?;
+    let seat = (1..=MAX_GUESTS as u8)
+        .find(|&n| draft.guests.iter().all(|guest| guest.seat != n))?;
+    Some(Guest {
+        seat,
+        runs_on: participant.to_seat(participant.default_effort),
+        role: words::guest_default_role(seat),
+        instructions: words::guest_default_instructions().to_owned(),
+        can_edit: false,
+    })
+}
+
+/// The first guest that Start would refuse for what the room's files say, and why.
+fn guest_block_reason(
+    draft: &SetupDraft,
+    catalog: &ParticipantCatalog,
+    room: Option<&EditRoom>,
+) -> Option<String> {
+    draft.guests.iter().find_map(|guest| {
+        let account = &guest.runs_on.account;
+        let reason =
+            guest_refusal(room, account, &program_of(catalog, account)).or_else(|| {
+                room.is_some_and(|room| room.needs_conversation(account))
+                    .then(|| words::needs_conversation(account))
+            })?;
+        Some(words::blocker_guest_seat(guest.seat, &reason))
+    })
 }
 
 /// First reason the Start button must remain disabled, or `None` when the setup is valid.
@@ -2701,6 +2866,9 @@ mod words {
     pub fn add_guest() -> &'static str {
         t("meeting.setup_add_guest", "Add guest")
     }
+    pub fn allow_conversation() -> &'static str {
+        t("meeting.setup_allow_conversation", "Allow conversations")
+    }
     pub fn blocker_blank_role(n: u8) -> String {
         t(
             "meeting.setup_blocker_blank_role",
@@ -2792,14 +2960,28 @@ mod words {
             Effort::Ultra => t("meeting.setup_effort_ultra", "Ultra"),
         }
     }
-    pub fn effort_not_supported() -> &'static str {
-        t(
-            "meeting.setup_effort_not_supported",
-            "This model does not take an effort setting.",
-        )
-    }
     pub fn effort_value(effort: &str) -> String {
         t("meeting.setup_effort_value", "{effort} effort").replace("{effort}", effort)
+    }
+    pub fn guest_default_instructions() -> &'static str {
+        t(
+            "meeting.setup_guest_default_instructions",
+            "Give your view on the topic. Point out risks and say what you recommend.",
+        )
+    }
+    pub fn guest_no_shell(agent: &str) -> String {
+        t(
+            "meeting.setup_guest_no_shell",
+            "{agent} cannot turn its shell off, so it cannot be a guest.",
+        )
+        .replace("{agent}", agent)
+    }
+    pub fn needs_conversation(account: &str) -> String {
+        t(
+            "meeting.setup_needs_conversation",
+            "{account} does not allow conversations.",
+        )
+        .replace("{account}", account)
     }
     pub fn guest_default_role(n: u8) -> String {
         t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &n.to_string())
@@ -2855,9 +3037,6 @@ mod words {
     }
     pub fn leader_none() -> &'static str {
         t("meeting.setup_leader_none", "No leader configured")
-    }
-    pub fn no_effort() -> &'static str {
-        t("meeting.setup_no_effort", "—")
     }
     pub fn provider_resting(provider: &str) -> String {
         t("meeting.setup_provider_resting", "{provider} · resting").replace("{provider}", provider)
@@ -2955,10 +3134,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::{TimeZone, Utc};
-    use roomia_core::{
-        meeting::Seat,
-        settings::{AccountPermissions, Settings},
-    };
+    use roomia_core::settings::{AccountPermissions, Settings};
 
     use super::*;
     use crate::state::settings_models::{AccountCatalog, CatalogEntry, PinState};
@@ -3075,10 +3251,108 @@ mod tests {
     #[test]
     fn pick_default_participant_prefers_unused_account() {
         let catalog = sample_catalog();
-        let first = pick_default_participant(&catalog, &[]).unwrap();
+        let first = pick_default_participant(&catalog, &[], None).unwrap();
         assert_eq!(first.account, "claude");
-        let second = pick_default_participant(&catalog, &["claude".to_owned()]).unwrap();
+        let second = pick_default_participant(&catalog, &["claude".to_owned()], None).unwrap();
         assert_eq!(second.account, "codex");
+    }
+
+    /// A catalog of one model for each program, on the account of the same name.
+    fn catalog_of(programs: &[&str]) -> ParticipantCatalog {
+        let now = Utc.with_ymd_and_hms(2026, 12, 29, 20, 0, 0).unwrap();
+        let catalogs = programs
+            .iter()
+            .map(|&program| {
+                let catalog = AccountCatalog {
+                    program: program.to_owned(),
+                    models: vec![CatalogEntry {
+                        id: format!("{program}-model-high"),
+                        label: format!("{program} model"),
+                    }],
+                    efforts: Vec::new(),
+                    updated_at: Some(now),
+                    attempted_at: Some(now),
+                    error: None,
+                    refreshed: true,
+                };
+                (program.to_owned(), catalog)
+            })
+            .collect::<BTreeMap<_, _>>();
+        ParticipantCatalog::build(
+            &catalogs,
+            &Settings::default(),
+            &PinState::default(),
+            &BTreeMap::new(),
+            now,
+        )
+    }
+
+    /// A room with `routing` as its routing.toml.
+    fn room_with(routing: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sessions.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("routing.toml"), routing).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_guest_that_does_not_edit_is_offered_only_agents_that_can_guest() {
+        let dir = room_with("[agy]\nrole = 'junior'\n[cursor]\n");
+        let files = EditRoom::load(dir.path()).unwrap();
+        let catalog = catalog_of(&["agy", "cursor"]);
+
+        assert_eq!(guest_refusal(Some(&files), "agy", "agy"), None);
+        // Known from the CLI alone, before the room is read.
+        assert_eq!(
+            guest_refusal(None, "cursor", "cursor"),
+            Some(words::guest_no_shell("cursor"))
+        );
+        for used in [Vec::new(), vec!["agy".to_owned()]] {
+            let picked = pick_default_participant(&catalog, &used, Some(&files)).unwrap();
+            assert_eq!(picked.account, "agy");
+        }
+        assert!(pick_default_participant(&catalog_of(&["cursor"]), &[], None).is_none());
+    }
+
+    #[test]
+    fn a_guest_without_conversations_is_reported_before_start_and_can_be_allowed() {
+        let dir = room_with("[codex]\n");
+        let catalog = catalog_of(&["codex"]);
+        let mut draft = SetupDraft::new("Atlas", None);
+        let guest = default_guest(&draft, &catalog, None).unwrap();
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+
+        let files = EditRoom::load(dir.path()).unwrap();
+        assert!(files.needs_conversation("codex"));
+        assert_eq!(
+            guest_block_reason(&draft, &catalog, Some(&files)),
+            Some(words::blocker_guest_seat(
+                1,
+                &words::needs_conversation("codex")
+            ))
+        );
+
+        settings_view::allow_conversation(dir.path(), "codex").unwrap();
+        let files = EditRoom::load(dir.path()).unwrap();
+        assert!(!files.needs_conversation("codex"));
+        assert_eq!(guest_block_reason(&draft, &catalog, Some(&files)), None);
+    }
+
+    #[test]
+    fn a_new_guest_has_instructions_and_does_not_block_start() {
+        let catalog = sample_catalog();
+        let mut draft = SetupDraft::new("Atlas", None);
+        draft.set_topic("Ship M06");
+        draft.set_leader(Some(Seat {
+            account: "claude".into(),
+            model: None,
+            effort: None,
+        }));
+        let guest = default_guest(&draft, &catalog, None).unwrap();
+        assert_eq!(guest.instructions, words::guest_default_instructions());
+        assert!(!guest.can_edit);
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+        assert_eq!(start_block_reason(&draft, &catalog), None);
     }
 
     #[test]
