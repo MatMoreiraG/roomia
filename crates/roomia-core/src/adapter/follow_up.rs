@@ -796,13 +796,13 @@ mod tests {
     #[test]
     fn a_meeting_guest_keeps_its_restrictions_on_first_and_resumed_attempts() -> Result<()> {
         for read_only in [true, false] {
-            let temp = tempfile::tempdir()?;
-            let room = Room::init(temp.path())?;
+            // An editing guest runs only in a checkout of its own.
+            let (temp, room, _) = crate::adapter::test_support::git_room()?;
             let jobs = Jobs::new(&room);
             let first = Config {
                 home: temp.path().to_path_buf(),
                 role: Some("junior".into()),
-                worktree: Some(false),
+                worktree: Some(!read_only),
                 meeting_guest: true,
                 read_only,
                 ..Config::default()

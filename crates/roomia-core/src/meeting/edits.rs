@@ -187,21 +187,27 @@ impl Guest {
         if !self.can_edit {
             return Ok(());
         }
-        let required = || {
-            format!(
-                "guest {} needs an isolated checkout for job {job} to edit files",
-                self.seat
-            )
-        };
-        let own = Worktree::load(room, job).with_context(required)?;
-        ensure!(
-            checkout == own.path,
-            "{}: refusing to run in {}",
-            required(),
-            checkout.display()
-        );
-        Ok(())
+        require_own_checkout(room, job, &format!("guest {}", self.seat), checkout)
     }
+}
+
+/// Refuse a guest's edit unless `checkout` is the verified worktree of `job`. `who` names the
+/// guest in the refusal.
+pub(crate) fn require_own_checkout(
+    room: &Room,
+    job: &str,
+    who: &str,
+    checkout: &Path,
+) -> Result<()> {
+    let required = || format!("{who} needs an isolated checkout for job {job} to edit files");
+    let own = Worktree::load(room, job).with_context(required)?;
+    ensure!(
+        checkout == own.path,
+        "{}: refusing to run in {}",
+        required(),
+        checkout.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
