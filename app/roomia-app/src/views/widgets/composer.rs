@@ -74,6 +74,8 @@ fn apply_attachment_to_state(state: &mut ComposerState, relative_paths: &[String
 }
 /// Width and height of the square send button in the tools row.
 const SEND_BUTTON_PX: f32 = 30.0;
+/// The smaller send button of a meeting's composer.
+const MEETING_SEND_PX: f32 = 29.0;
 /// Least height of the text area, as in the mockup.
 const MIN_TEXT_AREA_PX: f32 = 27.0;
 /// Minimum line height so single-line height matches the mockup (~24–27 px).
@@ -243,6 +245,9 @@ pub struct Composer {
     last_layout: Option<LayoutSnapshot>,
     /// A reply to a chair: it names the sender in place of the model and has no context meter.
     chair: bool,
+    /// The person's message to a meeting: it is marked as priority, has no context meter and
+    /// keeps the draft until the parent says it was saved.
+    meeting: bool,
     /// The border colour change: from, to, and when it started.
     border: Option<(Color, Color, Instant)>,
     /// When the last message was sent, to move the send arrow.
@@ -279,6 +284,7 @@ impl Composer {
             is_selecting: false,
             last_layout: None,
             chair: false,
+            meeting: false,
             border: None,
             sent_at: None,
         }
@@ -288,6 +294,22 @@ impl Composer {
     pub fn set_chair(&mut self, cx: &mut Context<Self>) {
         self.chair = true;
         cx.notify();
+    }
+
+    /// Makes this the composer of a meeting.
+    pub fn set_meeting(&mut self, cx: &mut Context<Self>) {
+        self.meeting = true;
+        cx.notify();
+    }
+
+    /// Clears a meeting draft once `sent` is saved, unless it was edited since.
+    pub fn clear_sent(&mut self, sent: &str, cx: &mut Context<Self>) {
+        if self.state.text().trim() == sent {
+            self.state.clear();
+            self.scroll_y = 0.0;
+            cx.emit(ComposerEvent::Changed);
+            cx.notify();
+        }
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
@@ -405,7 +427,11 @@ impl Composer {
     }
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let kept = self.meeting.then(|| self.state.clone());
         if let Some(message) = self.state.submit() {
+            if let Some(draft) = kept {
+                self.state = draft;
+            }
             self.sent_at = Some(Instant::now());
             self.context_open = false;
             self.attach_open = false;
@@ -436,6 +462,7 @@ impl Composer {
             platform: stroke.modifiers.platform,
         };
         let prev_text = self.state.text().to_owned();
+        let kept = self.meeting.then(|| self.state.clone());
         match self.state.handle_key(&stroke.key, mods) {
             ComposerAction::Ignored => {}
             ComposerAction::Changed => {
@@ -450,6 +477,9 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::Send(message) => {
+                if let Some(draft) = kept {
+                    self.state = draft;
+                }
                 self.sent_at = Some(Instant::now());
                 self.scroll_y = 0.0;
                 self.keep_cursor_visible = true;
@@ -1438,13 +1468,18 @@ impl Render for Composer {
         let disabled_reason = self.state.disabled_reason().map(str::to_owned);
         let queued_label = self.state.queued_label().map(str::to_owned);
 
+        let send_size = if self.meeting {
+            MEETING_SEND_PX
+        } else {
+            SEND_BUTTON_PX
+        };
         let send_button = div()
             .id(SharedString::from(format!(
                 "composer-send-{:?}",
                 cx.entity_id()
             )))
             .flex_none()
-            .size(px(SEND_BUTTON_PX))
+            .size(px(send_size))
             .rounded(px(theme.radii.button))
             .flex()
             .items_center()
@@ -1535,7 +1570,7 @@ impl Render for Composer {
         let tools_row = div()
             .relative()
             .w_full()
-            .when(!self.chair, |el| el.mt(px(6.)))
+            .when(!self.chair && !self.meeting, |el| el.mt(px(6.)))
             .flex()
             .items_center()
             .gap(px(3.))
@@ -1564,7 +1599,28 @@ impl Render for Composer {
                         ),
                 )
             })
-            .children((!self.chair).then(|| {
+            .when(self.meeting, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(icon(Icon::Person, 13.0, c.muted))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(t("composer.sender_you", "You")),
+                        )
+                        .child("·")
+                        .child(t("meeting.chat_priority", "Priority")),
+                )
+            })
+            .children((!self.chair && !self.meeting).then(|| {
                 div()
                     .id("composer-model")
                     .min_w_0()
@@ -1607,7 +1663,7 @@ impl Render for Composer {
                 })
             })
             .child(div().flex_1())
-            .children((!self.chair).then(|| {
+            .children((!self.chair && !self.meeting).then(|| {
                 div()
                     .id("composer-context")
                     .flex_none()
@@ -1641,7 +1697,7 @@ impl Render for Composer {
             .children(border_moving.then(motion::frames))
             .px(px(s.pad))
             .map(|el| {
-                if self.chair {
+                if self.chair || self.meeting {
                     el.pt(px(8.)).pb(px(6.))
                 } else {
                     el.pt(px(s.pad)).pb(px(s.pad_small))

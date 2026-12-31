@@ -78,6 +78,7 @@ const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
 const MODEL_MENU_ROW_HEIGHT: f32 = 30.0;
 const TOPIC_MAX_CHARS: usize = 90;
+const STARTING_GUESTS: usize = 2;
 
 /// The page's vertical spacing, which the mockup tightens in short windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -730,16 +731,27 @@ impl RoomiaApp {
             }
             _ => program_of(catalog, &seat.account),
         };
-        let model = seat.model.as_ref().map(|model| {
-            catalog
-                .find(&seat.account, Some(model))
-                .map_or_else(|| model.clone(), |entry| entry.label.clone())
-        });
+        // The default seat names no model or effort: the running leader reports them.
+        let live = self
+            .leaders
+            .get(room)
+            .filter(|pane| pane.live() && pane.launch.account == seat.account)
+            .and_then(|pane| pane.status.as_ref());
+        let model = seat
+            .model
+            .as_ref()
+            .map(|model| {
+                catalog
+                    .find(&seat.account, Some(model))
+                    .map_or_else(|| model.clone(), |entry| entry.label.clone())
+            })
+            .or_else(|| live.and_then(|status| status.model.clone()));
+        let effort = seat
+            .effort
+            .map(|effort| words::effort_name(effort).to_owned())
+            .or_else(|| live.and_then(|status| status.effort.as_deref().map(title_case)));
         let mut details: Vec<String> = model.into_iter().collect();
-        details.extend(
-            seat.effort
-                .map(|effort| words::effort_value(words::effort_name(effort))),
-        );
+        details.extend(effort.map(|effort| words::effort_value(&effort)));
         if details.is_empty() && program != seat.account {
             details.push(program.clone());
         }
@@ -1731,6 +1743,29 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    /// Gives the selected new draft its starting guests, once the catalog is known.
+    pub(super) fn setup_seed_guests(&mut self, room: &Path) {
+        let Some(catalog) = self.meetings.catalog(room) else {
+            return;
+        };
+        let Some(mut draft) = self
+            .meetings
+            .tab(room)
+            .and_then(|tab| tab.selected_draft())
+            .cloned()
+        else {
+            return;
+        };
+        seed_guests(&mut draft, catalog, self.setup_room_files(room));
+        if let Some(selected) = self
+            .meetings
+            .tab_mut(room)
+            .and_then(|tab| tab.selected_draft_mut())
+        {
+            *selected = draft;
+        }
+    }
+
     fn setup_add_guest(&mut self, room: &Path, slot: &str, cx: &mut Context<Self>) {
         let Some(catalog) = self.meetings.catalog(room) else {
             return;
@@ -2714,13 +2749,31 @@ fn default_guest(
     let participant = pick_default_participant(catalog, &used, room)?;
     let seat = (1..=MAX_GUESTS as u8)
         .find(|&n| draft.guests.iter().all(|guest| guest.seat != n))?;
+    let (role, instructions) = words::guest_default_brief(seat);
     Some(Guest {
         seat,
         runs_on: participant.to_seat(participant.default_effort),
-        role: words::guest_default_role(seat),
-        instructions: words::guest_default_instructions().to_owned(),
+        role: role.to_owned(),
+        instructions: instructions.to_owned(),
         can_edit: false,
     })
+}
+
+/// Adds the starting guests to a draft that was never saved and has had none. They are not the
+/// person's edit, so `dirty` stays as it was.
+fn seed_guests(draft: &mut SetupDraft, catalog: &ParticipantCatalog, room: Option<&EditRoom>) {
+    if draft.seeded || draft.meeting_id.is_some() || !draft.guests.is_empty() {
+        return;
+    }
+    let dirty = draft.dirty;
+    for _ in 0..STARTING_GUESTS {
+        let Some(guest) = default_guest(draft, catalog, room) else {
+            break;
+        };
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+    }
+    draft.seeded = !draft.guests.is_empty();
+    draft.dirty = dirty;
 }
 
 /// The first guest that Start would refuse for what the room's files say, and why.
@@ -2963,11 +3016,31 @@ mod words {
     pub fn effort_value(effort: &str) -> String {
         t("meeting.setup_effort_value", "{effort} effort").replace("{effort}", effort)
     }
-    pub fn guest_default_instructions() -> &'static str {
-        t(
-            "meeting.setup_guest_default_instructions",
-            "Give your view on the topic. Point out risks and say what you recommend.",
-        )
+    /// The role name and instructions a new guest gets in `seat`.
+    pub fn guest_default_brief(seat: u8) -> (&'static str, &'static str) {
+        match seat {
+            1 => (
+                t("meeting.setup_role_architect", "Architect"),
+                t(
+                    "meeting.setup_role_architect_brief",
+                    "Find the smallest useful release. Separate what can ship first from what can wait.",
+                ),
+            ),
+            2 => (
+                t("meeting.setup_role_researcher", "Researcher"),
+                t(
+                    "meeting.setup_role_researcher_brief",
+                    "Check the evidence behind each claim. Ask the leader for command output and flag anything we cannot verify.",
+                ),
+            ),
+            _ => (
+                t("meeting.setup_role_critic", "Critic"),
+                t(
+                    "meeting.setup_role_critic_brief",
+                    "Challenge the release criteria. Find a failure mode and propose a check that would catch it.",
+                ),
+            ),
+        }
     }
     pub fn guest_no_shell(agent: &str) -> String {
         t(
@@ -2982,9 +3055,6 @@ mod words {
             "{account} does not allow conversations.",
         )
         .replace("{account}", account)
-    }
-    pub fn guest_default_role(n: u8) -> String {
-        t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &n.to_string())
     }
     pub fn guests() -> &'static str {
         t("meeting.setup_guests", "Guests")
@@ -3349,10 +3419,34 @@ mod tests {
             effort: None,
         }));
         let guest = default_guest(&draft, &catalog, None).unwrap();
-        assert_eq!(guest.instructions, words::guest_default_instructions());
+        assert_eq!(
+            (guest.role.as_str(), guest.instructions.as_str()),
+            words::guest_default_brief(1)
+        );
         assert!(!guest.can_edit);
         draft.add_guest(guest.runs_on, guest.role, guest.instructions);
         assert_eq!(start_block_reason(&draft, &catalog), None);
+    }
+
+    #[test]
+    fn a_new_draft_starts_with_two_guests_once() {
+        let catalog = sample_catalog();
+        let mut draft = SetupDraft::new("Atlas", None);
+        seed_guests(&mut draft, &catalog, None);
+        let roles: Vec<&str> = draft.guests.iter().map(|g| g.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                words::guest_default_brief(1).0,
+                words::guest_default_brief(2).0
+            ]
+        );
+        assert!(!draft.dirty);
+
+        draft.remove_guest(1);
+        draft.remove_guest(2);
+        seed_guests(&mut draft, &catalog, None);
+        assert!(draft.guests.is_empty());
     }
 
     #[test]

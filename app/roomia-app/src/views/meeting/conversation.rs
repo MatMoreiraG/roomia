@@ -5,20 +5,21 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, FontWeight, Global, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
-    relative,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, Global, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
 };
 use roomia_core::{
     adapter::Effort,
     meeting::{
         Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
         events::{EventKind, FinishAction, HandAction},
+        hands::HandState,
         priority::NextAction,
         rounds::Phase,
     },
@@ -29,15 +30,15 @@ use roomia_i18n::t;
 use super::{
     super::{
         RoomiaApp, hsla,
-        widgets::{Icon, button, chat, icon, modal_backdrop, modal_card, modal_title},
+        widgets::{
+            Fonts, Icon, button, chat,
+            composer::{Composer as Editor, ComposerEvent},
+            icon, modal_backdrop, modal_card, modal_title,
+        },
     },
 };
 use crate::{
-    state::{
-        chat::ChatAuthor,
-        line_input::{self, LineInput, Outcome},
-        memory::thousands,
-    },
+    state::{chat::ChatAuthor, line_input::LineInput, memory::thousands},
     theme::{Color, Theme},
 };
 
@@ -95,9 +96,10 @@ impl DiscussionWindow {
 
 /// The person's message box and discussion viewport state of one meeting.
 struct Composer {
+    /// A copy of the editor's text, which says whether the person is typing.
     input: LineInput,
-    focus: FocusHandle,
-    /// A message is being written to the meeting file; the draft is locked meanwhile.
+    editor: Entity<Editor>,
+    /// A message is being written to the meeting file; it cannot be sent again meanwhile.
     sending: bool,
     /// The event ID and text of the last attempt, so a retry is not recorded twice.
     attempt: Option<(String, String)>,
@@ -118,31 +120,6 @@ struct Composer {
 struct Composers(HashMap<(PathBuf, String), Composer>);
 
 impl Global for Composers {}
-
-/// The draft text, with a cursor while its box has the keyboard.
-#[derive(IntoElement)]
-struct Draft {
-    before: String,
-    after: String,
-    focus: FocusHandle,
-    placeholder: &'static str,
-    ink: Color,
-    faint: Color,
-}
-
-impl RenderOnce for Draft {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let empty = self.before.is_empty() && self.after.is_empty();
-        let (text, color) = if self.focus.is_focused(window) {
-            (format!("{}▏{}", self.before, self.after), self.ink)
-        } else if empty {
-            (self.placeholder.to_owned(), self.faint)
-        } else {
-            (self.before + &self.after, self.ink)
-        };
-        div().min_w_0().text_color(hsla(color)).child(text)
-    }
-}
 
 struct Message<'a> {
     round: u32,
@@ -490,14 +467,36 @@ struct Participant<'a> {
     guest: Option<&'a Guest>,
 }
 
-fn ensure_composer(key: &(PathBuf, String), cx: &mut Context<RoomiaApp>) {
+fn ensure_composer(
+    key: &(PathBuf, String),
+    theme: &Arc<Theme>,
+    fonts: &Fonts,
+    cx: &mut Context<RoomiaApp>,
+) {
     let exists = cx
         .try_global::<Composers>()
         .is_some_and(|composers| composers.0.contains_key(key));
     if !exists {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(theme.clone(), fonts.clone(), cx);
+            editor.set_meeting(cx);
+            editor
+        });
+        let subscribed = key.clone();
+        cx.subscribe(&editor, move |app, editor, event, cx| match event {
+            ComposerEvent::Changed => {
+                let input = LineInput::new(editor.read(cx).text());
+                if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&subscribed) {
+                    composer.input = input;
+                    cx.notify();
+                }
+            }
+            ComposerEvent::Send(text) => app.send_priority(&subscribed, text, cx),
+        })
+        .detach();
         let composer = Composer {
             input: LineInput::default(),
-            focus: cx.focus_handle(),
+            editor,
             sending: false,
             attempt: None,
             error: None,
@@ -548,7 +547,7 @@ impl RoomiaApp {
     ) -> AnyElement {
         let c = &self.theme.colors;
         let key = (room.to_owned(), meeting.id().to_owned());
-        ensure_composer(&key, cx);
+        ensure_composer(&key, &self.theme, &self.fonts, cx);
         let messages = discussion(meeting);
         let (window, scroll, anchor, should_scroll_bottom, minutes) = {
             let composer = cx.default_global::<Composers>().0.get_mut(&key).unwrap();
@@ -622,6 +621,9 @@ impl RoomiaApp {
             column = column.child(round_rule(&self.theme, meeting.round()));
         }
         let running = meeting.status() == Status::Running;
+        if running && !minutes {
+            column = column.children(self.hand_review(room, meeting));
+        }
         let toggle_key = key.clone();
         let (glyph, label) = if minutes {
             (
@@ -1007,6 +1009,95 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    /// The raised hands the leader is deciding on, one row each; `None` outside a review.
+    fn hand_review(&self, room: &Path, meeting: &Meeting) -> Option<Div> {
+        let hands = meeting.hands_for_review();
+        if hands.is_empty() {
+            return None;
+        }
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let leader = participant(meeting, Speaker::Leader)
+            .map_or(t("meeting.setup_leader", "Leader"), |person| person.name);
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .text_color(hsla(c.warn))
+            .child(icon(Icon::Hand, 16., c.warn))
+            .child(
+                div().font_weight(FontWeight::BOLD).child(
+                    t("meeting.hands_review_title", "{name} reviews all hands")
+                        .replace("{name}", leader),
+                ),
+            )
+            .child(
+                div().text_color(hsla(c.muted)).child(
+                    t("meeting.hands_round_complete", "Round {n} complete")
+                        .replace("{n}", &meeting.round().to_string()),
+                ),
+            );
+        let card = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(9.))
+            .bg(hsla(c.quiet))
+            .text_size(px(13.))
+            .text_color(hsla(c.text))
+            .child(header);
+        Some(hands.into_iter().fold(card, |card, hand| {
+            let person = participant(meeting, Speaker::Guest(hand.seat));
+            let agent = person
+                .as_ref()
+                .and_then(|p| p.seat)
+                .map(|seat| self.seat_agent(room, seat));
+            let name = person.map_or_else(
+                || guest_name(meeting, hand.seat),
+                |person| person.name.to_owned(),
+            );
+            let verdict = match hand.state {
+                HandState::Admitted => Some(t("meeting.hands_state_admitted", "Admitted")),
+                HandState::Deferred => Some(t("meeting.hands_state_held", "Held")),
+                HandState::Raised => None,
+            };
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .mt(px(7.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
+                    .child(chat::avatar(theme, ChatAuthor::Agent, agent, 17., 17.))
+                    .child(div().flex_none().font_weight(FontWeight::BOLD).child(name))
+                    .child(div().flex_1().min_w_0().line_clamp(2).child(hand.reason))
+                    .when_some(verdict, |el, verdict| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(c.muted))
+                                .child(verdict),
+                        )
+                    }),
+            )
+        }))
+    }
+
+    /// The account and program that draw a seat's mark.
+    fn seat_agent<'a>(&'a self, room: &Path, seat: &'a Seat) -> (&'a str, &'a str) {
+        let program = self
+            .meetings
+            .catalog(room)
+            .and_then(|catalog| catalog.find(&seat.account, seat.model.as_deref()))
+            .map_or(seat.account.as_str(), |entry| entry.program.as_str());
+        (seat.account.as_str(), program)
+    }
+
     /// The round bar: the round, what the meeting does next and the raised hands.
     fn meeting_floor(&self, meeting: &Meeting) -> Column {
         let c = &self.theme.colors;
@@ -1104,8 +1195,8 @@ impl RoomiaApp {
 
     /// Ends the meeting at its current position; the refresh then shows its minutes.
     fn end_meeting(&mut self, key: &(PathBuf, String), cx: &mut Context<Self>) {
-        ensure_composer(key, cx);
-        self.change_meeting(key, false, cx, |meeting, now| {
+        ensure_composer(key, &self.theme, &self.fonts, cx);
+        self.change_meeting(key, None, cx, |meeting, now| {
             // A second click finds the meeting already over.
             if meeting.status() == Status::Running {
                 meeting.conclude_rounds(Actor::Person, now)?;
@@ -1116,140 +1207,45 @@ impl RoomiaApp {
 
     fn meeting_composer(&self, room: &Path, meeting: &Meeting, cx: &mut Context<Self>) -> Column {
         let key = (room.to_owned(), meeting.id().to_owned());
-        ensure_composer(&key, cx);
+        ensure_composer(&key, &self.theme, &self.fonts, cx);
         let composer = &cx.global::<Composers>().0[&key];
-        let (before, after) = composer.input.split();
-        let blank = composer.input.text().trim().is_empty();
-        let sending = composer.sending;
         let error = composer.error.clone();
-        let focus = composer.focus.clone();
-        let theme = &self.theme;
-        let c = &theme.colors;
+        let editor = composer.editor.clone();
         let placeholder = if meeting.person_joined() {
             t("meeting.composer_placeholder", "Message the meeting…")
         } else {
             t("meeting.composer_join", "Send a message to join…")
         };
-        let label = if sending {
-            t("meeting.composer_sending", "Sending…")
-        } else {
-            t("meeting.composer_send", "Send")
-        };
-        let send_key = key.clone();
-        let click_focus = focus.clone();
-        let send = button(theme, "meeting-send", label, !blank && !sending).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.send_priority(&send_key, cx);
-            },
-        ));
-        let field = div()
-            .id("meeting-composer")
-            .track_focus(&focus)
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .my(px(8.))
-            .p(px(10.))
-            .bg(hsla(c.raised))
-            .border_1()
-            .border_color(hsla(c.line))
-            .focus(|style| style.border_color(hsla(c.accent_2)))
-            .rounded(px(9.))
-            .cursor_text()
-            .child(Draft {
-                before,
-                after,
-                focus: focus.clone(),
-                placeholder,
-                ink: c.ink,
-                faint: c.faint,
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.))
-                    .child(icon(Icon::Person, 13., c.muted))
-                    .child(t("leader_chat.you", "You"))
-                    .child(
+        editor.update(cx, |editor, cx| {
+            editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+            editor.set_placeholder(placeholder, cx);
+        });
+        let bad = self.theme.colors.bad;
+        Column(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .mb(px(14.))
+                .child(editor)
+                .when_some(error, |el, error| {
+                    el.child(
                         div()
-                            .text_color(hsla(c.faint))
-                            .child(t("meeting.chat_priority", "Priority")),
+                            .text_size(px(12.))
+                            .text_color(hsla(bad))
+                            .child(error),
                     )
-                    .child(div().flex_1())
-                    .child(send),
-            )
-            .when_some(error, |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(hsla(c.bad))
-                        .child(error),
-                )
-            })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                click_focus.focus(window, cx);
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                this.composer_key(&key, event, cx);
-            }));
-        Column(div().flex_none().child(field))
+                }),
+        )
     }
 
-    fn composer_key(
-        &mut self,
-        key: &(PathBuf, String),
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let m = &event.keystroke.modifiers;
-        let name = event.keystroke.key.as_str();
-        let paste = (m.control || m.platform) && name == "v";
-        // Escape and the other shortcuts stay with the app.
-        if name == "escape" || ((m.control || m.platform) && !paste) {
-            return;
-        }
-        let pasted = paste
-            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
-            .flatten();
-        cx.stop_propagation();
+    /// Writes `text` as a priority message. The draft is cleared only once it is saved.
+    fn send_priority(&mut self, key: &(PathBuf, String), text: &str, cx: &mut Context<Self>) {
         let Some(composer) = cx.default_global::<Composers>().0.get_mut(key) else {
             return;
         };
-        if composer.sending {
-            return;
-        }
-        if paste {
-            for ch in pasted.unwrap_or_default().chars() {
-                let ch = match ch {
-                    '\n' | '\r' | '\t' => ' ',
-                    ch if ch.is_control() => continue,
-                    ch => ch,
-                };
-                let mut buffer = [0u8; 4];
-                let text = ch.encode_utf8(&mut buffer);
-                composer.input.key(text, Some(text));
-            }
-        } else {
-            let typed =
-                line_input::typed(event.keystroke.key_char.as_deref(), m.control, m.platform);
-            if composer.input.key(name, typed) == Outcome::Submit {
-                self.send_priority(key, cx);
-                return;
-            }
-        }
-        cx.notify();
-    }
-
-    /// Writes the draft as a priority message. The draft is cleared only once it is saved.
-    fn send_priority(&mut self, key: &(PathBuf, String), cx: &mut Context<Self>) {
-        let Some(composer) = cx.default_global::<Composers>().0.get_mut(key) else {
-            return;
-        };
-        let text = composer.input.text().trim().to_owned();
+        let text = text.trim().to_owned();
         if composer.sending || text.is_empty() {
             return;
         }
@@ -1260,7 +1256,13 @@ impl RoomiaApp {
         composer.attempt = Some((event.clone(), text.clone()));
         composer.sending = true;
         composer.error = None;
-        self.change_meeting(key, true, cx, move |meeting, now| {
+        let editor = composer.editor.clone();
+        editor.update(cx, |editor, cx| {
+            let label = t("meeting.composer_sending", "Sending…").to_owned();
+            editor.set_queued_label(Some(label), cx);
+        });
+        let sent = Some(text.clone());
+        self.change_meeting(key, sent, cx, move |meeting, now| {
             meeting.record_priority_input(Actor::Person, &event, &text, now)?;
             Ok(())
         });
@@ -1268,8 +1270,8 @@ impl RoomiaApp {
 
     /// Seats the person in the meeting, or unseats them.
     fn seat_person(&mut self, key: &(PathBuf, String), join: bool, cx: &mut Context<Self>) {
-        ensure_composer(key, cx);
-        self.change_meeting(key, false, cx, move |meeting, _| {
+        ensure_composer(key, &self.theme, &self.fonts, cx);
+        self.change_meeting(key, None, cx, move |meeting, _| {
             if join {
                 meeting.join_person(Actor::Person)?;
             } else {
@@ -1280,11 +1282,11 @@ impl RoomiaApp {
     }
 
     /// Saves `change` in the background, so the meeting goes on meanwhile. A failure shows in the
-    /// message box. `sends_draft` says the change is the draft's message.
+    /// message box. `sent` is the draft's message when the change sends it.
     fn change_meeting(
         &mut self,
         key: &(PathBuf, String),
-        sends_draft: bool,
+        sent: Option<String>,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Meeting, DateTime<Utc>) -> anyhow::Result<()> + Send + 'static,
     ) {
@@ -1302,15 +1304,24 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let saved = result.is_ok();
+                let mut editor = None;
                 if let Some(composer) = cx.default_global::<Composers>().0.get_mut(&key) {
-                    if sends_draft {
+                    if sent.is_some() {
                         composer.sending = false;
+                        editor = Some(composer.editor.clone());
                         if saved {
-                            composer.input = LineInput::default();
                             composer.attempt = None;
                         }
                     }
                     composer.error = result.err();
+                }
+                if let (Some(editor), Some(sent)) = (editor, sent) {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_queued_label(None, cx);
+                        if saved {
+                            editor.clear_sent(&sent, cx);
+                        }
+                    });
                 }
                 if saved {
                     this.refresh_planning(&key.0, cx);
@@ -1340,14 +1351,10 @@ impl RoomiaApp {
             Speaker::Guest(_) => ChatAuthor::Agent,
         };
         let person = participant(meeting, speaker);
-        let agent = person.as_ref().and_then(|p| p.seat).map(|seat| {
-            let program = self
-                .meetings
-                .catalog(room)
-                .and_then(|catalog| catalog.find(&seat.account, seat.model.as_deref()))
-                .map_or(seat.account.as_str(), |entry| entry.program.as_str());
-            (seat.account.as_str(), program)
-        });
+        let agent = person
+            .as_ref()
+            .and_then(|p| p.seat)
+            .map(|seat| self.seat_agent(room, seat));
         let badge = if speaker == Speaker::Person {
             div()
                 .flex_none()
