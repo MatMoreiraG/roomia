@@ -1,6 +1,6 @@
 //! The discussion shared by running meetings and saved conversations. A running meeting adds its
-//! next step, the raised hands and the person's priority message box under it, and End and live
-//! Minutes above it. The person conducts no turn.
+//! round bar and the person's priority message box under it, and End and live Minutes above it.
+//! The person conducts no turn.
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -16,7 +16,6 @@ use gpui::{
 use roomia_core::meeting::{
     Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
     events::{EventKind, FinishAction, HandAction},
-    hands::HandState,
     priority::NextAction,
     rounds::Phase,
 };
@@ -388,38 +387,6 @@ impl RenderOnce for Column {
     }
 }
 
-/// Who has the floor next; `None` unless the meeting is running.
-fn next_line(meeting: &Meeting) -> Option<String> {
-    let phase = match meeting.next_step()? {
-        NextAction::Priority(_) => {
-            return Some(t("meeting.next_priority", "Next: the leader answers you").to_owned());
-        }
-        NextAction::Planned(phase) => phase,
-    };
-    if meeting.has_pending_checks() {
-        return Some(t("meeting.next_check", "Next: the leader runs a requested check").to_owned());
-    }
-    Some(match phase {
-        Phase::Opening => t("meeting.next_opening", "Next: the leader opens round {n}")
-            .replace("{n}", &meeting.round().to_string()),
-        Phase::Guest(seat) => t("meeting.next_guest", "Next speaker: {name}")
-            .replace("{name}", &guest_name(meeting, seat)),
-        Phase::FinishRequested(seat) => t(
-            "meeting.next_finish",
-            "Next: the leader answers {name}’s request to go on",
-        )
-        .replace("{name}", &guest_name(meeting, seat)),
-        Phase::Complete if !meeting.hands_for_review().is_empty() => {
-            t("meeting.next_review", "Next: the leader reviews the raised hands").to_owned()
-        }
-        Phase::Complete => t(
-            "meeting.next_close",
-            "Next: the leader opens a round or concludes",
-        )
-        .to_owned(),
-    })
-}
-
 fn round_rule(theme: &Theme, round: u32) -> Div {
     let c = &theme.colors;
     div()
@@ -699,42 +666,98 @@ impl RoomiaApp {
         pane.into_any_element()
     }
 
-    /// What the meeting does next and the hands that are up, for reading only.
+    /// The round bar: the round, what the meeting does next and the raised hands.
     fn meeting_floor(&self, meeting: &Meeting) -> Column {
         let c = &self.theme.colors;
-        let mut floor = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .pt(px(6.))
-            .px(px(3.))
-            .text_size(px(12.));
-        if let Some(next) = next_line(meeting) {
-            floor = floor.child(div().text_color(hsla(c.muted)).child(next));
-        }
+        let name = |speaker: Speaker| {
+            participant(meeting, speaker).map_or_else(
+                || match speaker {
+                    Speaker::Leader => t("meeting.setup_leader", "Leader").to_owned(),
+                    Speaker::Guest(seat) => {
+                        t("meeting.setup_guest_default_role", "Guest {n}")
+                            .replace("{n}", &seat.to_string())
+                    }
+                    Speaker::Person => t("leader_chat.you", "You").to_owned(),
+                    Speaker::Roomia => "roomia".to_owned(),
+                },
+                |person| person.name.to_owned(),
+            )
+        };
         let hands = meeting.hands();
-        if !hands.is_empty() {
-            floor = floor.child(
+        let (state, reviewing) = match meeting.next_step() {
+            Some(NextAction::Priority(_)) => (
+                t("meeting.round_state_next", "{name} is next")
+                    .replace("{name}", &name(Speaker::Leader)),
+                false,
+            ),
+            Some(NextAction::Planned(_)) if meeting.has_pending_checks() => (
+                t("meeting.round_state_check", "Leader is running a check").to_owned(),
+                false,
+            ),
+            Some(NextAction::Planned(phase)) => match phase {
+                Phase::Opening => (
+                    t("meeting.round_state_next", "{name} is next")
+                        .replace("{name}", &name(Speaker::Leader)),
+                    false,
+                ),
+                Phase::Guest(seat) => (
+                    t("meeting.round_state_next", "{name} is next")
+                        .replace("{name}", &name(Speaker::Guest(seat))),
+                    false,
+                ),
+                Phase::FinishRequested(seat) => (
+                    t("meeting.round_state_finishing", "{name} is finishing")
+                        .replace("{name}", &name(Speaker::Guest(seat))),
+                    false,
+                ),
+                Phase::Complete if !meeting.hands_for_review().is_empty() => (
+                    t("meeting.round_state_review", "Leader is deciding on raised hands")
+                        .to_owned(),
+                    true,
+                ),
+                Phase::Complete => (
+                    t("meeting.round_state_complete", "Round complete").to_owned(),
+                    false,
+                ),
+            },
+            None => (
+                t("meeting.round_state_complete", "Round complete").to_owned(),
+                false,
+            ),
+        };
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .py(px(7.))
+            .text_size(px(13.))
+            .child(
                 div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hsla(c.ink))
+                    .child(
+                        t("meeting.round", "Round {n}")
+                            .replace("{n}", &meeting.round().to_string()),
+                    ),
+            )
+            .child(div().text_color(hsla(c.muted)).child(state));
+        if !hands.is_empty() && !reviewing {
+            row = row.child(div().flex_1()).child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(3.))
                     .text_color(hsla(c.warn))
-                    .child(t("meeting.hands_up", "Hands up")),
+                    .child(icon(Icon::Hand, 16., c.warn))
+                    .child(hands.len().to_string()),
             );
-            for hand in hands {
-                let line = match hand.state {
-                    HandState::Raised => t("meeting.hand_waiting", "{name} · awaits review"),
-                    HandState::Deferred => t("meeting.hand_held", "{name} · deferred"),
-                    HandState::Admitted => t("meeting.hand_next", "{name} · extra turn admitted"),
-                }
-                .replace("{name}", &guest_name(meeting, hand.seat));
-                floor = floor.child(
-                    div()
-                        .text_color(hsla(c.text))
-                        .child(format!("{line}: {}", hand.reason)),
-                );
-            }
         }
-        Column(floor)
+        Column(row)
     }
 
     /// Ends the meeting at its current position; the refresh then shows its minutes.
