@@ -181,11 +181,17 @@ impl RoomiaApp {
                     .flex_wrap()
                     .child(icon(Icon::Folder, 16., c.text))
                     // A floor, so the actions wrap below the path instead of crushing it.
-                    .child(div().flex_1().min_w(px(120.)).text_size(px(14.)).child(format!(
-                        "{} / {}",
-                        selected.path.rsplit_once('/').map_or("", |(dir, _)| dir),
-                        words::view_notes()
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .text_size(px(14.))
+                            .child(format!(
+                                "{} / {}",
+                                selected.path.rsplit_once('/').map_or("", |(dir, _)| dir),
+                                words::view_notes()
+                            )),
+                    )
                     .child(actions)
                     .child(
                         button(

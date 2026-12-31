@@ -158,7 +158,10 @@ pub fn render(report: &Report) -> String {
         "- Memory available: {}\n",
         kib(report.mem_available_kib)
     ));
-    out.push_str(&format!("- Realtime CPU limit: {}\n", report.realtime_limit));
+    out.push_str(&format!(
+        "- Realtime CPU limit: {}\n",
+        report.realtime_limit
+    ));
     out.push_str("\n## Backtrace\n\n```\n");
     out.push_str(report.backtrace.trim_end());
     out.push_str("\n```\n");
@@ -591,8 +594,7 @@ pub fn gpu_cause_line(log: &str) -> Option<String> {
 
 /// Whether a kernel log line is the NVIDIA driver reporting that GPU memory ran out.
 fn is_gpu_oom(line: &str) -> bool {
-    line.contains("NVRM")
-        && (line.contains("Out of memory") || line.contains("NV_ERR_NO_MEMORY"))
+    line.contains("NVRM") && (line.contains("Out of memory") || line.contains("NV_ERR_NO_MEMORY"))
 }
 
 /// Whether an exit code from [`watch`] is a crash or a kill, not a clean end, a usual error or a

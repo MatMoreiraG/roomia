@@ -199,14 +199,16 @@ fn permission(
                 ),
         )
         .child(
-            review_switch(theme, ("install-permission", index), row.granted, !disabled)
-                .when(!disabled, |el| {
+            review_switch(theme, ("install-permission", index), row.granted, !disabled).when(
+                !disabled,
+                |el| {
                     el.on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.toggle_install_permission(index, cx)
                         }),
                     )
-                }),
+                },
+            ),
         )
 }
 
@@ -217,8 +219,7 @@ pub(super) fn review_switch(
     on: bool,
     enabled: bool,
 ) -> Stateful<Div> {
-    toggle_enabled(theme, id, on, enabled)
-        .when(!enabled, |el| el.opacity(theme.opacity.stopped))
+    toggle_enabled(theme, id, on, enabled).when(!enabled, |el| el.opacity(theme.opacity.stopped))
 }
 
 #[cfg(test)]

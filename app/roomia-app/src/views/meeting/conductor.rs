@@ -658,11 +658,9 @@ impl RoomiaApp {
                 let (line, color, action) = match phase {
                     Phase::Conducting => return None,
                     Phase::Waiting => (words::waiting().to_owned(), c.muted, None),
-                    Phase::NoLeader(reason) => (
-                        words::waits(reason),
-                        c.warn,
-                        Some(words::open_leader()),
-                    ),
+                    Phase::NoLeader(reason) => {
+                        (words::waits(reason), c.warn, Some(words::open_leader()))
+                    }
                     Phase::Unconfirmed(_) => (
                         words::unconfirmed().to_owned(),
                         c.warn,
@@ -961,7 +959,10 @@ mod tests {
         let room = dir.path();
         let id = started(room)?;
         let since = Instant::now();
-        assert!(!waited_out(since, since + LEADER_WAIT - Duration::from_millis(1)));
+        assert!(!waited_out(
+            since,
+            since + LEADER_WAIT - Duration::from_millis(1)
+        ));
         assert!(waited_out(since, since + LEADER_WAIT));
 
         end_incomplete(room, &id).map_err(anyhow::Error::msg)?;

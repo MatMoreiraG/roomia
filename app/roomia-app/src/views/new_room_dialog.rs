@@ -983,7 +983,10 @@ mod tests {
             error: None,
             busy: Busy::No,
         };
-        assert_eq!(dialog.test_command().as_deref(), Some("cargo check && cargo test"));
+        assert_eq!(
+            dialog.test_command().as_deref(),
+            Some("cargo check && cargo test")
+        );
         dialog.tests = Some(LineInput::new("  "));
         assert_eq!(dialog.test_command(), None);
 

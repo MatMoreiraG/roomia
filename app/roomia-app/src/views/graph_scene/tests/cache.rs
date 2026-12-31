@@ -244,8 +244,7 @@ fn land_rings_are_projected_again_only_when_the_view_moves() {
     assert!(!calm.lands.is_empty());
     let shared = |a: &Scene, b: &Scene| {
         a.lands.len() == b.lands.len()
-            && (a.lands.iter().zip(&b.lands))
-                .all(|(a, b)| Rc::ptr_eq(&a.contours, &b.contours))
+            && (a.lands.iter().zip(&b.lands)).all(|(a, b)| Rc::ptr_eq(&a.contours, &b.contours))
     };
     graph.hover_region = Some(0);
     let (lit, kept) = cached(&mut cache, &graph, None, &theme, &high);

@@ -110,9 +110,9 @@ impl SettingsWindow {
     pub(super) fn watch_room(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(((watched, every), presence)) = this.update(cx, |app, _| {
-                    (app.room_to_watch(), app.presence.clone())
-                }) else {
+                let Ok(((watched, every), presence)) =
+                    this.update(cx, |app, _| (app.room_to_watch(), app.presence.clone()))
+                else {
                     break;
                 };
                 if let Some((selected, seen)) = watched {
@@ -145,11 +145,7 @@ impl SettingsWindow {
                         .can_read_misc()
                         .then(|| app.misc_read.clone().map(|read| (app.misc_source(), read)))
                         .flatten();
-                    (
-                        target,
-                        ms(app.settings.poll.files_ms),
-                        app.presence.clone(),
-                    )
+                    (target, ms(app.settings.poll.files_ms), app.presence.clone())
                 }) else {
                     break;
                 };

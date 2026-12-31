@@ -202,14 +202,16 @@ fn permission(
                 ),
         )
         .child(
-            review_switch(theme, ("adopt-permission", index), row.granted, switchable)
-                .when(switchable, |el| {
+            review_switch(theme, ("adopt-permission", index), row.granted, switchable).when(
+                switchable,
+                |el| {
                     el.on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.toggle_adoption_permission(index, cx)
                         }),
                     )
-                }),
+                },
+            ),
         )
 }
 

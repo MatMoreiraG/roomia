@@ -275,7 +275,9 @@ pub(super) fn call_tool(
                 _ => bail!("answer must be a JSON object"),
             };
             let request = cx.string("request")?;
-            Ok(Value::String(crate::meeting::answer(room, request, &answer)?))
+            Ok(Value::String(crate::meeting::answer(
+                room, request, &answer,
+            )?))
         }
         "job_dismiss" => {
             human_command()?;

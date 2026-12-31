@@ -520,9 +520,9 @@ fn live_reservations(
                 Some(_) => text.as_deref().and_then(job_pid),
                 None => name.parse::<u32>().ok(),
             });
-        let live = pid.zip(text).and_then(|(pid, text)| {
-            live_record(pid, &text, &process_birth).map(|mb| (pid, mb))
-        });
+        let live = pid
+            .zip(text)
+            .and_then(|(pid, text)| live_record(pid, &text, &process_birth).map(|mb| (pid, mb)));
         if let Some(entry) = live {
             entries.push(entry);
         } else {
@@ -1905,9 +1905,8 @@ mod tests {
         let gate = machine_gate();
         let unreadable = Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let pid = std::process::id();
-        let ask = |entry: &str| {
-            admit_job(&gate, &unreadable, unread, entry, pid, &agent_cost()).unwrap()
-        };
+        let ask =
+            |entry: &str| admit_job(&gate, &unreadable, unread, entry, pid, &agent_cost()).unwrap();
         assert_eq!(ask("job-a"), Decision::Admit);
         assert!(matches!(ask("job-b"), Decision::Wait { .. }));
         release_job("job-a");

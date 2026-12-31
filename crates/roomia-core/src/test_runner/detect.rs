@@ -389,7 +389,10 @@ mod tests {
         )?;
 
         let found = detect(root);
-        assert_eq!(detected(&found, ""), Some("cargo check --workspace && cargo test --workspace"));
+        assert_eq!(
+            detected(&found, ""),
+            Some("cargo check --workspace && cargo test --workspace")
+        );
         assert_eq!(detected(&found, "plain"), Some("cargo check && cargo test"));
         assert_eq!(detected(&found, "node"), Some("npm test"));
         assert_eq!(detected(&found, "node/no-test"), None);

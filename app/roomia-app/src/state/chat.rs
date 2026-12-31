@@ -2172,7 +2172,10 @@ mod tests {
     fn balloon_drops_markup_before_the_cut() {
         let long = "z".repeat(80);
         let text = balloon_text(&format!("```rust\n## **{long}**\n- run `it`\n```"));
-        assert_eq!(text, format!("{}\nrun it", ellipsize(&long, BALLOON_LINE_CHARS)));
+        assert_eq!(
+            text,
+            format!("{}\nrun it", ellipsize(&long, BALLOON_LINE_CHARS))
+        );
     }
 
     #[test]
@@ -2616,7 +2619,10 @@ mod tests {
     #[test]
     fn a_reply_the_log_already_says_is_not_shown_again() {
         let mut s = state();
-        s.apply(read(vec![agent("p1", "Looking."), agent("p2", "All  done")]));
+        s.apply(read(vec![
+            agent("p1", "Looking."),
+            agent("p2", "All  done"),
+        ]));
         // OpenCode joins the messages of a call and marks none as closing.
         assert!(s.shows_reply("j1", "Looking.\nAll done\n", false));
         assert!(s.shows_reply("j1", "All done", false));

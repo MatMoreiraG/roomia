@@ -15,8 +15,8 @@ use super::{
     super::{
         RoomiaApp, hsla,
         widgets::{
-            Icon, button, focus_ring, icon, modal_backdrop, modal_buttons, modal_card,
-            modal_title, pressable, wrapped_tip,
+            Icon, button, focus_ring, icon, modal_backdrop, modal_buttons, modal_card, modal_title,
+            pressable, wrapped_tip,
         },
     },
     setup::{Glyph, glyph},
@@ -318,11 +318,11 @@ impl RoomiaApp {
 
         let room_save = room.to_owned();
         let buttons = modal_buttons(theme).child(
-            button(theme, "planning-instructions-save", words::save(), true).on_click(
-                cx.listener(move |this, _, _, cx| {
+            button(theme, "planning-instructions-save", words::save(), true).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.close_instructions(&room_save, true, cx);
-                }),
-            ),
+                },
+            )),
         );
 
         let room_key = room.to_owned();

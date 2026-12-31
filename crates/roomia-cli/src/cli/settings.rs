@@ -373,7 +373,10 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
         let proposal_file = dir.path().join("room.toml");
         fs::write(proposal_file, &proposal)?;
         let tests = RoomPolicy::load(dir.path())?.tests;
-        assert_eq!(tests.command, "cargo check --workspace && cargo test --workspace");
+        assert_eq!(
+            tests.command,
+            "cargo check --workspace && cargo test --workspace"
+        );
         assert_eq!(tests.folders[Path::new("web.app")], "npm test");
         if !write {
             assert_eq!(fs::read_to_string(&path)?, original);
@@ -382,11 +385,17 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
     let written = fs::read_to_string(&path)?;
     assert!(written.contains("# Test settings"));
     let tests = RoomPolicy::load(room.path())?.tests;
-    assert_eq!(tests.command, "cargo check --workspace && cargo test --workspace");
+    assert_eq!(
+        tests.command,
+        "cargo check --workspace && cargo test --workspace"
+    );
     assert_eq!(tests.folders[Path::new("web.app")], "npm test");
     assert_eq!(tests.env["CI"], "1");
 
-    let custom = written.replace("cargo check --workspace && cargo test --workspace", "cargo test --locked");
+    let custom = written.replace(
+        "cargo check --workspace && cargo test --workspace",
+        "cargo test --locked",
+    );
     fs::write(&path, &custom)?;
     detect_config(&room, true)?;
     assert_eq!(fs::read_to_string(path)?, custom);

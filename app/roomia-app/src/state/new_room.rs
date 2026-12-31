@@ -619,7 +619,10 @@ mod tests {
         fs::write(&package, r#"{"scripts":{"test":"vitest"}}"#).unwrap();
         assert_eq!(suggested_test_command(folder.path()), Some("npm test"));
         fs::write(folder.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        assert_eq!(suggested_test_command(folder.path()), Some("cargo check && cargo test"));
+        assert_eq!(
+            suggested_test_command(folder.path()),
+            Some("cargo check && cargo test")
+        );
     }
 
     #[test]

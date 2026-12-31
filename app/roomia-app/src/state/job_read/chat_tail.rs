@@ -8,7 +8,9 @@ use std::{
     path::Path,
 };
 
-use roomia_core::chat::{ChatFamily, ChatItem, ChatKind, ChatParseState, detect_family, parse_line};
+use roomia_core::chat::{
+    ChatFamily, ChatItem, ChatKind, ChatParseState, detect_family, parse_line,
+};
 use roomia_platform::fs::{FileKey, handle_key, open_nofollow};
 use serde_json::Value;
 

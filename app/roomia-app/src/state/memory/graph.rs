@@ -1038,7 +1038,12 @@ fn path_quotas(buffer: &ShapeBuffer, visible_mask: &[bool], limit: usize) -> Vec
     let total = counts.iter().sum::<usize>().max(1);
     counts
         .into_iter()
-        .map(|count| count.saturating_mul(limit).div_ceil(total).saturating_mul(2))
+        .map(|count| {
+            count
+                .saturating_mul(limit)
+                .div_ceil(total)
+                .saturating_mul(2)
+        })
         .collect()
 }
 

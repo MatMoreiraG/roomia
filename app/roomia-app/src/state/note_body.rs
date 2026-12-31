@@ -144,8 +144,7 @@ impl BodyCache {
             },
         );
         let mut bytes = self.resident_bytes();
-        while self.entries.len() > capacity.max(1)
-            || (self.entries.len() > 2 && bytes > max_bytes)
+        while self.entries.len() > capacity.max(1) || (self.entries.len() > 2 && bytes > max_bytes)
         {
             let Some(oldest) = self
                 .entries

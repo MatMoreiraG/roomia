@@ -183,7 +183,10 @@ pub(crate) fn run_plan(
             } else {
                 TestCommandOutcome::skipped(
                     cmd,
-                    format!("tests of `{}` that failed before failed again", outcome.command),
+                    format!(
+                        "tests of `{}` that failed before failed again",
+                        outcome.command
+                    ),
                 )
             });
             continue;

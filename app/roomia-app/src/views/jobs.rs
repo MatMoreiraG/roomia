@@ -1290,7 +1290,10 @@ impl RoomiaApp {
                 // Keep uniform_list's measured row height stable during the stamp.
                 div()
                     .relative()
-                    .h(px(2. * row_pad + 1. + line_gap + (title_size + meta_size) * 1.42))
+                    .h(px(2. * row_pad
+                        + 1.
+                        + line_gap
+                        + (title_size + meta_size) * 1.42))
                     .overflow_hidden()
                     .child(job_feedback(div().size_full().child(row), changed, &theme))
                     .into_any_element()
@@ -1765,9 +1768,7 @@ impl RoomiaApp {
                 )
             })
             .when_some(diff, |el, diff| {
-                el.child(
-                    block(text::section_changes()).child(self.job_changed_files(diff, cx)),
-                )
+                el.child(block(text::section_changes()).child(self.job_changed_files(diff, cx)))
             })
             .when_some(deviation_summary(job), |el, (heading, lines)| {
                 el.child(
@@ -1852,10 +1853,11 @@ impl RoomiaApp {
                 },
             )
             .when(!job.quota_attempts.is_empty(), |el| {
-                el.child(section(text::section_quota()))
-                    .children(job.quota_attempts.iter().map(|attempt| {
-                        text(quota_line(attempt)).font(self.fonts.mono.clone())
-                    }))
+                el.child(section(text::section_quota())).children(
+                    job.quota_attempts
+                        .iter()
+                        .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
+                )
             })
         })
     }
@@ -2603,9 +2605,12 @@ mod text {
     }
 
     pub fn report_who_model(agent: &str, model: &str) -> String {
-        t("jobs.report.who_model", "{agent} worked on this with {model}.")
-            .replace("{agent}", agent)
-            .replace("{model}", model)
+        t(
+            "jobs.report.who_model",
+            "{agent} worked on this with {model}.",
+        )
+        .replace("{agent}", agent)
+        .replace("{model}", model)
     }
 
     pub fn report_took(started: &str, duration: &str) -> String {
@@ -2615,14 +2620,20 @@ mod text {
     }
 
     pub fn report_not_running(started: &str) -> String {
-        t("jobs.report.not_running", "Asked {started}, not running now.")
-            .replace("{started}", started)
+        t(
+            "jobs.report.not_running",
+            "Asked {started}, not running now.",
+        )
+        .replace("{started}", started)
     }
 
     pub fn report_so_far(started: &str, duration: &str) -> String {
-        t("jobs.report.so_far", "Started {started}, {duration} so far.")
-            .replace("{started}", started)
-            .replace("{duration}", duration)
+        t(
+            "jobs.report.so_far",
+            "Started {started}, {duration} so far.",
+        )
+        .replace("{started}", started)
+        .replace("{duration}", duration)
     }
 
     pub fn section_prompt() -> &'static str {

@@ -457,7 +457,9 @@ fn supervise(child: Child, info: File, limits: &Limits) -> Result<Execution> {
         }
         // Leave the monitor alive to reap PID 1. Verify parentage after
         // obtaining a stable handle so PID reuse cannot target another job.
-        if done.is_none() && let Some(pid) = pid {
+        if done.is_none()
+            && let Some(pid) = pid
+        {
             kill_payload(pid, child.id());
             // The monitor reports the signal and reaps its child before
             // exiting. Fall back to group termination on setup failure.
