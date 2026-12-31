@@ -8,8 +8,8 @@ use std::{
 use chrono::{DateTime, Local, Utc};
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontWeight, Global, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
 };
 use roomia_core::meeting::{
     Actor, Guest, Meeting, Seat, Speaker, Status, Turn, TurnKind,
@@ -25,6 +25,7 @@ use crate::{
     state::{
         chat::ChatAuthor,
         line_input::{self, LineInput, Outcome},
+        memory::thousands,
     },
     theme::{Color, Theme},
 };
@@ -33,7 +34,55 @@ use crate::{
 #[path = "participants.rs"]
 mod participants;
 
-/// The person's message box of one meeting.
+const INITIAL_WINDOW_ROWS: usize = 200;
+const EARLIER_WINDOW_STEP: usize = 200;
+
+/// Bounded tail window over discussion messages, expanding backward on "Show earlier".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiscussionWindow {
+    limit: usize,
+    total: usize,
+}
+
+impl Default for DiscussionWindow {
+    fn default() -> Self {
+        Self {
+            limit: INITIAL_WINDOW_ROWS,
+            total: 0,
+        }
+    }
+}
+
+impl DiscussionWindow {
+    fn sync(&mut self, total: usize, at_bottom: bool) {
+        if !at_bottom && total > self.total && self.total > self.limit {
+            self.limit = self.limit.saturating_add(total - self.total);
+        }
+        self.total = total;
+        if at_bottom && self.limit > INITIAL_WINDOW_ROWS && total > INITIAL_WINDOW_ROWS {
+            self.limit = INITIAL_WINDOW_ROWS;
+        }
+    }
+
+    /// Returns `(start_index, hidden_count)` for the current window.
+    fn slice(self) -> (usize, usize) {
+        let start = self.total.saturating_sub(self.limit);
+        (start, start)
+    }
+
+    fn show_earlier(&mut self) -> bool {
+        if self.limit >= self.total {
+            return false;
+        }
+        self.limit = self
+            .limit
+            .saturating_add(EARLIER_WINDOW_STEP)
+            .min(self.total);
+        true
+    }
+}
+
+/// The person's message box and discussion viewport state of one meeting.
 struct Composer {
     input: LineInput,
     focus: FocusHandle,
@@ -42,6 +91,11 @@ struct Composer {
     /// The event ID and text of the last attempt, so a retry is not recorded twice.
     attempt: Option<(String, String)>,
     error: Option<String>,
+    window: DiscussionWindow,
+    scroll: ScrollHandle,
+    /// Saved `(max_y, offset_y)` while prepending earlier rows so reading position stays put.
+    anchor: Option<(f32, f32)>,
+    opened_at_tail: bool,
 }
 
 /// Message boxes by room and meeting ID, kept while the Planning view is closed.
@@ -232,6 +286,10 @@ fn ensure_composer(key: &(PathBuf, String), cx: &mut Context<RoomiaApp>) {
             sending: false,
             attempt: None,
             error: None,
+            window: DiscussionWindow::default(),
+            scroll: ScrollHandle::new(),
+            anchor: None,
+            opened_at_tail: false,
         };
         cx.default_global::<Composers>()
             .0
@@ -272,14 +330,70 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = &self.theme.colors;
+        let key = (room.to_owned(), meeting.id().to_owned());
+        ensure_composer(&key, cx);
+        let messages = discussion(meeting);
+        let (window, scroll, anchor, should_scroll_bottom) = {
+            let composer = cx.default_global::<Composers>().0.get_mut(&key).unwrap();
+            let at_bottom = !composer.opened_at_tail
+                || chat::at_bottom(
+                    f32::from(composer.scroll.offset().y),
+                    f32::from(composer.scroll.max_offset().y),
+                );
+            composer.opened_at_tail = true;
+            let anchor = composer.anchor.take();
+            composer
+                .window
+                .sync(messages.len(), anchor.is_none() && at_bottom);
+            (
+                composer.window,
+                composer.scroll.clone(),
+                anchor,
+                anchor.is_none() && at_bottom,
+            )
+        };
+        let (start, hidden) = window.slice();
         let mut column = div().flex().flex_col().gap(px(12.)).py(px(14.)).px(px(3.));
+        if hidden > 0 {
+            let show_key = key.clone();
+            let label = t("meeting.chat_show_earlier", "Show earlier ({count})")
+                .replace("{count}", &thousands(hidden as u64));
+            column = column.child(
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .id("meeting-show-earlier")
+                        .px(px(self.theme.sizes.pad))
+                        .py(px(self.theme.sizes.tiny))
+                        .rounded(px(self.theme.radii.pill))
+                        .cursor_pointer()
+                        .text_size(px(self.theme.sizes.text_small))
+                        .text_color(hsla(c.muted))
+                        .border_1()
+                        .border_color(hsla(c.line))
+                        .hover(|s| s.bg(hsla(c.hover)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(composer) =
+                                cx.default_global::<Composers>().0.get_mut(&show_key)
+                                && composer.window.show_earlier()
+                            {
+                                composer.anchor = Some((
+                                    f32::from(composer.scroll.max_offset().y),
+                                    f32::from(composer.scroll.offset().y),
+                                ));
+                                cx.notify();
+                            }
+                        }))
+                        .child(label),
+                ),
+            );
+        }
         let mut round = None;
-        for (index, message) in discussion(meeting).into_iter().enumerate() {
+        for (offset, message) in messages[start..].iter().enumerate() {
             if round != Some(message.round) {
                 round = Some(message.round);
                 column = column.child(round_rule(&self.theme, message.round));
             }
-            column = column.child(self.discussion_row(room, meeting, index, message, cx));
+            column = column.child(self.discussion_row(room, meeting, start + offset, message, cx));
         }
         if meeting.round() > 0 && round != Some(meeting.round()) {
             column = column.child(round_rule(&self.theme, meeting.round()));
@@ -322,8 +436,22 @@ impl RoomiaApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .child(Column(column)),
-            );
+            )
+            .when(should_scroll_bottom, |el| {
+                let scroll = scroll.clone();
+                el.on_children_prepainted(move |_, _, _| {
+                    scroll.scroll_to_bottom();
+                })
+            })
+            .when_some(anchor, |el, (prev_max, prev_offset)| {
+                let scroll = scroll.clone();
+                el.on_children_prepainted(move |_, _, _| {
+                    let delta = (f32::from(scroll.max_offset().y) - prev_max).max(0.0);
+                    scroll.set_offset(point(px(0.), px(prev_offset - delta)));
+                })
+            });
         if meeting.status() == Status::Running {
             pane = pane.child(self.meeting_composer(room, meeting, cx));
         }
@@ -550,7 +678,7 @@ impl RoomiaApp {
         room: &Path,
         meeting: &Meeting,
         index: usize,
-        message: Message<'_>,
+        message: &Message<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
@@ -774,5 +902,122 @@ impl RoomiaApp {
                     .child(close),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use roomia_core::meeting::{NewTurn, Setup, hands::HandDecision};
+
+    use super::{
+        participants::{Activity, MeetingActivity, activity},
+        *,
+    };
+
+    #[test]
+    fn long_meeting_bounds_discussion_window_and_shares_participant_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let id = Meeting::create(dir.path(), "Long", "Scale", start)
+            .unwrap()
+            .id()
+            .to_owned();
+        let seat = |a: &str| Seat {
+            account: a.into(),
+            model: None,
+            effort: None,
+        };
+        let say = |m: &mut Meeting, ev: &str, speaker: Speaker, at| {
+            m.speak(
+                ev,
+                NewTurn {
+                    speaker,
+                    kind: TurnKind::Message,
+                    text: format!("Msg {ev}"),
+                    job: None,
+                    edited: false,
+                },
+                at,
+            )
+            .unwrap();
+        };
+
+        let (meeting, ()) = Meeting::update(dir.path(), &id, start, |m| {
+            m.set_leader(seat("claude"))?;
+            m.set_setup(Setup {
+                guests: (1..=3)
+                    .map(|n| Guest {
+                        seat: n,
+                        runs_on: seat("codex"),
+                        role: format!("Role {n}"),
+                        instructions: String::new(),
+                        can_edit: false,
+                    })
+                    .collect(),
+                ..Setup::default()
+            })?;
+            m.start(Actor::Person, start)?;
+            let mut t = start;
+            for round in 1..=650u32 {
+                if round > 1 {
+                    m.open_round(Actor::Leader, round, t)?;
+                }
+                t += TimeDelta::seconds(1);
+                say(m, &format!("r{round}-l"), Speaker::Leader, t);
+                for g in 1..=3u8 {
+                    t += TimeDelta::seconds(1);
+                    say(m, &format!("r{round}-g{g}"), Speaker::Guest(g), t);
+                }
+            }
+            t += TimeDelta::seconds(1);
+            m.raise_hand("h2", 2, "Follow-up", t)?;
+            m.decide_hands(
+                Actor::Leader,
+                "hd2",
+                &[HandDecision {
+                    seat: 2,
+                    action: HandAction::Defer,
+                    note: String::new(),
+                }],
+                t,
+            )?;
+            m.open_round(Actor::Leader, 651, t)?;
+            t += TimeDelta::seconds(1);
+            say(m, "r651-l", Speaker::Leader, t);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(meeting.events().len() >= 2_600);
+
+        let state = MeetingActivity::read(&meeting);
+        assert_eq!(activity(&state, Speaker::Leader), Activity::Speaking);
+        assert_eq!(activity(&state, Speaker::Guest(1)), Activity::Thinking);
+        assert_eq!(activity(&state, Speaker::Guest(2)), Activity::Waiting);
+        assert_eq!(state.hand_reason(2), Some("Follow-up"));
+        assert_eq!(state.hand_reason(1), None);
+
+        let messages = discussion(&meeting);
+        assert!(messages.len() >= 2_600);
+        let mut window = DiscussionWindow::default();
+        window.sync(messages.len(), true);
+        let (start_ix, hidden) = window.slice();
+        assert_eq!(messages.len() - start_ix, INITIAL_WINDOW_ROWS);
+        assert_eq!(hidden, messages.len() - INITIAL_WINDOW_ROWS);
+        assert_eq!(messages[start_ix..].last().unwrap().text, "Msg r651-l");
+
+        assert!(window.show_earlier());
+        let (after_earlier, hidden_after) = window.slice();
+        assert_eq!(hidden_after, hidden - EARLIER_WINDOW_STEP);
+        assert_eq!(after_earlier, start_ix - EARLIER_WINDOW_STEP);
+
+        // New arrivals while scrolled up preserve the top of the window.
+        window.sync(messages.len() + 5, false);
+        assert_eq!(window.slice().0, after_earlier);
+
+        // Expanding to the start leaves no hidden rows.
+        while window.show_earlier() {}
+        assert_eq!(window.slice(), (0, 0));
     }
 }

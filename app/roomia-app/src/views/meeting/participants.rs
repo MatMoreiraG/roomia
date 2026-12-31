@@ -8,7 +8,10 @@ use gpui::{
     px,
 };
 use roomia_core::meeting::{
-    Meeting, Speaker, Status, events::EventKind, hands::HandState, rounds::Phase,
+    Meeting, Speaker, Status,
+    events::EventKind,
+    hands::{Hand, HandState},
+    rounds::Phase,
 };
 use roomia_i18n::t;
 
@@ -23,8 +26,8 @@ use crate::{state::icon_style, theme::Color};
 
 const CARD_MIN_WIDTH: f32 = 182.0;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Activity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activity {
     Typing,
     Listening,
     Thinking,
@@ -46,45 +49,73 @@ impl Activity {
     }
 }
 
+/// Meeting state read once per render from [`Meeting`] and shared across every participant card.
+pub(super) struct MeetingActivity {
+    phase: Option<Phase>,
+    pending_checks: bool,
+    pending_priority: bool,
+    reviewing: bool,
+    last_speaker: Option<Speaker>,
+    hands: Vec<Hand>,
+}
+
+impl MeetingActivity {
+    pub(super) fn read(meeting: &Meeting) -> Self {
+        let phase = meeting.phase();
+        let hands = meeting.hands();
+        let reviewing = phase == Some(Phase::Complete)
+            && hands.iter().any(|hand| hand.state == HandState::Raised);
+        let last_speaker = meeting
+            .events()
+            .iter()
+            .rev()
+            .find_map(|event| match event.kind {
+                EventKind::Speaker { speaker, .. } => Some(speaker),
+                _ => None,
+            });
+        Self {
+            phase,
+            pending_checks: meeting.has_pending_checks(),
+            pending_priority: meeting.has_pending_priority(),
+            reviewing,
+            last_speaker,
+            hands,
+        }
+    }
+
+    pub(super) fn hand_reason(&self, seat: u8) -> Option<&str> {
+        self.hands
+            .iter()
+            .find(|hand| hand.seat == seat)
+            .map(|hand| hand.reason.as_str())
+    }
+}
+
 /// What an agent in the meeting is doing, as far as the meeting's record tells.
-fn activity(meeting: &Meeting, speaker: Speaker) -> Activity {
+pub(super) fn activity(state: &MeetingActivity, speaker: Speaker) -> Activity {
     let leader = speaker == Speaker::Leader;
-    let phase = meeting.phase();
-    if meeting.has_pending_checks() {
+    if state.pending_checks {
         return if leader {
             Activity::Researching
         } else {
             Activity::Waiting
         };
     }
-    let reviewing = phase == Some(Phase::Complete)
-        && meeting
-            .hands()
-            .iter()
-            .any(|hand| hand.state == HandState::Raised);
-    if reviewing || meeting.has_pending_priority() {
+    if state.reviewing || state.pending_priority {
         return if leader {
             Activity::Thinking
         } else {
             Activity::Waiting
         };
     }
-    let next = match phase {
+    let next = match state.phase {
         Some(Phase::Opening | Phase::FinishRequested(_)) => leader,
         Some(Phase::Guest(seat)) => speaker == Speaker::Guest(seat),
         Some(Phase::Complete) | None => false,
     };
-    let last = meeting
-        .events()
-        .iter()
-        .rev()
-        .find_map(|event| match event.kind {
-            EventKind::Speaker { speaker, .. } => Some(speaker),
-            _ => None,
-        });
     if next {
         Activity::Thinking
-    } else if last == Some(speaker) {
+    } else if state.last_speaker == Some(speaker) {
         Activity::Speaking
     } else {
         Activity::Waiting
@@ -107,6 +138,7 @@ impl RoomiaApp {
             return None;
         }
         let theme = &self.theme;
+        let state = MeetingActivity::read(meeting);
         let joined = meeting.person_joined();
         let guests = meeting.setup().guests.iter();
         let speakers = std::iter::once(Speaker::Leader)
@@ -114,7 +146,9 @@ impl RoomiaApp {
             .chain(joined.then_some(Speaker::Person));
         let cards = speakers
             .enumerate()
-            .map(|(index, speaker)| self.participant_card(room, meeting, index, speaker, cx))
+            .map(|(index, speaker)| {
+                self.participant_card(room, meeting, &state, index, speaker, cx)
+            })
             .collect::<Vec<_>>();
 
         let key = (room.to_owned(), meeting.id().to_owned());
@@ -152,6 +186,7 @@ impl RoomiaApp {
         &self,
         room: &Path,
         meeting: &Meeting,
+        state: &MeetingActivity,
         index: usize,
         speaker: Speaker,
         cx: &mut Context<Self>,
@@ -198,7 +233,7 @@ impl RoomiaApp {
                 Activity::Listening
             }
         } else {
-            activity(meeting, speaker)
+            activity(state, speaker)
         };
         let runs_on = match seat {
             Some(seat) => {
@@ -216,11 +251,7 @@ impl RoomiaApp {
             None => t("meeting.chat_priority", "Priority").to_owned(),
         };
         let reason = match speaker {
-            Speaker::Guest(n) => meeting
-                .hands()
-                .into_iter()
-                .find(|hand| hand.seat == n)
-                .map(|hand| hand.reason),
+            Speaker::Guest(n) => state.hand_reason(n).map(str::to_owned),
             _ => None,
         };
         let color = match doing {
