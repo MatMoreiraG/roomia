@@ -288,7 +288,8 @@ impl Render for ChatProse {
                     highlights.push((
                         range,
                         HighlightStyle {
-                            background_color: Some(hsla(c.hover)),
+                            background_color: Some(hsla(c.quiet)),
+                            color: Some(hsla(c.cyan)),
                             ..Default::default()
                         },
                     ));

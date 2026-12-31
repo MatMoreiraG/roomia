@@ -1088,14 +1088,37 @@ impl Element for ComposerTextElement {
 }
 
 fn context_counts(context: ContextReading) -> String {
+    let short_tokens = |tokens: u64| match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..999_500 => format!("{}k", tokens.saturating_add(500) / 1_000),
+        _ => format!(
+            "{}M",
+            format!("{:.1}", tokens as f64 / 1_000_000.0).trim_end_matches(".0")
+        ),
+    };
     let count = |value: Option<u64>| {
         value
-            .map(|value| value.to_string())
+            .map(short_tokens)
             .unwrap_or_else(|| t("composer.unknown", "Unknown").to_owned())
     };
-    t("composer.context_counts", "{used} / {window} tokens")
-        .replace("{used}", &count(context.used))
-        .replace("{window}", &count(context.window))
+    let percent = context
+        .usage
+        .map(|usage| usage.percent)
+        .or_else(|| match (context.used, context.window) {
+            (Some(used), Some(window)) if window > 0 => {
+                Some((used as f64 * 100.0 / window as f64).round_ties_even() as i64)
+            }
+            _ => None,
+        })
+        .map(|percent| format!("{percent}%"))
+        .unwrap_or_else(|| t("composer.unknown", "Unknown").to_owned());
+    t(
+        "composer.context_usage",
+        "{percent} used · {used} of {window} tokens",
+    )
+    .replace("{percent}", &percent)
+    .replace("{used}", &count(context.used))
+    .replace("{window}", &count(context.window))
 }
 
 impl Composer {
@@ -1598,11 +1621,31 @@ mod tests {
     #[test]
     fn context_counts_distinguish_zero_from_missing_data() {
         let mut context = ContextReading::default();
-        assert_eq!(context_counts(context), "Unknown / Unknown tokens");
+        assert_eq!(
+            context_counts(context),
+            "Unknown used · Unknown of Unknown tokens"
+        );
         context.window = Some(200000);
-        assert_eq!(context_counts(context), "Unknown / 200000 tokens");
+        assert_eq!(
+            context_counts(context),
+            "Unknown used · Unknown of 200k tokens"
+        );
         context.used = Some(0);
-        assert_eq!(context_counts(context), "0 / 200000 tokens");
+        assert_eq!(
+            context_counts(context),
+            "0% used · 0 of 200k tokens"
+        );
+    }
+
+    #[test]
+    fn context_counts_show_usage_percent_and_short_tokens() {
+        let mut context = ContextReading::default();
+        context.used = Some(76000);
+        context.window = Some(200000);
+        assert_eq!(
+            context_counts(context),
+            "38% used · 76k of 200k tokens"
+        );
     }
 
     #[test]
