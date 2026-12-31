@@ -95,6 +95,8 @@ mod words {
 
 /// Below this usable width messages take the full width and carry a smaller avatar.
 pub const COMPACT_BELOW: f32 = 480.0;
+/// Space between one message and what is above it, in pixels.
+const MESSAGE_GAP: f32 = 20.0;
 /// Number of thinking particles.
 pub const DOTS: usize = 3;
 /// Time between repaints while the particles move.
@@ -749,7 +751,7 @@ fn chat_message_row(
         .h(px(size_px))
         .flex()
         .items_center()
-        .gap(px(s.pad_small))
+        .gap(px(9.))
         .child(
             div()
                 .text_size(px(s.text_label))
@@ -770,14 +772,20 @@ fn chat_message_row(
         ChatAuthor::Leader => ctx.prompt_name.is_some(),
         ChatAuthor::You | ChatAuthor::Roomia => false,
     };
+    // The mockup's 29 px avatar draws the person at 17 px and everyone else at 22 px.
+    let glyph = if author == ChatAuthor::You {
+        17.0
+    } else {
+        22.0
+    };
     let badge = avatar(
         theme,
         author,
         program.then_some((ctx.agent_name, ctx.agent_name)),
         size_px,
-        size_px * 0.6,
+        size_px * glyph / 29.0,
     );
-    message_row(badge, sender, body, s.pad, s.tiny).into_any_element()
+    message_row(badge, sender, body, 11.0, 4.0).into_any_element()
 }
 
 /// Shared avatar column and stacked sender and message, with gaps set by the surface.
@@ -883,6 +891,9 @@ fn message(
         .when(own, |el| {
             el.self_start()
                 .max_w_full()
+                .when(!ctx.compact(), |el| {
+                    el.max_w(px(bubble_width(theme, ctx.usable_width)))
+                })
                 .px(px(15.))
                 .py(px(10.))
                 .rounded(px(theme.radii.card))
@@ -945,8 +956,9 @@ fn additions_row(
                 .items_center()
                 .gap(px(s.icon_gap))
                 .cursor_pointer()
-                .text_size(px(s.text_label))
-                .font_weight(FontWeight::MEDIUM)
+                .my(px(2.))
+                .text_size(px(s.text_label * 13. / 14.))
+                .font_weight(FontWeight(550.))
                 .text_color(hsla(c.text))
                 .on_click(ctx.click(ChatEvent::ToggleRow(key)))
                 .child(
@@ -1129,11 +1141,12 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .max_w_full()
         .flex()
         .flex_col()
-        .gap(px(theme.sizes.tiny))
+        .gap(px(if expanded { 5. } else { theme.sizes.tiny }))
         .px(px(theme.sizes.pad_small))
         .py(px(theme.sizes.tiny))
         .rounded(px(theme.radii.button))
         .text_size(px(theme.sizes.text_small))
+        .when(expanded, |el| el.line_height(gpui::relative(1.55)))
         .text_color(hsla(tone))
         .when(stand_out, |el| {
             el.bg(hsla(c.raised)).border_1().border_color(hsla(tone))
@@ -1249,7 +1262,7 @@ fn chat_row(
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(ctx.theme.sizes.pad_small))
+                        .gap(px(MESSAGE_GAP))
                         .child(drawn)
                         .child({
                             let key = format!("context:{}", item.job_id);
@@ -1726,7 +1739,21 @@ impl RenderOnce for ChatBodyList {
                 hide_content,
                 row.as_ref(),
             );
-            let mut body = div().px(px(3.)).pb(px(pad_small)).child(drawn);
+            let speaks = matches!(
+                row.as_ref(),
+                ChatRow::Item { item, .. } if matches!(
+                    item.kind,
+                    ChatKind::LeaderMessage { .. } | ChatKind::AgentMessage { .. }
+                )
+            );
+            let mut body = div()
+                .px(px(3.))
+                // The first row already has the list's top padding.
+                .when(speaks && ix > 0, |el| {
+                    el.pt(px((MESSAGE_GAP - pad_small).max(0.)))
+                })
+                .pb(px(pad_small))
+                .child(drawn);
             if let Some((id, at)) = &entering
                 && timeline
                     .entries()

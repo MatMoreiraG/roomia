@@ -142,8 +142,10 @@ pub fn activity_fold(
             el.child(
                 div()
                     .pl(px(s.pad))
+                    .pt(px(s.pad_small))
                     .flex()
                     .flex_col()
+                    .gap(px(s.small))
                     .children(block.entries.iter().map(|entry| {
                         entry_row(
                             theme,
@@ -226,7 +228,7 @@ fn entry_row(
         })
         .child(head)
         .when(open, |el| {
-            el.child(
+            el.gap(px(5.)).line_height(gpui::relative(1.55)).child(
                 div()
                     .px(px(s.pad_small))
                     .pb(px(s.tiny))

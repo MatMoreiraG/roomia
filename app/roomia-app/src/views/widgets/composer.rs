@@ -69,6 +69,8 @@ fn apply_attachment_to_state(state: &mut ComposerState, relative_paths: &[String
 }
 /// Width and height of the square send button in the tools row.
 const SEND_BUTTON_PX: f32 = 30.0;
+/// Least height of the text area, as in the mockup.
+const MIN_TEXT_AREA_PX: f32 = 27.0;
 /// Minimum line height so single-line height matches the mockup (~24–27 px).
 const MIN_LINE_HEIGHT_PX: f32 = 24.0;
 /// Width of the caret bar in pixels.
@@ -1442,10 +1444,10 @@ impl Render for Composer {
         let tools_row = div()
             .relative()
             .w_full()
-            .mt(px(s.small))
+            .mt(px(6.))
             .flex()
             .items_center()
-            .gap(px(s.small))
+            .gap(px(3.))
             .children(attach_menu)
             .when(self.context_open, |el| {
                 el.child(deferred(self.context_popover(model)).with_priority(1))
@@ -1514,7 +1516,7 @@ impl Render for Composer {
                         el.child(t("composer.context_unknown", "Context unknown"))
                     }),
             )
-            .child(send_button);
+            .child(div().flex_none().ml(px(7.)).child(send_button));
 
         div()
             .w_full()
@@ -1545,6 +1547,7 @@ impl Render for Composer {
             .child(
                 div()
                     .w_full()
+                    .min_h(px(MIN_TEXT_AREA_PX))
                     .px(px(3.))
                     .cursor(if disabled {
                         CursorStyle::OperationNotAllowed
