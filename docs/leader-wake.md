@@ -9,6 +9,7 @@ Two mechanisms get mail to a leader that has finished its turn:
   `job_cancel` and `awaitmail` answers with the mail instead of running. Unread mail that only
   holds provisional results does not gate: the MCP tool runs, returns that mail with its reply
   and marks it read.
+
 - **The wake watcher** (`crates/roomia-core/src/wake.rs`, #301) only runs inside the desktop
   app (`app/roomia-app/src/state/wake.rs`). It delivers the fixed line
   `Mail is waiting in the leader mailbox; run readmail.` to an idle leader's exact session, so
@@ -53,102 +54,128 @@ Any new output, the mail being read, or the setting being zero resets the quiet 
 pill text is `idle, unread mail`; its tooltip tells the user to type in the terminal to ask
 the leader to read the mail.
 
-## Thread selection
+## Leader registration per session and launch
 
-A wake is only ever sent to the exact provider session the launch started — never "the newest
-session on disk".
+The desktop app owns one `WakeHost` per room with a live leader pane
+(`app/roomia-app/src/state/wake.rs`). It loads the persisted registry and delivery records from
+`<room state>/wake/` on first use.
 
-- **Codex** records no session id at launch, so `register_from_record` leaves the pane at
-  `wake pending` until `wake_codex::find_thread` binds a rollout under the leader's
-  `CODEX_HOME` `sessions/` folder. A rollout binds only when its `session_meta` is marked
-  interactive (not `source` `exec`/`mcp`, not a subagent object, not an `originator`
-  containing `exec`), its `payload.cwd` equals the leader's working directory, and its start
-  (`payload.timestamp`, then the line timestamp, then the `rollout-<stamp>-` file name) is not
-  before the leader record's `started`. Ids in `jobs::session_ids` are removed as a second
-  guard. Exactly one candidate must remain: zero leaves the pane pending, and several
-  (for example two interactive Codex terminals in the same folder) also bind nothing. A
-  leader resumed from Codex's own session list (`record.picked`) never binds, because its
-  rollout predates the launch. Delivery runs `codex queue` with the same `CODEX_HOME` the
-  leader was started with (`registration.codex_home`, else `ROOMIA_PRIMARY_CODEX_DIR`, else
-  the account's interactive dir).
-- **OpenCode** registers the `ses_...` id the launch generated or resumed, with the app-owned
-  loopback endpoint and an in-memory password that is never persisted. The TUI creates the
-  session only at the first prompt, so `roomia lead` posts `{"id": ...}` to `/api/session`
-  beforehand; a launch whose private server failed shows `wake unavailable` with the reason.
-- **Claude Code** registers its recorded session id, but `wake::plan` skips it as
-  channel-owned; the tooltip says "if enabled" because the app cannot see whether the job
-  channel is on.
-- Every other program either has no transport (`EmptyTransports` in tests; in the app,
-  `AppTransports` knows only `codex` and `opencode`) or a non-persistent `WakeClass`.
+A leader registers only once its `leaders::Record` carries a non-empty exact provider
+`session_id` — never by guessing the newest session on disk. The registration records:
 
-Delivery records live in `<room state>/wake/`: `registry.json` (registration, launch
-generation, revocation) and `deliveries.json` (one record per room/recipient/program/
-session/watermark, states `Pending`, `Accepted`, `Consumed`, `Failed`). Pending records are
-persisted before dispatch; retries back off 5 s, 30 s, 120 s up to 3 retries. Wakes are held
-while the leader listens for mail and for 30 s after (`LISTENING_GRACE_SECONDS`), coalesced
-to the highest unread watermark per registration, and an accepted Codex or ambiguous Codex
-delivery is never re-sent (a second notice would start a second paid turn). A `Failed`
-delivery is final for that launch; a new launch generation starts over only if no attempt
-was accepted or ambiguous. The pane header shows `wake failed` with the reason while the
-mail is still unread.
+- Room state directory path.
+- Mailbox participant name (`leader`).
+- Client program name (`claude`, `codex`, `opencode`, etc.).
+- Exact provider session id bound to this launch (`Option<String>`).
+- Monotonic launch generation assigned when the leader session started (`u64`, starting at 1
+  and incrementing per launch via `Registry::highest_generation + 1`).
+- Opaque adapter endpoint: for OpenCode the app-owned loopback URL and an in-memory password
+  that is never persisted; for Codex the `CODEX_HOME` the leader was started with.
+- `WakeClass` derived from the program (`Persistent` for `claude`, `codex`, `opencode`).
+- For Codex only, the `codex_home` folder used at launch.
 
-## Manual real-client test matrix
+The app tracks the launch generation on `LeaderPane::wake_generation`. An exact session change
+on the same live pane (for example after `/clear` or `/resume` in Codex) updates the
+registration in place at the same generation.
 
-Run these by hand against real clients; nothing below has been executed by automation. The
-"evidence" column names what a person should observe — do not record invented results.
+### Codex: binding the thread after the first turn
 
-### Idle mail
+Codex records no session id at launch. The pane stays at `wake pending` (visible in the UI as
+`BindState::Pending`) until `wake_codex::find_thread` binds a rollout under the leader's
+`CODEX_HOME/sessions/` folder. A rollout binds only when:
 
-| # | Setup | Steps | Expected evidence |
-|---|---|---|---|
-| IM-1 | App leader (any program), `leader.idle_mail_s` at default | Let a job finish so mail arrives while the leader's turn has ended and the terminal stays quiet | After about 60 s the pane shows the `idle, unread mail` pill; it disappears when the leader prints or the mail is read |
-| IM-2 | Same | Keep the leader mid-turn (it is drawing output) when mail arrives | No pill while output continues; the pill may appear only after the turn ends and the delay elapses |
-| IM-3 | Same | Start `roomia mail await` (or awaitmail) in the leader's own terminal while mail is unread | No pill and no wake delivery while `listening.lock` is held; after the waiter returns `mail N` the pill can appear once the mail is still unread and the terminal is quiet |
-| IM-4 | Same | Set `leader.idle_mail_s` to `0` and repeat IM-1 | The pill never shows; mail gating and wakes are unaffected |
-| IM-5 | Same | Deliver mail that only carries a provisional result | No pill: `gates_calls` is false for provisional-only mail |
-| IM-6 | CLI-only leader (no app window) | Finish a job, then run `roomia mail await` in a second terminal | `mail N` prints and exits 0; there is no pill anywhere — the notice is app-only |
-| IM-7 | App leader | Read the mail (`readmail` or `roomia mail read`) while the pill shows | The pill clears on the next poll; `roomia mail status --json` shows `unread: null` |
+- Its `session_meta` is marked interactive (not `source` `exec`/`mcp`, not a subagent object,
+  not an `originator` containing `exec`).
+- Its `payload.cwd` equals the leader's working directory.
+- Its start time (`payload.timestamp`, then the line timestamp, then the
+  `rollout-<stamp>-` file name) is not before the leader record's `started`.
+- Ids in `jobs::session_ids` are removed as a second guard.
 
-### Thread selection and delivery (Codex leader in the app)
+Exactly one candidate must remain: zero leaves the pane pending, and several (for example two
+interactive Codex terminals in the same folder) also bind nothing. A leader resumed from
+Codex's own session list (`record.picked` true) never binds, because its rollout predates the
+launch. Delivery runs `codex queue` with the same `CODEX_HOME` the leader was started with
+(`registration.codex_home`, else `ROOMIA_PRIMARY_CODEX_DIR`, else the account's interactive
+dir).
 
-| # | Setup | Steps | Expected evidence |
-|---|---|---|---|
-| TS-1 | Fresh `roomia lead codex` launched from the app | Watch the pane before the first prompt completes | `wake pending` pill; no `<room>/wake/registry.json` entry yet |
-| TS-2 | Same, after the leader's first turn | Inspect `<room>/wake/registry.json` | One active registration whose `session_id` equals the `id` in the leader rollout's `session_meta` under the account's `CODEX_HOME/sessions/`; `codex_home` records the folder used |
-| TS-3 | Same | Finish a job so mail arrives while the leader is idle | Within about `poll.wake_ms` the app runs `codex queue --resume --thread <that uuid>`; `deliveries.json` gains a record that ends `Accepted` then `Consumed` once the leader reads the mail; the Codex thread shows the queued wake line and the leader replies about `mail N` |
-| TS-4 | Room with Codex jobs | Run a `codex` job, then start the app leader in the same workspace | The registration's `session_id` is the leader's rollout, never the job's: job rollouts are `source: exec` or listed in `jobs::session_ids` |
-| TS-5 | Two interactive Codex terminals on the same folder | Start the leader while another interactive Codex session in the same `cwd` also has a fresh rollout | The pane stays `wake pending` and no registration binds — ambiguity binds nothing |
-| TS-6 | Leader resumed via `roomia lead codex --resume` picking from Codex's list | Deliver mail | The pane stays `wake pending` (`record.picked` never binds); mail still gates MCP calls, so the leader must wait with awaitmail |
-| TS-7 | Registered Codex leader | Close the leader pane, then deliver mail | The generation is revoked in `registry.json`; no delivery is attempted for the dead session |
-| TS-8 | App-launched OpenCode leader | Deliver mail while it is idle | The wake posts to the launch's loopback `/api/session/{ses_...}/synthetic`; `deliveries.json` records the attempt; a launch without the private server shows `wake unavailable` instead of `wake pending` |
+### OpenCode: the launch's private server
 
-For every row, the counter-evidence to check is that nothing was sent to the wrong thread:
-`deliveries.json` keys carry the registered `session_id`, and `codex queue` always passes
-`--resume --thread <uuid>` for that id only.
+The app starts a private `opencode serve` on a free loopback port and connects the OpenCode
+TUI to it. The TUI creates the session only at the first prompt, so `roomia lead` posts
+`{"id": ...}` to `/api/session` beforehand. The registration carries the generated or resumed
+`ses_...` id with the app-owned endpoint and an in-memory password. A launch whose private
+server failed shows `wake unavailable` with the reason; no registration is created.
 
-## Regression coverage
+### Claude Code: channel-owned
 
-Automated tests that pin the behavior above:
+Claude Code registers its recorded session id, but `wake::plan` skips it as channel-owned
+(`is_channel_owned` returns true for `claude` and `claude-code`); the finished-job channel
+notices announce `mail N`.
 
-- `app/roomia-app/src/state/leader_status.rs`: `idle_mail_shows_after_a_quiet_delay_and_output_or_reading_resets_it`.
-- `app/roomia-app/src/state/wake.rs`: `mail_waits_until_it_is_read`,
-  `host_registers_skips_idle_ticks_revokes_and_reconciles_on_disk`,
-  `codex_leader_stays_pending_until_its_rollout_binds_the_thread`,
-  `opencode_binds_only_the_app_launch_target_and_never_persists_its_password`,
-  `delivery_stage_follows_the_newest_record_of_the_registered_session`.
-- `crates/roomia-core/src/wake.rs`: `wake_is_held_while_the_leader_listens_and_shortly_after`,
-  `coalesces_unread_watermarks_and_keeps_newer_mail_pending_until_older_is_consumed`,
-  `retries_with_backoff_and_gives_up_with_visible_reason`,
-  `accepted_codex_wake_is_sent_once_and_only_newer_mail_wakes_again`,
-  `ambiguous_codex_wake_is_never_sent_again`,
-  `a_new_launch_retries_only_a_failed_wake_that_cannot_have_been_sent`,
-  `claude_and_non_persistent_registrations_are_never_delivered_to`,
-  `rejects_stale_and_revoked_generations_and_persists_atomically`.
-- `crates/roomia-core/src/wake_codex.rs`:
-  `find_thread_binds_this_launch_and_never_the_newest_rollout`,
-  `find_thread_never_binds_a_job_and_leaves_an_ambiguous_leader_unbound`.
-- `crates/roomia-core/src/leader_mail.rs`: `await_reports_the_highest_number_without_reading_mail`,
-  `a_second_await_is_refused_and_a_delivery_ends_the_first`,
-  `watermark_tracks_unread_and_acknowledged_across_reloads_and_repeated_reads`.
-- `crates/roomia-core/src/leaders.rs`: `each_program_has_its_wake_class`,
-  `each_program_has_its_waiting_instruction`.
+## Delivery states: confirmed, requested, consumed, unavailable
+
+The wake watcher persists delivery records in `<room state>/wake/deliveries.json` keyed by
+(room, recipient, program, session_id, watermark) with a deterministic SHA-256 `delivery_id`.
+Each record has a `DeliveryState`:
+
+- **Pending** (`attempts == 0`): **Queued** — recorded, with no attempt made yet (held while
+  the leader listens for mail, or while an older wake is in flight).
+- **Pending** (`attempts > 0`): **Requested** — attempted, but the client has not confirmed
+  it.
+- **Accepted**: **Confirmed** — the client accepted the notice.
+- **Consumed**: **Consumed** — the leader read the mail (acknowledged watermark reached or
+  passed the record's watermark).
+- **Failed**: **Failed** — given up on after retries or permanent failure; the reason is in
+  `last_error` and shown as a `wake failed` pill while the mail is still unread.
+
+The app's `WakeHost::delivery` maps these to the pane's `DeliveryStage` enum:
+`Queued`, `Requested`, `Confirmed`, `Consumed`, `Failed`.
+
+## Retries, backoff, and coalescing
+
+Pending wake deliveries are persisted before dispatch (`Watcher::tick` writes `Pending`
+records to `deliveries.json` before any `Transport::deliver`). Retries back off 5 s, 30 s,
+120 s up to 3 retries (`MAX_RETRIES = 3`, `BACKOFF_SECONDS = [5, 30, 120]`).
+
+Wakes are held while the leader listens for mail (`leader_mail::listening`) and for 30 s
+after (`LISTENING_GRACE_SECONDS`): the listener drops its lock when mail arrives, before the
+leader reads it. The host calls `held_by_listener` on every poll, also without unread mail.
+
+Deliveries coalesce to the highest unread watermark per registration. Newer unread watermarks
+stay `Pending` while an older delivery is `Accepted` or ambiguous, until the older one is
+consumed or fails.
+
+A `Failed` delivery is final for that launch. A new launch generation starts over with a full
+retry budget only if no attempt was accepted or ambiguous (`DeliveryRecord::maybe_sent`).
+Records written before these fields existed are never started over.
+
+## What is revoked on close
+
+Every exit or close path revokes the launch generation in the registry:
+
+- `TerminalEvent::Exited` (the leader process ended)
+- `close_leader` (user closes the pane)
+- `end_and_close` (end room session)
+- `confirm_pane_close` / `end_room_session` (confirm dialog)
+- `finish_switch` / `end_for_switch` (leader switch)
+
+`WakeHost::revoke_and_remove` marks the generation revoked in `registry.json` (advancing the
+generation floor) and drops the cached `Watcher`. The OpenCode server entry is kept until
+`revoke_all` (app shutdown) so a late revocation of the former leader cannot drop the next
+one's entry.
+
+On app start, `WakeHostHandle::reconcile_rooms` loads each room's persisted
+`wake/registry.json` and revokes any active registration whose `(program, session_id)` has no
+live leader in `leaders::running_for`.
+
+## OpenCode end to end is still open
+
+The wake watcher delivers to OpenCode by POSTing the fixed `WAKE_TEXT` to the launch's private
+`opencode serve` loopback endpoint `/api/session/{ses_...}/synthetic` with a stable
+per-delivery message id (`msg_` + alphanumerics of `delivery_id`). A retried delivery replays
+the same id and OpenCode returns the original item without a second turn. The private server
+password lives only in the app process and the leader's own environment; it is never
+persisted. The CLI has no wake watcher, so an OpenCode leader started from a plain terminal
+waits with `roomia mail await` in a background shell (a finished background shell starts a new
+turn). The end-to-end OpenCode wake path through the desktop app is implemented; the CLI path
+relies on the background-shell wait.

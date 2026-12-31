@@ -117,6 +117,22 @@ impl SettingsWindow {
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(settings_view::text::about_version_meaning(
+                        updates::BUILD.version,
+                    ))
+                    .when(updates::BUILD.tag != updates::UNKNOWN, |el| {
+                        el.child(settings_view::text::about_build_release_tag(
+                            updates::BUILD.tag,
+                        ))
+                    })
+                    .child(settings_view::text::about_release_tag_meaning()),
+            )
+            .child(
+                div()
+                    .flex()
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(check)

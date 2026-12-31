@@ -171,7 +171,7 @@ pub(super) struct LandDraw {
     /// The region id in the map (read by the tests; the region click of T51 will need it).
     region: u8,
     /// Closed rings in pixels; holes run the other way, so a non-zero fill leaves them open.
-    contours: Vec<Vec<Vec2>>,
+    contours: Rings,
     /// Optional faint hover tint; `None` when calm so the dots colour the continent.
     fill: Option<Color>,
     /// Coastline outline, in the folder colour.
@@ -228,7 +228,7 @@ impl LandDraw {
             && self.width == other.width
             && self.fill.is_some() == other.fill.is_some()
             && self.stroke.is_some() == other.stroke.is_some()
-            && self.contours == other.contours
+            && (Rc::ptr_eq(&self.contours, &other.contours) || self.contours == other.contours)
     }
 }
 
