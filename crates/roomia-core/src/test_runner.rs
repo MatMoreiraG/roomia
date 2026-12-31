@@ -41,7 +41,7 @@ pub use plan::*;
 pub use run::*;
 
 /// One command to run in a folder relative to the checkout (or an absolute folder).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TestCmd {
     pub folder: PathBuf,
     pub command: String,

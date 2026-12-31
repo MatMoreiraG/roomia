@@ -209,11 +209,16 @@ impl Queue {
     /// The queue of the room's workspace, next to the workspace lock (same state directory
     /// and key as `Workspace::lock`).
     pub(super) fn open(room: &Room) -> Result<Self> {
-        let directory = state::directory("workspaces")?;
-        state::external(&directory, room)?;
-        let queue = Self::at(room, &directory)?;
+        let queue = Self::locate(room)?;
         fs::create_dir_all(&queue.dir)?;
         Ok(queue)
+    }
+
+    /// Locate the queue before a job is ready to take an entry, without creating it.
+    pub(super) fn locate(room: &Room) -> Result<Self> {
+        let directory = state::directory("workspaces")?;
+        state::external(&directory, room)?;
+        Self::at(room, &directory)
     }
 
     pub(super) fn at(room: &Room, directory: &Path) -> Result<Self> {
@@ -267,6 +272,7 @@ impl Queue {
     }
 
     pub(super) fn append(&self, room: &Room, entry: &Entry) -> Result<PathBuf> {
+        fs::create_dir_all(&self.dir)?;
         let _lock = self.lock()?;
         self.verify_room(room)?;
         let room_key = registry::storage_key(&registry::directory()?, room)?;
