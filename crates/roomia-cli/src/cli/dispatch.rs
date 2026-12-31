@@ -490,7 +490,12 @@ pub(crate) fn run(
         Action::Merge {
             action: MergeAction::Revert { id, only },
         } => {
-            human_command()?;
+            // Choosing the changes is the user's action; the whole job is also the leader's.
+            if only.is_some() {
+                user_command()?;
+            } else {
+                human_command()?;
+            }
             println!(
                 "{}",
                 calls::revert_job(&Room::open(room_path)?, reviewer(), &id, only.as_deref())?

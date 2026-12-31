@@ -175,7 +175,7 @@ pub(crate) enum MergeAction {
         /// Landed job id to revert.
         id: String,
         /// Revert only these changes, by the numbers merge review lists (`--only 2,3`). The rest
-        /// of the job stays.
+        /// of the job stays. Only from your own terminal.
         #[arg(long, value_delimiter = ',', value_name = "N")]
         only: Option<Vec<usize>>,
     },

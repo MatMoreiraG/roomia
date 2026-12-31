@@ -917,6 +917,30 @@ fn a_partial_revert_needs_known_changes_and_all_of_them_are_a_full_one() -> Resu
 }
 
 #[test]
+fn only_the_user_chooses_what_to_revert_and_uncommitted_work_stays() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let id = landed_in_parts(&fx, &jobs)?;
+    let before = fx.head()?;
+
+    let error = revert_job(&fx.room, jobs::Reviewer::Leader, &id, Some(&[2])).unwrap_err();
+    assert!(format!("{error:#}").contains("only the user"), "{error:#}");
+    assert_eq!(fx.head()?, before);
+
+    // Uncommitted work in the file the revert would change: nothing lands over it.
+    let edited = thirty_lines(&[(2, "two"), (14, "not committed"), (25, "twenty five")]);
+    fs::write(fx.project.join("lines"), &edited)?;
+    let result = revert_job(&fx.room, jobs::Reviewer::User, &id, Some(&[2]));
+    assert_eq!(
+        fs::read_to_string(fx.project.join("lines"))?,
+        edited,
+        "{result:?}"
+    );
+    assert_eq!(fx.head()?, before);
+    Ok(())
+}
+
+#[test]
 fn a_job_that_never_landed_cannot_be_reverted() -> Result<()> {
     let fx = Fixture::new()?;
     let jobs = Jobs::new(&fx.room);
