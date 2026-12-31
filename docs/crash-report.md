@@ -86,6 +86,7 @@ The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
 - Load average: <1, 5, 15 min>
 - RSS: <KiB>
 - Memory available: <KiB>
+- Realtime CPU limit: <RLIMIT_RTTIME soft and hard, and the inherited soft when roomia raised it>
 
 ## Backtrace
 <forced backtrace>
@@ -99,6 +100,10 @@ The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
 The `-stale.md` file has:
 
 - When found, and the old run's pid, start time and version.
+- The old run's realtime CPU limit (`RLIMIT_RTTIME`). On Linux a soft limit of 0 gets a process
+  killed as soon as one of its threads runs with realtime scheduling; the app and the `roomia`
+  commands raise a limit under 10 ms when the hard limit allows, and warn to install rtkit when
+  it does not. `roomia doctor` shows it too.
 - The last heartbeat, and whether the machine booted again since that run.
 - The old run's exit report path when it exists.
 - How it ended and the end report path, when the waiting parent wrote one.

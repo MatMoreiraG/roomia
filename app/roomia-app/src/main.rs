@@ -241,6 +241,10 @@ fn main() -> ExitCode {
         .as_ref()
         .map_or("", |file| file.settings().language.as_str());
     roomia_i18n::select(language);
+    // Before any thread starts: leaders and agents inherit the limit (issue 430).
+    if let Some(warning) = roomia_core::realtime::protect() {
+        eprintln!("{warning}");
+    }
     // Read the theme before opening a window. Later changes come from the file watcher.
     let choice = settings
         .as_ref()

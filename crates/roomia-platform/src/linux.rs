@@ -22,7 +22,10 @@ use nix::{
     sys::stat::{major, minor},
 };
 
-use crate::process::{Check, ProcInfo, Stop};
+use crate::{
+    process::{Check, ProcInfo, Stop},
+    realtime::Limit,
+};
 
 /// Set this process's soft `RLIMIT_AS` to `bytes` or the inherited hard limit,
 /// whichever is smaller, raising an inherited lower soft limit. The hard limit
@@ -79,6 +82,38 @@ pub fn limit_open_files(soft: u64) -> io::Result<()> {
         if libc::setrlimit(libc::RLIMIT_NOFILE, &new) != 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+/// This process's `RLIMIT_RTTIME`, in microseconds.
+pub fn realtime_limit() -> io::Result<Limit> {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes this process's limit into `current`, a valid
+    // `rlimit` that outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut current) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Limit {
+        soft: current.rlim_cur,
+        hard: current.rlim_max,
+    })
+}
+
+/// Set this process's `RLIMIT_RTTIME`. Without privileges the hard limit can only
+/// go down, and the soft limit cannot pass it.
+pub fn set_realtime_limit(limit: Limit) -> io::Result<()> {
+    let new = libc::rlimit {
+        rlim_cur: limit.soft,
+        rlim_max: limit.hard,
+    };
+    // SAFETY: setrlimit only reads `new`, a valid `rlimit` that outlives the call,
+    // and changes only this process's own limit.
+    if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &new) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

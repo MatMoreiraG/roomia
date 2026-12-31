@@ -111,6 +111,15 @@ fn parse_cli() -> Parsed {
 
 fn main() -> Result<()> {
     let parsed = parse_cli();
+    // Before anything starts: agents and runners inherit the limit (issue 430). Doctor prints
+    // it itself, and the status line has no room for a warning.
+    let quiet = matches!(
+        &parsed,
+        Parsed::Cli(cli) if matches!(cli.command, Action::Doctor | Action::Statusline { .. })
+    );
+    if let Some(warning) = roomia_core::realtime::protect().filter(|_| !quiet) {
+        eprintln!("{warning}");
+    }
     let cwd = env::current_dir()?;
     let cli = match parsed {
         Parsed::Cli(cli) => *cli,
