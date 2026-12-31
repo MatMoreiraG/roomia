@@ -290,6 +290,72 @@ pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
     }
 }
 
+/// The Linux half of [`crate::process::detach_background`]: raise `oom_score_adj` to 500,
+/// never lowering it, and take the lowest best-effort IO priority, unless the class is already
+/// idle. Failures are ignored. Async-signal-safe.
+pub(crate) fn lower_oom_and_io_priority() {
+    const OOM_FIRST: u32 = 500;
+    const WHO_PROCESS: libc::c_long = 1;
+    const CLASS_SHIFT: libc::c_long = 13;
+    const CLASS_BEST_EFFORT: libc::c_long = 2;
+    const CLASS_IDLE: libc::c_long = 3;
+    let path = c"/proc/self/oom_score_adj";
+    let mut text = [0u8; 16];
+    // SAFETY: the path is NUL-terminated and every buffer outlives the call that uses it.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let read = libc::read(fd, text.as_mut_ptr().cast(), text.len());
+            libc::close(fd);
+            // A negative value starts with `-`, so it reads as 0: below the target.
+            let value = text
+                .iter()
+                .take(usize::try_from(read).unwrap_or(0))
+                .take_while(|byte| byte.is_ascii_digit())
+                .fold(0, |sum, byte| sum * 10 + u32::from(byte - b'0'));
+            if read > 0 && value < OOM_FIRST {
+                write_proc(path, b"500");
+            }
+        }
+        if libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0 as libc::c_long) >> CLASS_SHIFT
+            != CLASS_IDLE
+        {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                WHO_PROCESS,
+                0 as libc::c_long,
+                (CLASS_BEST_EFFORT << CLASS_SHIFT) | 7,
+            );
+        }
+    }
+}
+
+/// A new session gets an autogroup of its own at nice 0, and the scheduler then shares the CPU
+/// between autogroups, whatever the nice values inside them. So give the autogroup of a low
+/// priority process its nice value too. Call it only after `setsid`, or it changes the
+/// parent's group. Failures are ignored. Async-signal-safe.
+pub(crate) fn carry_nice_to_autogroup() {
+    // SAFETY: plain system call on the calling process.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    if let Ok(nice @ 1..=19) = u8::try_from(nice) {
+        let text = [b'0' + nice / 10, b'0' + nice % 10];
+        // The kernel reads a leading zero as octal, so one digit is written alone.
+        write_proc(c"/proc/self/autogroup", &text[usize::from(nice < 10)..]);
+    }
+}
+
+/// Write `value` to a `/proc` file, ignoring failures. Async-signal-safe.
+fn write_proc(path: &std::ffi::CStr, value: &[u8]) {
+    // SAFETY: the path is NUL-terminated and `value` outlives the write.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::write(fd, value.as_ptr().cast(), value.len());
+            libc::close(fd);
+        }
+    }
+}
+
 /// The fields of `/proc/PID/stat` this crate uses.
 pub(crate) struct Stat {
     pub(crate) state: String,

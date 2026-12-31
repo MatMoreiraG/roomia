@@ -798,20 +798,6 @@ pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn detach(command: &mut Command) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    // setsid is async signal safe between fork and exec.
-    unsafe { command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(io::Error::from)) };
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detach(command: &mut Command) -> Result<()> {
-    roomia_platform::process::detach(command);
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn install_cancel_handler() -> Result<()> {
     crate::platform::linux::install_worker_shutdown()
 }
