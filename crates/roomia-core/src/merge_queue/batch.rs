@@ -126,6 +126,10 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unverified: Option<String>,
     members: Vec<Member>,
+    /// The tests did not pass, so every member needs a verified gate before it lands. Saved
+    /// before any member leaves the batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    failed: bool,
     /// A named failure is saved before any member leaves the batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split: Option<RepairSplit>,
@@ -165,6 +169,11 @@ impl Record {
                     && matches!(split.run, CheckRun::Failed { .. })
             }),
             "the saved split does not fit the batch"
+        );
+        ensure!(
+            !self.failed || self.stage == Stage::Testing,
+            "failed tests do not fit stage {}",
+            self.stage.as_str()
         );
         // The name of an entry after its sequence number: the room key and the job.
         let job = |member: &Member| {
@@ -225,13 +234,19 @@ impl Record {
         vec![Mark::default(); self.members.len()]
     }
 
+    /// Whether the tests of the batch failed. A record of an older version says so only with a
+    /// saved split.
+    fn tests_failed(&self) -> bool {
+        self.failed || self.split.is_some()
+    }
+
     fn finish_split(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<()> {
         self.put_back(queue, why, marks)?;
-        if self.split.is_some() {
+        if self.tests_failed() {
             roomia_platform::fs::sync_dir(&queue.dir)?;
         }
         remove(queue)?;
-        if self.split.is_some() {
+        if self.tests_failed() {
             roomia_platform::fs::sync_dir(&queue.dir)?;
         }
         Ok(())
@@ -258,7 +273,7 @@ impl Record {
                 entry.unverified = None;
                 entry.alone |= alone;
                 entry.part.clone_from(&mark.part);
-                entry.must_test |= self.split.is_some();
+                entry.must_test |= self.tests_failed();
                 entry.probe.clone_from(&mark.probe);
                 // One an interrupted split already wrote stays: it is still true.
                 if mark.blamed.is_some() {
@@ -356,11 +371,26 @@ impl Record {
     /// Marks a member of a landed batch done on its job record and removes its checkout.
     /// Running it again after a crash changes nothing that was recorded.
     fn record_landing(&self, queue: &Queue, member: &Member) -> Result<()> {
-        // Without its room there is nobody to report to.
-        let Ok(room) = member.open_room(queue) else {
-            return Ok(());
-        };
         let id = &member.id;
+        let room = match member.open_room(queue) {
+            Ok(room) => room,
+            Err(error) => {
+                let entry = queue.dir.join(&member.entry);
+                // Without its room there is nobody to report to.
+                if member.room.is_gone(&entry) {
+                    return Ok(());
+                }
+                let why = format!(
+                    "job {id} landed in a merge batch, but its room cannot be opened to record \
+                     that: {error:#}. The batch record {} is kept, and the next merge tries again",
+                    path(queue).display()
+                );
+                if let Ok(location) = member.room.path(&entry) {
+                    MergeLog::at(&location, id).line(&why);
+                }
+                bail!(why);
+            }
+        };
         let jobs = Jobs::new(&room);
         if jobs
             .finished_landing(id)
@@ -593,6 +623,7 @@ impl<'a> Batch<'a> {
             candidate: None,
             unverified: None,
             members,
+            failed: false,
             split: None,
         };
         write(queue, &record)?;
@@ -712,8 +743,9 @@ impl<'a> Batch<'a> {
     /// what points at it, leaves the others, which stay together: with `failed`, the failed
     /// run, its agent fixes that at once, else it is tested by itself behind them. Without
     /// a name the first half stays together and so does the second. A job left by itself
-    /// merges alone, so every split leads to smaller test runs. [`recover`] finishes a saved
-    /// repair split if the process stops while publishing it.
+    /// merges alone, so every split leads to smaller test runs. No member lands without a
+    /// verified gate from then on. [`recover`] finishes a saved repair split if the process stops
+    /// while publishing it.
     pub(super) fn split(
         mut self,
         culprit: Option<(usize, String)>,
@@ -738,12 +770,25 @@ impl<'a> Batch<'a> {
                 mark.blamed = Some(self.record.blame(index, why));
             }
         }
+        if !self.record.failed {
+            self.save_failure()?;
+        }
         let why = "the tests of the batch with this job failed";
         self.record.finish_split(self.queue, why, &marks)
     }
 
+    /// Saves that the tests failed, so that a crash while the members go back cannot lose it.
+    pub(super) fn save_failure(&mut self) -> Result<()> {
+        let mut next = self.record.clone();
+        next.failed = true;
+        self.save(next)?;
+        roomia_platform::fs::sync_dir(&self.queue.dir)?;
+        Ok(())
+    }
+
     pub(super) fn save_split(&mut self, culprit: usize, why: String, run: CheckRun) -> Result<()> {
         let mut next = self.record.clone();
+        next.failed = true;
         next.split = Some(RepairSplit { culprit, why, run });
         self.save(next)?;
         roomia_platform::fs::sync_dir(&self.queue.dir)?;

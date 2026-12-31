@@ -1,4 +1,5 @@
 use super::*;
+use crate::room_identity::{Binding, read_marker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,30 +44,80 @@ impl EntryRoom {
     }
 
     pub(super) fn path(&self, entry: &Path) -> Result<PathBuf> {
-        let id = match self {
-            Self::Id(id) => id.clone(),
-            Self::Legacy(path) => {
-                // Older entries carry the original room digest in the filename. Prefer its
-                // reserved owner even if the path now belongs to another room.
-                let owner = entry
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.split('-').nth(1))
-                    .filter(|key| {
-                        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .map(|key| registry::key_owner(&registry::directory()?, key))
-                    .transpose()?
-                    .flatten();
-                let Some(owner) = owner else {
-                    ensure!(path.is_absolute(), "invalid legacy merge queue room path");
-                    return Ok(path.clone());
-                };
-                RoomId::parse(&owner).context("invalid merge queue room owner")?
+        let id = match (self.legacy_owner(entry)?, self) {
+            (Some(owner), _) => owner,
+            (None, Self::Id(id)) => id.clone(),
+            (None, Self::Legacy(path)) => {
+                ensure!(path.is_absolute(), "invalid legacy merge queue room path");
+                return Ok(path.clone());
             }
         };
         Ok(room_locator::locate(&id, room_locator::Candidates::default())?.room)
     }
+
+    /// The registered room of an entry that names its room by path, if there is one.
+    fn legacy_owner(&self, entry: &Path) -> Result<Option<RoomId>> {
+        if matches!(self, Self::Id(_)) {
+            return Ok(None);
+        }
+        // Older entries carry the original room digest in the filename. Prefer its reserved
+        // owner even if the path now belongs to another room.
+        entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split('-').nth(1))
+            .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(|key| registry::key_owner(&registry::directory()?, key))
+            .transpose()?
+            .flatten()
+            .map(|owner| RoomId::parse(&owner).context("invalid merge queue room owner"))
+            .transpose()
+    }
+
+    /// Whether the room is known to be gone: nothing is registered under its identity, or the
+    /// place it was last seen at no longer holds it and [`EntryRoom::path`] finds it nowhere
+    /// else. False while that is not certain, as after an I/O error or during a rename.
+    pub(super) fn is_gone(&self, entry: &Path) -> bool {
+        if let Ok(location) = self.path(entry) {
+            return no_room_at(&location);
+        }
+        let id = match (self.legacy_owner(entry), self) {
+            (Ok(Some(owner)), _) => owner,
+            (Ok(None), Self::Id(id)) => id.clone(),
+            (Ok(None), Self::Legacy(path)) => return no_room_at(path),
+            (Err(_), _) => return false,
+        };
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
+        if room_locator::check_pending(&id).is_err() {
+            return false;
+        }
+        let Ok(directory) = registry::identity_directory() else {
+            return false;
+        };
+        match Binding::read(&directory, &id) {
+            Ok(Some(binding)) => match read_marker(&binding.room) {
+                Ok(Some(found)) => found != id,
+                Ok(None) => no_room_at(&binding.room),
+                Err(_) => false,
+            },
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+/// Whether the folder `location` is certainly no room. An error that does not say so is no answer.
+pub(super) fn no_room_at(location: &Path) -> bool {
+    fs::symlink_metadata(location.join("sessions.json")).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

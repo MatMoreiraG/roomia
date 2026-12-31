@@ -1073,6 +1073,117 @@ fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
     Ok(())
 }
 
+/// The room lands documentation without tests, but not a job from a batch that failed.
+#[test]
+fn a_documentation_job_from_a_failed_batch_is_tested_before_it_lands() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    fx.config(&format!(
+        "[merge]\nsandbox_tests = false\nretry_failed_test = false\nskip_docs_tests = true\n\
+             [tests]\ncommand = 'echo * >> {}; test ! -e bad'\n",
+        runs.display()
+    ))?;
+
+    let (heads, children) = queue_two(&fx, [("bad", "1\n"), ("note.md", "2\n")])?;
+
+    assert_eq!(exit_code(children[0])?, code_of(MergeState::TestsFailed));
+    assert_eq!(exit_code(children[1])?, 0, "accepted, not unverified");
+    assert_eq!(
+        fs::read_to_string(&runs)?,
+        "bad note.md seed\nbad seed\nnote.md seed\n"
+    );
+    assert_eq!(fx.head()?, heads[1]);
+    assert_queue_is_clean(&fx)
+}
+
+#[test]
+fn every_job_put_back_from_a_failed_batch_must_be_tested() -> Result<()> {
+    let must_test = |three: &Pair| -> Result<Vec<bool>> {
+        three
+            .entries
+            .iter()
+            .map(|path| Ok(read_entry(path)?.context("the entry")?.must_test))
+            .collect()
+    };
+    for culprit in [None, Some((0, "the failing test x".to_owned()))] {
+        let fx = Fixture::new()?;
+        let three = Pair::of(&fx, &QUEUED[..3])?;
+        let turn = three.turn()?;
+        let mut running = three.batch(&fx, &turn)?;
+        running.start_tests(&three.candidate)?;
+        running.split(culprit, None)?;
+        assert_eq!(must_test(&three)?, [true; 3]);
+    }
+
+    // The owner died before it put the first job back.
+    let fx = Fixture::new()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    {
+        let turn = three.turn()?;
+        let mut running = three.batch(&fx, &turn)?;
+        running.start_tests(&three.candidate)?;
+        running.save_failure()?;
+    }
+    assert_eq!(must_test(&three)?, [false; 3]);
+    three.recover(&fx)?;
+    three.assert_back_in_the_queue()?;
+    assert_eq!(must_test(&three)?, [true; 3]);
+
+    // A batch that ended for another reason asks for nothing.
+    let fx = Fixture::new()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    three.stop_at(&fx, batch::Stage::Testing, false)?;
+    three.recover(&fx)?;
+    assert_eq!(must_test(&three)?, [false; 3]);
+    Ok(())
+}
+
+#[test]
+fn the_dead_jobs_of_one_part_of_a_failed_batch_are_tested_together() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = count_runs(&fx)?;
+    fx.batch_on()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    let turn = three.turn()?;
+    let mut running = three.batch(&fx, &turn)?;
+    running.start_tests(&three.candidate)?;
+    running.split(Some((0, "the failing test x".into())), None)?;
+
+    let first = three.queue.line()?.remove(0);
+    assert_eq!(first, three.entries[1]);
+    let entry = read_entry(&first)?.context("the entry")?;
+    recover(&three.queue, &turn, &first, entry, fx.room.path())?;
+
+    assert_eq!(fs::read_to_string(&runs)?, "run\n", "one run for both");
+    assert_eq!(merge_of(&fx, QUEUED[1])["batch"], json!([QUEUED[2]]));
+    assert!(fx.landed(&three.heads[1])? && fx.landed(&three.heads[2])?);
+    // The named job is by itself and still waits.
+    assert!(!fx.landed(&three.heads[0])?);
+    assert_eq!(three.queue.entries()?, three.entries[..1]);
+    Ok(())
+}
+
+/// The room of a landed member cannot be opened, so nobody could be told that the job landed.
+#[test]
+fn a_landed_batch_keeps_its_record_while_a_room_cannot_be_opened() -> Result<()> {
+    let fx = Fixture::new()?;
+    let pair = Pair::new(&fx)?;
+    pair.stop_at(&fx, batch::Stage::Landing, true)?;
+    let config = fx.room.path().join("room.toml");
+    let good = fs::read(&config)?;
+    fs::write(&config, "[merge")?;
+
+    let error = format!("{:#}", pair.recover(&fx).unwrap_err());
+
+    assert!(error.contains("cannot be opened"), "{error}");
+    assert_eq!(pair.queue.entries()?, pair.entries);
+    assert!(batch::path(&pair.queue).exists());
+
+    fs::write(&config, good)?;
+    pair.recover(&fx)?;
+    pair.assert_landed_and_done(&fx)
+}
+
 /// The fix round of a job that a failed batch pointed to: its prompt names that batch, and
 /// the same failure after the round still counts as no progress.
 #[test]
