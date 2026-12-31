@@ -1122,7 +1122,8 @@ mod program_folders {
     }
 }
 
-/// A role that is not a plain workspace editor with network always gets the required sandbox.
+/// A role that is not a plain workspace editor with network and room writes always gets the
+/// required sandbox.
 pub(crate) fn effective_sandbox_mode(
     role: Option<&crate::roles::Resolved>,
     mode: SandboxMode,
@@ -1130,6 +1131,7 @@ pub(crate) fn effective_sandbox_mode(
     if role.is_some_and(|role| {
         role.capabilities.scope() != crate::roles::EditScope::Workspace
             || !role.capabilities.network
+            || !role.capabilities.room_writes
     }) {
         SandboxMode::Required
     } else {

@@ -44,6 +44,7 @@ impl Attempt {
             "role_approved": self.config.role_approved,
             "worktree": self.config.worktree,
             "read_only": self.config.read_only,
+            "meeting_guest": self.config.meeting_guest,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
             "hard_timeout": self.config.hard_timeout,
@@ -99,6 +100,7 @@ impl Attempt {
                 role_approved: value["role_approved"] == true,
                 worktree: value["worktree"].as_bool(),
                 read_only: value["read_only"] == true,
+                meeting_guest: value["meeting_guest"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
                 hard_timeout: value
                     .get("hard_timeout")
@@ -297,6 +299,7 @@ pub fn config(
         read_only: options.read_only
             || options.kind.as_deref() == Some("review")
             || options.conversation,
+        meeting_guest: options.meeting_guest,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
@@ -418,6 +421,34 @@ mod tests {
             model_warning: None,
         };
         assert!(!Attempt::from_json(&attempt.to_json())?.config.prompt.report);
+        Ok(())
+    }
+
+    #[test]
+    fn a_meeting_guests_restrictions_survive_the_job_plan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for meeting_guest in [true, false] {
+            let (config, _) = config(
+                "codex",
+                &Options {
+                    meeting_guest,
+                    ..Options::default()
+                },
+                &Settings::load(dir.path())?,
+                &RoomPolicy::default(),
+                &GeneralSettings::default(),
+            );
+            let attempt = Attempt {
+                reply: None,
+                account_dir: None,
+                agent: Agent::Codex,
+                config,
+                limit_only: false,
+                model_warning: None,
+            };
+            let restored = Attempt::from_json(&attempt.to_json())?;
+            assert_eq!(restored.config.meeting_guest, meeting_guest);
+        }
         Ok(())
     }
 

@@ -29,7 +29,7 @@ The core supports limits on rounds and on running minutes, but the form has no c
 ## Guests and permissions
 
 - A guest runs with the account's role, capped at junior. The role name on its card grants nothing.
-- A guest has no shell and no room writes. An account whose adapter cannot turn its shell off is refused.
+- A guest has no shell and no room writes. An account whose adapter cannot turn its shell off is refused. This holds for every attempt of its job, also one that resumes it, and the call always runs in the required sandbox, also with `sandbox = "off"`.
 - The account must be able to continue a session: each later turn resumes the guest's first conversation.
 - Every turn is read-only, also with "Can edit files" on. That setting is only checked at Start (the role must allow workspace edits).
 - Only the leader runs commands or tests.
