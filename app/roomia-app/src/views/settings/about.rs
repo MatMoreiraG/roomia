@@ -65,22 +65,11 @@ impl SettingsWindow {
         };
         div()
             .id("settings-about")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
             .px(px(FILE_PAGE_INSET))
-            .pt(px(20.0))
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .text_size(px(s.h2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.ink))
-                    .child(settings_view::text::about()),
-            )
+            .pt(px(8.0))
             .child(
                 div()
                     .flex()

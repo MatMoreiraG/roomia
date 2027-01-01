@@ -29,7 +29,7 @@ impl SettingsWindow {
                     .gap(px(16.0))
                     .py(px(11.0))
                     .border_b_1()
-                    .border_color(hsla(c.line))
+                    .border_color(hsla(c.line_soft))
                     .child(
                         div()
                             .flex_1()
@@ -59,7 +59,7 @@ impl SettingsWindow {
             }))
     }
 
-    /// A page for one file: its title and header, then a row per setting.
+    /// A page for one file: its header, then a row per setting.
     pub(super) fn file_page(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let page = sub.page();
         // The index stays the row's place in the whole page, so a split keeps every row's id.
@@ -81,11 +81,7 @@ impl SettingsWindow {
                 "settings-rows-{}",
                 page.label()
             )))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .px(px(FILE_PAGE_INSET))
-            .pb(px(FILE_PAGE_INSET))
             .children(
                 rows.into_iter()
                     .map(|(index, row)| self.setting_row(page, index, row, cx)),
@@ -94,37 +90,19 @@ impl SettingsWindow {
         if sub == SubTab::AppAndRooms {
             list = list.child(self.hidden_rooms_section(cx));
         }
-        self.file_frame(page, sub.label(), list, cx)
+        self.file_frame(page, list, cx)
     }
 
-    /// A page backed by a file: its title, the file's header and the scrolling list.
+    /// A page backed by a file: its status and settings share the shell scroll region.
     pub(in super::super) fn file_frame(
         &self,
         page: Page,
-        title: impl IntoElement,
         list: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let c = &theme.colors;
         div()
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(FILE_PAGE_INSET))
-                    .pt(px(20.0))
-                    .pb(px(8.0))
-                    .text_size(px(s.h2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.ink))
-                    .child(title),
-            )
             .child(self.file_header(page, cx))
             .child(list)
             .into_any_element()
@@ -137,11 +115,7 @@ impl SettingsWindow {
         let c = &theme.colors;
         let mut list = div()
             .id("settings-rows-Performance")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(FILE_PAGE_INSET))
-            .pb(px(FILE_PAGE_INSET));
+            .px(px(FILE_PAGE_INSET));
         let mut custom_header_shown = false;
         for (index, row) in settings_view::performance_rows()
             .into_iter()
@@ -165,12 +139,12 @@ impl SettingsWindow {
             list = list.child(
                 div()
                     .pt(px(10.0))
-                    .text_size(px(14.0))
+                    .text_size(px(13.0))
                     .line_height(gpui::relative(1.6))
                     .text_color(hsla(c.muted))
                     .child(status),
             );
         }
-        self.file_frame(Page::Performance, sub.label(), list, cx)
+        self.file_frame(Page::Performance, list, cx)
     }
 }

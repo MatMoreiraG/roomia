@@ -35,7 +35,7 @@ use super::{
         self, CheckboxEvent, DropdownEvent, GroupEvent, NumberEvent, OrderedListEvent, SwitchEvent,
     },
     widgets::{
-        Fonts, Icon, button, card_shadow, hsla, icon, menu_card, modal_backdrop, toggle,
+        Fonts, Icon, button, card_shadow, hsla, icon, menu_card, modal_backdrop, quiet_button,
         wrapped_tip,
     },
 };
@@ -178,6 +178,7 @@ pub struct SettingsWindow {
     room_page: Option<Result<RoomPage, String>>,
     /// Expand/collapse and loaded catalogs for the Models and efforts page.
     pub(super) models_ui: ModelsUiState,
+    disclosure: shell::Disclosure,
     misc_tab: MiscTab,
     /// Agents expanded on the Routing / Agents Advanced sub-tabs.
     routing_expanded: BTreeSet<String>,
@@ -286,11 +287,12 @@ impl SettingsWindow {
             room: start.room,
             room_page: None,
             models_ui: ModelsUiState::default(),
+            disclosure: shell::Disclosure::Closed,
             misc_tab: MiscTab::default(),
             routing_expanded: BTreeSet::new(),
             room_advanced_expanded: BTreeSet::new(),
             room_filter: LineInput::new(""),
-            room_filter_focus: cx.focus_handle(),
+            room_filter_focus: cx.focus_handle().tab_stop(true),
             untrust_confirm: None,
             untrust_focus: cx.focus_handle(),
             focus_untrust: false,
@@ -327,10 +329,12 @@ impl Render for SettingsWindow {
         div()
             .id("settings-window-root")
             .relative()
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .tab_group()
             .flex()
             .flex_col()
-            .bg(hsla(theme.colors.base))
+            .bg(hsla(theme.colors.raised))
             .font(self.fonts.ui.clone())
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
@@ -354,11 +358,10 @@ impl Render for SettingsWindow {
 /// A faint one-line note where a page has nothing to show yet.
 fn later(theme: &Theme, text: &'static str) -> AnyElement {
     div()
-        .flex_1()
-        .px(px(theme.sizes.pad + theme.sizes.small))
+        .px(px(FILE_PAGE_INSET))
         .py(px(theme.sizes.pad))
-        .bg(hsla(theme.backdrop(theme.colors.base)))
-        .text_size(px(theme.sizes.text_label))
+        .bg(hsla(theme.colors.raised))
+        .text_size(px(13.))
         .text_color(hsla(theme.colors.faint))
         .child(text)
         .into_any_element()
