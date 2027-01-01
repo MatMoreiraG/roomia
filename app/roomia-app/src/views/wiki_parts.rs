@@ -264,7 +264,9 @@ impl RoomiaApp {
                         .size(px(14.))
                         .rounded(px(4.))
                         .when(checked, |el| {
-                            el.child(icon(Icon::Check, 12., c.button_text))
+                            el.bg(hsla(c.accent_2))
+                                .border_color(hsla(c.accent_2))
+                                .child(icon(Icon::Check, 12., Color::rgb(0xffffff)))
                         }),
                 )
         };
@@ -409,6 +411,7 @@ impl RoomiaApp {
                 .items_center()
                 .h(px(42.))
                 .gap(px(9.))
+                .rounded(px(theme.radii.row))
                 .border_b_1()
                 .border_color(hsla(c.line))
                 .text_color(hsla(c.muted))
