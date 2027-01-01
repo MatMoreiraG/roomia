@@ -443,21 +443,18 @@ impl RoomiaApp {
                             );
                         }
                     }
-                    // Composite concentric disks to obtain a linear radial alpha ramp.
                     let color = if style == ShapeStyle::Orbit {
                         purple
                     } else {
                         cyan
                     };
-                    let step = 0.25 * energy / 112.;
-                    for i in (1..=112).rev() {
-                        let r = i as f32;
-                        let alpha = step / (1. - step * (112. - r));
-                        let rect = Bounds::new(at([cx - r, cy - r]), size(px(2. * r), px(2. * r)));
-                        window.paint_quad(
-                            gpui::fill(rect, hsla(color.alpha(alpha))).corner_radii(px(r)),
-                        );
-                    }
+                    super::graph_scene::paint_glow(
+                        color.alpha(0.25 * energy),
+                        bounds.origin,
+                        [cx, cy],
+                        112.,
+                        window,
+                    );
                 });
             },
         )
