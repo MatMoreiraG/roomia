@@ -202,8 +202,11 @@ fn gpu_probe() -> ExitCode {
                 std::process::exit(0)
             },
         );
-        flag.set(window.is_ok());
-        cx.quit();
+        cx.spawn(async move |cx| {
+            flag.set(window.await.is_ok());
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
     if opened.get() {
         ExitCode::SUCCESS
@@ -360,15 +363,21 @@ fn main() -> ExitCode {
                 app
             },
         );
-        match window {
-            Ok(handle) => main_window.set(Some(handle.window_id())),
-            Err(error) => {
-                eprintln!("could not open the window: {error:#}");
-                cx.quit();
-                return;
-            }
-        }
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let window = window.await;
+            cx.update(|cx| {
+                match window {
+                    Ok(handle) => main_window.set(Some(handle.window_id())),
+                    Err(error) => {
+                        eprintln!("could not open the window: {error:#}");
+                        cx.quit();
+                        return;
+                    }
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
     crash::finish();
     ExitCode::SUCCESS

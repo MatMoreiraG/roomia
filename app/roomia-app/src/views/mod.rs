@@ -2559,7 +2559,10 @@ impl RoomiaApp {
             .child(div().flex_1())
             .when_some(free, |el, (free, amount, tokens)| {
                 let mut tnum = self.fonts.ui.clone();
-                tnum.features = gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+                tnum.features = gpui::FontFeatures::new(vec![(
+                    gpui::FontFeatureTag::expect_valid(*b"tnum"),
+                    1,
+                )]);
                 el.child(
                     div()
                         .w(px(1.))

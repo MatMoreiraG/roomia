@@ -1786,7 +1786,10 @@ impl RoomiaApp {
                 let id = id.clone();
                 button(&theme, "job-copy-id", text::copy_id(), false).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(id.clone()),
+                        );
                         this.show_toast(text::copied_id().into(), cx);
                     },
                 ))

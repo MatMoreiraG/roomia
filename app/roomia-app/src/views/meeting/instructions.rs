@@ -474,13 +474,22 @@ impl RoomiaApp {
                 match action {
                     ComposerAction::Changed => {}
                     ComposerAction::Copy(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                     }
                     ComposerAction::Cut(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                     }
                     ComposerAction::PasteRequested => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        if let Some(text) = cx
+                            .read_clipboard(gpui::ClipboardKind::Standard)
+                            .and_then(|item| item.text())
+                        {
                             editor.insert(&text);
                         }
                     }

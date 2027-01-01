@@ -390,7 +390,7 @@ impl RadialImages {
             kept.used = true;
             return kept.image.clone();
         }
-        let image = Image::from_bytes(ImageFormat::Pnm, radial.pam())
+        let image = Image::from_bytes(ImageFormat::PNM, radial.pam())
             .to_image_data(cx.svg_renderer())
             .inspect_err(|problem| eprintln!("graph gradient: {problem:#}"))
             .ok();
@@ -862,7 +862,7 @@ impl Frost {
             }
         }
         if let Ok(image) =
-            Image::from_bytes(ImageFormat::Pnm, bytes).to_image_data(cx.svg_renderer())
+            Image::from_bytes(ImageFormat::PNM, bytes).to_image_data(cx.svg_renderer())
         {
             let _ = window.paint_image(area, area, Corners::all(px(9.)), image.clone(), 0, false);
             *entry = Some(FrostImage {

@@ -188,7 +188,10 @@ impl ChatProse {
             && event.keystroke.key == "c"
             && let Some(text) = self.selected_source()
         {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(text.to_owned()),
+            );
             cx.stop_propagation();
         }
     }
@@ -314,12 +317,16 @@ fn track(line: &mut ShapedLine, spacing: Pixels) {
     };
     let mut previous = None;
     let mut shift = px(0.);
-    for glyph in layout.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-        if previous.is_some_and(|index| index != glyph.index) {
-            shift += spacing;
+    for run in &mut layout.runs {
+        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+        for glyph in &mut glyphs {
+            if previous.is_some_and(|index| index != glyph.index) {
+                shift += spacing;
+            }
+            previous = Some(glyph.index);
+            glyph.position.x += shift;
         }
-        previous = Some(glyph.index);
-        glyph.position.x += shift;
+        run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
     }
     if previous.is_some() {
         layout.width += shift + spacing;

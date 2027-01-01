@@ -12,8 +12,8 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 # The GPUI pin lives only here. Upgrade it on purpose, never as a side effect.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "48293a780e93c758b15fe947a6a8e235fa6bde91" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "48293a780e93c758b15fe947a6a8e235fa6bde91", default-features = false, features = ["wayland", "x11"] }
+gpui = { git = "https://github.com/MatMoreiraG/gpui", rev = "17109f07a5a7f75b484de73404341b40497c957a" }
+gpui_platform = { git = "https://github.com/MatMoreiraG/gpui", rev = "17109f07a5a7f75b484de73404341b40497c957a", default-features = false, features = ["wayland", "x11"] }
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
 futures = "0.3"

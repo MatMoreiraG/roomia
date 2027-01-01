@@ -342,13 +342,21 @@ impl RoomiaApp {
                 plugins
             },
         );
-        self.plugins_window = match opened {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                eprintln!("could not open the Plugins window: {error:#}");
-                None
-            }
-        };
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            this.update(cx, |this, cx| {
+                this.plugins_window = match opened {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        eprintln!("could not open the Plugins window: {error:#}");
+                        None
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -559,13 +567,20 @@ impl PluginsWindow {
         }
         self.approval_dialog = None;
         while let Ok(request) = self.approval_requests.try_recv() {
-            if !request.remaining().is_zero()
-                && let Ok(dialog) =
-                    ApprovalDialog::open(request, self.theme.clone(), self.fonts.clone(), cx)
-            {
-                self.approval_dialog = Some(dialog);
-                break;
+            if request.remaining().is_zero() {
+                continue;
             }
+            let opened = ApprovalDialog::open(request, self.theme.clone(), self.fonts.clone(), cx);
+            cx.spawn(async move |this, cx| {
+                let opened = opened.await;
+                this.update(cx, |this, cx| match opened {
+                    Ok(dialog) => this.approval_dialog = Some(dialog),
+                    Err(_) => this.show_next_approval(cx),
+                })
+                .ok();
+            })
+            .detach();
+            break;
         }
     }
 
@@ -716,7 +731,10 @@ impl PluginsWindow {
         self.import_error = None;
         let key = &event.keystroke;
         if key.key == "v" && (key.modifiers.control || key.modifiers.platform) {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 let line = text.lines().find(|line| !line.trim().is_empty());
                 self.url = LineInput::new(line.unwrap_or_default().trim());
             }

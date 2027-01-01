@@ -36,11 +36,11 @@ pub fn hsla(color: Color) -> Hsla {
 
 /// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
 pub fn no_ligatures() -> FontFeatures {
-    FontFeatures(Arc::new(vec![
-        ("calt".into(), 0),
-        ("liga".into(), 0),
-        ("clig".into(), 0),
-    ]))
+    FontFeatures::new(vec![
+        (gpui::FontFeatureTag::expect_valid(*b"calt"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"liga"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"clig"), 0),
+    ])
 }
 
 /// The interface, reading and monospace fonts, resolved against the installed families.

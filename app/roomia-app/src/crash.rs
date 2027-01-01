@@ -1093,7 +1093,6 @@ pub fn describe_display(event: DisplayEvent) -> String {
         DisplayEvent::Changed { id, changes } => {
             format!("display {} changed {changes:?}", u64::from(id))
         }
-        other => format!("display event {other:?}"),
     }
 }
 

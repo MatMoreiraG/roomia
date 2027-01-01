@@ -284,7 +284,10 @@ impl NewIssueForm {
         }
         let mods = stroke.modifiers;
         if (mods.control || mods.platform) && !mods.alt && stroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 let single_line = text.replace(['\r', '\n'], " ");
                 for ch in single_line.chars() {
                     if !ch.is_control() {
@@ -327,7 +330,10 @@ impl NewIssueForm {
         }
         let mods = stroke.modifiers;
         if (mods.control || mods.platform) && !mods.alt && stroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 self.draft.body.paste(&text);
                 cx.notify();
             }
@@ -773,7 +779,10 @@ impl IssueActions {
     ) -> bool {
         let mods = stroke.modifiers;
         if (mods.control || mods.platform) && !mods.alt && stroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 self.map.paste_comment(number, &text);
                 cx.notify();
             }

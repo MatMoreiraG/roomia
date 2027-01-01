@@ -1,10 +1,9 @@
 //! Account quotas in the sidebar.
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, time::Instant};
 
 use gpui::{
-    Context, Div, FontFeatures, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px,
-    relative, size,
+    Context, Div, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::{
@@ -333,7 +332,8 @@ impl RoomiaApp {
     /// The UI font with figures of one width.
     fn tabular(&self) -> gpui::Font {
         let mut font = self.fonts.ui.clone();
-        font.features = FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+        font.features =
+            gpui::FontFeatures::new(vec![(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]);
         font
     }
 

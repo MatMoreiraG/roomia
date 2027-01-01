@@ -1592,6 +1592,7 @@ impl RoomiaApp {
                     chat.attach_error = None;
                 }
                 let picked = cx.prompt_for_paths(PathPromptOptions {
+                    starting_directory: None,
                     files: true,
                     directories: false,
                     multiple: true,

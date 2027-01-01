@@ -523,11 +523,17 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::Copy(copied) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(copied),
+                );
                 cx.stop_propagation();
             }
             ComposerAction::Cut(cut) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(cut),
+                );
                 self.keep_cursor_visible = true;
                 window.notify_text_input_changed(&self.focus_handle);
                 cx.emit(ComposerEvent::Changed);
@@ -535,7 +541,9 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::PasteRequested => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|item| item.text())
                     && self.state.paste(&text)
                 {
                     self.keep_cursor_visible = true;
@@ -599,7 +607,8 @@ impl Composer {
         self.is_selecting = false;
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
         let Some(layout) = self.last_layout.as_ref() else {
             return;
         };
@@ -607,7 +616,7 @@ impl Composer {
         if max_scroll <= 0.0 {
             return;
         }
-        let delta_y = f32::from(event.delta.pixel_delta(layout.line_height).y);
+        let delta_y = f32::from(event.delta.pixel_delta(layout.line_height, viewport).y);
         let next = (self.scroll_y - delta_y).clamp(0.0, max_scroll);
         if (next - self.scroll_y).abs() > f32::EPSILON {
             self.scroll_y = next;

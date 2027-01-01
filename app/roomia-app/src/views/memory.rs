@@ -280,9 +280,10 @@ impl RoomiaApp {
                         .child(
                             button(&theme, "memory-obsidian-copy", words::copy_path(), false)
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy.clone(),
-                                    ))
+                                    cx.write_clipboard(
+                                        gpui::ClipboardKind::Standard,
+                                        gpui::ClipboardItem::new_string(copy.clone()),
+                                    )
                                 })),
                         )
                         .child(

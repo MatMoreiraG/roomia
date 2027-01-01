@@ -597,7 +597,10 @@ impl RoomiaApp {
 
         // Handle clipboard paste for single-line topic input.
         if (m.control || m.platform) && key == "v" {
-            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(pasted) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
                 let mut remaining =
                     TOPIC_MAX_CHARS.saturating_sub(ui.topic_input.text().chars().count());

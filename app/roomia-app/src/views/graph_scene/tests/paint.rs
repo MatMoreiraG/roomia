@@ -63,8 +63,9 @@ fn a_star_covers_as_much_as_its_side() {
 fn radial_gradients_decode_with_their_colour_and_a_linear_alpha() {
     let color = Color::rgba(0x112233, 0.75);
     let pixels = |radial: Radial| {
-        let renderer = gpui::SvgRenderer::new(Arc::new(()));
-        let image = Image::from_bytes(ImageFormat::Pnm, radial.pam())
+        let text = gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem::new()));
+        let renderer = gpui::SvgRenderer::new(Arc::new(()), Arc::new(text));
+        let image = Image::from_bytes(ImageFormat::PNM, radial.pam())
             .to_image_data(renderer)
             .expect("a readable image");
         let side = i32::from(image.size(0).width) as usize;

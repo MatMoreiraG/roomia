@@ -732,6 +732,7 @@ impl RoomiaApp {
         self.leader_chats.attach_picking.insert(room.clone());
         self.leader_chats.attach_errors.remove(&room);
         let picked = cx.prompt_for_paths(PathPromptOptions {
+            starting_directory: None,
             files: true,
             directories: false,
             multiple: true,

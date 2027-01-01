@@ -267,6 +267,7 @@ impl RoomiaApp {
         self.sidebar_state.creation_error = None;
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
+            starting_directory: None,
             files: false,
             directories: true,
             multiple: false,

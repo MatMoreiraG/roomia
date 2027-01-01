@@ -2699,7 +2699,10 @@ impl RenderOnce for ChairMenu {
             let copied = state.clone();
             menu = menu.child(item("chat-copy-prompt", words::copy_prompt()).on_click(
                 move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(prompt.clone()),
+                    );
                     close(&copied, cx);
                 },
             ));

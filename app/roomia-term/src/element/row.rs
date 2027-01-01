@@ -11,8 +11,8 @@ use crate::{
 };
 use alacritty_terminal::term::cell::{Cell, Flags};
 use gpui::{
-    App, Bounds, FontStyle, FontWeight, Pixels, Point, ShapedLine, StrikethroughStyle, TextAlign,
-    TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
+    App, Bounds, FontStyle, FontWeight, Pixels, Point, ShapedGlyphs, ShapedLine,
+    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -163,13 +163,17 @@ impl Row {
         let layout = Arc::get_mut(&mut *line).expect("private row layout");
         let mut cluster = None;
         let mut offset = px(0.);
-        for glyph in layout.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-            let col = columns[glyph.index];
-            if cluster != Some(col) {
-                cluster = Some(col);
-                offset = px(col as f32 * metrics.width) - glyph.position.x;
+        for run in &mut layout.runs {
+            let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+            for glyph in &mut glyphs {
+                let col = columns[glyph.index];
+                if cluster != Some(col) {
+                    cluster = Some(col);
+                    offset = px(col as f32 * metrics.width) - glyph.position.x;
+                }
+                glyph.position.x += offset;
             }
-            glyph.position.x += offset;
+            run.glyphs = ShapedGlyphs::from_vec(glyphs);
         }
         layout.width = px(cells.len() as f32 * metrics.width);
         Self {

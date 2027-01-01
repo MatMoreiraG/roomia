@@ -499,7 +499,10 @@ impl CommitDetailPane {
                             .tooltip(tip(full_sha.clone().into(), theme.clone(), sha_font))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus(window, cx);
-                                cx.write_to_clipboard(ClipboardItem::new_string(full_sha.clone()));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(full_sha.clone()),
+                                );
                             }))
                             .child(row.short_sha().to_owned()),
                     )

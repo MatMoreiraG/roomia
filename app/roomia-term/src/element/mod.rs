@@ -365,7 +365,10 @@ impl TerminalView {
         self.autoscroll(now, cx);
         self.session.apply_resize(now);
         if let Some(text) = self.session.take_clipboard() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
         if let Some(title) = self.session.take_title() {
             self.title = title;
@@ -399,17 +402,24 @@ impl TerminalView {
             "c" if m.control && m.shift => {
                 let text = self.session.lock().selection_to_string();
                 if let Some(text) = text {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(text),
+                    );
                 }
                 return true;
             }
             "v" if m.control && m.shift => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                let text = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|item| item.text());
                 self.paste(text, cx);
                 return true;
             }
             "insert" if m.shift && !m.control => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                let text = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|item| item.text());
                 self.paste(text, cx);
                 return true;
             }
@@ -487,7 +497,9 @@ impl TerminalView {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             MouseButton::Middle => {
                 self.focus.focus(window, cx);
-                let text = cx.read_from_primary().and_then(|item| item.text());
+                let text = cx
+                    .read_clipboard(gpui::ClipboardKind::Primary)
+                    .and_then(|item| item.text());
                 self.paste(text, cx);
                 return;
             }
@@ -596,8 +608,14 @@ impl TerminalView {
         };
         if let Some(text) = text {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Primary,
+                ClipboardItem::new_string(text.clone()),
+            );
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
         cx.notify();
     }
@@ -627,9 +645,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+    fn wheel(
+        &mut self,
+        event: &ScrollEvent,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let height = self.config.metrics.height;
-        self.wheel += f32::from(event.delta.pixel_delta(px(height)).y);
+        self.wheel += f32::from(event.delta.pixel_delta(px(height), viewport).y);
         let lines = (self.wheel / height) as i32;
         if lines == 0 {
             return;
@@ -810,7 +833,9 @@ impl Render for TerminalView {
                 this.mouse_down(event, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event, _, _| this.mouse_move(event)))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| this.wheel(event, cx)))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.wheel(event, window.viewport_size(), cx)
+            }))
             .child(surface)
     }
 }

@@ -1041,8 +1041,8 @@ impl RoomiaApp {
                             this.graph_mouse_up(event.position, cx);
                         }),
                     )
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                        this.graph_scroll(event, cx);
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                        this.graph_scroll(event, window.viewport_size(), cx);
                     })),
             )
             .child(legend)
@@ -1052,7 +1052,6 @@ impl RoomiaApp {
     /// The graph's one toolbar: the shape, Find a note, the grouping and the filters.
     fn graph_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let s = &theme.sizes;
         let c = &theme.colors;
         let flat = flat_graph();
         let nav = &self.graph_scene.nav;
@@ -1737,9 +1736,14 @@ impl RoomiaApp {
         .detach();
     }
 
-    fn graph_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+    fn graph_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let at = self.graph_point(event.position);
-        let delta = event.delta.pixel_delta(px(16.0));
+        let delta = event.delta.pixel_delta(px(16.0), viewport);
         let amount = f32::from(delta.y);
         if amount == 0.0 {
             return;

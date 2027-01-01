@@ -266,13 +266,19 @@ impl ProjectView {
                     .map(str::to_owned);
                 if let Some(text) = text {
                     self.copying = None;
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(text),
+                    );
                     self.notice = Some(words::copied_line(line));
                 }
             }
             Action::CopyPathLine { path, line } => {
                 self.copying = None;
-                cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(format!("{path}:{line}")),
+                );
                 self.notice = Some(words::copied_path_line(&path, line));
             }
             Action::SetBlame(on) => self.apply_blame(on, cx),
@@ -296,7 +302,10 @@ impl ProjectView {
         self.notice = Some(if data.lossy && text.contains('\u{fffd}') {
             words::copy_not_utf8().to_owned()
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text.to_owned()),
+            );
             if first == last {
                 words::copied_line(first)
             } else {
@@ -324,7 +333,10 @@ impl ProjectView {
                 view.notice = Some(match result {
                     Ok(text) => {
                         let size = project_file::human_bytes(text.len() as u64);
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                         words::copied_file(&size)
                     }
                     Err(CopyError::Read(error)) => error,

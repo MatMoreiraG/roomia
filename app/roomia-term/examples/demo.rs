@@ -127,7 +127,7 @@ fn main() {
         })
         .detach();
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -161,8 +161,11 @@ fn main() {
                     Demo::new(panes, cx)
                 })
             },
-        )
-        .expect("open window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            window.await.expect("open window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

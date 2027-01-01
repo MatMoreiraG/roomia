@@ -418,7 +418,9 @@ impl RoomiaApp {
             return;
         };
         let outcome = if (m.control || m.platform) && key == "v" {
-            let pasted = cx.read_from_clipboard().and_then(|item| item.text());
+            let pasted = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text());
             for ch in pasted.iter().flat_map(|text| text.chars()) {
                 let ch = if ch.is_whitespace() { ' ' } else { ch };
                 let mut buf = [0u8; 4];
