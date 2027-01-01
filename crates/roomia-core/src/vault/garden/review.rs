@@ -273,8 +273,6 @@ pub struct ReviewAgent {
     pub models: Vec<String>,
     /// The model to pass, set only for the local agent.
     pub model: Option<String>,
-    /// Lists the `heavy` tier.
-    pub heavy: bool,
     /// `weight` in routing.toml.
     pub weight: i64,
     /// Routing would call it now (quota not spent, caps not reached).
@@ -283,32 +281,30 @@ pub struct ReviewAgent {
     pub leader: bool,
 }
 
-/// Sorts `agents` by heavy-tier eligibility and then by weight, both descending. Tied agents keep
-/// their order.
+/// Sorts `agents` by weight, descending. Tied agents keep their order.
 pub fn rank_reviewers(agents: &mut [ReviewAgent]) {
-    agents.sort_by(|a, b| b.heavy.cmp(&a.heavy).then(b.weight.cmp(&a.weight)));
+    agents.sort_by_key(|agent| std::cmp::Reverse(agent.weight));
 }
 
-/// The default reviewer of `agents` (ranked by [`rank_reviewers`]): the strongest with quota
-/// left.
+/// The default reviewer of `agents` (ranked by [`rank_reviewers`]): the first with quota left.
 pub fn default_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
     agents.iter().position(|agent| agent.quota_left)
 }
 
-/// The cheap default reviewer of `agents`: an agent with quota left that is not the leader's
-/// account, preferring one without the `heavy` tier, then the highest weight. `None` when only
-/// the leader's account (or nothing) has quota left, so the person must choose.
+/// The cheap default reviewer of `agents`: the agent of the highest weight with quota left that is
+/// not the leader's account. `None` when only the leader's account (or nothing) has quota left, so
+/// the person must choose.
 pub fn cheap_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
     agents
         .iter()
         .enumerate()
         .filter(|(_, agent)| agent.quota_left && !agent.leader)
-        .min_by_key(|(index, agent)| (agent.heavy, std::cmp::Reverse(agent.weight), *index))
+        .min_by_key(|(index, agent)| (std::cmp::Reverse(agent.weight), *index))
         .map(|(index, _)| index)
 }
 
 /// The enabled, installed agents of `room` and the extra accounts it can call (such as
-/// `claude2`) as [`ReviewAgent`]s, strongest first. An account routing.toml does not list is
+/// `claude2`) as [`ReviewAgent`]s, highest weight first. An account routing.toml does not list is
 /// ranked as its service's built-in agent. Quotas are read from disk only (no probe, no agent
 /// call); the local model is never counted as having quota left, since checking it starts its
 /// helper.
@@ -348,18 +344,15 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
     for instance in &installed {
         let mut quota = instance.quota_in(room.path(), &settings, &budgets, Mode::ReadOnly);
         quota.agent = entry(instance);
-        let routed = route::Tier::ALL.into_iter().any(|tier| {
-            route::route(
-                "review one vault note",
-                Some(tier),
-                None,
-                std::slice::from_ref(&quota),
-                &settings,
-                chrono::Utc::now(),
-                || false,
-            )
-            .is_ok_and(|decision| !decision.ranked.is_empty())
-        });
+        let routed = route::route(
+            "review one vault note",
+            None,
+            std::slice::from_ref(&quota),
+            &settings,
+            chrono::Utc::now(),
+            || false,
+        )
+        .is_ok_and(|decision| !decision.ranked.is_empty());
         if routed {
             left.insert(instance.name().to_owned());
         }
@@ -368,12 +361,11 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
         .iter()
         .filter_map(|instance| {
             let name = instance.name();
-            let (tiers, enabled, weight) = settings.ranking(&entry(instance))?;
+            let (enabled, weight) = settings.ranking(&entry(instance))?;
             enabled.then(|| ReviewAgent {
                 agent: name.to_owned(),
                 models: review_models(instance, &settings),
                 model: settings.default_model(name, &general).map(str::to_owned),
-                heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),
                 leader: false,
@@ -455,6 +447,24 @@ fn catalog_callable_ids(program: &str, catalog: &crate::models::Catalog) -> Vec<
         .collect()
 }
 
+/// The pending notes [`ReviewPlan::selected`] keeps; the default is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewSelection {
+    /// Notes never reviewed ([`ReviewState::Never`]).
+    pub never: bool,
+    /// Notes changed since their last review ([`ReviewState::Changed`]).
+    pub changed: bool,
+}
+
+impl Default for ReviewSelection {
+    fn default() -> Self {
+        Self {
+            never: true,
+            changed: true,
+        }
+    }
+}
+
 /// Everything the review card needs, computed once off the UI thread; [`review_summary`] then
 /// answers for any count without reading a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -469,7 +479,7 @@ pub struct ReviewPlan {
     pub spent: u64,
     /// `[vault] garden_daily_tokens`.
     pub limit: u64,
-    /// Agents the room can call, strongest first ([`review_agents`]); the caller fills it.
+    /// Agents the room can call, highest weight first ([`review_agents`]); the caller fills it.
     pub agents: Vec<ReviewAgent>,
 }
 
@@ -506,6 +516,24 @@ impl ReviewPlan {
                 used <= left
             })
             .count()
+    }
+
+    /// This plan with only the pending notes `selection` takes, in the same order and with
+    /// the same estimates; the `never` or `changed` count of a state left out is 0. Pure.
+    pub fn selected(&self, selection: ReviewSelection) -> Self {
+        let mut plan = self.clone();
+        plan.pending.retain(|note| match note.state {
+            ReviewState::Never => selection.never,
+            ReviewState::Changed => selection.changed,
+            ReviewState::Current => false,
+        });
+        if !selection.never {
+            plan.never = 0;
+        }
+        if !selection.changed {
+            plan.changed = 0;
+        }
+        plan
     }
 
     /// The first `count` pending notes, in order.

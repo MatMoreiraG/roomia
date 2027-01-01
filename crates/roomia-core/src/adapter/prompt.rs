@@ -157,7 +157,7 @@ pub(super) fn workspace_prompt<'a>(
                     format!("{} for project notes, ", path.display())
                 });
             prompt.to_mut().push_str(&format!(
-                "\n\nSee {notes}{} for the board and {} for minutes. Put deliverables in {}.",
+                "\n\nSee {notes}{} for the board and {} for minutes. Only reports the task asks for go in {}; project files stay at their own paths.",
                 room.path().join("board.md").display(),
                 room.path().join("minutes.md").display(),
                 room.deliverables().display(),
@@ -240,6 +240,8 @@ mod tests {
         fs::write(dir.path().join("crates/NOTES.md"), "")?;
         let pointer = default(None)?;
         assert!(pointer.starts_with("Do the task\n\n"));
+        // #390: the notes line must not send project files to `deliverables/`.
+        assert!(pointer.contains("project files stay at their own paths"));
         let line = pointer.lines().nth(2).unwrap();
         for path in [
             dir.path().join("crates/NOTES.md"),
@@ -336,7 +338,9 @@ mod tests {
     /// Everything the prompt adds after the task and the notes line.
     /// The prompt after its file pointers, with `/` for the separators of the paths in it.
     fn ending(prompt: &str) -> String {
-        let notes = prompt.find(" for minutes. Put deliverables in ").unwrap();
+        let notes = prompt
+            .find(" for minutes. Only reports the task asks for go in ")
+            .unwrap();
         let rest = &prompt[notes..];
         rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..].replace('\\', "/")
     }

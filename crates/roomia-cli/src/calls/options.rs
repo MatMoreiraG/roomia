@@ -23,6 +23,8 @@ pub struct Options<'a> {
     pub kept: Option<jobs::JobModel>,
     /// Why the named model and effort are needed; required when either is not marked direct.
     pub model_reason: Option<String>,
+    /// The call is a meeting guest's turn: what its job changes waits for explicit review (#319).
+    pub meeting_guest: bool,
     /// Why a role above the agent's highest role is needed; required for that approval.
     pub role_reason: Option<String>,
     /// Why a timeout above the role's default time limit is needed; required for that approval.
@@ -56,7 +58,6 @@ pub struct Options<'a> {
     /// so they never hit `caps_reason` (#218).
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
-    pub tier: Option<Tier>,
     /// Kind of work for auto routing; matches `routes` in routing.toml (not the permission `role`).
     pub kind: Option<String>,
     pub mcp: bool,

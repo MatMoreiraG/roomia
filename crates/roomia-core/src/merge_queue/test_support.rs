@@ -414,7 +414,14 @@ pub(super) fn parked_job(fx: &Fixture, jobs: &Jobs, change: bool) -> Result<Stri
             };
             jobs.save_reply(id, "Done: x\nLeft: docs")?;
             jobs.enter_merge(id)?;
-            let outcome = park_unfinished(&fx.room, jobs, id, &pending, "stuck");
+            // Empty parked checkouts can still exist on older job records.
+            let outcome = if change {
+                park_unfinished(&fx.room, jobs, id, &pending, "stuck")
+            } else {
+                let outcome = MergeOutcome::new(MergeState::Parked, "legacy parked job");
+                jobs.record_merge(id, outcome.to_value())?;
+                outcome
+            };
             assert_eq!(outcome.state, MergeState::Parked);
             jobs.finish_merge(id, false, outcome.reason)?;
             Ok(id.to_owned())

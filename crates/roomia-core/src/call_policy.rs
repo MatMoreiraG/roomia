@@ -672,7 +672,7 @@ pub struct MergePolicy {
     /// before a person does (#226). Off unless room.toml turns it on: it spends tokens.
     #[serde(default)]
     pub auto_review: bool,
-    /// `[merge] auto_review_agent`: who reads; empty picks a light agent.
+    /// `[merge] auto_review_agent`: who reads; empty picks the agent of the highest weight.
     #[serde(default)]
     pub auto_review_agent: String,
     /// `[merge] auto_review_model`: the model of `auto_review_agent`.

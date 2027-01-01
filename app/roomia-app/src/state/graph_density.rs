@@ -80,6 +80,11 @@ impl Budget {
         }
     }
 
+    /// Detailed links and cluster links share one frame budget in point mode.
+    pub fn point_edge_limit(&self) -> usize {
+        self.point_edges.min(self.edge_limit)
+    }
+
     /// How long a moving big graph's position index may lag the physics.
     pub fn space_interval(&self) -> Duration {
         Duration::from_secs(1) / self.space_hz.max(1)

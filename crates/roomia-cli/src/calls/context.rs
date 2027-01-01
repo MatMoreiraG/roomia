@@ -10,12 +10,15 @@ pub(super) struct CallContext<'a> {
     pub(super) policy: RoomPolicy,
     pub(super) roles: roles::Policy,
     pub(super) jobs: Jobs,
+    /// The session selected with the job ID before any approval wait.
+    pub(super) reply_session: Option<String>,
     /// The line of the task that asks to run tests, when the room's `[check]` is on.
     pub(super) test_request: Option<String>,
     pub(super) detached: bool,
     pub(super) strict: bool,
     pub(super) auto: bool,
-    pub(super) tier: Tier,
+    /// The level the leader names, else the one guessed from the task.
+    pub(super) level: Level,
 }
 
 impl<'a> CallContext<'a> {
@@ -42,7 +45,11 @@ impl<'a> CallContext<'a> {
         let detached = policy.runner()? == Runner::Detached;
         let strict = options.mcp || detached;
         let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
-        let tier = options.tier.unwrap_or_else(|| infer_tier(task));
+        let level = options
+            .leader
+            .as_ref()
+            .and_then(|ask| ask.level)
+            .unwrap_or_else(|| menu::guess(task).1);
         Ok(Self {
             room,
             task,
@@ -51,18 +58,19 @@ impl<'a> CallContext<'a> {
             policy,
             roles,
             jobs,
+            reply_session: None,
             test_request,
             detached,
             strict,
             auto,
-            tier,
+            level,
         })
     }
 }
 
 /// The agents to try, the primary first: the continued session's, the routed ones or the named one.
 pub(super) fn choose_agents(
-    cx: &CallContext,
+    cx: &mut CallContext,
     name: &str,
     options: &mut Options,
 ) -> Result<Vec<Instance>> {
@@ -72,7 +80,6 @@ pub(super) fn choose_agents(
         ref settings,
         ref jobs,
         auto,
-        tier,
         ..
     } = *cx;
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
@@ -89,18 +96,11 @@ pub(super) fn choose_agents(
             "{} belongs to a different account",
             job.label
         );
+        cx.reply_session = Some(job.session);
         *id = job.id;
         vec![instance]
     } else if auto {
-        let decision = route_task(
-            room,
-            task,
-            options
-                .tier
-                .or_else(|| options.kind.is_none().then_some(tier)),
-            options.kind.as_deref(),
-            settings,
-        )?;
+        let decision = route_task(room, task, options.kind.as_deref(), settings)?;
         // Auto skips an agent another room reserved (#178); when every candidate is reserved the
         // call is refused with the first reason, the same words an explicit call gets.
         let mut reserved = None;

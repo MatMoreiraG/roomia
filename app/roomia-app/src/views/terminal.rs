@@ -15,13 +15,19 @@ use gpui::{
     SharedString, Styled, Subscription, Window, deferred, div, prelude::*, px,
 };
 use roomia_core::{
+    leader_input::{Outcome, Store, Target},
     leader_switch,
     leaders::{LastSession, TakeOver},
     models::display_name,
     room::Room,
 };
 use roomia_term::{
-    Exit,
+    Exit, Session,
+    alacritty_terminal::{
+        grid::Dimensions,
+        index::{Column, Line},
+        term::{TermMode, cell::Flags},
+    },
     element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
     palette::Palette,
     settings::{CursorShape as TermCursorShape, TermSettings},
@@ -39,7 +45,11 @@ use crate::{
             self, Launch, LeadPick, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching,
             WakeSetup,
         },
-        leader_status::{IdleMail, LeaderStatus},
+        leader_chat::CHAT_PROGRAM,
+        leader_status::{
+            ClaudeScreen, Decision, IdleMail, InputBox, LeaderStatus, MessageStage, Readiness,
+            ScreenRow, TranscriptWatch, Uncertain, holds_message,
+        },
         room::{Leader, RoomDetails},
         settings::{self, ms},
         settings_models,
@@ -48,7 +58,8 @@ use crate::{
     theme::{Color, CursorShape, Theme},
 };
 
-mod words {
+pub(super) mod words {
+    use crate::state::leader_status::{MessageStage, Uncertain};
     use roomia_i18n::t;
 
     pub fn exited() -> &'static str {
@@ -120,7 +131,7 @@ mod words {
     pub fn no_leader_set() -> &'static str {
         t(
             "terminal.no_leader_set",
-            "No leader is set for this room ([posture] leader in room.toml).",
+            "No leader is set for this room. Pick one in Settings > Room > Leader account.",
         )
     }
     pub fn leader_setting_problem(problem: &str) -> String {
@@ -170,6 +181,45 @@ mod words {
             "terminal.started_elsewhere_note",
             "A leader started elsewhere with roomia lead shows here instead of Start; one started another way (a plain agent CLI) is not seen.",
         )
+    }
+    pub fn message_no_session() -> &'static str {
+        t(
+            "terminal.message_no_session",
+            "No running Claude Code session has reported itself in this terminal.",
+        )
+    }
+    pub fn message_busy() -> &'static str {
+        t(
+            "terminal.message_busy",
+            "Another message is still being sent to the leader.",
+        )
+    }
+    pub fn message_still_covered() -> &'static str {
+        t(
+            "terminal.message_still_covered",
+            "a dialog or menu still covers the input.",
+        )
+    }
+    /// What the person has to know about a chat message, if anything.
+    pub fn message_stage(stage: &MessageStage) -> Option<String> {
+        Some(match stage {
+            MessageStage::Sending | MessageStage::Acknowledged => return None,
+            MessageStage::Held => t("terminal.message_held", "A dialog or menu covers the terminal's input. Your message goes into the input when you close it, and is not sent by itself.").to_owned(),
+            MessageStage::Placed(reason) => {
+                let reason = match reason {
+                    Uncertain::Covered => t("terminal.message_covered", "A dialog or menu covered the input."),
+                    Uncertain::Typed => t("terminal.message_typed", "The input already had text."),
+                    Uncertain::Running => t("terminal.message_running", "The leader is in the middle of a turn."),
+                    Uncertain::Command => t("terminal.message_command", "The message would run as a command."),
+                    Uncertain::NotShown => t("terminal.message_not_shown", "The input did not show the message as written."),
+                };
+                t("terminal.message_by_hand", "{reason} Your message is in the terminal's input: check it and press Enter to send it.").replace("{reason}", reason)
+            }
+            MessageStage::Unconfirmed => t("terminal.message_unconfirmed", "The session did not confirm the message. Check the terminal before you send it again.").to_owned(),
+            MessageStage::NotSent(reason) => {
+                t("terminal.message_not_sent", "The message was not sent: {reason}").replace("{reason}", reason)
+            }
+        })
     }
     pub fn closing_ending() -> &'static str {
         t("terminal.closing_ending", "Ending the leaders...")
@@ -252,12 +302,130 @@ pub struct LeaderPane {
     pub idle_mail_shown: bool,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
+    /// The chat message last handed to this leader.
+    pub message: Option<LeaderMessage>,
     _events: Subscription,
 }
 
 impl LeaderPane {
     pub fn live(&self) -> bool {
         self.exit.is_none()
+    }
+}
+
+/// A chat message on its way to a Claude Code leader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaderMessage {
+    /// The id of its `leader_input` request.
+    pub id: String,
+    pub stage: MessageStage,
+}
+
+/// How often the terminal is looked at while a message is delivered, and while it waits in the
+/// input for the person.
+const MESSAGE_TICK: Duration = Duration::from_millis(200);
+const PLACED_TICK: Duration = Duration::from_secs(1);
+/// How long a message waits for a dialog or menu to leave the input. Below
+/// `leader_input::SEND_TIMEOUT_SECONDS`, so the request does not expire meanwhile.
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
+/// How long the input may take to show a message placed in it.
+const SHOW_LIMIT: Duration = Duration::from_secs(3);
+/// How long the transcript may take to show a submitted message.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(10);
+
+/// One attempt to deliver a message, owned by its task.
+struct Delivery {
+    room: PathBuf,
+    /// The pane's process: a restarted leader is another one.
+    pid: Option<u32>,
+    id: String,
+    session_id: String,
+    text: String,
+    /// The message went after text that was already in the input.
+    appended: bool,
+    phase: Phase,
+}
+
+enum Phase {
+    /// Nothing is placed yet.
+    Deciding(Readiness),
+    /// Nothing is placed: the input is covered. `open` once it was seen uncovered.
+    Holding { since: Instant, open: bool },
+    /// Placed, and Enter follows once the input shows it.
+    Placing { since: Instant },
+    /// Enter was sent.
+    Submitted { since: Instant },
+    /// Placed for the person to submit. `emptied` since the input is empty again.
+    ByHand { emptied: Option<Instant> },
+}
+
+/// What one look at the terminal led to.
+#[derive(Default)]
+struct Step {
+    /// To store on the request.
+    record: Option<Outcome>,
+    done: bool,
+}
+
+impl Step {
+    fn end(record: Option<Outcome>) -> Self {
+        Self { record, done: true }
+    }
+}
+
+impl Delivery {
+    /// The end of an attempt whose terminal or session is gone.
+    fn lost(&self) -> Step {
+        Step::end(match self.phase {
+            Phase::Deciding(_) | Phase::Holding { .. } => Some(Outcome::Unavailable(
+                "the leader session ended or changed".to_owned(),
+            )),
+            Phase::Placing { .. } | Phase::Submitted { .. } => Some(Outcome::Ambiguous(
+                "the leader session ended before it confirmed the message".to_owned(),
+            )),
+            // Stored when it was placed.
+            Phase::ByHand { .. } => None,
+        })
+    }
+}
+
+/// The live screen of `session`, whatever part of the history is scrolled into view.
+fn claude_screen(session: &Session, title: Option<&str>) -> ClaudeScreen {
+    let term = session.lock();
+    let columns = term.columns();
+    let rows = (0..term.screen_lines())
+        .map(|y| {
+            let line = &term.grid()[Line(y as i32)];
+            let mut row = ScreenRow::default();
+            for x in 0..columns {
+                let cell = &line[Column(x)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                // The cursor may be drawn over the first letter of a dim hint.
+                let hint = cell.flags.contains(Flags::DIM)
+                    || (cell.flags.contains(Flags::INVERSE)
+                        && x + 1 < columns
+                        && line[Column(x + 1)].flags.contains(Flags::DIM));
+                let marks = cell.zerowidth().unwrap_or_default();
+                row.text.push(cell.c);
+                row.text.extend(marks);
+                if hint {
+                    row.solid.push(' ');
+                } else {
+                    row.solid.push(cell.c);
+                    row.solid.extend(marks);
+                }
+            }
+            row.text.truncate(row.text.trim_end().len());
+            row.solid.truncate(row.solid.trim_end().len());
+            row
+        })
+        .collect();
+    ClaudeScreen {
+        rows,
+        title: title.unwrap_or_default().to_owned(),
+        bracketed_paste: term.mode().contains(TermMode::BRACKETED_PASTE),
     }
 }
 
@@ -608,7 +776,10 @@ impl RoomiaApp {
         });
         // The former session's transcript is not this one's.
         self.leader_chats.forget(&room);
-        if self.shell.selected() == Some(room.as_path()) && self.shown_tab() == Tab::Leader {
+        if self.shell.selected() == Some(room.as_path())
+            && self.shown_tab() == Tab::Leader
+            && !self.shows_planning(&room)
+        {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
         // A restart replaces the exited pane; dropping it reaps its program.
@@ -636,20 +807,356 @@ impl RoomiaApp {
                 idle_mail_shown: false,
                 status_record: Some(status_record),
                 status: None,
+                message: None,
                 _events: events,
             },
         );
         if let Some(old_generation) = replaced.and_then(|pane| pane.wake_generation) {
             self.revoke_wake_async(&room, old_generation, cx);
         }
-        // A pane that opens as a chat takes the keyboard off its terminal.
-        if self.shows_leader_chat(&room) {
+        // A pane that opens as a chat or planning view takes the keyboard off its terminal.
+        if self.shows_leader_chat(&room) || self.shows_planning(&room) {
             self.focus_pending = true;
         }
         if let Some(pid) = pid {
             self.sync_wake_registration(&room, pid, cx);
         }
         cx.notify();
+    }
+
+    /// The exact Claude Code session the pane of `room` runs, once it reported itself.
+    pub(super) fn claude_target(&self, room: &Path) -> Option<Target> {
+        let pane = self
+            .leaders
+            .get(room)
+            .filter(|pane| pane.live() && pane.program == CHAT_PROGRAM)?;
+        Some(Target {
+            program: pane.program.clone(),
+            session_id: pane.status.as_ref()?.session_id()?.to_owned(),
+            generation: pane.wake_generation?,
+        })
+    }
+
+    /// Delivers the stored `leader_input` request `id` to the Claude Code leader of `room`. The
+    /// message is submitted only when the terminal is certain to be ready. Otherwise it is left
+    /// in the input, the pane shows its terminal, and the request is ambiguous until the person
+    /// submits it. [`LeaderPane::message`] tells how far it got. An error means that nothing was
+    /// started and the request is untouched.
+    pub(super) fn deliver_to_claude(
+        &mut self,
+        room: &Path,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let target = self
+            .claude_target(room)
+            .ok_or_else(words::message_no_session)?;
+        let pane = self
+            .leaders
+            .get_mut(room)
+            .ok_or_else(words::message_no_session)?;
+        let transcript = pane
+            .status
+            .as_ref()
+            .and_then(|status| status.transcript.clone())
+            .ok_or_else(words::message_no_session)?;
+        if pane.message.as_ref().is_some_and(|message| {
+            message.stage.busy()
+                || (message.id == id && matches!(message.stage, MessageStage::Placed(_)))
+        }) {
+            return Err(words::message_busy());
+        }
+        pane.message = Some(LeaderMessage {
+            id: id.to_owned(),
+            stage: MessageStage::Sending,
+        });
+        let pid = pane.pid;
+        let room = room.to_owned();
+        let id = id.to_owned();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let store = Store::new(&room);
+            let begun = cx
+                .background_executor()
+                .spawn({
+                    let (store, id, target) = (store.clone(), id.clone(), target.clone());
+                    async move {
+                        let request = store.begin(&id, &target, chrono::Utc::now())?;
+                        Ok::<_, roomia_core::leader_input::Error>((
+                            request,
+                            TranscriptWatch::new(transcript),
+                        ))
+                    }
+                })
+                .await;
+            let (request, mut watch) = match begun {
+                Ok(begun) => begun,
+                Err(error) => {
+                    let _ = this.update(cx, |app, cx| {
+                        let stage = MessageStage::NotSent(error.to_string());
+                        app.set_message_stage(&room, pid, &id, stage, cx);
+                    });
+                    return;
+                }
+            };
+            let mut delivery = Delivery {
+                room,
+                pid,
+                id: id.clone(),
+                session_id: target.session_id,
+                // Control characters are keys to a terminal.
+                text: request
+                    .text
+                    .replace("\r\n", "\n")
+                    .chars()
+                    .filter(|&c| matches!(c, '\n' | '\t') || !c.is_control())
+                    .collect(),
+                appended: false,
+                phase: Phase::Deciding(Readiness::default()),
+            };
+            loop {
+                let mut confirmed = false;
+                if matches!(
+                    delivery.phase,
+                    Phase::Submitted { .. } | Phase::ByHand { .. }
+                ) {
+                    let (text, appended) = (delivery.text.clone(), delivery.appended);
+                    (watch, confirmed) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let gained = watch.gained(&text, appended);
+                            (watch, gained)
+                        })
+                        .await;
+                }
+                let Ok(step) = this.update(cx, |app, cx| {
+                    app.step_message(&mut delivery, confirmed, Instant::now(), cx)
+                }) else {
+                    return;
+                };
+                if let Some(outcome) = step.record {
+                    let (store, id) = (store.clone(), id.clone());
+                    let stored = cx
+                        .background_executor()
+                        .spawn(async move { store.finish(&id, outcome, chrono::Utc::now()) })
+                        .await;
+                    if let Err(error) = stored {
+                        eprintln!("leader message {}: {error}", delivery.room.display());
+                    }
+                }
+                if step.done {
+                    return;
+                }
+                let tick = match delivery.phase {
+                    Phase::ByHand { .. } => PLACED_TICK,
+                    _ => MESSAGE_TICK,
+                };
+                cx.background_executor().timer(tick).await;
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn set_message_stage(
+        &mut self,
+        room: &Path,
+        pid: Option<u32>,
+        id: &str,
+        stage: MessageStage,
+        cx: &mut Context<Self>,
+    ) {
+        // The originating pane may have been replaced while the request was in flight.
+        self.leader_chat_delivery(room, id, &stage, cx);
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.pid == pid
+            && let Some(message) = pane.message.as_mut().filter(|message| message.id == id)
+        {
+            message.stage = stage;
+            cx.notify();
+        }
+    }
+
+    /// Looks at the terminal once and takes the next step of `delivery`. Each key is sent in the
+    /// same step that checked the screen. `confirmed`: the transcript has the message.
+    fn step_message(
+        &mut self,
+        delivery: &mut Delivery,
+        confirmed: bool,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> Step {
+        let (room, pid, id) = (delivery.room.clone(), delivery.pid, delivery.id.clone());
+        if confirmed {
+            self.set_message_stage(&room, pid, &id, MessageStage::Acknowledged, cx);
+            return Step::end(Some(Outcome::Acknowledged));
+        }
+        let current = self.leaders.get(&room).filter(|pane| {
+            pane.live()
+                && pane.pid == pid
+                && pane.message.as_ref().is_some_and(|m| m.id == id)
+                && pane.status.as_ref().and_then(LeaderStatus::session_id)
+                    == Some(delivery.session_id.as_str())
+        });
+        let Some(pane) = current else {
+            let lost = delivery.lost();
+            let stage = match lost.record {
+                Some(Outcome::Unavailable(_)) => {
+                    MessageStage::NotSent(words::message_no_session().to_owned())
+                }
+                _ => MessageStage::Unconfirmed,
+            };
+            self.set_message_stage(&room, pid, &id, stage, cx);
+            return lost;
+        };
+        let view = pane.view.clone();
+        let screen = {
+            let view = view.read(cx);
+            claude_screen(view.session(), view.title())
+        };
+        let input = screen.input();
+        let waited = |since: Instant| now.saturating_duration_since(since);
+        match &mut delivery.phase {
+            Phase::Deciding(readiness) => {
+                match readiness.observe(&screen, &delivery.text, now) {
+                    Decision::Wait => {}
+                    Decision::Submit => {
+                        let text = delivery.text.clone();
+                        view.update(cx, |view, cx| view.paste(Some(text), cx));
+                        delivery.phase = Phase::Placing { since: now };
+                    }
+                    Decision::ByHand(Uncertain::Covered) => {
+                        // Keys would answer the dialog, so the message waits for the input.
+                        delivery.phase = Phase::Holding {
+                            since: now,
+                            open: false,
+                        };
+                        self.set_message_stage(&room, pid, &id, MessageStage::Held, cx);
+                        self.show_leader_terminal(&room, cx);
+                    }
+                    Decision::ByHand(reason) => {
+                        return self.place_message(delivery, &view, &input, reason, cx);
+                    }
+                }
+                Step::default()
+            }
+            Phase::Holding { since, open } => {
+                if input != InputBox::Hidden {
+                    // One dialog may follow another: place it at the second look.
+                    if std::mem::replace(open, true) {
+                        let reason = Uncertain::Covered;
+                        return self.place_message(delivery, &view, &input, reason, cx);
+                    }
+                    return Step::default();
+                }
+                *open = false;
+                if waited(*since) < HOLD_LIMIT {
+                    return Step::default();
+                }
+                let stage = MessageStage::NotSent(words::message_still_covered().to_owned());
+                self.set_message_stage(&room, pid, &id, stage, cx);
+                Step::end(Some(Outcome::Unavailable(
+                    "a dialog or menu covered the input".to_owned(),
+                )))
+            }
+            Phase::Placing { since } => {
+                let shown = matches!(&input, InputBox::Typed(typed)
+                    if holds_message(typed, &delivery.text));
+                if shown && !screen.turn_running() {
+                    view.read(cx).session().send(b"\r");
+                    delivery.phase = Phase::Submitted { since: now };
+                    return Step::default();
+                }
+                if !shown && waited(*since) < SHOW_LIMIT {
+                    return Step::default();
+                }
+                let reason = if shown {
+                    Uncertain::Running
+                } else {
+                    Uncertain::NotShown
+                };
+                self.leave_message(delivery, reason, cx)
+            }
+            Phase::Submitted { since } => {
+                if waited(*since) < CONFIRM_LIMIT {
+                    return Step::default();
+                }
+                if matches!(input, InputBox::Typed(_)) {
+                    return self.leave_message(delivery, Uncertain::NotShown, cx);
+                }
+                self.set_message_stage(&room, pid, &id, MessageStage::Unconfirmed, cx);
+                self.show_leader_terminal(&room, cx);
+                Step::end(Some(Outcome::Ambiguous(
+                    "the transcript did not show the message".to_owned(),
+                )))
+            }
+            Phase::ByHand { emptied } => {
+                if input != InputBox::Empty {
+                    *emptied = None;
+                    return Step::default();
+                }
+                if waited(*emptied.get_or_insert(now)) < CONFIRM_LIMIT {
+                    return Step::default();
+                }
+                // Changed before it was submitted, or deleted: the person dealt with it.
+                self.set_message_stage(&room, pid, &id, MessageStage::Unconfirmed, cx);
+                Step::end(None)
+            }
+        }
+    }
+
+    /// Puts the message in the input, after any text there, and leaves it to the person.
+    fn place_message(
+        &mut self,
+        delivery: &mut Delivery,
+        view: &Entity<TerminalView>,
+        input: &InputBox,
+        reason: Uncertain,
+        cx: &mut Context<Self>,
+    ) -> Step {
+        let mut text = delivery.text.clone();
+        if matches!(input, InputBox::Typed(_)) {
+            delivery.appended = true;
+            text.insert(0, '\n');
+        }
+        view.update(cx, |view, cx| view.paste(Some(text), cx));
+        self.leave_message(delivery, reason, cx)
+    }
+
+    /// Leaves a message that is in the input for the person to submit in the terminal. It may be
+    /// submitted at any time from here on, so the request must not be sent again.
+    fn leave_message(
+        &mut self,
+        delivery: &mut Delivery,
+        reason: Uncertain,
+        cx: &mut Context<Self>,
+    ) -> Step {
+        delivery.phase = Phase::ByHand { emptied: None };
+        let stage = MessageStage::Placed(reason);
+        self.set_message_stage(&delivery.room, delivery.pid, &delivery.id, stage, cx);
+        self.show_leader_terminal(&delivery.room, cx);
+        Step {
+            record: Some(Outcome::Ambiguous(
+                "placed in the terminal's input for the person to submit".to_owned(),
+            )),
+            done: false,
+        }
+    }
+
+    /// The line over the terminal about a chat message that needs the person.
+    fn leader_message_line(&self, pane: &LeaderPane) -> Option<AnyElement> {
+        let text = words::message_stage(&pane.message.as_ref()?.stage)?;
+        let s = &self.theme.sizes;
+        Some(
+            div()
+                .flex_none()
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .text_size(px(s.text_small))
+                .text_color(hsla(self.theme.colors.warn))
+                .child(text)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn sync_wake_registration(&self, room: &Path, pid: u32, cx: &mut Context<Self>) {
@@ -1052,13 +1559,26 @@ impl RoomiaApp {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(self.leader_chat_fallback_line(room))
+                .when(
+                    !self.shows_leader_chat(room) || !self.leader_chats.has_error(room),
+                    |el| el.children(self.leader_message_line(pane)),
+                )
                 .child(self.leader_chat_body(room, cx).unwrap_or_else(|| {
+                    // The padding is outside the view, so the grid is sized to what is left and
+                    // nothing covers a cell. A click in the padding focuses the terminal too.
+                    let focus = pane.view.read(cx).focus_handle(cx);
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .m(px(s.pad_small))
-                        .rounded(px(theme.radii.row))
+                        .p(px(s.pad))
+                        .rounded(px(theme.radii.card))
+                        .border_1()
+                        .border_color(hsla(c.line))
+                        .track_focus(&focus)
+                        .in_focus(|style| style.border_color(hsla(c.accent_2)))
                         .overflow_hidden()
                         .bg(hsla(theme.terminal.background))
                         .child(pane.view.clone())

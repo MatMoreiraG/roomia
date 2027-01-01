@@ -408,7 +408,12 @@ impl Queue {
         if !change(&mut entry) {
             return Ok(false);
         }
+        let seen = fs::metadata(path).and_then(|meta| meta.modified());
         write_entry(path, &entry)?;
+        // Only its owner's writes say that the owner was alive.
+        if let Ok(seen) = seen {
+            touch(path, seen);
+        }
         Ok(true)
     }
 }

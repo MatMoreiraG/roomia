@@ -443,12 +443,13 @@ fn size(workspace: &Path, areas: &[Area], budget: &mut usize) -> (usize, u64, bo
 }
 
 /// The task text an agent gets: the goal, its part, the parts others hold and the rule to stay
-/// inside its own.
+/// inside its own. The first line starts with its paths, since it is the job's title.
 pub fn prompt(goal: &str, mine: &[Area], others: &[String], after: &[usize]) -> String {
     let list = |areas: &[String]| areas.join(", ");
     let mine: Vec<String> = mine.iter().map(Area::shown).collect();
     let mut text = format!(
-        "{}\n\nYour part of this goal: {}. Change only files under these paths.",
+        "{}: {}\n\nYour part of this goal: {}. Change only files under these paths.",
+        list(&mine),
         goal.trim(),
         list(&mine)
     );
@@ -481,7 +482,6 @@ pub struct Inputs<'a> {
     pub paths: &'a [String],
     pub workspace: &'a Path,
     pub max_tasks: usize,
-    pub tier: Option<String>,
     pub kind: Option<String>,
     /// Route ranking, best first; empty with `route_error` when routing failed.
     pub ranked: Vec<Ranked>,
@@ -537,8 +537,6 @@ pub struct Plan {
     pub id: String,
     pub created: DateTime<Utc>,
     pub goal: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -714,7 +712,6 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
         id: new_id(inputs.now),
         created: inputs.now,
         goal: goal.to_owned(),
-        tier: inputs.tier,
         kind: inputs.kind,
         warnings,
         tasks,
@@ -1124,7 +1121,9 @@ mod tests {
             &["docs".into()],
             &[],
         );
-        assert!(text.starts_with("Rename the setting\n\nYour part of this goal: src/a.rs."));
+        assert!(
+            text.starts_with("src/a.rs: Rename the setting\n\nYour part of this goal: src/a.rs.")
+        );
         assert!(text.contains("Other agents handle docs"));
         assert!(text.contains("do not make it"));
         let others: Vec<String> = (0..12).map(|n| format!("p{n}")).collect();
@@ -1139,7 +1138,6 @@ mod tests {
             paths,
             workspace,
             max_tasks: 4,
-            tier: None,
             kind: None,
             ranked,
             route_error: None,

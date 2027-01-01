@@ -562,6 +562,21 @@ fn provider_path(folder: &Path, provider: &str) -> PathBuf {
     folder.join(format!("{PROVIDER_PREFIX}{provider}.json"))
 }
 
+// Keep existing OpenRouter credit marks on the paid cache. The plus cannot occur in a provider
+// id, so the free pool cannot collide with another provider; it is also legal in a file name on
+// Windows, unlike a colon.
+const OPENROUTER_FREE: &str = "openrouter+free";
+
+fn model_cache_key(model: &str) -> Option<&str> {
+    let provider = model_provider(model)?;
+    let id = model.split('#').next()?;
+    Some(if provider == "openrouter" && id.ends_with(":free") {
+        OPENROUTER_FREE
+    } else {
+        provider
+    })
+}
+
 /// A missing or corrupt file reads as available.
 fn read_provider(path: &Path) -> ProviderCache {
     std::fs::read(path)
@@ -580,7 +595,7 @@ fn provider_state(cache: &ProviderCache, now: DateTime<Utc>) -> ProviderState {
 
 impl ProviderStatus {
     pub(crate) fn limit_error(text: &str) -> bool {
-        limit_like(text) || out_of_balance(text)
+        limit_like(text) || out_of_balance(text) || daily_cap(text)
     }
 
     pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -597,7 +612,7 @@ impl ProviderStatus {
         model: &str,
         now: DateTime<Utc>,
     ) -> Option<ProviderState> {
-        let provider = model_provider(model)?;
+        let provider = model_cache_key(model)?;
         let cache = read_provider(&provider_path(&cache_folder(config), provider));
         Some(match provider_state(&cache, now) {
             ProviderState::Available => cache
@@ -674,6 +689,8 @@ impl ProviderStatus {
 pub(crate) fn out_of_balance(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
+        "payment required",
+        "http 402",
         "insufficient balance",
         "insufficient credits",
         "requires more credits",
@@ -787,7 +804,7 @@ pub(crate) fn record_provider_limit(
     stated: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
-    let Some(provider) = model_provider(model) else {
+    let Some(provider) = model_cache_key(model) else {
         return Ok(None);
     };
     let folder = cache_folder(config);
@@ -803,7 +820,7 @@ pub(crate) fn record_provider_out(
     reason: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
-    let Some(provider) = model_provider(model) else {
+    let Some(provider) = model_cache_key(model) else {
         return Ok(None);
     };
     let folder = cache_folder(config);
@@ -829,7 +846,7 @@ fn record_out(
 
 /// The reason the provider of `model` gave when it was marked out, if it is still out.
 pub(crate) fn provider_out_reason(config: &Config, model: &str) -> Option<String> {
-    let provider = model_provider(model)?;
+    let provider = model_cache_key(model)?;
     out_reason(&provider_path(&cache_folder(config), provider))
 }
 
@@ -850,7 +867,12 @@ pub fn clear_provider(config: &Config, provider: &str, now: DateTime<Utc>) -> Re
     let Some(provider) = model_provider(&probe) else {
         return Ok(false);
     };
-    clear_at(&provider_path(&cache_folder(config), provider), now)
+    let folder = cache_folder(config);
+    let mut cleared = clear_at(&provider_path(&folder, provider), now)?;
+    if provider == "openrouter" {
+        cleared |= clear_at(&provider_path(&folder, OPENROUTER_FREE), now)?;
+    }
+    Ok(cleared)
 }
 
 fn clear_at(path: &Path, now: DateTime<Utc>) -> Result<bool> {
@@ -889,18 +911,24 @@ pub(crate) fn record_provider_outcome(
         return Ok(());
     };
     let folder = cache_folder(config);
-    let path = provider_path(&folder, provider);
+    let Some(key) = model_cache_key(model) else {
+        return Ok(());
+    };
+    let path = provider_path(&folder, key);
     std::fs::create_dir_all(&folder)?;
     if limited {
         let costs = read_costs(room);
-        let tokens =
-            (!no_balance).then(|| daily_tokens(&costs, config, agent, provider, now, |_| true));
+        let tokens = (!no_balance).then(|| {
+            daily_tokens(&costs, config, agent, provider, now, |id| {
+                model_cache_key(id) == Some(key)
+            })
+        });
         record_sample(&path, now, tokens)?;
-        update_provider_note(config, room, provider)?;
+        update_provider_note(config, room, key)?;
     } else if let Some(tokens) = handled {
         let sampled = record_provider_success(&path, now, model, tokens)?;
         if sampled {
-            update_provider_note(config, room, provider)?;
+            update_provider_note(config, room, key)?;
         }
     }
     Ok(())
@@ -913,7 +941,7 @@ pub(crate) fn record_model_busy(
     until: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let Some(provider) = model_provider(model) else {
+    let Some(provider) = model_cache_key(model) else {
         return Ok(());
     };
     let folder = cache_folder(config);
@@ -1178,7 +1206,8 @@ pub fn learn_opencode_providers(config: &Config) {
     let _ = opencode::refresh_catalog(config);
 }
 
-/// Lists provider prefixes from the cached catalog and reads their state and room usage.
+/// Lists provider prefixes from the cached catalog and reads their state and room usage, with
+/// OpenRouter's free pool apart as `openrouter:free`.
 pub fn opencode_providers(config: &Config, room: &Path, now: DateTime<Utc>) -> Vec<ProviderStatus> {
     let agent = config.instance.as_deref().unwrap_or("opencode");
     let catalog = opencode::cached_catalog(config);
@@ -1186,37 +1215,60 @@ pub fn opencode_providers(config: &Config, room: &Path, now: DateTime<Utc>) -> V
     let mut names = filter_usable_providers(model_prefixes(&catalog.models));
     names.sort_unstable();
     let costs = read_costs(room);
+    // The free pool has its own row once a call has recorded something for it.
+    let free_pool = names.iter().any(|name| name == "openrouter")
+        && provider_path(&cache_folder(config), OPENROUTER_FREE).is_file();
+    if free_pool {
+        names.push(OPENROUTER_FREE.to_owned());
+    }
     names
         .into_iter()
-        .map(|name| {
-            let mut status = provider_status(config, &catalog, &overrides, name, now);
-            status.tokens = daily_tokens(&costs, config, agent, &status.name, now, |model| {
-                catalog.class(&overrides, model).counts_as_free() == status.class.counts_as_free()
+        .map(|key| {
+            let pool = key == OPENROUTER_FREE;
+            let provider = if pool { "openrouter" } else { key.as_str() }.to_owned();
+            let mut status = provider_status(config, &catalog, &overrides, key, now);
+            status.tokens = daily_tokens(&costs, config, agent, &provider, now, |model| {
+                let in_pool = model_cache_key(model) == Some(OPENROUTER_FREE);
+                if pool {
+                    in_pool
+                } else {
+                    !(free_pool && in_pool)
+                        && catalog.class(&overrides, model).counts_as_free()
+                            == status.class.counts_as_free()
+                }
             });
             status
         })
         .collect()
 }
 
+/// The status kept under the cache key `key`: a provider id, or [`OPENROUTER_FREE`].
 fn provider_status(
     config: &Config,
     catalog: &opencode::Models,
     overrides: &ProviderOverrides,
-    name: String,
+    key: String,
     now: DateTime<Utc>,
 ) -> ProviderStatus {
-    let cache = read_provider(&provider_path(&cache_folder(config), &name));
+    let cache = read_provider(&provider_path(&cache_folder(config), &key));
+    let pool = key == OPENROUTER_FREE;
     let samples: Vec<_> = cache.samples.iter().map(|sample| sample.tokens).collect();
     let zero_cost_models: Vec<_> = catalog
         .zero_cost
         .iter()
-        .filter(|model| model_provider(model) == Some(name.as_str()))
+        .filter(|model| {
+            if pool {
+                model_cache_key(model) == Some(OPENROUTER_FREE)
+            } else {
+                model_provider(model) == Some(key.as_str())
+            }
+        })
         .cloned()
         .collect();
     let (free, other) = catalog
         .models
         .iter()
-        .filter(|model| model_provider(model) == Some(name.as_str()))
+        .filter(|model| model_provider(model) == Some(key.as_str()))
         .fold((false, false), |(free, other), model| {
             let is_free = catalog.class(overrides, model) == ProviderClass::Free;
             (free || is_free, other || !is_free)
@@ -1226,9 +1278,15 @@ fn provider_status(
         (true, true) => Some(ProviderClass::FreeTier),
         _ => None,
     };
+    let (name, class) = if pool {
+        ("openrouter:free".to_owned(), ProviderClass::Free)
+    } else {
+        let class = overrides.provider_with_catalog(&key, catalog_class);
+        (key, class)
+    };
     ProviderStatus {
         state: provider_state(&cache, now),
-        class: overrides.provider_with_catalog(&name, catalog_class),
+        class,
         tokens: 0,
         capacity: opencode::median(&samples),
         samples: samples.len().min(CAPACITY_SAMPLES),
@@ -1680,6 +1738,105 @@ mod tests {
 
     const NO_CREDITS: &str = "This request requires more credits, or fewer max_tokens. You requested up to 256000 tokens, but can only afford 35609. To increase, visit https://openrouter.ai/settings/credits and add more credits";
     const DAILY_CALLS: &str = "25/25 free calls used today. Cap is per account, not per model (model=\"nvidia/nemotron-3-ultra-550b-a55b\"). 25 more at 00:00 UTC, or $5 raises it to 50/day.";
+
+    #[test]
+    fn openrouter_free_and_paid_limits_recover_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            config_dir: Some(dir.path().to_owned()),
+            ..Config::default()
+        };
+        let now = at("2026-12-28T10:00:00Z");
+        let paid = "openrouter/vendor/a";
+        let free = "openrouter/vendor/a:free";
+        let state = |id| ProviderStatus::for_model(&config, id, now).unwrap();
+        record_provider_out(&config, paid, Some(NO_CREDITS), now)?;
+        assert_eq!(state("openrouter/vendor/b"), ProviderState::Unavailable);
+        assert_eq!(state(free), ProviderState::Available);
+        assert_eq!(provider_out_reason(&config, free), None);
+
+        assert!(ProviderStatus::limit_error(DAILY_CALLS));
+        let reset = ProviderStatus::limit_return_time(DAILY_CALLS, now);
+        record_provider_limit(&config, free, reset, now)?;
+        assert_eq!(
+            state("openrouter/vendor/b:free#high"),
+            ProviderState::Until(reset.unwrap())
+        );
+        assert_eq!(state(paid), ProviderState::Unavailable);
+        record_provider_outcome(
+            &config,
+            dir.path(),
+            "opencode",
+            Some(free),
+            false,
+            false,
+            Some(5),
+            now + TimeDelta::seconds(1),
+        )?;
+        assert_eq!(state(free), ProviderState::Available);
+        assert_eq!(
+            provider_out_reason(&config, paid).as_deref(),
+            Some(NO_CREDITS)
+        );
+        assert_eq!(state(paid), ProviderState::Unavailable);
+        Ok(())
+    }
+
+    #[test]
+    fn the_openrouter_free_pool_cache_has_a_name_windows_accepts() {
+        let key = model_cache_key("openrouter/vendor/a:free").unwrap();
+        let path = provider_path(Path::new("cache"), key);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(!name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']));
+        assert_eq!(model_provider(&format!("{key}/model")), None);
+    }
+
+    #[test]
+    fn a_free_pool_limit_shows_in_the_providers_and_the_note() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            config_dir: Some(dir.path().to_owned()),
+            ..Config::default()
+        };
+        let now = Utc::now();
+        let free = "openrouter/vendor/a:free";
+        record_provider_limit(&config, free, None, now)?;
+        record_provider_outcome(
+            &config,
+            dir.path(),
+            "opencode",
+            Some(free),
+            true,
+            false,
+            None,
+            now,
+        )?;
+        let note = std::fs::read_to_string(dir.path().join("agents/opencode.md"))?;
+        assert!(
+            note.contains("OpenCode provider `openrouter:free`"),
+            "{note}"
+        );
+
+        let status = provider_status(
+            &config,
+            &opencode::Models::default(),
+            &ProviderOverrides::default(),
+            OPENROUTER_FREE.to_owned(),
+            now,
+        );
+        assert_eq!(status.name, "openrouter:free");
+        assert_eq!(status.samples, 1);
+        assert!(matches!(status.state, ProviderState::Until(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn payment_required_marks_a_balance_failure() {
+        assert!(ProviderStatus::limit_error("HTTP 402"));
+        assert!(out_of_balance("Payment Required"));
+    }
 
     #[test]
     fn a_refusal_limits_until_the_time_its_message_gives() {

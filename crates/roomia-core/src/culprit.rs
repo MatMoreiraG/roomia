@@ -52,8 +52,13 @@ enum Failure {
         panics: Vec<String>,
         /// The diagnostic locations of a failing doctest.
         notes: Vec<String>,
+        /// The `path:line` places the Unix guard test lists in its panic message.
+        listed: Vec<String>,
     },
 }
+
+/// The test whose panic message lists the files at fault, one `path:line: marker` per line.
+const UNIX_GUARD: &str = "unix_code_is_guarded_outside_platform";
 
 /// Names the job that broke the test run of `commands`, which ran in `checkout`. `cargo_root`
 /// gives, for a command's folder, the folder cargo's relative paths start at.
@@ -167,6 +172,7 @@ fn attribute(
             name,
             panics,
             notes,
+            listed,
         } => {
             let panicked: BTreeSet<Option<PathBuf>> = panics
                 .iter()
@@ -205,7 +211,16 @@ fn attribute(
                     matched.insert(index);
                 }
             }
-            match panics.first() {
+            let mut at = None;
+            for place in listed {
+                let path = place.rsplit_once(':').and_then(|(path, _)| map(path));
+                let jobs = path.map(|path| owners(&path)).unwrap_or_default();
+                if !jobs.is_empty() {
+                    at.get_or_insert(place);
+                }
+                matched.extend(jobs);
+            }
+            match at.or_else(|| panics.first()) {
                 Some(place) => format!("test {name} failing at {place}"),
                 None => format!("the failing test {name}"),
             }
@@ -269,6 +284,7 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
                 name: name.to_owned(),
                 panics: Vec::new(),
                 notes: Vec::new(),
+                listed: Vec::new(),
             });
             continue;
         }
@@ -292,6 +308,7 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
             name,
             panics,
             notes,
+            listed,
         }) = &mut current
         {
             if let Some((_, place)) = line
@@ -304,6 +321,14 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
                 }
             } else if name.contains("(line ") {
                 notes.extend(location.map(str::to_owned));
+            } else if name.rsplit("::").next() == Some(UNIX_GUARD)
+                && !panics.is_empty()
+                && let Some((place, _)) = line.split_once(": ")
+                && place
+                    .rsplit_once(':')
+                    .is_some_and(|(_, number)| number.parse::<u32>().is_ok())
+            {
+                listed.push(place.to_owned());
             }
             continue;
         }
@@ -630,6 +655,85 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; 
 error: test failed, to rerun pass `-p calc --lib`
 "#;
 
+    /// Panic from `unix_code_is_guarded_outside_platform` with one unguarded reference in a file
+    /// changed by job 0. Integration test binary name is `unix_guard`.
+    const UNIX_GUARD_JOB0: &str = r#"failures:
+
+---- unix_guard::unix_code_is_guarded_outside_platform stdout ----
+
+thread 'unix_guard::unix_code_is_guarded_outside_platform' panicked at crates/roomia-platform/tests/unix_guard.rs:72:9:
+Unguarded Unix references outside roomia-platform:
+crates/calc/src/add.rs:42: nix::
+
+
+failures:
+    unix_guard::unix_code_is_guarded_outside_platform
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p roomia-platform --test unix_guard`
+"#;
+
+    /// Panic from `unix_code_is_guarded_outside_platform` with unguarded references in files
+    /// changed by both jobs.
+    const UNIX_GUARD_BOTH: &str = r#"failures:
+
+---- unix_guard::unix_code_is_guarded_outside_platform stdout ----
+
+thread 'unix_guard::unix_code_is_guarded_outside_platform' panicked at crates/roomia-platform/tests/unix_guard.rs:72:9:
+Unguarded Unix references outside roomia-platform:
+crates/calc/src/add.rs:42: nix::
+crates/calc/src/mul.rs:15: /proc/
+
+
+failures:
+    unix_guard::unix_code_is_guarded_outside_platform
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p roomia-platform --test unix_guard`
+"#;
+
+    /// Panic from `unix_code_is_guarded_outside_platform` with unguarded reference in a file
+    /// neither job changed.
+    const UNIX_GUARD_NEITHER: &str = r#"failures:
+
+---- unix_guard::unix_code_is_guarded_outside_platform stdout ----
+
+thread 'unix_guard::unix_code_is_guarded_outside_platform' panicked at crates/roomia-platform/tests/unix_guard.rs:72:9:
+Unguarded Unix references outside roomia-platform:
+crates/calc/src/other.rs:42: nix::
+
+
+failures:
+    unix_guard::unix_code_is_guarded_outside_platform
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p roomia-platform --test unix_guard`
+"#;
+
+    /// Panic from `en_toml_matches_app_source` showing a diff. The test file itself is the panic
+    /// location; the diff content doesn't contain source file paths we can match without the i18n
+    /// scan data. Integration test binary name is `catalog`.
+    const EN_TOML_MISMATCH: &str = r#"failures:
+
+---- catalog::en_toml_matches_app_source stdout ----
+
+thread 'catalog::en_toml_matches_app_source' panicked at crates/roomia-i18n/tests/catalog.rs:421:9:
+assertion failed: `(left == right)`
+  left: "key1 = \"value1\"\nkey2 = \"old\"\n"
+  right: "key1 = \"value1\"\nkey2 = \"new\"\n"
+
+
+failures:
+    catalog::en_toml_matches_app_source
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p roomia-i18n --test catalog`
+"#;
+
     fn member(files: &[&str]) -> Member {
         Member {
             files: files.iter().map(PathBuf::from).collect(),
@@ -903,6 +1007,38 @@ index 1111111..2222222 100644
             found,
             ["sums_a_list", "waits", "renamed"]
                 .map(|name| format!("crates/calc/src/add.rs:{name}"))
+        );
+    }
+
+    #[test]
+    fn unix_guard_failure_points_to_job_that_changed_the_file() {
+        let [add, mul] = jobs();
+        // The failure mentions a file only job 0 changed.
+        assert_job(
+            of(UNIX_GUARD_JOB0, &[add.clone(), mul.clone()]),
+            0,
+            "add.rs",
+        );
+        // The failure mentions files both jobs changed -> several jobs match.
+        assert_none(
+            of(UNIX_GUARD_BOTH, &[add.clone(), mul.clone()]),
+            "several jobs match",
+        );
+        // The failure mentions a file neither job changed -> nothing matches.
+        assert_none(
+            of(UNIX_GUARD_NEITHER, &[add.clone(), mul.clone()]),
+            "nothing matches",
+        );
+    }
+
+    #[test]
+    fn en_toml_mismatch_falls_back_to_panic_location() {
+        let [add, mul] = jobs();
+        // The panic location is the test file itself, which neither job changed.
+        // Without the i18n key-to-file mapping, we can't attribute this to a job.
+        assert_none(
+            of(EN_TOML_MISMATCH, &[add.clone(), mul.clone()]),
+            "nothing matches",
         );
     }
 }
