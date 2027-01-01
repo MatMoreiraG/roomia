@@ -354,7 +354,8 @@ pub struct Colors {
 }
 
 /// The default colour of each known vault folder: fixed, distinct, readable on the dark graph.
-pub const FOLDER_COLORS: [(&str, u32); 16] = [
+/// `wiki`, which holds the wiki's pages, shares the purple of `programs`.
+pub const FOLDER_COLORS: [(&str, u32); 17] = [
     ("modules", 0x7aa2f7),
     ("files", 0xa9b1d6),
     ("commands", 0x73daca),
@@ -371,6 +372,7 @@ pub const FOLDER_COLORS: [(&str, u32); 16] = [
     ("open", 0xe6cc9c),
     ("log", 0x8590b7),
     ("user", 0xe8eaf6),
+    ("wiki", 0xbb9af7),
 ];
 
 impl Colors {
@@ -2689,7 +2691,9 @@ mod tests {
         use crate::state::memory::FOLDERS;
         let colors = Colors::default();
         let mut seen = std::collections::HashSet::new();
-        assert_eq!(colors.folders.len(), FOLDERS.len());
+        // The wiki's own folder is the one extra.
+        assert_eq!(colors.folders.len(), FOLDERS.len() + 1);
+        assert_eq!(colors.folder_color("wiki"), Color::rgb(0xbb9af7));
         for folder in FOLDERS {
             let color = colors.folders[folder];
             assert!(seen.insert(color.rgb_u32()), "{folder} repeats a colour");

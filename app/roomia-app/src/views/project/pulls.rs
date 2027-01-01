@@ -59,8 +59,6 @@ const FILE_LINE_HEIGHT: f32 = 20.0;
 const FILE_GAP: f32 = 8.0;
 /// Maximum height of the changed-files list above the diff viewport: seven whole rows.
 const FILES_LIST_MAX_HEIGHT: f32 = 7.0 * FILE_LINE_HEIGHT + 6.0 * FILE_GAP;
-/// Maximum height of the PR description/conversation box above review threads.
-const CONVERSATION_MAX_HEIGHT: f32 = 200.0;
 
 mod labels {
     use roomia_i18n::t;
@@ -274,7 +272,7 @@ fn prose(theme: &Theme, text: String) -> Div {
     div()
         .text_size(px(16.))
         .line_height(px(16. * 1.8))
-        .text_color(hsla(theme.colors.text))
+        .text_color(hsla(theme.colors.muted))
         .child(text)
 }
 
@@ -303,7 +301,6 @@ pub(super) struct ProjectPrs {
     checks_scroll: ScrollHandle,
     files_scroll: ScrollHandle,
     diff_scroll: UniformListScrollHandle,
-    conversation_scroll: ScrollHandle,
     pub(super) new_form: NewPullForm,
     pub(super) actions: PullActions,
 }
@@ -325,7 +322,6 @@ impl ProjectPrs {
             checks_scroll: ScrollHandle::new(),
             files_scroll: ScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
-            conversation_scroll: ScrollHandle::new(),
             new_form: NewPullForm::new(cx),
             actions: PullActions::new(cx),
         }
@@ -353,7 +349,6 @@ impl ProjectPrs {
         self.checks_scroll = ScrollHandle::new();
         self.files_scroll = ScrollHandle::new();
         self.diff_scroll = UniformListScrollHandle::new();
-        self.conversation_scroll = ScrollHandle::new();
     }
 
     /// Synchronizes the PRs sub-tab with the active workspace, repository binding, and visibility.
@@ -556,7 +551,6 @@ impl ProjectPrs {
         };
         self.files_scroll = ScrollHandle::new();
         self.checks_scroll = ScrollHandle::new();
-        self.conversation_scroll = ScrollHandle::new();
         self.detail_task = Some(cx.spawn(async move |this, cx| {
             let remote_result = cx
                 .background_spawn(async move { request.run(|gh| gh.view_pull(number)) })
@@ -1957,11 +1951,8 @@ impl ProjectPrs {
         render_diff_rows(theme, code, parsed, range, "pull-diff-line")
     }
 
-    fn render_conversation(
-        &self,
-        theme: &Theme,
-        detail: &PullDetailData,
-    ) -> Option<gpui::Stateful<Div>> {
+    /// The description, reviews and comments at full height; the detail pane scrolls them.
+    fn render_conversation(&self, theme: &Theme, detail: &PullDetailData) -> Option<Div> {
         let s = &theme.sizes;
         let c = &theme.colors;
         let has_conversation =
@@ -1969,11 +1960,7 @@ impl ProjectPrs {
 
         has_conversation.then(|| {
             div()
-                .id("pulls-detail-conversation")
-                .track_scroll(&self.conversation_scroll)
-                .overflow_y_scroll()
                 .flex_none()
-                .max_h(px(CONVERSATION_MAX_HEIGHT))
                 .flex()
                 .flex_col()
                 .gap(px(14.))

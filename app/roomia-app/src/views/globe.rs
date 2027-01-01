@@ -9,7 +9,10 @@ use std::{
     time::Instant,
 };
 
-use gpui::{Bounds, Pixels, PointShape, PointSprite, Styled, Window, canvas, px};
+use gpui::{
+    Bounds, FillOptions, FillRule, PathBuilder, PathStyle, Pixels, PointShape, PointSprite, Styled,
+    Window, canvas, point, px,
+};
 
 use super::{GLOBE_FRAME, graph_scene::point_sprite, widgets::hsla};
 use crate::{
@@ -71,6 +74,61 @@ pub(super) fn brain_dot(projection: &CameraProjection, z: f32) -> (f32, f32) {
         size * (0.68 + 0.61 * z.abs()),
         0.27 + 0.2 * projection.hemisphere_facing(z.signum()),
     )
+}
+
+/// One hemisphere of a Brain region: the dots that are filled together, and their alpha.
+#[derive(Default)]
+struct Half {
+    alpha: f32,
+    /// Centre in the view's coordinates, and radius.
+    dots: Vec<([f32; 2], f32)>,
+}
+
+/// A region's visible dots by hemisphere, the left one first. `graph.js` fills each hemisphere as
+/// one path, so overlapping dots do not add up their alpha.
+fn brain_halves(projection: &CameraProjection, points: &[[f32; 3]], radius: f32) -> [Half; 2] {
+    let mut halves = [Half::default(), Half::default()];
+    for &p in points {
+        let q = projection.project(p);
+        if !projection.is_visible(q) {
+            continue;
+        }
+        let (size, alpha) = brain_dot(projection, p[2]);
+        let half = &mut halves[usize::from(p[2].is_sign_positive())];
+        half.alpha = alpha;
+        half.dots.push(([q.x, q.y], radius * size));
+    }
+    halves
+}
+
+/// Fills the union of the dots once, with their top left at `origin`.
+fn paint_union(window: &mut Window, origin: [f32; 2], dots: &[([f32; 2], f32)], color: Color) {
+    let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }));
+    // Eight quadratic arcs, all wound the same way, with their controls outside the circle.
+    let step = std::f32::consts::FRAC_PI_8;
+    let unit: [[f32; 2]; 16] = std::array::from_fn(|i| {
+        let (sin, cos) = (i as f32 * step).sin_cos();
+        let reach = if i % 2 == 0 { 1.0 } else { step.cos().recip() };
+        [cos * reach, sin * reach]
+    });
+    for &([x, y], radius) in dots {
+        let at = |[dx, dy]: [f32; 2]| {
+            point(
+                px(origin[0] + x + dx * radius),
+                px(origin[1] + y + dy * radius),
+            )
+        };
+        path.move_to(at(unit[0]));
+        for arc in 0..8 {
+            path.curve_to(at(unit[(2 * arc + 2) % 16]), at(unit[2 * arc + 1]));
+        }
+        path.close();
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, hsla(color));
+    }
 }
 
 /// How `graph.js` draws a land's dot in the preview: its radius and alpha, before the shape's
@@ -235,6 +293,8 @@ impl Preview {
             ));
         };
         self.hits.clear();
+        // The Brain's hemispheres are paths, painted over the sprites.
+        let mut tissue: Vec<(Half, Color)> = Vec::new();
         // `gain` is applied after the shape's shading: the Brain's goes over 1.
         let mut stipple =
             |points: &[[f32; 3]], radius: f32, color: Color, gain: f32, land: Option<usize>| {
@@ -252,11 +312,15 @@ impl Preview {
                             let radius = radius * diameter * (0.64 + 0.36 * q.depth);
                             dot(x, y, radius, color.alpha(color.a * gain))
                         }
-                        GraphShape::Brain => {
-                            let (size, alpha) = brain_dot(&projection, p[2]);
-                            dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
-                        }
+                        // Filled by hemisphere below.
+                        GraphShape::Brain => {}
                         GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
+                    }
+                }
+                if cloud.shape == GraphShape::Brain {
+                    for half in brain_halves(&projection, points, radius) {
+                        let color = color.alpha(color.a * half.alpha * gain);
+                        tissue.push((half, color));
                     }
                 }
             };
@@ -266,6 +330,11 @@ impl Preview {
             stipple(points, radius, land.color, gain, Some(i));
         }
         window.paint_points(&sprites);
+        for (half, color) in tissue {
+            if !half.dots.is_empty() {
+                paint_union(window, [left, top], &half.dots, color);
+            }
+        }
     }
 }
 
@@ -331,6 +400,17 @@ mod tests {
         let small = GraphCamera::mini_preview(GraphShape::Brain, 0.0)
             .mini_projection(GraphShape::Brain, [200.0, 200.0]);
         assert!((brain_dot(&small, 0.0).0 - 0.65 * 0.68).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overlapping_brain_dots_share_one_alpha_per_hemisphere() {
+        let projection = GraphCamera::mini_preview(GraphShape::Brain, 0.0)
+            .mini_projection(GraphShape::Brain, [200.0, 200.0]);
+        let points = [[0.0, 0.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, -0.5]];
+        let [left, right] = brain_halves(&projection, &points, 1.0);
+        assert_eq!((left.dots.len(), right.dots.len()), (1, 2));
+        assert_eq!(left.alpha, brain_dot(&projection, -0.5).1);
+        assert_eq!(right.alpha, brain_dot(&projection, 0.5).1);
     }
 
     #[test]
