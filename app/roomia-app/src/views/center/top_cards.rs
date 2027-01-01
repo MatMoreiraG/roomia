@@ -8,6 +8,8 @@ use crate::{
 const STRIP_HEIGHT: f32 = 44.0;
 /// Left padding of a queue row; its dot sits inside it.
 const ROW_INDENT: f32 = 26.0;
+/// The height of a queue row's first line, as in the mockup.
+const LEAD_LINE: f32 = 21.0;
 /// Columns of a queue row over the themed menu columns: 185 and 68 at the default sizes.
 const WHO_EXTRA: f32 = 15.0;
 const STATE_TRIM: f32 = 4.0;
@@ -911,18 +913,19 @@ impl RoomiaApp {
             .hover(|style| style.bg(hsla(c.hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.open_queued_job(&id, cx)))
             .when(index > 0, |el| {
-                el.border_t_1().border_color(hsla(c.line_soft))
+                el.border_t_1().border_color(hsla(c.line))
             })
             // In the indent, level with the middle of the first line.
             .child(
                 div()
                     .absolute()
                     .left(px(s.pad))
-                    .top(px(s.icon_gap + (s.text_small + 6.0 - s.status_dot) * 0.5))
+                    .top(px(s.icon_gap + (LEAD_LINE - s.status_dot) * 0.5))
                     .child(dot),
             )
             .child(
                 div()
+                    .h(px(LEAD_LINE))
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))

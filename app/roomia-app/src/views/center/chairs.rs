@@ -264,6 +264,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(9.0))
             .min_w_0()
+            .child(chairs_head_glyph(hsla(self.ink())))
             .child(
                 div()
                     .flex_none()
@@ -1054,6 +1055,49 @@ fn shown_progress(progress: Option<&str>, hide: bool) -> String {
         Some(text) => text.to_owned(),
         None => String::new(),
     }
+}
+
+/// The mockup's `chair` icon (`design.js`, 24 unit box, stroke 1.7) before the title of the dock.
+fn chairs_head_glyph(color: gpui::Hsla) -> impl IntoElement {
+    const SIZE: f32 = 17.0;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = SIZE / 24.0;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p = gpui::PathBuilder::stroke(px(width)).with_style(gpui::PathStyle::Stroke(
+                gpui::StrokeOptions {
+                    line_width: width,
+                    line_cap: gpui::LineCap::Round,
+                    line_join: gpui::LineJoin::Round,
+                    miter_limit: 4.0,
+                },
+            ));
+            p.move_to(o(6., 13.));
+            p.line_to(o(6., 6.));
+            p.curve_to(o(9., 3.), o(6., 3.));
+            p.line_to(o(15., 3.));
+            p.curve_to(o(18., 6.), o(18., 3.));
+            p.line_to(o(18., 13.));
+            p.move_to(o(5., 13.));
+            p.line_to(o(19., 13.));
+            let seat_radius = point(px(2. * unit), px(2. * unit));
+            p.arc_to(seat_radius, px(0.), false, true, o(19., 17.));
+            p.line_to(o(5., 17.));
+            p.arc_to(seat_radius, px(0.), false, true, o(5., 13.));
+            p.close();
+            p.move_to(o(6., 17.));
+            p.line_to(o(6., 21.));
+            p.move_to(o(18., 17.));
+            p.line_to(o(18., 21.));
+            if let Ok(path) = p.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(SIZE))
+    .flex_none()
 }
 
 /// The mockup's `pulse`, `seconds` into it: it holds at 0.45, rises and holds at full height,
