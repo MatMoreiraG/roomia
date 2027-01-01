@@ -1159,9 +1159,9 @@ Answers to section 12 and changes that follow from them.
 
 Status: PROPOSAL, 2027-01-01. Nothing here is built, and the owner has not approved this text or its
 merge. Lines marked **Owner** are the answers he gave on 2026-12-30 and 2026-12-31, passed on by the
-Roomia leader. The rest is how it could work, and the one point still to confirm is at the end.
-Sections 1 to 13 stay in force and win wherever this section disagrees with them. Each part still
-opens only after the gate before it closes (section 10).
+Roomia leader, and the last one on 2027-01-01, by voice. The rest is how it could work, and the one
+reading still to confirm is at the end. Sections 1 to 13 stay in force and win wherever this section
+disagrees with them. Each part still opens only after the gate before it closes (section 10).
 
 **Owner, the principle:** Roomia does not limit how a developer builds. A dangerous thing becomes a
 switch with a clear warning. Roomia reviews whether the plugin is safe. (Leader's reading, not the
@@ -1177,11 +1177,12 @@ owner's words: the review shows what it found beside the switch and does not blo
    screens: a plugin never draws over, moves or hides them. A plugin allowed to answer for the user
    asks in its own way, and any drawing can imitate Roomia. The seal below is how to tell.
 3. **A plugin never raises its own permission.** Would change at level 3 of answering (below), where
-   a plugin can ask for an install, or a permission for another plugin, and the leader decides. A
-   plugin still never turns on a permission of its own or changes its own level. Two switches can
-   reach around all three locks, because they can end up running programs as the user: writing files
-   that agents obey, and a local program that controls the computer. Their warning is the strongest:
-   "this can run anything as you, read your logins and change Roomia's permissions".
+   a plugin can ask for an install or a permission, its own included, and the leader decides. A
+   plugin still never approves itself or changes its own level. Two switches can reach around all
+   three locks, because they can end up running programs as the user: writing files that agents
+   obey, and a local program that controls the computer. Their warning is the strongest: "this can
+   run anything as you, read your logins and change Roomia's permissions". At level 3 the leader can
+   turn on even those two.
 
 **Owner, no switch, ever:** reading logins and tokens; installing a file different from the one that
 was checked; banned plugins; Roomia's internal ports; changing trust, roles, protected paths or
@@ -1277,10 +1278,12 @@ rules.
 - The leader's own requests past a limit, a role or a time: the plugin's yes counts at once, and the
   leader does not question it, because it is an interested party. The level the user turned on is
   the user's setting for these.
-- An install or a permission that a plugin asks for: part of level 3, and the leader checks it
-  before it counts, because here it is not an interested party.
-- An install or a permission that the leader wants through a plugin: no. Only if the user already
-  left a setting that allows it, or says yes themselves.
+- What decides an install or a permission is who the request came from, not what kind it is.
+- It came from the plugin's own behavior: part of level 3, and the leader can authorize it, because
+  here it is not an interested party.
+- It came from the leader, for example in something the leader called: the leader cannot authorize
+  it, because it is an interested party. Only a setting the user already left, or the user's own
+  yes, allows it.
 - The app never stops to wait for the user in everyday work. An install is rare and can wait.
 
 | Level | The plugin can say yes to | What you give up |
@@ -1288,7 +1291,7 @@ rules.
 | off | nothing | nothing |
 | 1 | messages and stops, asked by any plugin | "it can speak to your leader, who can start work because of it, and stop jobs, without you seeing" |
 | 2 | level 1 and job starts, asked by any plugin | "it can spend your quota and have agents change files, without you seeing" |
-| 3, heavy | level 2; the leader's own requests, for one call each: past the ask level, above the agent's highest role, more time, a longer conversation. It can also ask for an install or a permission, and the leader decides | "it decides in your place what your leader may do, also when it was the one who asked the leader, and your leader may install plugins because it asked" |
+| 3, heavy | level 2; the leader's own requests, for one call each: past the ask level, above the agent's highest role, more time, a longer conversation. It can also ask for an install or a permission, and the leader decides | "it decides in your place what your leader may do, also when it was the one who asked the leader, and your leader may install plugins and turn on any permission, network and credentials included, because it asked" |
 
 - "Any plugin" includes itself and those installed later. For its own requests at levels 1 and 2
   this is the same as "always", and the switch says so. What is not in the table waits for the user.
@@ -1298,12 +1301,16 @@ rules.
   request began with a plugin or with the leader. If a message, job or script from the leader led to
   it, or Roomia cannot tell, it counts as the leader's and waits for the user. **Not solved:** a
   leader can still signal a plugin in ways Roomia does not see, such as a job's status or a note.
-- The leader never decides a permission for the plugin that is asking, one that asked for it, or one
-  it asked for. That waits for the user.
+- **The risk:** the leader is an AI that reads what the plugin writes. A hostile plugin can talk it
+  into a yes, also for a permission of its own, and then it has that permission until the user turns
+  it off. Level 3 says so before the user turns it on.
+- The leader cannot change a plugin's level. A plugin at level 3 answers the leader's requests, so
+  there the leader is an interested party.
 - The leader sees the same list as the install screen: origin, whether it was reviewed, each
-  permission and its warning. Only necessary permissions come on. The Plugins window shows "asked by
-  X, allowed by the leader" until the user has seen it, with one button to undo. What the user
-  undid, removed or answered "no, never" waits for the user if it is asked again.
+  permission and its warning. An install turns on only the necessary permissions, and any other is a
+  request of its own. The Plugins window shows "asked by X, allowed by the leader" until the user
+  has seen it, with one button to undo. What the user undid, removed or answered "no, never" waits
+  for the user if it is asked again.
 - The user's setting for the leader is off at first, names the plugins and permissions it covers,
   and changes only by the user's hand.
 - A waiting install or permission stays listed in the Plugins window, with no 60 second limit, and
@@ -1394,7 +1401,8 @@ changes, Roomia asks again.
 - The switch names the program found on the port, by its path and file hash. A launcher or
   forwarder, such as `node`, `java` or a container's proxy, counts as not identified, and the switch
   says so. The broker checks on each connection. A change, or a program running in an agent's
-  sandbox, asks again.
+  sandbox, asks again. At level 3 the leader can answer that for the user, as for any other
+  permission.
 - **Warnings by kind:** a container engine "can control this computer"; a browser's debug port "can
   use the sites you are signed in to"; a password manager or an agent program "holds logins"; any
   other "Roomia does not know what this program allows".
@@ -1416,7 +1424,7 @@ with it.
 | 3: Roomia keeps no key | the locked database is encrypted | stays for the user's keys; this one is Roomia's own and opens no account |
 | 4: `net` refuses local addresses | `local` | stays for `net` |
 | 4, 5: no rule names files that agents obey; plugins never start programs | files that agents obey | a switch of its own, and agent settings can start programs; `.git/` and protected paths stay refused |
-| 3, 5, 8: only a person grants or installs, never from a Roomia call or a leader session | level 3; the user's setting for the leader | the leader can allow what a plugin asks for, and what that setting names |
+| 3, 5, 8: only a person grants or installs, never from a Roomia call or a leader session | level 3; the user's setting for the leader | the leader can allow what a plugin asks for by itself, of any kind, and what that setting names |
 | 2, 3, 9: one module and one process per plugin | locked instance, scripts | each gets a sandboxed process of its own |
 | 3: what removal and adoption move or delete | locked database, levels, "always", scripts | removal deletes them; adoption keeps only the scripts |
 | 4: `jobs.start` returns the job id and asks once a day; one `jobs` permission; `max_per_day` | asking; `jobs.result` apart | it returns a request id; the number is only shown, as the developer's estimate |
@@ -1432,9 +1440,6 @@ with it.
 
 ### Still to confirm with the owner
 
-**How much can the leader allow for a plugin?** The leader is an AI that reads what the plugin
-writes, so a hostile plugin can try to talk it into a yes. Recommended, and how level 3 should be
-read until he answers: the leader can allow installs of verified plugins and the common permissions
-of section 5. These always wait for the user: dangerous permissions, answering for the user, reading
-typing, credentials, files that agents obey, local programs, a plugin nobody reviewed, and any
-install that needs one of these.
+His last answer names no exception by kind of permission. The text reads it as covering all of them,
+network, credentials, typing, local programs and files that agents obey included. If he wants some
+of these to always wait for him, they go in a list here.
