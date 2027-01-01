@@ -32,7 +32,9 @@ use roomia_platform::fs::open_nofollow;
 
 use super::{
     RoomiaApp, Tab, hsla,
-    leader_chat::{ATTACH_FILE_CAP, attach_error, attach_picker_failed, attach_prompt},
+    leader_chat::{
+        ATTACH_FILE_CAP, attach_error, attach_picker_failed, attach_prompt, reading_column,
+    },
     motion,
     terminal::Closing,
     widgets::{
@@ -1899,7 +1901,7 @@ impl RoomiaApp {
             rows.push(row(text::other_command_running().to_owned(), c.muted));
         }
         (!rows.is_empty()).then(|| {
-            div()
+            reading_column(div())
                 .id("chat-actions")
                 .flex_none()
                 .max_h(px(160.))
@@ -1907,7 +1909,6 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .gap(px(s.tiny))
-                .px(px(s.pad))
                 .pt(px(s.pad_small))
                 .children(rows)
                 .into_any_element()
@@ -1980,14 +1981,13 @@ impl RoomiaApp {
                 .child(SharedString::from(text))
         };
         Some(
-            div()
+            reading_column(div())
                 .flex_none()
                 .flex()
                 .flex_col()
                 .gap(px(s.tiny))
-                .px(px(s.pad))
                 .pt(px(s.pad_small))
-                .pb(px(s.pad))
+                .pb(px(s.gap))
                 .children(problem.map(|text| div().flex().child(line(text, c.warn))))
                 .children(unconfirmed.map(|text| {
                     div()

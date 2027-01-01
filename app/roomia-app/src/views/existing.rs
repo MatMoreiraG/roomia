@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, prelude::*, px,
 };
 use roomia_core::leaders::{Activity, Grace, LeftoverReason, TakeOver};
 
@@ -15,10 +15,13 @@ use super::{
     RoomiaApp,
     widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, tint_dot},
 };
-use crate::state::{
-    existing::{self, ExistingLeader, Leftovers, Resume},
-    leader::Launch,
-    room::RoomDetails,
+use crate::{
+    state::{
+        existing::{self, ExistingLeader, Leftovers, Resume},
+        leader::Launch,
+        room::RoomDetails,
+    },
+    theme::Theme,
 };
 
 /// User-facing strings for the existing leader / takeover dialog, routed through `roomia_i18n::t`.
@@ -224,6 +227,40 @@ mod text {
     }
 }
 
+/// The card of a room with no terminal, here and for the Start control: as tall as its content.
+pub(super) fn waiting_card(theme: &Theme) -> Div {
+    let c = &theme.colors;
+    div()
+        .w_full()
+        .p(px(WAITING_INSET))
+        .flex()
+        .flex_col()
+        .gap(px(theme.sizes.pad_small))
+        .rounded(px(theme.radii.card))
+        .border_1()
+        .border_color(hsla(c.line))
+        .bg(hsla(c.raised))
+        .text_size(px(theme.sizes.text_label))
+        .text_color(hsla(c.muted))
+}
+
+/// The heading of a [`waiting_card`].
+pub(super) fn waiting_title(theme: &Theme, title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(17.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(hsla(theme.colors.text))
+        .child(title.into())
+}
+
+/// A paragraph of a [`waiting_card`].
+pub(super) fn waiting_text(text: impl Into<SharedString>) -> Div {
+    div().line_height(gpui::relative(1.65)).child(text.into())
+}
+
+/// Padding of each column of the waiting state.
+pub(super) const WAITING_INSET: f32 = 21.;
+
 /// "Resume here and end the other", from the click to the resumed terminal.
 pub struct Takeover {
     pub room: PathBuf,
@@ -256,34 +293,15 @@ impl RoomiaApp {
     ) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
-        let s = &theme.sizes;
         let count = details.existing.len();
-        let mut body = div()
-            .flex_1()
-            .min_w_0()
-            .m(px(s.pad))
-            .p(px(s.pad))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(if count == 1 {
-                        text::title_one().to_owned()
-                    } else {
-                        text::title_many(count)
-                    }),
-            )
-            .child(text::intro());
+        let title = if count == 1 {
+            text::title_one().to_owned()
+        } else {
+            text::title_many(count)
+        };
+        let mut body = waiting_card(&theme)
+            .child(waiting_title(&theme, title))
+            .child(waiting_text(text::intro()));
         for (ix, other) in details.existing.iter().enumerate() {
             body = body.child(self.existing_row(details, other, ix, cx));
         }
@@ -375,7 +393,9 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .gap(px(s.small))
-            .pt(px(s.small))
+            .pt(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line_soft))
             .child(
                 div()
                     .flex()

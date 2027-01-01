@@ -12,10 +12,11 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, Focusable, Font, InteractiveElement,
-    IntoElement, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathPromptOptions,
-    PathStyle, Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
-    StrokeOptions, Styled, Task, Window, canvas, deferred, div, point, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, Font,
+    InteractiveElement, IntoElement, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder,
+    PathPromptOptions, PathStyle, Pixels, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, deferred, div, point,
+    prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::transcript::Unsupported,
@@ -1164,15 +1165,12 @@ impl RoomiaApp {
                         }),
                 )
                 .child(
-                    div()
+                    reading_column(div())
                         .flex_none()
                         .flex()
                         .flex_col()
-                        .mx_auto()
-                        .w(gpui::relative(0.96))
-                        .max_w(px(810.))
                         .mt(px(8.))
-                        .mb(px(s.pad))
+                        .mb(px(21.))
                         .when_some(self.leader_chats.errors.get(room), |el, error| {
                             let live = self.leader_chat_target(room);
                             let resend = error.resendable(live.as_ref()).map(|id| {
@@ -1318,7 +1316,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(2.))
             .p(px(3.))
-            .rounded(px(SEG_RADIUS))
+            .rounded(px(self.theme.radii.card))
             .bg(hsla(c.sidebar))
             .when_some(views, |el, views| {
                 el.children(views)
@@ -1419,7 +1417,7 @@ impl RoomiaApp {
             .h(px(SEG_ICON + 8.))
             .px(px(10.))
             .py(px(4.))
-            .rounded(px(SEG_RADIUS * 0.72))
+            .rounded(px(self.theme.radii.button))
             .text_color(hsla(if selected { ink } else { c.muted }))
             .when(selected, |el| el.bg(hsla(hover)))
             .when(!enabled, |el| el.opacity(0.65))
@@ -1583,8 +1581,11 @@ impl RenderOnce for LeaderMenu {
     }
 }
 
-/// `--r` of the mockup: the corner of the segmented switch.
-const SEG_RADIUS: f32 = 9.0;
+/// Centres `el` on the transcript's reading column, so what is under a chat lines up with it.
+pub(super) fn reading_column(el: Div) -> Div {
+    el.mx_auto().w(gpui::relative(0.96)).max_w(px(810.))
+}
+
 /// Side of the switch's icons.
 const SEG_ICON: f32 = 15.0;
 
@@ -1823,6 +1824,16 @@ mod tests {
     use super::*;
     use crate::state::job_read::ReadOutcome;
     use roomia_core::chat::{ChatItem, ChatKind, CommandStatus};
+
+    #[test]
+    fn the_composer_column_matches_the_transcript_column() {
+        let mut column = reading_column(div());
+        let style = column.style();
+        assert_eq!(style.size.width, Some(gpui::relative(0.96).into()));
+        assert_eq!(style.max_size.width, Some(px(810.).into()));
+        assert_eq!(style.margin.left, Some(gpui::Length::Auto));
+        assert_eq!(style.margin.right, Some(gpui::Length::Auto));
+    }
 
     #[test]
     fn a_session_switch_expires_the_old_terminal_fallback_while_waiting_for_a_path() {

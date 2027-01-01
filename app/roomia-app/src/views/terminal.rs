@@ -11,8 +11,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, FontWeight, Global, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window, deferred, div, prelude::*, px,
+    AnyElement, App, Context, Entity, Focusable, Global, IntoElement, ParentElement, SharedString,
+    Styled, Subscription, Window, deferred, div, prelude::*, px,
 };
 use roomia_core::{
     leader_input::{Outcome, Store, Target},
@@ -35,6 +35,7 @@ use roomia_term::{
 
 use super::{
     RoomiaApp, Tab,
+    existing::{waiting_card, waiting_text, waiting_title},
     widgets::{button, hsla, menu_card, modal_backdrop, modal_card, modal_title, tint_dot},
 };
 use crate::{
@@ -1582,10 +1583,12 @@ impl RoomiaApp {
                         .min_w_0()
                         .min_h_0()
                         .m(px(s.pad_small))
+                        .mb(px(s.gap))
                         .p(px(s.pad))
                         .rounded(px(theme.radii.card))
+                        // Seen only with the keyboard; always there, so the grid keeps its size.
                         .border_1()
-                        .border_color(hsla(c.line))
+                        .border_color(gpui::transparent_black())
                         .track_focus(&focus)
                         .in_focus(|style| style.border_color(hsla(c.accent_2)))
                         .overflow_hidden()
@@ -1616,27 +1619,7 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let mut body = div()
-            .flex_1()
-            .min_w_0()
-            .m(px(s.pad))
-            .p(px(s.pad))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(words::title()),
-            );
+        let mut body = waiting_card(&theme).child(waiting_title(&theme, words::title()));
         // Why the room's own leader is not among the choices, when it is not.
         let leader_note = match &details.leader {
             Leader::Configured { .. } => None,
@@ -1661,7 +1644,9 @@ impl RoomiaApp {
             .display();
             let groups = by_program(choices);
             body = body
-                .child(words::no_leader_running(&self.short(&details.workspace)))
+                .child(waiting_text(words::no_leader_running(
+                    &self.short(&details.workspace),
+                )))
                 .child(
                     div()
                         .font(self.fonts.mono.clone())
