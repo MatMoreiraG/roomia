@@ -663,7 +663,7 @@ impl RoomiaApp {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap_x(px(s.small))
+                .gap_x(px(s.pad_small))
                 .px(px(GAP))
                 .py(px(5.))
                 .text_size(px(11.5))
@@ -1337,11 +1337,11 @@ mod text {
     }
 
     pub fn missing_hidden(missing: usize) -> String {
-        t(
-            "sidebar.missing_hidden",
-            "{missing} rooms with missing folders hidden.",
-        )
-        .replace("{missing}", &missing.to_string())
+        match missing {
+            1 => t("sidebar.missing_hidden_one", "1 missing folder").to_owned(),
+            _ => t("sidebar.missing_hidden", "{missing} missing folders")
+                .replace("{missing}", &missing.to_string()),
+        }
     }
 
     pub fn show() -> &'static str {
@@ -1402,6 +1402,12 @@ mod tests {
             room_tooltip(path, Some("leader elsewhere"), Some("24h 1.2M · total 48M")),
             "/rooms/a\nleader elsewhere\n24h 1.2M · total 48M"
         );
+    }
+
+    #[test]
+    fn the_missing_folders_line_is_short_in_singular_and_plural() {
+        assert_eq!(text::missing_hidden(1), "1 missing folder");
+        assert_eq!(text::missing_hidden(99), "99 missing folders");
     }
 
     #[test]
