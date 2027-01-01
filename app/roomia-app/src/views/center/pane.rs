@@ -222,28 +222,97 @@ impl RoomiaApp {
                     .child(folder),
             );
 
+        let switching = self.switching.get(selected).zip(terminal);
+        let progress = switching.map(|(switch, pane)| {
+            self.switching_control(selected, &pane.launch.account, switch.phase, cx)
+                .id("leader-switch-progress")
+                .gap(px(s.tiny))
+                .text_size(px(11.0))
+                .tooltip(wrapped_tip(
+                    words::switch_leader_help().into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+        });
+        let badge = |id: &str, label: SharedString, color: Color, tip: SharedString| {
+            pill(&theme, label, color, color.alpha(theme.opacity.pill_soft))
+                .id(SharedString::from(format!("{id}-{}", selected.display())))
+                .px(px(4.0))
+                .text_size(px(11.0))
+                .whitespace_nowrap()
+                .tooltip(wrapped_tip(
+                    tip,
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+        };
+        let live = terminal.filter(|pane| pane.live());
+        let mut notices = Vec::new();
+        if let Some(pane) = live {
+            if let Some(reason) = &pane.wake_unavailable {
+                notices.push(badge(
+                    "wake-failed",
+                    words::wake_unavailable().into(),
+                    c.bad,
+                    reason.clone().into(),
+                ));
+            } else if let Some(reason) = &pane.wake_failure {
+                notices.push(badge(
+                    "wake-failed",
+                    words::wake_failed().into(),
+                    c.bad,
+                    words::wake_failed_tip(reason).into(),
+                ));
+            }
+            if pane.idle_mail_shown {
+                notices.push(badge(
+                    "idle-mail",
+                    words::idle_mail().into(),
+                    c.warn,
+                    words::idle_mail_tip().into(),
+                ));
+            }
+            if pane.wake_pending {
+                notices.push(badge(
+                    "wake-pending",
+                    words::wake_pending().into(),
+                    c.muted,
+                    words::wake_tip(
+                        &pane.program,
+                        pane.wake_unavailable.is_some(),
+                        pane.wake_delivery,
+                    )
+                    .into(),
+                ));
+            }
+        } else {
+            if elsewhere {
+                let label = words::leader_running_elsewhere();
+                notices.push(badge(
+                    "leader-elsewhere",
+                    label.into(),
+                    c.warn,
+                    label.into(),
+                ));
+            }
+            if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
+                let label: SharedString =
+                    words::leader_exit(&super::terminal::exit_text(exit)).into();
+                notices.push(badge("leader-exit", label.clone(), c.bad, label));
+            }
+        }
+
+        let no_notices = notices.is_empty();
         let session = |cx: &mut Context<Self>| {
-            let leader_control = self
-                .switching
-                .get(selected)
-                .zip(terminal)
-                .map(|(switch, pane)| {
-                    self.switching_control(selected, &pane.launch.account, switch.phase, cx)
-                })
-                .or_else(|| {
-                    terminal
-                        .filter(|pane| pane.live() && self.theme.layout.shows_card("switch_leader"))
-                        .and_then(|_| {
-                            ready
-                                .filter(|details| {
-                                    details.existing.is_empty() && details.lead_choices.len() > 1
-                                })
-                                .and_then(|details| {
-                                    active_account.map(|current| {
-                                        self.leader_switch_control(details, current, focused, cx)
-                                    })
-                                })
-                        })
+            let leader_control = live
+                .filter(|_| switching.is_none() && self.theme.layout.shows_card("switch_leader"))
+                .and(ready)
+                .filter(|details| details.existing.is_empty() && details.lead_choices.len() > 1)
+                .and_then(|details| {
+                    active_account
+                        .map(|current| self.leader_switch_control(details, current, focused, cx))
                 })
                 .unwrap_or_else(|| {
                     div()
@@ -265,7 +334,7 @@ impl RoomiaApp {
                         .children(self.leader_more_button(selected, cx)),
                 )
                 .map(|el| {
-                    if let Some(pane) = terminal.filter(|pane| pane.live()) {
+                    if let Some(pane) = live {
                         let wake_tip = words::wake_tip(
                             &pane.program,
                             pane.wake_unavailable.is_some(),
@@ -282,76 +351,7 @@ impl RoomiaApp {
                                     s.chair_tooltip_width,
                                 )),
                         )
-                        .when(pane.idle_mail_shown, |el| {
-                            let id = format!("idle-mail-{}", selected.display());
-                            el.child(
-                                pill(
-                                    &theme,
-                                    words::idle_mail(),
-                                    c.warn,
-                                    c.warn.alpha(theme.opacity.pill_soft),
-                                )
-                                .id(SharedString::from(id))
-                                .tooltip(wrapped_tip(
-                                    words::idle_mail_tip().into(),
-                                    theme.clone(),
-                                    self.fonts.ui.clone(),
-                                    s.chair_tooltip_width,
-                                )),
-                            )
-                        })
-                        .when(pane.wake_pending, |el| {
-                            el.child(pill(
-                                &theme,
-                                words::wake_pending(),
-                                c.muted,
-                                c.muted.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when_some(
-                            match (&pane.wake_unavailable, &pane.wake_failure) {
-                                (Some(reason), _) => {
-                                    Some((words::wake_unavailable(), reason.clone()))
-                                }
-                                (None, Some(reason)) => {
-                                    Some((words::wake_failed(), words::wake_failed_tip(reason)))
-                                }
-                                (None, None) => None,
-                            },
-                            |el, (label, tip)| {
-                                let id = format!("wake-failed-{}", selected.display());
-                                el.child(
-                                    pill(
-                                        &theme,
-                                        label,
-                                        c.bad,
-                                        c.bad.alpha(theme.opacity.pill_soft),
-                                    )
-                                    .id(SharedString::from(id))
-                                    .tooltip(wrapped_tip(
-                                        tip.into(),
-                                        theme.clone(),
-                                        self.fonts.ui.clone(),
-                                        s.chair_tooltip_width,
-                                    )),
-                                )
-                            },
-                        )
-                    } else if elsewhere {
-                        el.child(pill(
-                            &theme,
-                            words::leader_running_elsewhere(),
-                            c.warn,
-                            c.warn.alpha(theme.opacity.pill_soft),
-                        ))
-                    } else if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
-                        el.child(pill(
-                            &theme,
-                            words::leader_exit(&super::terminal::exit_text(exit)),
-                            c.bad,
-                            c.bad.alpha(theme.opacity.pill_soft),
-                        ))
-                    } else if !running {
+                    } else if !running && no_notices {
                         el.child(
                             div()
                                 .px(px(s.icon_gap))
@@ -383,6 +383,8 @@ impl RoomiaApp {
             .when(split, |el| el.capture_any_mouse_down(focus_header))
             .text_size(px(s.text_small))
             .child(head_content)
+            .children(notices)
+            .children(progress)
             .child(self.leader_view_button(
                 selected,
                 terminal.map(|pane| pane.program.as_str()),
