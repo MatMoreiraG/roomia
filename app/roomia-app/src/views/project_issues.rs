@@ -861,10 +861,7 @@ impl ProjectIssues {
             .children(
                 data.and_then(|data| data.git_error.as_ref())
                     .map(|error| warning(words::git_failed(error))),
-            )
-            .when(data.is_some_and(|data| data.issues.len() >= LIMIT), |el| {
-                el.child(message(words::showing_newest(LIMIT).into()))
-            });
+            );
         let list = match data {
             None if self.is_loading() || self.waiting_for_repo => {
                 message(words::loading().into()).into_any_element()
@@ -989,6 +986,17 @@ impl ProjectIssues {
             .child(self.filter(theme, Menu::Category, cx))
             .child(self.filter(theme, Menu::Work, cx))
             .child(div().flex_1())
+            // Only the newest issues are read; the notice shares the toolbar's line.
+            .when(total >= LIMIT, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(words::showing_newest(LIMIT)),
+                )
+            })
             // The count says something only when a filter hides issues.
             .when(self.state.visible().len() < total, |el| {
                 el.child(
