@@ -18,6 +18,17 @@ use crate::{
     views::widgets::pill,
 };
 
+/// Text size of the failing log.
+const LOG_TEXT_SIZE: f32 = 12.0;
+/// Row height of the failing log: 12px text at a 1.7 line height.
+const LOG_ROW_HEIGHT: f32 = 21.0;
+
+/// The tallest the log card needs to be: its lines, plus its heading and search rows of
+/// `bar_height` each, and the padding around them. A longer log is cut by the pane and scrolls.
+fn log_card_max_height(lines: usize, bar_height: f32) -> f32 {
+    (lines as f32 * LOG_ROW_HEIGHT + bar_height * 2.0 + 32.0).max(180.0)
+}
+
 mod labels {
     use roomia_i18n::t;
 
@@ -209,14 +220,12 @@ impl ProjectCi {
                 Some(
                     div()
                         .flex_none()
-                        .mx(px(s.pad))
-                        .mb(px(s.pad_small))
-                        .px(px(s.pad))
-                        .py(px(s.pad_small))
-                        .rounded(px(theme.radii.row))
+                        .mx(px(s.page_pad))
+                        .px(px(s.gap))
+                        .py(px(s.pad))
+                        .rounded(px(theme.radii.card))
                         .border_1()
                         .border_color(hsla(c.line))
-                        .bg(hsla(c.bar))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -250,14 +259,12 @@ impl ProjectCi {
                 Some(
                     div()
                         .flex_none()
-                        .mx(px(s.pad))
-                        .mb(px(s.pad_small))
-                        .px(px(s.pad))
-                        .py(px(s.pad_small))
-                        .rounded(px(theme.radii.row))
+                        .mx(px(s.page_pad))
+                        .px(px(s.gap))
+                        .py(px(s.pad))
+                        .rounded(px(theme.radii.card))
                         .border_1()
                         .border_color(hsla(c.line))
-                        .bg(hsla(c.bar))
                         .flex()
                         .flex_col()
                         .gap(px(s.tiny))
@@ -271,7 +278,7 @@ impl ProjectCi {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(s.text_small))
+                                        .text_size(px(s.text))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(hsla(c.text))
                                         .child(labels::heading(job_name)),
@@ -297,14 +304,12 @@ impl ProjectCi {
                 Some(
                     div()
                         .flex_none()
-                        .mx(px(s.pad))
-                        .mb(px(s.pad_small))
-                        .px(px(s.pad))
-                        .py(px(s.pad_small))
-                        .rounded(px(theme.radii.row))
+                        .mx(px(s.page_pad))
+                        .px(px(s.gap))
+                        .py(px(s.pad))
+                        .rounded(px(theme.radii.card))
                         .border_1()
                         .border_color(hsla(c.line))
-                        .bg(hsla(c.bar))
                         .flex()
                         .flex_col()
                         .gap(px(s.tiny))
@@ -395,10 +400,9 @@ impl ProjectCi {
 
         let header = div()
             .flex_none()
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .border_b_1()
-            .border_color(hsla(c.line))
+            .px(px(s.gap))
+            .pt(px(s.pad))
+            .pb(px(s.tiny))
             .flex()
             .items_center()
             .justify_between()
@@ -414,7 +418,7 @@ impl ProjectCi {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(s.text_small))
+                            .text_size(px(s.text))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(c.text))
                             .child(labels::heading(&log.job_name)),
@@ -478,7 +482,7 @@ impl ProjectCi {
 
         let search_bar = div()
             .flex_none()
-            .px(px(s.pad))
+            .px(px(s.gap))
             .py(px(s.tiny))
             .border_b_1()
             .border_color(hsla(c.line))
@@ -553,12 +557,14 @@ impl ProjectCi {
         div()
             .flex_1()
             .min_h(px(180.0))
-            .mx(px(s.pad))
-            .mb(px(s.pad_small))
-            .rounded(px(theme.radii.row))
+            .max_h(px(log_card_max_height(
+                log.lines.len(),
+                s.button + s.small + s.tiny * 2.0,
+            )))
+            .mx(px(s.page_pad))
+            .rounded(px(theme.radii.card))
             .border_1()
             .border_color(hsla(c.line))
-            .bg(hsla(c.bar))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -575,7 +581,6 @@ impl ProjectCi {
         let c = &theme.colors;
         let matches = self.state.log_matches();
         let current_match = self.state.current_log_match_line();
-        let row_height = (s.text_small + 6.0).ceil();
 
         range
             .filter_map(|ix| log.lines.get(ix).map(|line| (ix, line)))
@@ -586,11 +591,11 @@ impl ProjectCi {
                     .id(("project-ci-log-line", ix))
                     .flex()
                     .items_center()
-                    .h(px(row_height))
-                    .px(px(s.pad_small))
+                    .h(px(LOG_ROW_HEIGHT))
+                    .px(px(s.gap))
                     .gap(px(s.pad_small))
                     .font(font.clone())
-                    .text_size(px(s.text_small))
+                    .text_size(px(LOG_TEXT_SIZE))
                     .whitespace_nowrap()
                     .when(is_current, |el| el.bg(hsla(c.accent.alpha(0.22))))
                     .when(!is_current && is_match, |el| el.bg(hsla(c.raised)))
@@ -605,5 +610,16 @@ impl ProjectCi {
                     .into_any_element()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_log_keeps_a_compact_card() {
+        assert_eq!(log_card_max_height(0, 40.0), 180.0);
+        assert_eq!(log_card_max_height(10, 40.0), 322.0);
     }
 }

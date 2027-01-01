@@ -305,14 +305,12 @@ impl ProjectCi {
         let card = || {
             div()
                 .flex_none()
-                .mx(px(s.pad))
-                .mb(px(s.pad_small))
-                .px(px(s.pad))
-                .py(px(s.pad_small))
-                .rounded(px(theme.radii.row))
+                .mx(px(s.page_pad))
+                .px(px(s.gap))
+                .py(px(s.pad))
+                .rounded(px(theme.radii.card))
                 .border_1()
                 .border_color(hsla(c.line))
-                .bg(hsla(c.bar))
                 .flex()
                 .flex_col()
                 .gap(px(s.tiny))
@@ -635,12 +633,11 @@ impl ProjectCi {
         let revision = self.state.action_revision();
         let has_failure = run.result == CiResult::Failure || self.state.has_failed_jobs();
 
+        // The actions follow the cards, with no footer rule.
         let bar = div()
             .flex_none()
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .border_t_1()
-            .border_color(hsla(c.line))
+            .px(px(s.page_pad))
+            .pb(px(s.page_pad))
             .flex()
             .items_center()
             .justify_between()
