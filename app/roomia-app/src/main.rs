@@ -17,6 +17,7 @@ mod views;
 mod watch;
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -144,6 +145,23 @@ fn check_theme(path: &Path) -> u8 {
     }
 }
 
+/// Registers the bundled Inter Tight. They are static faces because GPUI draws a variable font
+/// at weight 400 only.
+fn add_fonts(cx: &gpui::App) {
+    let fonts: [&'static [u8]; 4] = [
+        include_bytes!("../assets/fonts/inter-tight/InterTight-400.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-500.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-600.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-700.ttf"),
+    ];
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
+    {
+        eprintln!("fonts: could not load the bundled Inter Tight: {error:#}");
+    }
+}
+
 /// The empty content of the probe window.
 struct ProbeView;
 
@@ -168,6 +186,7 @@ fn gpu_probe() -> ExitCode {
     let opened = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = opened.clone();
     gpui_platform::application().run(move |cx| {
+        add_fonts(cx);
         let window = cx.open_window(
             WindowOptions {
                 show: false,
@@ -287,6 +306,7 @@ fn main() -> ExitCode {
     };
 
     gpui_platform::application().run(move |cx| {
+        add_fonts(cx);
         // The app ends with its main window; the Settings window may still be open then.
         let main_window = std::rc::Rc::new(std::cell::Cell::new(None));
         let closed_main = main_window.clone();

@@ -233,6 +233,20 @@ fn build(text: &str) -> (SharedString, Vec<Run>) {
     (SharedString::from(display), runs)
 }
 
+/// The display range of each h1 to h4 line, from its marker to the line break.
+fn heading_lines(display: &str, runs: &[Run]) -> Vec<std::ops::Range<usize>> {
+    runs.iter()
+        .filter(|run| matches!(run.kind, SpanKind::HeadingMarker { level: 1..=4 }))
+        .map(|run| {
+            let after = run.display.end;
+            let end = display[after..]
+                .find('\n')
+                .map_or(display.len(), |at| after + at);
+            run.display.start..end
+        })
+        .collect()
+}
+
 /// Splits overlapping highlights at their boundaries, sorts them, and merges their styles.
 /// Later entries win on conflicting attributes, so selection backgrounds cover code tints.
 fn merge_highlights(
@@ -593,6 +607,14 @@ impl Render for ChatProse {
                 SpanKind::Prose => {}
             }
         }
+        let headings = heading_lines(&self.display, &self.runs);
+        highlights.extend(headings.iter().map(|range| {
+            let style = HighlightStyle {
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            (range.clone(), style)
+        }));
         // Words go from a clear cyan through purple to the text colour, one after another.
         let wave = self
             .wave
@@ -650,12 +672,24 @@ impl Render for ChatProse {
                 }
                 _ => (&reading, size, theme.chat.line_height),
             };
-            base.font_family = font.family.clone();
-            base.font_features = font.features.clone();
-            base.font_fallbacks = font.fallbacks.clone();
+            let code = matches!(
+                run.kind,
+                SpanKind::InlineCode { .. } | SpanKind::FencedCode { .. }
+            );
             let mut start = run.display.start;
             for part in self.display[run.display.clone()].split('\n') {
                 let end = start + part.len();
+                // Headings take the interface font: the reading font may have no bold face.
+                // One run can hold a heading line and the text after it, so pick per line.
+                let heading = headings.iter().any(|h| h.start <= start && end <= h.end);
+                let face = if heading && !code {
+                    &self.fonts.ui
+                } else {
+                    font
+                };
+                base.font_family = face.family.clone();
+                base.font_features = face.features.clone();
+                base.font_fallbacks = face.fallbacks.clone();
                 let mut runs = Vec::new();
                 let mut offset = start;
                 let first = highlights.partition_point(|(r, _)| r.end <= start);
@@ -726,7 +760,7 @@ impl Render for ChatProse {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, Segment, build, merge_highlights, track};
+    use super::{Layout, Segment, build, heading_lines, merge_highlights, track};
     use gpui::{
         FontId, GlyphId, HighlightStyle, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, point, px,
     };
@@ -779,6 +813,16 @@ mod tests {
     fn text_after_a_fenced_block_starts_on_its_own_line() {
         assert_eq!(build("```\na\n```\nb").0.as_ref(), "a\nb");
         assert_eq!(build("```\na\n```\n").0.as_ref(), "a");
+    }
+
+    #[test]
+    fn a_heading_covers_its_own_line_only() {
+        let (display, runs) = build("## Start **now**\nbody\n##### small\n# End");
+        let lines: Vec<_> = heading_lines(&display, &runs)
+            .into_iter()
+            .map(|range| &display[range])
+            .collect();
+        assert_eq!(lines, ["## Start now", "# End"]);
     }
 
     #[test]

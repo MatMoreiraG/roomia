@@ -82,6 +82,8 @@ pub(super) struct Reader<'a> {
     pub(super) notes: &'a [MemoryNote],
     pub(super) theme: &'a crate::theme::Theme,
     pub(super) mono: &'a Font,
+    /// The interface font, which draws headings: the reading font may have no bold face.
+    pub(super) ui: &'a Font,
     /// Whether a code span naming a file and line opens it in the Project tab.
     pub(super) code_links: bool,
 }
@@ -97,7 +99,9 @@ pub(super) fn linked_body(
     reader: &Reader,
     cx: &mut Context<RoomiaApp>,
 ) -> AnyElement {
-    let Reader { theme, mono, .. } = *reader;
+    let Reader {
+        theme, mono, ui, ..
+    } = *reader;
     let s = &theme.sizes;
     let c = &theme.colors;
     let body_size = s.text + 2.0;
@@ -110,6 +114,8 @@ pub(super) fn linked_body(
             Block::Heading { level, spans } => {
                 let size = heading_size(*level);
                 div()
+                    // Before the weight: a font brings its own.
+                    .font(ui.clone())
                     .text_size(px(size))
                     .line_height(px(size * 1.42))
                     .font_weight(FontWeight::SEMIBOLD)

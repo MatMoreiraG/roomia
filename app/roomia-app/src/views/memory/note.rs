@@ -108,6 +108,7 @@ impl RoomiaApp {
                 notes: self.memory.notes(),
                 theme: &reader_theme,
                 mono: &self.fonts.mono,
+                ui: &self.fonts.ui,
                 code_links: page && self.tabs().contains(&super::Tab::Project),
             },
             cx,

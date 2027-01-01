@@ -1272,8 +1272,9 @@ impl Default for Fonts {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
         Self {
             ui: names(&[
-                "Inter",
+                // Bundled with the app (see `main::add_fonts`).
                 "Inter Tight",
+                "Inter",
                 "Segoe UI",
                 "system-ui",
                 "Noto Sans",
@@ -2344,7 +2345,7 @@ mod tests {
         assert_eq!((theme.radii.card, theme.radii.button), (17.0, 12.24));
         assert_eq!((theme.radii.input, theme.radii.chair), (13.26, 22.0));
         assert_eq!((theme.radii.composer, theme.radii.dialog), (21.0, 20.0));
-        assert_eq!(theme.fonts.ui[0], "Inter");
+        assert_eq!(theme.fonts.ui[0], "Inter Tight");
         assert_eq!(theme.fonts.read[0], "system-ui");
         assert_eq!(theme.fonts.mono[0], "JetBrainsMono Nerd Font Mono");
         assert!(!theme.layout.memory_list_open);
