@@ -913,7 +913,8 @@ mod tests {
                     actor,
                     &shown,
                     choice,
-                    Some(Path::new("/bin/true")),
+                    // macOS has no `/bin/true`.
+                    Some(Path::new("/usr/bin/true")),
                 )
             };
             assert!(answer(&id, Actor::Leader, approve).is_err());
