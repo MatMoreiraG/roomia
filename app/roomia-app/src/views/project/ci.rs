@@ -25,6 +25,13 @@ use crate::{
 
 /// Maximum height of the checks list when the failing log panel is open beneath it.
 const CHECKS_MAX_HEIGHT_WITH_LOG: f32 = 200.0;
+/// Height of one check in the checks card.
+const CHECK_ROW_HEIGHT: f32 = 28.0;
+
+/// Height of a checks card that holds `jobs` rows: the rows, its padding and its border.
+fn checks_card_height(jobs: usize, pad: f32) -> f32 {
+    jobs.max(1) as f32 * CHECK_ROW_HEIGHT + pad * 2.0 + 2.0
+}
 
 mod labels {
     use roomia_i18n::t;
@@ -61,9 +68,6 @@ mod labels {
     }
     pub fn select_run() -> &'static str {
         t("ci.select_run", "Select a CI run to see its checks.")
-    }
-    pub fn checks_heading() -> &'static str {
-        t("ci.checks_heading", "Checks")
     }
     pub fn checks_loading() -> &'static str {
         t("ci.checks_loading", "Loading checks…")
@@ -669,14 +673,7 @@ impl ProjectCi {
     ) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
-        let message = |text: SharedString| {
-            div()
-                .flex_none()
-                .px(px(s.pad))
-                .py(px(s.pad_small))
-                .text_color(hsla(c.faint))
-                .child(text)
-        };
+        let message = |text: SharedString| div().flex_none().text_color(hsla(c.faint)).child(text);
 
         let header = div()
             .flex_none()
@@ -721,33 +718,29 @@ impl ProjectCi {
                     .child(
                         div()
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.icon_gap))
-                            .text_size(px(s.text_small))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(s.text))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(hsla(result_color(theme, run.result)))
-                            .child(tint_dot(theme, result_color(theme, run.result), true))
                             .child(result_label(run.result)),
                     ),
             );
 
         let run_id = run.id;
-        let subheader = div()
-            .flex_none()
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(s.text_small))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(c.muted))
-            .child(labels::checks_heading())
-            .when(
-                matches!(self.state.jobs_status(), JobsStatus::Failed(_)),
-                |el| {
-                    el.child(
+        let card = || detail_box(theme).mx(px(s.page_pad)).flex_none();
+        let log_open = matches!(self.state.log_status(), LogStatus::Ready(_));
+        let fix_open = matches!(
+            self.state.fix_status(),
+            FixStatus::Confirming { run_id } if *run_id == run.id
+        );
+        let jobs = self.state.jobs();
+        let checks_body = match self.state.jobs_status() {
+            JobsStatus::Idle | JobsStatus::Loading => card()
+                .child(message(labels::checks_loading().into()))
+                .into_any_element(),
+            JobsStatus::Failed(error) => card()
+                .child(message(error.clone().into()).text_color(hsla(c.warn)))
+                .child(
+                    div().flex().justify_end().child(
                         button(theme, "ci-retry-jobs", labels::retry(), false).on_click(
                             cx.listener(move |view, _, window, cx| {
                                 view.focus(window, cx);
@@ -759,26 +752,12 @@ impl ProjectCi {
                                 }
                             }),
                         ),
-                    )
-                },
-            );
-
-        let log_open = matches!(self.state.log_status(), LogStatus::Ready(_));
-        let fix_open = matches!(
-            self.state.fix_status(),
-            FixStatus::Confirming { run_id } if *run_id == run.id
-        );
-        let jobs = self.state.jobs();
-        let checks_body = match self.state.jobs_status() {
-            JobsStatus::Idle | JobsStatus::Loading => {
-                message(labels::checks_loading().into()).into_any_element()
-            }
-            JobsStatus::Failed(error) => message(error.clone().into())
-                .text_color(hsla(c.warn))
+                    ),
+                )
                 .into_any_element(),
-            JobsStatus::Ready if jobs.is_empty() => {
-                message(labels::checks_empty().into()).into_any_element()
-            }
+            JobsStatus::Ready if jobs.is_empty() => card()
+                .child(message(labels::checks_empty().into()))
+                .into_any_element(),
             JobsStatus::Ready => {
                 let theme_for_checks = theme.clone();
                 let list = uniform_list(
@@ -791,25 +770,17 @@ impl ProjectCi {
                 )
                 .track_scroll(&self.jobs_scroll)
                 .w_full();
-                let container = detail_box(theme)
-                    .mx(px(s.page_pad))
-                    .my(px(s.gap))
-                    .overflow_hidden();
-                if log_open || fix_open {
-                    let natural = (jobs.len() as f32 * s.project_row_height + s.pad * 2.0 + 2.)
-                        .max(s.project_row_height);
+                let container = detail_box(theme).mx(px(s.page_pad)).overflow_hidden();
+                let natural = checks_card_height(jobs.len(), s.pad);
+                // The card is as tall as its checks; a long list shrinks it and scrolls.
+                let container = if log_open || fix_open {
                     container
                         .flex_none()
                         .h(px(natural.min(CHECKS_MAX_HEIGHT_WITH_LOG)))
-                        .child(list.flex_1().min_h_0())
-                        .into_any_element()
                 } else {
-                    container
-                        .flex_1()
-                        .min_h_0()
-                        .child(list.flex_1().min_h_0())
-                        .into_any_element()
-                }
+                    container.min_h_0().h(px(natural))
+                };
+                container.child(list.flex_1().min_h_0()).into_any_element()
             }
         };
 
@@ -823,11 +794,11 @@ impl ProjectCi {
             .min_h_0()
             .flex()
             .flex_col()
+            .gap(px(s.gap))
             .overflow_hidden()
             .border_l_1()
             .border_color(hsla(c.line))
             .child(header)
-            .child(subheader)
             .child(checks_body)
             .children(log_section)
             .children(fix_section)
@@ -841,7 +812,6 @@ impl ProjectCi {
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
-        let s = &theme.sizes;
         let now = Utc::now().timestamp();
         let jobs = self.state.jobs();
         let active_log_job = self.state.log_job_id();
@@ -855,7 +825,6 @@ impl ProjectCi {
                     check,
                     active_log_job == Some(check.id),
                     now,
-                    s.project_row_height,
                     cx,
                 )
             })
@@ -863,7 +832,6 @@ impl ProjectCi {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_row(
     theme: &Theme,
     font: &Font,
@@ -871,7 +839,6 @@ fn check_row(
     check: &CiCheck,
     log_selected: bool,
     now: i64,
-    row_height: f32,
     cx: &mut Context<ProjectView>,
 ) -> AnyElement {
     let s = &theme.sizes;
@@ -888,7 +855,7 @@ fn check_row(
         .w_full()
         .flex()
         .items_center()
-        .h(px(row_height))
+        .h(px(CHECK_ROW_HEIGHT))
         .gap(px(9.))
         .whitespace_nowrap()
         .text_size(px(s.project_list_text))
@@ -928,4 +895,15 @@ fn check_row(
                 .child(time),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_card_is_as_tall_as_its_checks() {
+        assert_eq!(checks_card_height(3, 12.0), 110.0);
+        assert_eq!(checks_card_height(0, 12.0), checks_card_height(1, 12.0));
+    }
 }
