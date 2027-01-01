@@ -1,5 +1,8 @@
 use super::*;
-use crate::views::widgets::{pressable, quiet_button, tip};
+use crate::views::{
+    sidebar::{Glyph, glyph},
+    widgets::{pressable, quiet_button, tip},
+};
 
 /// Height of the toolbar, its bottom line included.
 const TOOLBAR_HEIGHT: f32 = 53.;
@@ -58,6 +61,31 @@ pub(super) fn toolbar(theme: &Theme) -> Div {
         .py(px(10.))
         .border_b_1()
         .border_color(hsla(theme.colors.line))
+}
+
+/// The compact refresh action of a sub-tab's header slot. The caller adds the click handler.
+pub(super) fn refresh_button(
+    theme: &Arc<Theme>,
+    id: &'static str,
+    label: &'static str,
+    busy: bool,
+    font: &gpui::Font,
+) -> gpui::Stateful<Div> {
+    let c = &theme.colors;
+    pressable(div().id(id), theme, theme.radii.button)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(theme.radii.button))
+        .child(glyph(
+            Glyph::Refresh,
+            15.,
+            1.7,
+            if busy { c.faint } else { c.muted },
+        ))
+        .tooltip(tip(label.into(), theme.clone(), font.clone()))
 }
 
 impl ProjectView {
@@ -152,9 +180,12 @@ impl ProjectView {
                     .text_color(hsla(self.theme.colors.muted))
                     .id("project-title")
                     .map(|el| {
-                        if self.sub == ProjectSub::Prs
-                            && let Some(repository) = self.prs.repository()
-                        {
+                        let repository = match self.sub {
+                            ProjectSub::Prs => self.prs.repository(),
+                            ProjectSub::Ci => self.ci.repository.as_deref(),
+                            _ => None,
+                        };
+                        if let Some(repository) = repository {
                             el.max_w(px(115.)).child(repository.to_owned()).tooltip(tip(
                                 repository.to_owned().into(),
                                 self.theme.clone(),
@@ -189,9 +220,11 @@ impl ProjectView {
             ProjectSub::Files
             | ProjectSub::Changes
             | ProjectSub::Issues
-            | ProjectSub::Ci
             | ProjectSub::Commits => None,
             ProjectSub::Prs => Some(self.prs.render_toolbar(self, cx).into_any_element()),
+            ProjectSub::Ci => (matches!(self.source, ProjectSource::Workspace(_))
+                && matches!(self.repo.status(), RepoStatus::Ready(_)))
+            .then(|| self.ci.render_toolbar(self, cx)),
         }
     }
 

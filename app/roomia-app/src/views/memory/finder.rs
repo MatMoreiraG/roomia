@@ -1,7 +1,11 @@
+use super::super::sidebar::{Glyph, glyph};
 use super::*;
 
 /// Height of the note list's search box.
 const SEARCH_HEIGHT: f32 = 36.;
+/// Size of the "Find a note" box in the graph's toolbar, as in the mockup.
+const GRAPH_FIND_WIDTH: f32 = 224.;
+const GRAPH_FIND_HEIGHT: f32 = 32.;
 
 /// Which of the note list's two searches has the box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,7 +350,6 @@ impl RoomiaApp {
     /// The "Find a note" box of the graph's toolbar.
     pub(in crate::views) fn graph_find_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let s = &theme.sizes;
         let c = &theme.colors;
         let focused = self.memory_input == super::MemoryInput::GraphFinder;
         let query = &self.memory.graph_find_query;
@@ -354,23 +357,36 @@ impl RoomiaApp {
             .id("memory-graph-find")
             .track_focus(&self.graph_find_focus)
             .flex_none()
-            .w(px(220.))
-            .px(px(s.pad_small))
-            .h(px(s.button + s.small))
+            .w(px(GRAPH_FIND_WIDTH))
+            .px(px(10.))
+            .h(px(GRAPH_FIND_HEIGHT))
             .flex()
             .items_center()
+            .gap(px(7.))
             .overflow_hidden()
             .whitespace_nowrap()
+            .bg(hsla(c.quiet))
             .border_1()
             .border_color(hsla(if focused { c.accent } else { c.line }))
-            .rounded(px(theme.radii.button))
-            .text_size(px(s.text_small))
-            .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
-            .child(if query.is_empty() {
-                words::find_note_placeholder().to_owned()
+            .rounded(px(theme.radii.input))
+            .text_size(px(13.))
+            .text_color(hsla(if query.is_empty() {
+                c.faint.mix(c.text, 0.78)
             } else {
-                query.clone()
-            })
+                c.text
+            }))
+            .child(glyph(Glyph::Search, 15., 1.7, c.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(if query.is_empty() {
+                        words::find_note_placeholder().to_owned()
+                    } else {
+                        query.clone()
+                    }),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

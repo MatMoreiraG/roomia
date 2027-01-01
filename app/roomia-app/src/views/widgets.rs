@@ -561,18 +561,14 @@ pub fn chair_glyph(theme: &Theme, glyph: ChairGlyph, size_px: f32, color: Color)
     }
 }
 
+/// A flat status dot when `filled`, else a slightly larger ring.
 pub fn tint_dot(theme: &Theme, tint: Color, filled: bool) -> Div {
-    let d = theme.sizes.tint_dot;
+    let s = &theme.sizes;
     div()
-        .size(px(d))
+        .size(px(if filled { s.status_dot } else { s.tint_dot }))
         .rounded_full()
         .flex_none()
-        .when(filled, |el| {
-            el.bg(hsla(tint)).shadow(vec![
-                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(theme.opacity.dot_glow)))
-                    .blur_radius(px(d - 1.)),
-            ])
-        })
+        .when(filled, |el| el.bg(hsla(tint)))
         .when(!filled, |el| el.border_1().border_color(hsla(tint)))
 }
 
@@ -848,8 +844,8 @@ fn button_base(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<
         .py(px(s.button_pad_y))
         .whitespace_nowrap()
         .rounded(px(theme.radii.button))
-        .text_size(px(s.text))
-        .line_height(px(s.text * s.line_height))
+        // The size is the surrounding text's, as the mockup's `font: inherit`.
+        .line_height(relative(s.line_height))
         .text_color(hsla(theme.colors.muted))
 }
 
@@ -931,7 +927,7 @@ pub fn checkbox(
         .border_color(hsla(if checked { c.accent_2 } else { c.strong }))
         .bg(hsla(if checked { c.accent_2 } else { c.raised }))
         .when(checked, |el| {
-            el.child(icon(Icon::Check, theme.sizes.icon_small, c.base))
+            el.child(icon(Icon::Check, theme.sizes.icon_small, c.button_text))
         });
     if enabled {
         control

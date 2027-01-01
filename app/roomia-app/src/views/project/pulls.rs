@@ -49,8 +49,11 @@ use crate::{
 
 /// Rows moved by Page Up and Page Down.
 const PAGE_STEP: isize = 10;
-/// Maximum height of the checks summary box inside the PR detail pane.
-const CHECKS_MAX_HEIGHT: f32 = 110.0;
+/// Height of one check in the PR checks box, and the gap between two.
+const CHECK_LINE_HEIGHT: f32 = 20.0;
+const CHECK_GAP: f32 = 8.0;
+/// Maximum height of the checks list: four whole rows, so none is cut at rest.
+const CHECKS_MAX_HEIGHT: f32 = 4.0 * CHECK_LINE_HEIGHT + 3.0 * CHECK_GAP;
 /// Maximum height of the changed-files list above the diff viewport.
 const FILES_LIST_MAX_HEIGHT: f32 = 180.0;
 /// Maximum height of the PR description/conversation box above review threads.
@@ -261,6 +264,15 @@ fn row_metadata(
         meta.push_str(check_text);
     }
     meta
+}
+
+/// The text of a description, review or comment, at the reading size.
+fn prose(theme: &Theme, text: String) -> Div {
+    div()
+        .text_size(px(16.))
+        .line_height(px(16. * 1.8))
+        .text_color(hsla(theme.colors.text))
+        .child(text)
 }
 
 pub(super) fn card(theme: &Theme) -> Div {
@@ -1282,7 +1294,6 @@ impl ProjectPrs {
 
     pub(super) fn render_toolbar(&self, view: &ProjectView, cx: &mut Context<ProjectView>) -> Div {
         let theme = &view.theme;
-        let s = &theme.sizes;
         let c = &theme.colors;
         let refreshing = self.remote_task.is_some() || self.list_task.is_some();
         let active_filter = self.state.filter();
@@ -1292,8 +1303,10 @@ impl ProjectPrs {
             .map(|(index, filter)| {
                 let selected = filter == active_filter;
                 quiet_button(theme, ("pulls-filter", index), filter_label(filter))
-                    .text_size(px(s.text_small))
-                    .px(px(8.))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .px(px(10.))
+                    .py(px(4.))
                     .text_color(hsla(if selected { c.ink } else { c.muted }))
                     .when(selected, |el| el.bg(hsla(c.hover)))
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1317,23 +1330,21 @@ impl ProjectPrs {
                     .children(filters),
             )
             .child(
-                quiet_button(theme, "pulls-refresh", if refreshing { "…" } else { "⟳" })
-                    .px(px(4.))
-                    .text_color(hsla(c.muted))
-                    .tooltip(tip(
-                        if refreshing {
-                            labels::refreshing()
-                        } else {
-                            labels::refresh()
-                        }
-                        .into(),
-                        theme.clone(),
-                        view.code.font.clone(),
-                    ))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.prs.refresh(&view.repo, cx);
-                    })),
+                super::header::refresh_button(
+                    theme,
+                    "pulls-refresh",
+                    if refreshing {
+                        labels::refreshing()
+                    } else {
+                        labels::refresh()
+                    },
+                    refreshing,
+                    &view.code.font,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.prs.refresh(&view.repo, cx);
+                })),
             )
             .child(
                 button(theme, "pulls-new", action_words::new_pull(), false)
@@ -1700,7 +1711,7 @@ impl ProjectPrs {
                     .max_h(px(CHECKS_MAX_HEIGHT))
                     .flex()
                     .flex_col()
-                    .gap(px(s.pad_small))
+                    .gap(px(CHECK_GAP))
                     .children(detail.checks.iter().map(|check| {
                         let color = check_outcome_color(theme, check.outcome);
                         let label = match &check.workflow {
@@ -1709,9 +1720,12 @@ impl ProjectPrs {
                         };
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
+                            .h(px(CHECK_LINE_HEIGHT))
                             .gap(px(9.))
-                            .text_size(px(s.text_small))
+                            .text_size(px(14.))
+                            .line_height(px(CHECK_LINE_HEIGHT))
                             .child(tint_dot(theme, color, true))
                             .child(
                                 div()
@@ -1724,6 +1738,7 @@ impl ProjectPrs {
                             .child(
                                 div()
                                     .flex_none()
+                                    .text_size(px(s.text_small))
                                     .text_color(hsla(c.faint))
                                     .child(check.detail.clone()),
                             )
@@ -1966,7 +1981,7 @@ impl ProjectPrs {
                                     .text_color(hsla(c.muted))
                                     .child(labels::description_heading()),
                             )
-                            .child(div().text_color(hsla(c.text)).child(detail.body.clone())),
+                            .child(prose(theme, detail.body.clone())),
                     )
                 })
                 .when(!detail.reviews.is_empty(), |el| {
@@ -1994,11 +2009,7 @@ impl ProjectPrs {
                                             .child(format!("{author} · {}", review.state)),
                                     )
                                     .when(!review.body.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(hsla(c.text))
-                                                .child(review.body.clone()),
-                                        )
+                                        el.child(prose(theme, review.body.clone()))
                                     })
                             })),
                     )
@@ -2027,9 +2038,7 @@ impl ProjectPrs {
                                             .text_color(hsla(c.text))
                                             .child(format!("{author} · {}", comment.created_at)),
                                     )
-                                    .child(
-                                        div().text_color(hsla(c.text)).child(comment.body.clone()),
-                                    )
+                                    .child(prose(theme, comment.body.clone()))
                             })),
                     )
                 })

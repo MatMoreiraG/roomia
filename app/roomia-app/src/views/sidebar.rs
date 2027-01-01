@@ -1120,6 +1120,8 @@ impl RoomiaApp {
                 let element = div()
                     .id(ElementId::NamedInteger("room".into(), ix as u64))
                     .relative()
+                    // A list item is only as wide as its content unless it says otherwise.
+                    .w_full()
                     .h(px(ROOM_ROW))
                     .flex()
                     .flex_col()

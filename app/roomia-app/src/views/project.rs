@@ -550,7 +550,8 @@ impl ProjectView {
     }
 
     fn list_row_height(&self) -> f32 {
-        self.theme.sizes.project_row_height + self.theme.sizes.tiny
+        // The row, the tree's gap and a folder's top margin: 42px at the default sizes.
+        self.theme.sizes.project_row_height + 3. * self.theme.sizes.tiny
     }
 
     fn remember_scroll(&mut self) {

@@ -128,8 +128,7 @@ fn result_color(theme: &Theme, result: CiResult) -> Color {
     match result {
         CiResult::Success => c.good,
         CiResult::Failure => c.bad,
-        CiResult::Running => c.accent,
-        CiResult::Queued | CiResult::Cancelled => c.warn,
+        CiResult::Running | CiResult::Queued | CiResult::Cancelled => c.warn,
         CiResult::Skipped | CiResult::Neutral | CiResult::Unknown => c.muted,
     }
 }
@@ -416,6 +415,32 @@ impl ProjectCi {
         true
     }
 
+    /// The sub-tab's action in the Project header.
+    pub(super) fn render_toolbar(
+        &self,
+        view: &ProjectView,
+        cx: &mut Context<ProjectView>,
+    ) -> AnyElement {
+        let refreshing = self.remote_task.is_some() || self.runs_task.is_some();
+        let label = if refreshing {
+            labels::refreshing()
+        } else {
+            labels::refresh()
+        };
+        super::header::refresh_button(
+            &view.theme,
+            "ci-refresh",
+            label,
+            refreshing,
+            &view.code.font,
+        )
+        .on_click(cx.listener(|view, _, window, cx| {
+            view.focus(window, cx);
+            view.ci.refresh(cx);
+        }))
+        .into_any_element()
+    }
+
     pub(super) fn render(
         &self,
         view: &ProjectView,
@@ -461,46 +486,6 @@ impl ProjectCi {
             RepoStatus::Ready(_) => {}
         }
 
-        let refreshing = self.remote_task.is_some() || self.runs_task.is_some();
-        let toolbar = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .min_h(px(50.))
-            .gap(px(7.))
-            .px(px(s.page_pad))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .children(self.repository.clone()),
-            )
-            .child(
-                button(
-                    theme,
-                    "ci-refresh",
-                    if refreshing {
-                        labels::refreshing()
-                    } else {
-                        labels::refresh()
-                    },
-                    false,
-                )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.focus(window, cx);
-                    view.ci.refresh(cx);
-                })),
-            );
-
-        // The toolbar belongs to the list's column, so the detail runs the full height, and it
-        // stays in place while the runs load, are empty or fail.
         let list_pane = div()
             .flex_none()
             .w(relative(0.32))
@@ -509,8 +494,7 @@ impl ProjectCi {
             .min_h_0()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .child(toolbar);
+            .overflow_hidden();
         let no_detail = || {
             div()
                 .flex_1()
@@ -880,7 +864,7 @@ fn check_row(
                 div()
                     .flex_none()
                     .text_size(px(s.text_small))
-                    .text_color(hsla(c.accent))
+                    .text_color(hsla(c.blue))
                     .child(labels::view_log()),
             )
         })

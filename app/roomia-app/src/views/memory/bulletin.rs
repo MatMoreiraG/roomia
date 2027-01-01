@@ -8,6 +8,8 @@ use crate::state::{icon_style, room::program_of};
 const BULLETIN_ROW_HEIGHT: f32 = 42.;
 /// Single-line summary box height inside a Bulletin row.
 const BULLETIN_SUMMARY_HEIGHT: f32 = 20.;
+/// Height of the heading line; the Filter button fits in it so the rows start where the mockup's do.
+const BULLETIN_HEADING_HEIGHT: f32 = 24.;
 /// Widest the hover detail of a row grows before its text wraps.
 const BULLETIN_DETAIL_WIDTH: f32 = 520.;
 
@@ -112,8 +114,10 @@ impl RoomiaApp {
         let open = self.memory.about_focused;
 
         let toggle = button(&theme, "memory-bulletin-filters", filter_label(), false)
+            .h(px(BULLETIN_HEADING_HEIGHT))
+            .py(px(0.))
             .text_size(px(13.))
-            .when(open, |el| el.bg(hsla(c.hover)).text_color(hsla(c.ink)))
+            .when(open,|el| el.bg(hsla(c.hover)).text_color(hsla(c.ink)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if open {
                     this.memory.about_focused = false;
@@ -133,9 +137,10 @@ impl RoomiaApp {
             .items_center()
             .justify_between()
             .gap(px(s.gap))
-            .mb(px(s.small))
+            .h(px(BULLETIN_HEADING_HEIGHT))
             .child(
                 div()
+                    .line_height(px(BULLETIN_HEADING_HEIGHT))
                     .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.ink))
@@ -189,7 +194,7 @@ impl RoomiaApp {
             .flex_col()
             .p(px(s.page_pad))
             .child(heading)
-            .children(filters)
+            .children(filters.map(|panel| panel.mt(px(s.small))))
             .child(content)
             .into_any_element()
     }
@@ -444,6 +449,7 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(9.))
+                    .rounded(px(theme.radii.row))
                     .border_b_1()
                     .border_color(hsla(c.line))
                     .cursor_pointer()
@@ -481,7 +487,7 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(13.))
-                            .text_color(hsla(c.text))
+                            .text_color(hsla(c.muted))
                             .child(summary_el),
                     )
                     .child(

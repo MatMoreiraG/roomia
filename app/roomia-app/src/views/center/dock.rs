@@ -572,7 +572,7 @@ impl RoomiaApp {
             }))
     }
 
-    /// The lowered chairs card, with the grip and the raise button once a chair is occupied.
+    /// The lowered chairs card, with the raise button once a chair is occupied.
     pub(super) fn lowered_chairs(&self, room: Option<&Path>, cx: &mut Context<Self>) -> Div {
         let room_to_raise = room.filter(|room| !self.seats(room).is_empty());
         let toggle = room_to_raise.map(|room| self.dock_toggle(room, false, cx).into_any_element());
@@ -1170,9 +1170,8 @@ impl RoomiaApp {
                     }
                 },
             ));
-        let grip = focused_room
-            .filter(|room| !self.seats(room).is_empty())
-            .map(|room| self.dock_grip(room, false, cx));
+        // Shown with every chair free too; raising then does nothing.
+        let grip = focused_room.map(|room| self.dock_grip(room, false, cx));
         let chairs = div()
             .flex_none()
             .relative()
