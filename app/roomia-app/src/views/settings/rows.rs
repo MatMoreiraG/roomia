@@ -214,7 +214,7 @@ impl SettingsWindow {
             .gap(px(16.0))
             .py(px(11.0))
             .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .border_color(hsla(c.line))
             .child(text)
             .children(reset)
             .child(

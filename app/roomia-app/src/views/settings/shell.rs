@@ -180,7 +180,7 @@ fn settings_tab(theme: &Theme, id: SharedString, active: bool) -> gpui::Stateful
         .focusable()
         .tab_stop(true)
         .focus_visible(|style| style.bg(hsla(c.wash)))
-        .h(px(28.))
+        .h(px(30.))
         .px(px(9.))
         .rounded(px(theme.radii.button))
         .flex()
@@ -557,6 +557,7 @@ impl SettingsWindow {
             .pb(px(4.))
             .child(
                 settings_tab(&theme, "settings-selector".into(), pages_open)
+                    .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.ink))
                     .child(sub.label())
@@ -764,6 +765,8 @@ impl RoomiaApp {
             .child(settings.clone());
         Some(
             modal_backdrop(theme, "settings-overlay")
+                // As CSS `blur(3px)`: the radius is the Gaussian standard deviation.
+                .backdrop_blur(px(3.))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.on_settings_backdrop_click(window, cx)),
