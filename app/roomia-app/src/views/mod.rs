@@ -2463,6 +2463,7 @@ impl RoomiaApp {
                 .zip(positions.get(&shown))
                 .map(|(from_x, to_x)| from_x - to_x)
         });
+        let pill_height = tab_pill_height(s.top_bar_height);
         div()
             .h(px(s.top_bar_height))
             .flex_none()
@@ -2481,9 +2482,17 @@ impl RoomiaApp {
             })
             .children(self.tabs().into_iter().map(|tab| {
                 let active = tab == shown;
+                // The active tab is a wash pill; the others keep the bar's full height.
+                let radius = if active { theme.radii.pill } else { 0. };
                 let inner = div()
                     .id(SharedString::from(tab.label()))
-                    .h_full()
+                    .map(|el| {
+                        if active {
+                            el.h(px(pill_height)).rounded(px(radius)).bg(hsla(c.wash))
+                        } else {
+                            el.h_full()
+                        }
+                    })
                     .px(px(15.))
                     .flex()
                     .flex_none()
@@ -2494,25 +2503,13 @@ impl RoomiaApp {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .cursor_pointer()
                     .text_color(hsla(if active { c.ink } else { c.muted }))
-                    .map(|el| pressable(el, &theme, 0.))
+                    .map(|el| pressable(el, &theme, radius))
                     .child(icon(
                         tab.icon(),
                         17.0,
                         if active { c.highlight } else { c.muted },
                     ))
                     .child(tab.label())
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom(px(-1.))
-                                .left(px(8.))
-                                .right(px(8.))
-                                .h(px(2.))
-                                .rounded(px(2.))
-                                .bg(hsla(c.accent_2)),
-                        )
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_tab(tab, cx);
                         cx.notify();
@@ -2537,20 +2534,27 @@ impl RoomiaApp {
                 // Records the wrapper's left edge for the next switch's slide offset; kept
                 // outside the animated tab so the offset does not feed back into it.
                 let positions = self.tab_positions.clone();
-                div().h_full().flex_none().relative().child(body).child(
-                    canvas(
-                        move |bounds, _, _| {
-                            positions
-                                .borrow_mut()
-                                .insert(tab, f32::from(bounds.origin.x));
-                        },
-                        |_, _, _, _| (),
+                div()
+                    .h_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .relative()
+                    .child(body)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                positions
+                                    .borrow_mut()
+                                    .insert(tab, f32::from(bounds.origin.x));
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .size(px(0.)),
                     )
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .size(px(0.)),
-                )
             }))
             .child(div().flex_1())
             .when_some(free, |el, (free, amount, tokens)| {
@@ -2727,6 +2731,11 @@ fn find_roomia(flag: Option<&Path>, settings: &Settings) -> Result<PathBuf, Stri
         .filter(|path| !path.is_empty())
         .map(Path::new);
     leader::find_roomia(flag.or(configured))
+}
+
+/// The active tab's pill: 68% of the top bar inside its 1px bottom border, 34px by default.
+fn tab_pill_height(bar_height: f32) -> f32 {
+    ((bar_height - 1.) * 0.68).max(0.).round()
 }
 
 fn relative_width(fraction: f32) -> gpui::DefiniteLength {
@@ -3014,6 +3023,12 @@ mod tests {
         assert!(work(Tab::from_setting("project")).focus_project);
         let leader = work(Tab::from_setting("leader"));
         assert!(!leader.read_jobs && !leader.read_memory);
+    }
+
+    #[test]
+    fn the_active_tab_pill_is_34px_in_the_default_top_bar() {
+        assert_eq!(tab_pill_height(Theme::default().sizes.top_bar_height), 34.);
+        assert_eq!(tab_pill_height(0.), 0.);
     }
 
     #[test]
