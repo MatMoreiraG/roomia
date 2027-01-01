@@ -37,8 +37,7 @@ use gpui::{
 /// The mockup's measures for the sidebar.
 const GAP: f32 = 14.0;
 const SIDE_HEAD: f32 = 39.0;
-const ROOM_ROW: f32 = 31.0;
-const ROW_RADIUS: f32 = 6.5;
+const ROOM_ROW: f32 = 30.0;
 const BRAND_BUTTON: f32 = 26.0;
 /// One rise or fall of the selected room's bars.
 const WAVE_PERIOD: Duration = Duration::from_millis(1250);
@@ -407,14 +406,14 @@ impl RoomiaApp {
         div()
             .id(id)
             .size(px(BRAND_BUTTON))
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(theme.radii.button))
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .when(active, |el| el.bg(hsla(c.raised)))
-            .when(!active, |el| pressable(el, theme, ROW_RADIUS))
+            .when(!active, |el| pressable(el, theme, theme.radii.button))
             .tooltip(tip(label.into(), theme.clone(), self.fonts.ui.clone()))
             .child(icon(glyph, 16.0, if active { c.text } else { c.muted }))
     }
@@ -571,7 +570,7 @@ impl RoomiaApp {
                 .px(px(10.))
                 .flex()
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(theme.radii.input))
                 .border_1()
                 .border_color(hsla(c.line))
                 .when(focused, |el| el.shadow(vec![focus_ring(&theme)]))
@@ -686,12 +685,7 @@ impl RoomiaApp {
         let query = self.sidebar_state.query();
         let visible = list.matching(&query);
         // Reserve two room rows so a short window shrinks Quota first.
-        let usage_height = if self.sidebar_state.usage.is_empty() {
-            0.
-        } else {
-            s.quota_line_height
-        };
-        let min_rows_height = px(2.0 * (ROOM_ROW + usage_height));
+        let min_rows_height = px(2.0 * ROOM_ROW);
         let rows: AnyElement = if let Some(error) = self.shell.index_error() {
             div()
                 .flex_1()
@@ -728,7 +722,7 @@ impl RoomiaApp {
                 "rooms",
                 shown,
                 cx.processor(move |this, range: Range<usize>, _window: &mut Window, cx| {
-                    this.room_rows(range, &visible, usage_height, cx)
+                    this.room_rows(range, &visible, cx)
                 }),
             )
             .track_scroll(&self.list_scroll)
@@ -744,12 +738,12 @@ impl RoomiaApp {
             .id("sidebar-memory-mode")
             .flex_none()
             .size(px(24.))
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(theme.radii.button))
             .flex()
             .items_center()
             .justify_center()
             .text_color(hsla(c.faint))
-            .map(|el| pressable(el, &theme, ROW_RADIUS))
+            .map(|el| pressable(el, &theme, theme.radii.button))
             .child("›")
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // The arrow switches the mode; it must not also open the Memory tab.
@@ -790,11 +784,11 @@ impl RoomiaApp {
             .items_center()
             .gap(px(4.))
             .p(px(4.))
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(theme.radii.button))
             .text_size(px(12.))
             .font_weight(FontWeight::NORMAL)
             .text_color(hsla(c.muted))
-            .map(|el| pressable(el, &theme, ROW_RADIUS))
+            .map(|el| pressable(el, &theme, theme.radii.button))
             .child(mode.label())
             .child(glyph(Glyph::Arrow, 13., 1.7, c.muted))
             .on_click(cx.listener(|this, _, _, cx| this.open_vault(None, cx)));
@@ -1065,7 +1059,6 @@ impl RoomiaApp {
         &mut self,
         range: Range<usize>,
         visible: &[usize],
-        usage_height: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = self.theme.clone();
@@ -1087,11 +1080,10 @@ impl RoomiaApp {
                     .usage
                     .get(&row.path)
                     .filter(|_| row.exists);
-                let title: SharedString = match usage {
-                    Some(usage) => format!("{}\n{usage}", row.path.display()),
-                    None => row.path.display().to_string(),
-                }
-                .into();
+                let (count, external) = row_notes(row.note(lead));
+                // The row is one line: what it leaves out is in its hover tooltip.
+                let title: SharedString =
+                    room_tooltip(&row.path, external.as_deref(), usage.map(AsRef::as_ref)).into();
                 let path = row.path.clone();
                 let dot = div().rounded_full().flex_none().map(|el| {
                     if running {
@@ -1123,20 +1115,19 @@ impl RoomiaApp {
                                 .child(hint),
                         )
                     });
-                let count = row.note(lead);
                 let mark_height = ROOM_ROW * 0.51;
                 let element = div()
                     .id(ElementId::NamedInteger("room".into(), ix as u64))
                     .relative()
-                    .h(px(ROOM_ROW + usage_height))
+                    .h(px(ROOM_ROW))
                     .flex()
                     .flex_col()
-                    .rounded(px(ROW_RADIUS))
+                    .rounded(px(theme.radii.row))
                     .cursor_pointer()
                     .text_color(hsla(if is_selected { c.ink } else { c.muted }))
                     .when(is_selected, |el| el.font_weight(FontWeight(550.)))
                     .when(!row.exists, |el| el.opacity(theme.opacity.missing))
-                    .when(!is_selected, |el| pressable(el, &theme, ROW_RADIUS))
+                    .when(!is_selected, |el| pressable(el, &theme, theme.radii.row))
                     .tooltip(tip(title, theme.clone(), self.fonts.mono.clone()))
                     .child(
                         div()
@@ -1162,21 +1153,6 @@ impl RoomiaApp {
                                 el.child(self.room_wave(c.highlight))
                             }),
                     )
-                    .when_some(usage, |el, usage| {
-                        el.child(
-                            div()
-                                .id("room-usage")
-                                .h(px(usage_height))
-                                .ml(px(11. + 6. + 11.))
-                                .mr(px(11.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(usage.clone()),
-                        )
-                    })
                     .when(row.exists, |el| {
                         el.on_drag(
                             RoomPaneDrag {
@@ -1247,6 +1223,29 @@ impl RoomiaApp {
             })
             .collect()
     }
+}
+
+/// Splits a row's note into what the row shows and what only its tooltip says: a leader
+/// running elsewhere leaves just the working count on the row.
+fn row_notes(note: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(shown) = note
+        .as_deref()
+        .and_then(|note| note.strip_prefix("leader elsewhere"))
+        .map(|rest| rest.strip_prefix(" · ").map(str::to_owned))
+    else {
+        return (note, None);
+    };
+    (shown, note)
+}
+
+/// A room row's tooltip: the folder, then the external leader and the token totals, if any.
+fn room_tooltip(path: &Path, external: Option<&str>, usage: Option<&str>) -> String {
+    let path = path.display().to_string();
+    [Some(path.as_str()), external, usage]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn room_usage_label(room: &Path) -> Option<SharedString> {
@@ -1375,6 +1374,31 @@ mod tests {
         assert!(!slide_plays(Some(5_000), 180, true));
         assert!(!slide_plays(Some(0), 180, false));
         assert!(!slide_plays(Some(0), 0, true));
+    }
+
+    #[test]
+    fn a_leader_elsewhere_moves_from_the_row_to_its_tooltip() {
+        let note = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            row_notes(note("leader elsewhere")),
+            (None, note("leader elsewhere"))
+        );
+        assert_eq!(
+            row_notes(note("leader elsewhere · 2 working")),
+            (note("2 working"), note("leader elsewhere · 2 working"))
+        );
+        assert_eq!(row_notes(note("leader")), (note("leader"), None));
+        assert_eq!(row_notes(None), (None, None));
+    }
+
+    #[test]
+    fn a_room_tooltip_keeps_the_external_leader_and_the_totals() {
+        let path = Path::new("/rooms/a");
+        assert_eq!(room_tooltip(path, None, None), "/rooms/a");
+        assert_eq!(
+            room_tooltip(path, Some("leader elsewhere"), Some("24h 1.2M · total 48M")),
+            "/rooms/a\nleader elsewhere\n24h 1.2M · total 48M"
+        );
     }
 
     #[test]
