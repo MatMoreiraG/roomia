@@ -1286,33 +1286,35 @@ impl ProjectPrs {
         let c = &theme.colors;
         let refreshing = self.remote_task.is_some() || self.list_task.is_some();
         let active_filter = self.state.filter();
-        let next = match active_filter {
-            PullFilterState::Open => PullFilterState::Closed,
-            PullFilterState::Closed => PullFilterState::All,
-            PullFilterState::All => PullFilterState::Open,
-        };
+        let filters = PullFilterState::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, filter)| {
+                let selected = filter == active_filter;
+                quiet_button(theme, ("pulls-filter", index), filter_label(filter))
+                    .text_size(px(s.text_small))
+                    .px(px(8.))
+                    .text_color(hsla(if selected { c.ink } else { c.muted }))
+                    .when(selected, |el| el.bg(hsla(c.hover)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        view.prs.set_filter(filter, &view.repo, cx);
+                    }))
+            });
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(4.))
             .child(
-                quiet_button(
-                    theme,
-                    "pulls-filter",
-                    format!("{} ⇄", filter_label(active_filter)),
-                )
-                .text_size(px(s.text_small))
-                .px(px(4.))
-                .tooltip(tip(
-                    PullFilterState::ALL.map(filter_label).join(" → ").into(),
-                    theme.clone(),
-                    view.code.font.clone(),
-                ))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.focus(window, cx);
-                    view.prs.set_filter(next, &view.repo, cx);
-                })),
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(theme.radii.card))
+                    .bg(hsla(c.quiet))
+                    .children(filters),
             )
             .child(
                 quiet_button(theme, "pulls-refresh", if refreshing { "…" } else { "⟳" })

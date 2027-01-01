@@ -807,6 +807,8 @@ mod tests {
             },
             Some(&verified_facts),
         );
+        // The row shows the provider mark of the job's agent.
+        assert_eq!(row_agent(&resolved.attribution), Some("claude2"));
         assert_eq!(
             commit_tooltip(&resolved, "5 minutes ago"),
             "Fix the parser.\nRoomia chair job ab12c\nclaude2 · ab12c · Roomia · 1234567 · 5 minutes ago"
@@ -841,6 +843,8 @@ mod tests {
             },
             Some(&missing_facts),
         );
+        // An unknown agent keeps the letter.
+        assert_eq!(row_agent(&unknown.attribution), None);
         assert_eq!(
             commit_tooltip(&unknown, "5 minutes ago"),
             "Roomia chair job xy98z\njob xy98z · Roomia · 1234567 · 5 minutes ago"
