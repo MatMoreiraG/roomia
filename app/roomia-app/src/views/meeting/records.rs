@@ -130,7 +130,7 @@ impl RoomiaApp {
             div()
                 .text_size(px(s.h2))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.text))
+                .text_color(hsla(c.ink))
                 .child(title),
         );
         if on_plan && let Some(proposal) = proposal {
@@ -494,7 +494,7 @@ pub(super) fn headline(meeting: &Meeting) -> &str {
 fn section_title(theme: &Theme, title: &'static str) -> Div {
     div()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(hsla(theme.colors.text))
+        .text_color(hsla(theme.colors.ink))
         .child(title)
 }
 
@@ -675,7 +675,7 @@ fn minutes_body(theme: &crate::theme::Theme, mono: &Font, minutes: &str) -> Div 
             .text_size(px(size))
             .line_height(px(size * 1.35))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(c.accent_3))
+            .text_color(hsla(c.ink))
     };
 
     let mut column = div()
@@ -717,7 +717,7 @@ fn minutes_body(theme: &crate::theme::Theme, mono: &Font, minutes: &str) -> Div 
                 .flex()
                 .flex_col()
                 .p(px(s.pad_small))
-                .rounded(px(theme.radii.row))
+                .rounded(px(4.))
                 .bg(hsla(c.raised))
                 .font(mono.clone())
                 .text_size(px(body - 1.0))
