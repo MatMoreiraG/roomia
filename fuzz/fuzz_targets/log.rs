@@ -4,8 +4,8 @@ use std::{fs, path::Path};
 
 use libfuzzer_sys::fuzz_target;
 use roomia_plugin_log::{
-    Entry, Filter, Head, Kind, Options, Plugin, Record, Writer, anchors_path, current_path, export,
-    genesis, head_path, show, verify, verify_export,
+    Entry, Filter, Head, Kind, Note, Options, Plugin, Record, Writer, anchors_path, current_path,
+    export, genesis, head_path, show, verify, verify_export,
 };
 
 const ID: &str = "hello";
@@ -45,7 +45,13 @@ fn check(dir: &Path) {
     }
     // An intact log shows and exports every record, and a new session can go on with it.
     let shown = show(dir, ID, &Filter::default()).unwrap();
-    assert_eq!(shown.records.len() as u64, report.records);
+    let damaged = report
+        .notes
+        .iter()
+        .any(|n| matches!(n, Note::TornTail { .. }));
+    // `show` does not verify, so it also lists a readable line of a tail damaged by a power cut.
+    assert!(damaged || shown.records.len() as u64 == report.records);
+    assert!(shown.records.len() as u64 >= report.records);
     if report.records > 0 {
         assert!(verify_export(&copy, ID).unwrap().is_intact());
     }
