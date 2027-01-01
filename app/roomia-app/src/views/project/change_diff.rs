@@ -239,6 +239,21 @@ impl ChangeDiffPane {
         let c = &theme.colors;
         let features = no_ligatures();
 
+        // The same inset card as the changed files beside it.
+        let card = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(c.line))
+            .rounded(px(theme.radii.card))
+            .font_features(features)
+            .text_size(px(s.text_label))
+            .child(self.render_header(theme, row, cx))
+            .child(self.render_body(theme, code, row, cx));
+
         Some(
             div()
                 .flex_1()
@@ -246,13 +261,9 @@ impl ChangeDiffPane {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .font_features(features)
-                .text_size(px(s.text_label))
-                .child(self.render_header(theme, row, cx))
-                .child(self.render_body(theme, code, row, cx)),
+                .py(px(s.page_pad))
+                .pr(px(s.page_pad))
+                .child(card),
         )
     }
 

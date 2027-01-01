@@ -10,17 +10,43 @@ use std::{
 use gpui::Keystroke;
 use roomia_core::project_git::{self, DiffText, FileStatus};
 
-use super::{change_diff::ChangeDiffPane, commit_form::CommitForm, header::toolbar, *};
+use super::{change_diff::ChangeDiffPane, commit_form::CommitForm, *};
 use crate::{
     state::project_changes::{
         self as state, ChangeKey, ChangeKind, ChangeListItem, ChangeRow, ChangeSection,
     },
     theme::{Color, Theme},
-    views::room_menu::check_box,
+    views::widgets::quiet_button,
 };
 
 /// Rows moved by Page Up and Page Down.
 const PAGE_STEP: usize = 10;
+/// Height of a section header or file row, the 8px between rows included.
+const ROW_HEIGHT: f32 = 28.;
+
+/// What the line above the changed-files card says.
+#[derive(Debug, PartialEq, Eq)]
+enum Heading {
+    Changed(usize),
+    Clean,
+    Loading,
+    /// Nothing is known yet, or the read failed and the error says so.
+    Blank,
+}
+
+fn heading(files: usize, loaded: bool, reading: bool, failed: bool) -> Heading {
+    if files > 0 {
+        Heading::Changed(files)
+    } else if failed {
+        Heading::Blank
+    } else if loaded {
+        Heading::Clean
+    } else if reading {
+        Heading::Loading
+    } else {
+        Heading::Blank
+    }
+}
 
 mod labels {
     use roomia_i18n::t;
@@ -50,13 +76,13 @@ mod labels {
         t("changes.badge_untracked", "untracked")
     }
     pub fn empty() -> &'static str {
-        t("changes.empty", "Working tree is clean.")
+        t("changes.empty", "Nothing to commit")
     }
     pub fn files(count: usize) -> String {
         if count == 1 {
-            t("changes.files_one", "1 file").to_owned()
+            t("changes.files_one", "1 file changed").to_owned()
         } else {
-            t("changes.files_many", "{count} files").replace("{count}", &count.to_string())
+            t("changes.files_many", "{count} files changed").replace("{count}", &count.to_string())
         }
     }
     pub fn loading() -> &'static str {
@@ -340,33 +366,38 @@ impl ProjectChanges {
             ProjectSource::Workspace(_) => {}
         }
 
-        let body = if !self.items.is_empty() {
-            let theme = theme.clone();
-            uniform_list(
+        // The card is as tall as its rows, and shrinks and scrolls when the pane is shorter.
+        let card = (!self.items.is_empty()).then(|| {
+            let rows_theme = theme.clone();
+            let list = uniform_list(
                 "project-changes",
                 self.items.len(),
-                cx.processor(move |view, range, _, cx| view.changes.rows(&theme, range, cx)),
+                cx.processor(move |view, range, _, cx| view.changes.rows(&rows_theme, range, cx)),
             )
             .track_scroll(&self.scroll)
-            .flex_1()
+            .h(px(self.items.len() as f32 * ROW_HEIGHT))
             .min_h_0()
-            .w_full()
-            .into_any_element()
-        } else if self.read_task.is_some() {
-            message(labels::loading().into()).into_any_element()
-        } else if self.error.is_some() {
-            div().into_any_element()
-        } else if self.state.loaded() {
-            message(labels::empty().into()).into_any_element()
-        } else {
-            div().into_any_element()
-        };
+            .w_full();
+            div()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .px(px(14.))
+                .py(px(8.))
+                .border_1()
+                .border_color(hsla(c.line))
+                .rounded(px(theme.radii.card))
+                .child(list)
+        });
 
         let diff_pane = self.diff.render(theme, code, self.state.selected(), cx);
         let list_pane = div()
             .min_h_0()
             .flex()
             .flex_col()
+            .gap(px(s.gap))
+            .p(px(s.page_pad))
             .overflow_hidden()
             .map(|el| {
                 if diff_pane.is_some() {
@@ -378,120 +409,128 @@ impl ProjectChanges {
                     el.flex_1().min_w_0()
                 }
             })
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| message(error.into()).text_color(hsla(c.warn))),
-            )
-            .child(
-                detail_box(theme)
-                    .mx(px(s.page_pad))
-                    .my(px(s.gap))
-                    .flex_1()
-                    .min_h_0()
-                    .child(body),
-            )
+            .child(self.heading_bar(theme, cx))
+            .children(self.error.clone().map(|error| {
+                div()
+                    .flex_none()
+                    .text_color(hsla(c.warn))
+                    .child(SharedString::from(error))
+            }))
+            .children(card)
             .children(self.commit.render_form(theme, &self.state, window, cx));
 
-        pane.child(self.summary_bar(theme, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(list_pane)
-                    .children(diff_pane),
-            )
-            .children(self.commit.render_modal(theme, code, cx))
+        pane.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(list_pane)
+                .children(diff_pane),
+        )
+        .children(self.commit.render_modal(theme, code, cx))
     }
 
-    fn summary_bar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
+    fn heading_bar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
         let totals = self.state.totals();
         let checked = self.state.checked_count();
         let has_rows = !self.state.rows().is_empty();
-        let sep = || div().flex_none().text_color(hsla(c.faint)).child("·");
+        let title = match heading(
+            totals.files,
+            self.state.loaded(),
+            self.read_task.is_some(),
+            self.error.is_some(),
+        ) {
+            Heading::Changed(files) => Some(labels::files(files)),
+            Heading::Clean => Some(labels::empty().to_owned()),
+            Heading::Loading => Some(labels::loading().to_owned()),
+            Heading::Blank => None,
+        };
 
-        let select_all = div()
-            .id("changes-select-all")
-            .flex()
-            .items_center()
-            .gap(px(s.icon_gap))
-            .text_size(px(s.text_small))
-            .text_color(hsla(if has_rows { c.text } else { c.faint }))
-            .when(has_rows, |el| {
-                el.cursor_pointer()
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus(window, cx);
-                        view.changes.state.toggle_all_checked();
-                        cx.notify();
-                    }))
-            })
-            .child(check_box(theme, self.state.all_checked_state()))
-            .child(labels::select_all());
-
-        let stats = (self.state.loaded() || has_rows).then(|| {
+        let select_all = has_rows.then(|| {
             div()
+                .id("changes-select-all")
                 .flex()
-                .flex_wrap()
-                .min_w_0()
+                .flex_none()
                 .items_center()
                 .gap(px(s.icon_gap))
                 .text_size(px(s.text_small))
-                .child(
-                    div()
-                        .text_size(px(s.h1))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla(c.ink))
-                        .child(labels::files(totals.files)),
-                )
-                .child(
-                    div()
-                        .text_color(hsla(c.diff_added))
-                        .child(format!("+{}", totals.added)),
-                )
-                .child(
-                    div()
-                        .text_color(hsla(c.diff_removed))
-                        .child(format!("-{}", totals.removed)),
-                )
-                .when(checked > 0, |el| {
-                    el.child(sep()).child(
-                        div()
-                            .text_color(hsla(c.accent))
-                            .child(labels::selected(checked)),
-                    )
-                })
-        });
-
-        toolbar(theme)
-            .child(select_all.flex_none())
-            .children(stats.map(|el| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .min_w_0()
-                    .child(sep())
-                    .child(el)
-            }))
-            .child(
-                button(
-                    theme,
-                    "changes-refresh",
-                    if self.read_task.is_some() {
-                        labels::refreshing()
-                    } else {
-                        labels::refresh()
-                    },
-                    false,
-                )
-                .ml_auto()
+                .text_color(hsla(c.muted))
+                .cursor_pointer()
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus(window, cx);
-                    view.changes.refresh(cx);
-                })),
+                    view.changes.state.toggle_all_checked();
+                    cx.notify();
+                }))
+                .child(change_check(theme, self.state.all_checked_state()))
+                .child(labels::select_all())
+        });
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.pad_small))
+            .children(title.map(|title| {
+                div()
+                    .min_w_0()
+                    .text_size(px(s.h1))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(title)
+            }))
+            .when(has_rows, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .child(
+                            div()
+                                .text_color(hsla(c.diff_added))
+                                .child(format!("+{}", totals.added)),
+                        )
+                        .child(
+                            div()
+                                .text_color(hsla(c.diff_removed))
+                                .child(format!("-{}", totals.removed)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(s.pad_small))
+                    .ml_auto()
+                    .when(checked > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.accent_2))
+                                .child(labels::selected(checked)),
+                        )
+                    })
+                    .children(select_all)
+                    .child(
+                        quiet_button(
+                            theme,
+                            "changes-refresh",
+                            if self.read_task.is_some() {
+                                labels::refreshing()
+                            } else {
+                                labels::refresh()
+                            },
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.focus(window, cx);
+                            view.changes.refresh(cx);
+                        })),
+                    ),
             )
     }
 
@@ -527,13 +566,18 @@ impl ProjectChanges {
         let s = &theme.sizes;
         let c = &theme.colors;
         let (title, color) = section_meta(section, theme);
-        crate::views::widgets::pressable(div().id(("project-changes-section", item_ix)), theme, 0.)
+        let row = div().id(("project-changes-section", item_ix));
+        crate::views::widgets::pressable(row, theme, theme.radii.row)
             .w_full()
-            .h(px(s.project_row_height))
+            .h(px(ROW_HEIGHT))
+            .px(px(s.small))
             .flex()
             .items_center()
-            .gap(px(9.))
-            .child(check_box(theme, self.state.section_checked_state(section)))
+            .gap(px(12.))
+            .child(change_check(
+                theme,
+                self.state.section_checked_state(section),
+            ))
             .child(
                 div()
                     .text_size(px(s.text_small))
@@ -571,12 +615,15 @@ impl ProjectChanges {
         let added = row.change.added;
         let removed = row.change.removed;
 
-        crate::views::widgets::pressable(div().id(("project-change-row", row_ix)), theme, 0.)
+        let line = div().id(("project-change-row", row_ix));
+        crate::views::widgets::pressable(line, theme, theme.radii.row)
             .w_full()
-            .h(px(s.project_row_height))
+            .h(px(ROW_HEIGHT))
+            .px(px(s.small))
+            .rounded(px(theme.radii.row))
             .flex()
             .items_center()
-            .gap(px(9.))
+            .gap(px(12.))
             .whitespace_nowrap()
             .text_size(px(s.project_list_text))
             .when(is_selected, |el| selected_row(el, theme))
@@ -587,7 +634,7 @@ impl ProjectChanges {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(check_box(theme, Some(is_checked)))
+                    .child(change_check(theme, Some(is_checked)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
                         view.changes.state.toggle_checked(row_ix);
@@ -608,7 +655,16 @@ impl ProjectChanges {
                     }))
                     .child(path_text),
             )
-            .child(pill(theme, badge_label, badge_color, c.raised))
+            // A plain modification is what a row is taken to be; only other states are named.
+            .when(!is_plain_change(row), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(badge_color))
+                        .child(badge_label),
+                )
+            })
             .when_some(added, |el, count| {
                 el.child(
                     div()
@@ -633,6 +689,42 @@ impl ProjectChanges {
             }))
             .into_any_element()
     }
+}
+
+/// The compact accent checkbox of the list; `None` is a partly ticked group.
+fn change_check(theme: &Theme, state: Option<bool>) -> Div {
+    let c = &theme.colors;
+    let mark = theme.sizes.icon_small;
+    let empty = state == Some(false);
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(mark + 2.))
+        .rounded(px(theme.radii.input * 0.25))
+        .border_1()
+        .border_color(hsla(if empty { c.strong } else { c.accent_2 }))
+        .bg(hsla(if state == Some(true) {
+            c.accent_2
+        } else {
+            c.raised
+        }))
+        .when(state == Some(true), |el| {
+            el.child(icon(Icon::Check, mark, c.base))
+        })
+        .when(state.is_none(), |el| {
+            el.child(div().size(px(theme.sizes.tint_dot)).bg(hsla(c.accent_2)))
+        })
+}
+
+/// A modified file with nothing else to say about it.
+fn is_plain_change(row: &ChangeRow) -> bool {
+    matches!(row.kind, ChangeKind::Staged | ChangeKind::Unstaged)
+        && !matches!(
+            row.change.status,
+            FileStatus::Added | FileStatus::Copied | FileStatus::TypeChanged
+        )
 }
 
 pub(super) fn section_meta(section: ChangeSection, theme: &Theme) -> (&'static str, Color) {
@@ -668,5 +760,52 @@ pub(super) fn status_badge(row: &ChangeRow, theme: &Theme) -> (&'static str, Col
             FileStatus::TypeChanged => (labels::badge_type_changed(), c.warn),
             _ => (labels::badge_modified(), c.warn),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roomia_core::project_git::WorkingChange;
+
+    use super::*;
+
+    #[test]
+    fn heading_counts_files_and_names_a_clean_tree_only_after_a_good_read() {
+        assert_eq!(heading(3, true, true, true), Heading::Changed(3));
+        assert_eq!(heading(0, true, false, false), Heading::Clean);
+        assert_eq!(heading(0, true, true, false), Heading::Clean);
+        assert_eq!(heading(0, false, true, false), Heading::Loading);
+        assert_eq!(heading(0, true, false, true), Heading::Blank);
+        assert_eq!(heading(0, false, false, false), Heading::Blank);
+    }
+
+    #[test]
+    fn only_a_plain_modification_goes_without_a_status_word() {
+        let row = |kind, status| ChangeRow {
+            kind,
+            change: WorkingChange {
+                path: "a".into(),
+                old_path: None,
+                status,
+                added: None,
+                removed: None,
+            },
+        };
+        assert!(is_plain_change(&row(
+            ChangeKind::Staged,
+            FileStatus::Modified
+        )));
+        assert!(!is_plain_change(&row(
+            ChangeKind::Staged,
+            FileStatus::Added
+        )));
+        assert!(!is_plain_change(&row(
+            ChangeKind::Untracked,
+            FileStatus::Untracked
+        )));
+        assert!(!is_plain_change(&row(
+            ChangeKind::Conflicted,
+            FileStatus::Unmerged
+        )));
     }
 }
