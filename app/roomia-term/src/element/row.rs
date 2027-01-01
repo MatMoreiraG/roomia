@@ -139,6 +139,7 @@ impl Row {
             let color = rgb(fg).into();
             runs.push(TextRun {
                 len,
+                letter_spacing: px(0.),
                 font: face,
                 color,
                 background_color: None,

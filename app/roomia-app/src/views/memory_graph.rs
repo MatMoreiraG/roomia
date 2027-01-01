@@ -1417,7 +1417,7 @@ impl RoomiaApp {
         let painted = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                     preview.borrow_mut().paint(
                         window,
                         bounds,

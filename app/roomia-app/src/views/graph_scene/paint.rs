@@ -122,7 +122,7 @@ pub(in crate::views) fn paint_scene(
     cx: &mut gpui::App,
 ) {
     let origin = bounds.origin;
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+    window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
         if let Some(sky) = &scene.sky {
             paint_radial(Radial::sky(sky.edge), bounds, window, cx);
             paint_stars(sky.star, bounds, window);

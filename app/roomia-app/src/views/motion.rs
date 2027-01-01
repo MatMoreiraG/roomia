@@ -167,7 +167,7 @@ fn paint_outside(window: &mut Window, area: Bounds<Pixels>, hole: &[Point<Pixels
         path.add_polygon(hole, true);
     }
     if let Ok(path) = path.build() {
-        window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+        window.with_content_mask(Some(ContentMask::new(area)), |window| {
             window.paint_path(path, hsla(color));
         });
     }

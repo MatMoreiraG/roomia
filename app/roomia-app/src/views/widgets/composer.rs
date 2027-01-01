@@ -807,6 +807,7 @@ fn build_text_runs(
         len: text_len,
         font,
         color,
+        letter_spacing: gpui::Pixels::ZERO,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -1136,7 +1137,7 @@ impl Element for ComposerTextElement {
         let scroll = px(prepaint.scroll_y);
         let line_height = prepaint.layout.line_height;
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
             for quad in prepaint.selection_quads.drain(..) {
                 window.paint_quad(quad);
             }

@@ -394,7 +394,7 @@ impl RoomiaApp {
                 let [cx, cy] = fx.center;
                 let purple = super::motion::purple(c);
                 let cyan = super::motion::cyan(c);
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                     let stroke =
                         |window: &mut Window, path: PathBuilder, color: Color, alpha: f32| {
                             if let Ok(path) = path.build() {

@@ -12,8 +12,8 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 # The GPUI pin lives only here. Upgrade it on purpose, never as a side effect.
-gpui = { git = "https://github.com/MatMoreiraG/gpui-extra", rev = "17109f07a5a7f75b484de73404341b40497c957a" }
-gpui_platform = { git = "https://github.com/MatMoreiraG/gpui-extra", rev = "17109f07a5a7f75b484de73404341b40497c957a", default-features = false, features = ["wayland", "x11"] }
+gpui = { git = "https://github.com/MatMoreiraG/gpui-extra", rev = "cda35627e33e0fe500ea7238b2515b75d3996e3a" }
+gpui_platform = { git = "https://github.com/MatMoreiraG/gpui-extra", rev = "cda35627e33e0fe500ea7238b2515b75d3996e3a", default-features = false, features = ["wayland", "x11"] }
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
 futures = "0.3"
