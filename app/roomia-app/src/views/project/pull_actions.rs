@@ -26,7 +26,7 @@ const BODY_MIN_HEIGHT: f32 = 110.0;
 /// Maximum height for the new-PR description box before scrolling.
 const BODY_MAX_HEIGHT: f32 = 220.0;
 /// Minimum height for the PR general comment reply box.
-const COMMENT_MIN_HEIGHT: f32 = 68.0;
+const COMMENT_MIN_HEIGHT: f32 = 85.0;
 /// Maximum height for the PR general comment reply box before scrolling.
 const COMMENT_MAX_HEIGHT: f32 = 150.0;
 /// Maximum length accepted for a pull request title.
@@ -1283,8 +1283,9 @@ impl PullActions {
             .min_h(px(COMMENT_MIN_HEIGHT))
             .max_h(px(COMMENT_MAX_HEIGHT))
             .overflow_y_scroll()
-            .p(px(s.pad_small))
-            .rounded(px(theme.radii.button))
+            .p(px(10.))
+            .rounded(px(17.))
+            .bg(hsla(c.raised))
             .border_1()
             .border_color(hsla(if active { c.accent } else { c.line }))
             .cursor_text()
@@ -1520,11 +1521,7 @@ impl PullActions {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .border_t_1()
-            .border_color(hsla(c.line_soft))
+            .gap(px(21.))
             .child(reply_box)
             .children(error_banner)
             .child(controls)

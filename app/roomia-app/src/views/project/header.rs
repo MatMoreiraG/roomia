@@ -150,7 +150,20 @@ impl ProjectView {
                     .truncate()
                     .text_size(px(self.theme.sizes.text_small))
                     .text_color(hsla(self.theme.colors.muted))
-                    .child(self.title.clone()),
+                    .id("project-title")
+                    .map(|el| {
+                        if self.sub == ProjectSub::Prs
+                            && let Some(repository) = self.prs.repository()
+                        {
+                            el.max_w(px(115.)).child(repository.to_owned()).tooltip(tip(
+                                repository.to_owned().into(),
+                                self.theme.clone(),
+                                self.code.font.clone(),
+                            ))
+                        } else {
+                            el.child(self.title.clone())
+                        }
+                    }),
             )
             // Branch, sync state and actions stay together at the right, also on a second line.
             .child(
@@ -171,14 +184,14 @@ impl ProjectView {
 
     /// The header's slot for the shown sub-tab's own actions, placed before Push. A sub-tab
     /// that moves an action to the header returns it from its arm.
-    fn sub_actions(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn sub_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.sub {
             ProjectSub::Files
             | ProjectSub::Changes
             | ProjectSub::Issues
-            | ProjectSub::Prs
             | ProjectSub::Ci
             | ProjectSub::Commits => None,
+            ProjectSub::Prs => Some(self.prs.render_toolbar(self, cx).into_any_element()),
         }
     }
 
@@ -237,11 +250,7 @@ impl ProjectView {
             RepoHeader::Ready(ready) => {
                 let sep = || div().flex_none().text_color(hsla(c.faint)).child("·");
                 // The branch name and commit are one control, which opens the branch picker.
-                let color = if self.remotes.busy() {
-                    c.faint
-                } else {
-                    c.text
-                };
+                let color = if self.remotes.busy() { c.faint } else { c.text };
                 let mut head = pressable(div().id("project-branches"), theme, theme.radii.button)
                     .flex()
                     .items_center()
