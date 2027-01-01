@@ -1122,7 +1122,7 @@ mod tests {
         if config.read_only {
             assert!(role.capabilities.unrestricted_shell());
             assert!(role.capabilities.can.is_empty());
-            assert!(!role.capabilities.network);
+            assert!(role.capabilities.network);
         } else {
             assert!(role.capabilities.shell.is_empty());
         }

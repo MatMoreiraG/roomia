@@ -67,8 +67,8 @@ pub(crate) fn restrict(
                     "{account} cannot be a meeting guest because Roomia cannot enforce a read-only shell on this platform.",
                 ).replace("{account}", account)
             );
-            // Codex only supports an on/off switch. Roomia confines the entire process.
-            capabilities.network = false;
+            // Keep the role's network policy. Disabling it here also cuts off
+            // the Codex API client. Tool commands use Codex's read-only sandbox.
             capabilities.shell.push("*".into());
         }
     }
@@ -154,7 +154,8 @@ mod tests {
             } else {
                 assert_eq!(caps.scope(), EditScope::ReadOnly);
                 assert!(caps.can.is_empty());
-                assert!(!caps.delegate && !caps.network);
+                assert!(!caps.delegate);
+                assert_eq!(caps.network, policy.of(permissions.role).network);
             }
         }
         Ok(())

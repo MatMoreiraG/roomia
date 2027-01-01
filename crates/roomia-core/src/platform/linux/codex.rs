@@ -442,7 +442,8 @@ mod tests {
                     .any(|arg| arg == "features.shell_tool=true")
             );
             let guest = private(&role, &account)?;
-            assert!(guest.get_args().any(|arg| arg == "--unshare-net"));
+            // Like a normal private review, the CLI must still reach its API.
+            assert!(!guest.get_args().any(|arg| arg == "--unshare-net"));
             for path in [room.path(), workspace.as_path()] {
                 assert_eq!(mount_of(&guest, path), Some(OsStr::new("--ro-bind")));
             }
