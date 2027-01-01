@@ -101,26 +101,22 @@ pub(super) fn linked_body(
     let s = &theme.sizes;
     let c = &theme.colors;
     let body_size = s.text + 2.0;
-    let heading_color = hsla(c.accent_3);
+    let heading_color = hsla(c.ink);
     let blocks = blocks.iter().enumerate().map(|(index, block)| {
         let text = |spans: &[Span], item, cx: &mut Context<RoomiaApp>| {
             note_spans(spans, (index, item), reader, cx)
         };
         let element = match block {
             Block::Heading { level, spans } => {
-                let size = body_size + f32::from(5 - level);
+                let size = heading_size(*level);
                 div()
                     .text_size(px(size))
-                    .line_height(px(size * 1.35))
+                    .line_height(px(size * 1.42))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(heading_color)
                     .child(text(spans, 0, cx))
             }
-            Block::Lead(spans) => div()
-                .text_size(px(body_size + 1.5))
-                .line_height(px((body_size + 1.5) * 1.5))
-                .child(text(spans, 0, cx)),
-            Block::Paragraph(spans) => div().child(text(spans, 0, cx)),
+            Block::Lead(spans) | Block::Paragraph(spans) => div().child(text(spans, 0, cx)),
             Block::Bullets(items) | Block::Numbered { items, .. } => {
                 let start = match block {
                     Block::Numbered { start, .. } => Some(*start),
@@ -165,12 +161,12 @@ pub(super) fn linked_body(
         };
         let space = if index == 0 {
             0.0
-        } else if matches!(block, Block::Heading { .. }) {
-            body_size * 0.9
+        } else if let Block::Heading { level, .. } = block {
+            if *level == 1 { 20.0 } else { 24.0 }
         } else if matches!(blocks[index - 1], Block::Heading { .. }) {
-            s.tiny
+            8.0
         } else {
-            body_size * 0.7
+            18.0
         };
         div()
             .w_full()
@@ -190,10 +186,19 @@ pub(super) fn linked_body(
         .whitespace_normal()
         .text_left()
         .text_size(px(body_size))
-        .line_height(px(body_size * 1.5))
+        .line_height(px(body_size * 1.8))
         .text_color(hsla(c.text))
         .children(blocks)
         .into_any_element()
+}
+
+/// The 24, 17 and 15px heading scale.
+fn heading_size(level: u8) -> f32 {
+    match level {
+        1 => 24.0,
+        2 => 17.0,
+        _ => 15.0,
+    }
 }
 
 fn note_spans(

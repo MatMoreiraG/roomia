@@ -136,7 +136,7 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex_1()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(words::title()),
             )
             .child(tabs)
@@ -173,10 +173,13 @@ impl RoomiaApp {
                     }))
             });
 
-        let finder_box = self.memory_finder_box(cx);
+        let search_modes = self.memory_search_modes(cx);
+        let search_box = match self.memory_search_mode() {
+            finder::SearchMode::Titles => self.memory_finder_box(cx),
+            finder::SearchMode::FullText => self.memory_search(search, cx),
+        };
         let finder_list =
             (self.memory_input == super::MemoryInput::Finder).then(|| self.memory_finder_list(cx));
-        let search_box = self.memory_search(search, cx);
         let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
@@ -207,10 +210,11 @@ impl RoomiaApp {
             .when_some(tree_view, |el, tree_view| {
                 el.child(
                     div()
-                        .w(gpui::relative(0.2))
-                        .min_w(px(180.))
-                        .max_w(px(345.))
-                        .p(px(13.))
+                        .w(gpui::relative(0.42))
+                        .min_w(px(440.))
+                        .max_w(px(720.))
+                        .px(px(14.))
+                        .py(px(18.))
                         .gap(px(2.))
                         .bg(hsla(c.sidebar))
                         .text_size(px(13.))
@@ -220,10 +224,11 @@ impl RoomiaApp {
                         .flex_col()
                         .border_r_1()
                         .border_color(hsla(c.line))
-                        .child(finder_box)
+                        .child(search_modes)
+                        .child(search_box)
                         .map(|el| match finder_list {
                             Some(list) => el.child(list),
-                            None => el.child(search_box).child(tree_view),
+                            None => el.child(tree_view),
                         }),
                 )
             })
