@@ -211,13 +211,12 @@ impl ProjectView {
                             })
                         });
                 // Each ancestor contributes its margin, guide and padding outside the selection.
-                // Every slot is a row and the gap between rows, as the list needs one height. A
-                // file's row sits at the top and a folder's at the bottom, so a folder that
-                // follows a file stands twice the gap apart from it.
+                // The row sits at the bottom of its slot, under the space above it; the guides
+                // run through both.
                 div()
                     .flex()
                     .w_full()
-                    .h(px(self.list_row_height()))
+                    .h(px(self.row_height(depth > 0, child.is_dir)))
                     .overflow_hidden()
                     .children((0..depth).map(|_| {
                         div()
@@ -234,13 +233,7 @@ impl ProjectView {
                             .min_w_0()
                             .h_full()
                             .flex()
-                            .map(|el| {
-                                if child.is_dir {
-                                    el.items_end()
-                                } else {
-                                    el.items_start()
-                                }
-                            })
+                            .items_end()
                             .child(entry),
                     )
                     .into_any_element()

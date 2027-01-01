@@ -46,8 +46,7 @@ impl ProjectView {
             let typed = line_input::typed(stroke.key_char.as_deref(), mods.control, mods.platform);
             self.listing.find_key(&stroke.key, typed, &read.index);
         }
-        self.scroll
-            .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
+        self.reveal_selected();
         self.follow_selection(was, cx);
         cx.notify();
         cx.stop_propagation();
@@ -250,8 +249,7 @@ impl ProjectView {
                     }
                 } else {
                     // A moved selection, or a closed file whose tree stayed on screen.
-                    self.scroll
-                        .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
+                    self.reveal_selected();
                     self.follow_selection(was, cx);
                 }
             }
