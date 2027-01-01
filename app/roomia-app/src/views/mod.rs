@@ -2927,26 +2927,52 @@ impl Render for RoomiaApp {
                 }
             })
             .children(self.menu_backdrop(cx))
-            .children(self.free_tokens_dialog(cx))
             .children(
-                (shown == Tab::Memory)
-                    .then(|| self.vault_dialog(cx))
-                    .flatten(),
+                [
+                    self.free_tokens_dialog(cx)
+                        .map(IntoElement::into_any_element),
+                    (shown == Tab::Memory)
+                        .then(|| self.vault_dialog(cx))
+                        .flatten(),
+                    self.usage_overlay(cx),
+                    self.settings_overlay(cx),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|el| gpui::deferred(el).with_priority(widgets::DIALOG_PRIORITY)),
             )
-            .children(self.usage_overlay(cx))
-            .children(self.settings_overlay(cx))
-            .children(self.login_overlay(cx))
-            .children(self.bottom_notices_overlay(cx))
-            .children(self.crash_notice_overlay(cx))
-            .children(self.approval_overlay(cx))
-            .children(self.takeover_overlay(cx))
-            .children(self.new_room_overlay(cx))
-            .children(self.room_menu_overlay(cx))
-            .children(self.room_dialog_overlay(cx))
-            .children(self.closing_overlay(cx))
-            .children(self.toast_overlay())
-            .children(reveal)
-            .children(self.fps_overlay(frame_started))
+            .children({
+                let upper = [
+                    self.login_overlay(cx),
+                    self.bottom_notices_overlay(cx),
+                    self.crash_notice_overlay(cx),
+                    self.approval_overlay(cx),
+                    self.takeover_overlay(cx),
+                    self.new_room_overlay(cx),
+                    self.room_menu_overlay(cx),
+                    self.room_dialog_overlay(cx),
+                    self.closing_overlay(cx),
+                    self.toast_overlay().map(IntoElement::into_any_element),
+                    reveal,
+                    self.fps_overlay(frame_started),
+                ];
+                // Settings menus and confirmations are deferred by Settings itself.
+                // When covered, paint the higher overlays in that same round, last.
+                upper.iter().any(Option::is_some).then(|| {
+                    let layer = div()
+                        .absolute()
+                        .inset_0()
+                        .children(upper.into_iter().flatten());
+                    let layer = if overlay_above_settings && self.settings_overlay.is_some() {
+                        div().absolute().inset_0().child(
+                            gpui::deferred(layer).with_priority(widgets::DIALOG_PRIORITY + 1),
+                        )
+                    } else {
+                        layer
+                    };
+                    gpui::deferred(layer).with_priority(widgets::DIALOG_PRIORITY)
+                })
+            })
             .children({
                 // Last: the render's time is known once the tree is built.
                 let low_power = cx.power_mode() == gpui::PowerMode::LowPower;

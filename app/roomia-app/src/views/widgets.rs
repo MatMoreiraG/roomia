@@ -1074,16 +1074,18 @@ fn tooltip(
 /// The shade under a floating surface, unless shadows are off.
 pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
     element.when(super::motion::shadow(), |el| {
-        el.shadow(vec![
-            BoxShadow::new(
-                px(0.),
-                px(theme.card.shade_offset),
-                hsla(theme.colors.scrim),
-            )
-            // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
-            .blur_radius(px(theme.card.shade_blur / 2.0)),
-        ])
+        el.shadow(vec![surface_shadow(theme)])
     })
+}
+
+fn surface_shadow(theme: &Theme) -> BoxShadow {
+    BoxShadow::new(
+        px(0.),
+        px(theme.card.shade_offset),
+        hsla(theme.colors.scrim),
+    )
+    // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
+    .blur_radius(px(theme.card.shade_blur / 2.0))
 }
 
 /// The motion gate always takes precedence over the preview style.
@@ -1123,12 +1125,15 @@ pub(super) fn enter(el: Div, id: impl Into<gpui::ElementId>, theme: &Theme) -> A
     .into_any_element()
 }
 
+// Menus use priority 1. GPUI sorts each deferred draw round separately.
+pub(super) const DIALOG_PRIORITY: usize = 2;
+
 /// For windows that receive the complete dialog, keep its containing block window-sized.
 pub(super) fn dialog_layer(theme: &Theme, id: &'static str, overlay: impl IntoElement) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .child(enter(div().size_full().child(overlay), id, theme))
+    div().absolute().inset_0().overflow_hidden().child(
+        gpui::deferred(enter(div().size_full().child(overlay), id, theme))
+            .with_priority(DIALOG_PRIORITY),
+    )
 }
 
 pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
@@ -1145,6 +1150,7 @@ pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
 /// The card of a dialog drawn over the window.
 pub fn modal_card(theme: &Theme, width: f32) -> Div {
     floating_surface(theme)
+        .overflow_hidden()
         .w(px(width))
         .p(px(20.))
         .gap(px(theme.sizes.pad_small))
@@ -1206,7 +1212,38 @@ pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> ModalBac
             .absolute()
             .inset_0()
             .flex()
+            .overflow_hidden()
+            .occlude()
             .bg(hsla(theme.colors.scrim)),
+    }
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_and_backdrop_contain_overflow() {
+        let theme = Theme::default();
+        let mut card = modal_card(&theme, 420.);
+        let mut backdrop = modal_backdrop(&theme, "test-dialog");
+        for style in [card.style(), backdrop.style()] {
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+        assert_eq!(card.style().corner_radii.top_left, Some(px(20.).into()));
+    }
+
+    #[test]
+    fn dialog_shadow_uses_scrim_and_css_blur_units() {
+        let mut theme = Theme::default();
+        let shadow = surface_shadow(&theme);
+        assert_eq!(shadow.color, hsla(theme.colors.scrim));
+        assert!((shadow.color.a - 0.34).abs() < 0.001);
+        assert_eq!(shadow.offset, point(px(0.), px(12.)));
+        assert_eq!(shadow.blur_radius, px(18.));
+        theme.card.shade_blur = 24.;
+        assert_eq!(surface_shadow(&theme).blur_radius, px(12.));
     }
 }
 
