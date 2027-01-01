@@ -2921,6 +2921,8 @@ impl Render for RoomiaApp {
             .font_weight(gpui::FontWeight(theme.sizes.text_weight))
             .line_height(gpui::relative(theme.sizes.line_height))
             .text_size(px(theme.sizes.text))
+            // The mockup's `body { letter-spacing: .008em }`: one length, inherited by all.
+            .letter_spacing(px(theme.sizes.text * 0.008))
             .text_color(hsla(theme.colors.text))
             .map(|el| {
                 if right {
