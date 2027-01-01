@@ -112,9 +112,7 @@ impl RoomiaApp {
                         .gap(px(s.pad_small))
                         .py(px(s.small))
                         .text_size(px(s.text_label))
-                        .when(i > 0, |el| {
-                            el.border_t_1().border_color(hsla(c.line_soft))
-                        })
+                        .when(i > 0, |el| el.border_t_1().border_color(hsla(c.line_soft)))
                         .child(
                             div()
                                 .min_w(px(label_width))

@@ -811,7 +811,9 @@ impl RoomiaApp {
             .track_focus(&self.jobs_filter_focus)
             .flex_none()
             // 16% of the window, as the mockup's `16vw`.
-            .w(px((f32::from(window.viewport_size().width) * 0.16).clamp(145., 270.)))
+            .w(px(
+                (f32::from(window.viewport_size().width) * 0.16).clamp(145., 270.)
+            ))
             .h(px(32.))
             .px(px(10.))
             .gap(px(7.))
@@ -2114,8 +2116,7 @@ impl RoomiaApp {
                     )),
             )
             .when_some(detail.report.cost, |el, cost| {
-                el.child(sub(text::section_cost()))
-                    .child(text(cost.line()))
+                el.child(sub(text::section_cost())).child(text(cost.line()))
             })
             .when_some(
                 detail

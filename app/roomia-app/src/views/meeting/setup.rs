@@ -1640,10 +1640,7 @@ impl RoomiaApp {
             }))
             .child(checkbox(
                 theme,
-                SharedString::from(format!(
-                    "planning-setup-include-me-box-{}",
-                    room.display()
-                )),
+                SharedString::from(format!("planning-setup-include-me-box-{}", room.display())),
                 checked,
                 true,
             ))

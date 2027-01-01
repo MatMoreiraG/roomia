@@ -3,9 +3,9 @@
 use std::{ops::Range, path::Path};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, HighlightStyle, IntoElement, ListHorizontalSizingBehavior,
-    ParentElement, SharedString, Styled, StyledText, Task, UniformListScrollHandle, div, prelude::*,
-    px, uniform_list,
+    AnyElement, Context, Div, FontWeight, HighlightStyle, IntoElement,
+    ListHorizontalSizingBehavior, ParentElement, SharedString, Styled, StyledText, Task,
+    UniformListScrollHandle, div, prelude::*, px, uniform_list,
 };
 use roomia_term::element::CellMetrics;
 

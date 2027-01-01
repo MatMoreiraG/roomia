@@ -881,12 +881,11 @@ impl RoomiaApp {
                         .right(px(theme.radii.chair))
                         .bottom_0()
                         .h(px(s.progress))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(fraction))
-                                .bg(hsla(if over { c.warn } else { c.accent_2 })),
-                        ),
+                        .child(div().h_full().w(gpui::relative(fraction)).bg(hsla(if over {
+                            c.warn
+                        } else {
+                            c.accent_2
+                        }))),
                 )
             })
             .id(SharedString::from(format!("chair-tile-{}", job.id)))

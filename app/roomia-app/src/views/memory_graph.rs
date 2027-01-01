@@ -766,8 +766,7 @@ impl RoomiaApp {
                         )
                     } else {
                         el.tooltip(tip(
-                            words::legend_count(&lands.name(folder), lands.count(folder))
-                                .into(),
+                            words::legend_count(&lands.name(folder), lands.count(folder)).into(),
                             theme.clone(),
                             self.fonts.ui.clone(),
                         ))

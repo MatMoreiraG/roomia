@@ -739,21 +739,19 @@ impl ProjectCi {
                 .into_any_element(),
             JobsStatus::Failed(error) => card()
                 .child(message(error.clone().into()).text_color(hsla(c.warn)))
-                .child(
-                    div().flex().justify_end().child(
-                        button(theme, "ci-retry-jobs", labels::retry(), false).on_click(
-                            cx.listener(move |view, _, window, cx| {
-                                view.focus(window, cx);
-                                if view.ci.state.selected_run_id() == Some(run_id)
-                                    && let Some((run_id, generation)) =
-                                        view.ci.state.reload_selected_jobs()
-                                {
-                                    view.ci.load_jobs(&view.repo, run_id, generation, cx);
-                                }
-                            }),
-                        ),
-                    ),
-                )
+                .child(div().flex().justify_end().child(
+                    button(theme, "ci-retry-jobs", labels::retry(), false).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            view.focus(window, cx);
+                            if view.ci.state.selected_run_id() == Some(run_id)
+                                && let Some((run_id, generation)) =
+                                    view.ci.state.reload_selected_jobs()
+                            {
+                                view.ci.load_jobs(&view.repo, run_id, generation, cx);
+                            }
+                        },
+                    )),
+                ))
                 .into_any_element(),
             JobsStatus::Ready if jobs.is_empty() => card()
                 .child(message(labels::checks_empty().into()))

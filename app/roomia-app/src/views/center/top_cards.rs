@@ -998,8 +998,7 @@ impl RoomiaApp {
                                     .child(count(removed, c.diff_removed)),
                                 // As wide as both count columns.
                                 None => el.child(
-                                    count(added, c.muted)
-                                        .min_w(count_width * 2.0 + px(s.icon_gap)),
+                                    count(added, c.muted).min_w(count_width * 2.0 + px(s.icon_gap)),
                                 ),
                             })
                             .child(

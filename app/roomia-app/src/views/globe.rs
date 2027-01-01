@@ -278,33 +278,30 @@ impl Preview {
             }
             self.hits.clear();
             // `gain` is applied after the shape's shading: the Brain's goes over 1.
-            let mut stipple = |points: &[[f32; 3]],
-                               radius: f32,
-                               color: Color,
-                               gain: f32,
-                               land: Option<usize>| {
-                for &p in points.iter().step_by(spacing) {
-                    let q = projection.project(p);
-                    if !projection.is_visible(q) {
-                        continue;
-                    }
-                    let (x, y) = (left + q.x, top + q.y);
-                    if let Some(land) = land {
-                        self.hits.push(Hit { x, y, land });
-                    }
-                    match cloud.shape {
-                        GraphShape::World => {
-                            let radius = radius * diameter * (0.64 + 0.36 * q.depth);
-                            dot(x, y, radius, color.alpha(color.a * gain))
+            let mut stipple =
+                |points: &[[f32; 3]], radius: f32, color: Color, gain: f32, land: Option<usize>| {
+                    for &p in points.iter().step_by(spacing) {
+                        let q = projection.project(p);
+                        if !projection.is_visible(q) {
+                            continue;
                         }
-                        GraphShape::Brain => {
-                            let (size, alpha) = brain_dot(&projection, p[2]);
-                            dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
+                        let (x, y) = (left + q.x, top + q.y);
+                        if let Some(land) = land {
+                            self.hits.push(Hit { x, y, land });
                         }
-                        GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
+                        match cloud.shape {
+                            GraphShape::World => {
+                                let radius = radius * diameter * (0.64 + 0.36 * q.depth);
+                                dot(x, y, radius, color.alpha(color.a * gain))
+                            }
+                            GraphShape::Brain => {
+                                let (size, alpha) = brain_dot(&projection, p[2]);
+                                dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
+                            }
+                            GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
+                        }
                     }
-                }
-            };
+                };
             stipple(&cloud.background, 1.03, muted, 0.45, None);
             for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
                 let (radius, gain) = land_dot(cloud.shape, hot.map(|hot| hot == i));

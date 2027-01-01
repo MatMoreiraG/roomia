@@ -56,7 +56,11 @@ pub fn read(include_temporary: bool) -> Result<Report, String> {
             (name, row.path)
         })
         .collect();
-    Ok(roomia_core::usage::read(&rooms, Utc::now(), &Owners::load()))
+    Ok(roomia_core::usage::read(
+        &rooms,
+        Utc::now(),
+        &Owners::load(),
+    ))
 }
 
 /// Whether a quota block's account can be used, as far as its reading says.

@@ -558,10 +558,9 @@ impl gpui::RenderOnce for NoteDetails {
                 };
                 row.child(pill(&theme, status, text, background))
             })
-            .when_some(
-                self.mark.filter(|mark| mark.actionable()),
-                |row, mark| row.child(mark_pill(mark)),
-            )
+            .when_some(self.mark.filter(|mark| mark.actionable()), |row, mark| {
+                row.child(mark_pill(mark))
+            })
             .when(self.unverified, |row| {
                 row.child(pill(
                     &theme,
@@ -580,10 +579,9 @@ impl gpui::RenderOnce for NoteDetails {
             .gap(px(theme.sizes.small))
             .child(warnings)
             .when(open, |el| {
-                el.when_some(
-                    self.mark.filter(|mark| !mark.actionable()),
-                    |el, mark| el.child(mark_pill(mark)),
-                )
+                el.when_some(self.mark.filter(|mark| !mark.actionable()), |el, mark| {
+                    el.child(mark_pill(mark))
+                })
                 .child(
                     div()
                         .w_full()

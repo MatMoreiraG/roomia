@@ -440,7 +440,10 @@ mod tests {
     #[test]
     fn row_mark_tells_a_focused_folder_from_a_selected_file() {
         // Tree keys: the cursor marks a file as selected and a folder as focused.
-        assert_eq!(row_mark(false, true, false, false, false), RowMark::Selected);
+        assert_eq!(
+            row_mark(false, true, false, false, false),
+            RowMark::Selected
+        );
         assert_eq!(row_mark(true, true, false, false, true), RowMark::Focused);
         // With the cursor on a folder the open file stays selected.
         assert_eq!(row_mark(false, false, true, false, true), RowMark::Selected);
