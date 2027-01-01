@@ -16,7 +16,7 @@ use gpui::{
 
 use super::{
     Fonts,
-    chat::{diff_stat, op_glyph, status_glyph, status_label},
+    chat::{ChatCtx, activity_text, diff_stat, op_glyph, particles, status_glyph, status_label},
     hsla,
 };
 use crate::{
@@ -31,9 +31,15 @@ mod words {
     use roomia_i18n::t;
 
     pub fn commands(n: usize) -> String {
+        if n == 1 {
+            return t("chat.summary.commands_one", "{count} command").replace("{count}", "1");
+        }
         t("widget_activity.commands", "{n} commands").replace("{n}", &n.to_string())
     }
     pub fn files(n: usize) -> String {
+        if n == 1 {
+            return t("chat.summary.files_one", "{count} file").replace("{count}", "1");
+        }
         t("widget_activity.files", "{n} files").replace("{n}", &n.to_string())
     }
     pub fn problems(n: usize) -> String {
@@ -79,12 +85,14 @@ pub struct ActivityExpansion<'a> {
 
 /// Renders one folded activity block: the collapsed summary row, and its entries when open.
 pub fn activity_fold(
-    theme: &Theme,
-    fonts: &Fonts,
+    ctx: &ChatCtx,
+    live: bool,
     block: &ActivityBlock,
     expansion: ActivityExpansion,
     emit: &ActivityEmit,
 ) -> AnyElement {
+    let theme = ctx.theme;
+    let fonts = ctx.fonts;
     let c = &theme.colors;
     let s = &theme.sizes;
     let tone = status_tone(theme, block.status);
@@ -104,7 +112,8 @@ pub fn activity_fold(
             .text_color(hsla(tone))
             .hover(|style| style.bg(hsla(c.hover)))
             .on_click(move |_, window, cx| emit(ActivityEvent::ToggleBlock(id.clone()), window, cx))
-            .child(line_icon(SPARK, 15., c.purple))
+            .when(live, |el| el.child(particles(ctx)))
+            .when(!live, |el| el.child(line_icon(SPARK, 15., c.purple)))
             // A finished fold needs no mark; the others keep one that does not rely on colour.
             .when(block.status != ActivityStatus::Completed, |el| {
                 el.child(div().flex_none().child(block_glyph(block.status)))
@@ -115,7 +124,7 @@ pub fn activity_fold(
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(SharedString::from(fold_label(block))),
+                    .child(activity_text(theme, fold_label(block), live)),
             )
             .when_some(block.elapsed_display(), |el, elapsed| {
                 el.child(
@@ -156,11 +165,12 @@ pub fn activity_fold(
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
-                    .children(block.entries.iter().map(|entry| {
+                    .children(block.entries.iter().enumerate().map(|(i, entry)| {
                         entry_row(
                             theme,
                             fonts,
                             entry,
+                            live && i + 1 == block.entries.len(),
                             expansion.open_entries.contains(entry.id()),
                             emit,
                         )
@@ -227,6 +237,7 @@ fn entry_row(
     theme: &Theme,
     fonts: &Fonts,
     entry: &ActivityEntry,
+    live: bool,
     open: bool,
     emit: &ActivityEmit,
 ) -> AnyElement {
@@ -259,7 +270,7 @@ fn entry_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(SharedString::from(text)),
+                .child(activity_text(theme, text, live && !stands_out)),
         )
         .when(!meta.is_empty(), |el| {
             el.child(

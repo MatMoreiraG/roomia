@@ -32,7 +32,7 @@ use crate::views::logo;
 use crate::{
     state::{
         chat::{ChatAuthor, ChatRow, ChatState, ChatTimeline, MASK, RowEntry, entry_key, row_id},
-        chat_activity::{FoldedRow, fold_items},
+        chat_activity::{ActivityStatus, fold_turn},
         icon_style,
     },
     theme::{Color, Theme},
@@ -1227,7 +1227,7 @@ fn additions_row(
 }
 
 /// A run of commands and file changes, folded.
-fn fold_rows(ctx: &ChatCtx, timeline: &ChatTimeline, items: &[ChatItem]) -> AnyElement {
+fn fold_rows(ctx: &ChatCtx, timeline: &ChatTimeline, ix: usize, items: &[ChatItem]) -> AnyElement {
     let emit = ctx.emit.clone();
     let toggle: ActivityEmit = Rc::new(move |event, window, cx| {
         let id = match event {
@@ -1236,33 +1236,27 @@ fn fold_rows(ctx: &ChatCtx, timeline: &ChatTimeline, items: &[ChatItem]) -> AnyE
         };
         emit(ChatEvent::ToggleRow(id), window, cx)
     });
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children(fold_items(items).into_iter().filter_map(|row| {
-            let FoldedRow::Activity(block) = row else {
-                return None;
-            };
-            let open: HashSet<String> = block
-                .entries
-                .iter()
-                .map(|entry| entry.id())
-                .filter(|id| timeline.is_expanded(&entry_key(id)))
-                .map(str::to_owned)
-                .collect();
-            Some(activity_fold(
-                ctx.theme,
-                ctx.fonts,
-                &block,
-                ActivityExpansion {
-                    block_open: timeline.is_expanded(&block.id),
-                    open_entries: &open,
-                },
-                &toggle,
-            ))
-        }))
-        .into_any_element()
+    let Some(block) = fold_turn(items, timeline.activity_elapsed(ix)) else {
+        return div().into_any_element();
+    };
+    let live = timeline.live_tool() == Some(ix) && block.status == ActivityStatus::Running;
+    let open: HashSet<String> = block
+        .entries
+        .iter()
+        .map(|entry| entry.id())
+        .filter(|id| timeline.is_expanded(&entry_key(id)))
+        .map(str::to_owned)
+        .collect();
+    activity_fold(
+        ctx,
+        live,
+        &block,
+        ActivityExpansion {
+            block_open: timeline.is_expanded(&block.id),
+            open_entries: &open,
+        },
+        &toggle,
+    )
 }
 
 /// The parts of the collapsed one-line form of a command or file change.
@@ -1324,12 +1318,22 @@ fn line_toggles(item: &ChatItem) -> bool {
 }
 
 /// A collapsed command or file row. `expanded` shows the full command in mono.
-fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyElement {
+fn item_line(
+    ctx: &ChatCtx,
+    id: &str,
+    item: &ChatItem,
+    expanded: bool,
+    elapsed: Option<Duration>,
+) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let Some(line) = line_of(item) else {
+    let Some(mut line) = line_of(item) else {
         return div().into_any_element();
     };
+    if let Some(duration) = elapsed {
+        line.meta
+            .push_str(&format!(" · {}", format_elapsed(duration.as_secs())));
+    }
     let tone = match line.alert {
         Some(true) => c.bad,
         Some(false) => c.warn,
@@ -1448,6 +1452,116 @@ fn particle(style: Effect, phase: f32, resting: f32) -> (f32, f32, f32, f32) {
     }
 }
 
+// Share the phase across the particles and text even when the fold is reopened.
+fn activity_phase(theme: &Theme) -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let pulse_ms = theme.chat.dot_ms.max(1) as f32 * DOTS as f32 * 25. / 21.;
+    motion::since(*START.get_or_init(Instant::now)) / pulse_ms
+}
+
+fn sweep_color(colors: [Color; 3], x: f32, phase: f32) -> Color {
+    let [muted, cyan, pink] = colors;
+    let stops = [muted, cyan, pink, muted];
+    let pos = (x / 2.3 + phase).rem_euclid(1.) * 3.;
+    let i = (pos as usize).min(2);
+    stops[i + 1].mix(stops[i], pos - i as f32)
+}
+
+#[derive(IntoElement)]
+pub(super) struct ActivityText {
+    text: SharedString,
+    colors: [Color; 3],
+    phase: Option<f32>,
+}
+
+pub(super) fn activity_text(
+    theme: &Theme,
+    text: impl Into<SharedString>,
+    live: bool,
+) -> ActivityText {
+    let c = &theme.colors;
+    ActivityText {
+        text: text.into(),
+        colors: [c.muted, c.cyan, c.pink],
+        phase: (live && motion::moving() && motion::cue("activity") == Effect::Prism)
+            .then(|| (activity_phase(theme) * 0.5).fract()),
+    }
+}
+
+impl RenderOnce for ActivityText {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(phase) = self.phase.filter(|_| !cx.reduce_motion()) else {
+            return self.text.into_any_element();
+        };
+        // Bound the work for long, ellipsized command lines.
+        let count = self.text.chars().take(256).count() as f32;
+        let spans = self
+            .text
+            .char_indices()
+            .take(256)
+            .enumerate()
+            .map(|(i, (start, ch))| {
+                let tone = sweep_color(self.colors, i as f32 / count, phase);
+                (
+                    start..start + ch.len_utf8(),
+                    gpui::HighlightStyle {
+                        color: Some(hsla(tone)),
+                        ..Default::default()
+                    },
+                )
+            });
+        gpui::StyledText::new(self.text.clone())
+            .with_highlights(spans)
+            .into_any_element()
+    }
+}
+
+pub(super) fn particles(ctx: &ChatCtx) -> impl IntoElement + use<> {
+    let c = &ctx.theme.colors;
+    let style = motion::cue("activity");
+    let period = if style == Effect::Orbit { 1.5 } else { 1. };
+    let lead = 0.33 / period;
+    let phase = (activity_phase(ctx.theme) / period).fract();
+    let frame = ctx.frame.clone();
+    let colors = [c.accent_2, c.cyan, c.purple];
+    canvas(
+        move |bounds, window, cx| {
+            let visible = !bounds.is_empty()
+                && window.is_visible()
+                && bounds.intersects(&window.content_mask().bounds);
+            let moving = visible
+                && !cx.reduce_motion()
+                && motion::moving()
+                && !matches!(style, Effect::Off | Effect::Calm);
+            (visible, moving)
+        },
+        move |bounds, (visible, moving), window, _| {
+            if !visible {
+                return;
+            }
+            let middle = bounds.origin.y + bounds.size.height * 0.5;
+            for (i, color) in colors.into_iter().enumerate() {
+                let resting = i as f32 * 8.5 - 8.5;
+                let (x, y, width, height) = if moving {
+                    particle(style, phase + i as f32 * lead, resting)
+                } else {
+                    (resting, 0.0, 4.0, 4.0)
+                };
+                let x = bounds.origin.x + px(10.5 + x - width * 0.5);
+                let y = middle + px(y - height * 0.5);
+                let dot = Bounds::new(point(x, y), size(px(width), px(height)));
+                window.paint_quad(fill(dot, hsla(color)).corner_radii(px(width * 0.5)));
+            }
+            if moving {
+                frame.painted(Instant::now() + PARTICLE_FRAME);
+            }
+        },
+    )
+    .flex_none()
+    .w(px(21.))
+    .h(px(18.))
+}
+
 /// The live line: three particles, what is going on and, when there are any, the recent steps
 /// behind `toggle`. A cycle takes 1250 ms at the default `dot_ms`; repaints are only requested
 /// while the particles are on screen and move.
@@ -1460,63 +1574,6 @@ fn live_line(
 ) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let style = motion::cue("activity");
-    let cycle = theme.chat.dot_ms.max(1) * DOTS as u64 * 25 / 21;
-    let period = Duration::from_millis(if style == Effect::Orbit {
-        cycle * 3 / 2
-    } else {
-        cycle
-    });
-    // Orbit's delays stay a third of the pulse, which is less of its longer cycle.
-    let lead = if style == Effect::Orbit {
-        2.0 / 9.0
-    } else {
-        1.0 / DOTS as f32
-    };
-    let frame = ctx.frame.clone();
-    let colors = [c.accent_2, c.cyan, c.purple];
-    let particles = canvas(
-        move |bounds, window, cx| {
-            let visible = !bounds.is_empty()
-                && window.is_visible()
-                && bounds.intersects(&window.content_mask().bounds);
-            let moving = visible
-                && !cx.reduce_motion()
-                && motion::moving()
-                && !matches!(style, Effect::Off | Effect::Calm);
-            if !moving {
-                return (None, visible);
-            }
-            let start = window.use_keyed_state("thinking-start", cx, |_, _| Instant::now());
-            let now = Instant::now();
-            let elapsed = now.duration_since(*start.read(cx));
-            let phase = (elapsed.as_secs_f32() / period.as_secs_f32()).fract();
-            (Some((phase, now + PARTICLE_FRAME)), visible)
-        },
-        move |bounds, (state, visible), window, _| {
-            if !visible {
-                return;
-            }
-            let middle = bounds.origin.y + bounds.size.height * 0.5;
-            for (i, color) in colors.into_iter().enumerate() {
-                // Spread like CSS `space-between`, each growing about its own centre.
-                let resting = i as f32 * 8.5 - 8.5;
-                let (x, y, width, height) = state.map_or((resting, 0.0, 4.0, 4.0), |(phase, _)| {
-                    particle(style, phase + i as f32 * lead, resting)
-                });
-                let x = bounds.origin.x + px(10.5 + x - width * 0.5);
-                let y = middle + px(y - height * 0.5);
-                let dot = Bounds::new(point(x, y), size(px(width), px(height)));
-                window.paint_quad(fill(dot, hsla(color)).corner_radii(px(width * 0.5)));
-            }
-            if let Some((_, wake)) = state {
-                frame.painted(wake);
-            }
-        },
-    )
-    .flex_none()
-    .w(px(21.))
-    .h(px(18.));
     let text_size = theme.sizes.text_small * 12.5 / 12.0;
     let summary = div()
         .id(SharedString::from(format!("chat-live-{id}")))
@@ -1526,8 +1583,8 @@ fn live_line(
         .min_h(px(21.))
         .text_size(px(text_size))
         .text_color(hsla(c.highlight))
-        .child(particles)
-        .child(label)
+        .child(particles(ctx))
+        .child(activity_text(theme, label, true))
         .when(!steps.is_empty(), |el| {
             el.cursor_pointer()
                 .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
@@ -1568,7 +1625,7 @@ fn live_line(
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(SharedString::from(text)),
+                                    .child(activity_text(theme, text, n == last)),
                             )
                     })),
             )
@@ -1633,7 +1690,8 @@ impl Part {
         use Part::*;
         match (self, other) {
             (Activity, Activity) => true,
-            (Activity, Message(author)) | (Message(author), Activity) => author == agent,
+            (Activity, Message(author)) => author == agent,
+            (Message(_), Activity) => false,
             (Message(_), Message(_)) => false,
         }
     }
@@ -1655,6 +1713,7 @@ fn part(timeline: &ChatTimeline, ix: usize) -> Option<Part> {
 
 #[derive(Clone, Copy)]
 struct Bubble {
+    ix: usize,
     author: ChatAuthor,
     first: bool,
     last: bool,
@@ -1663,8 +1722,11 @@ struct Bubble {
 impl Bubble {
     fn at(timeline: &ChatTimeline, ix: usize, leader: bool) -> Option<Self> {
         let current = part(timeline, ix)?;
-        let prev = (0..ix).rev().find_map(|i| part(timeline, i));
-        let next = (ix + 1..timeline.len()).find_map(|i| part(timeline, i));
+        let rows = timeline.rows();
+        let neighbor = |i: usize| part(timeline, i).map(|p| (p, rows[i].job_id()));
+        let prev = (0..ix).rev().find_map(neighbor);
+        let next = (ix + 1..timeline.len()).find_map(neighbor);
+        let job = rows[ix].job_id();
         let agent = if leader {
             ChatAuthor::Leader
         } else {
@@ -1675,9 +1737,10 @@ impl Bubble {
             Part::Activity => agent,
         };
         Some(Self {
+            ix,
             author,
-            first: !prev.is_some_and(|p| current.joins(p, agent)),
-            last: !next.is_some_and(|p| current.joins(p, agent)),
+            first: !prev.is_some_and(|(p, id)| id == job && p.joins(current, agent)),
+            last: !next.is_some_and(|(p, id)| id == job && current.joins(p, agent)),
         })
     }
 
@@ -1732,7 +1795,7 @@ fn chat_row(
     timing: MessageTiming,
 ) -> AnyElement {
     let content = match row {
-        ChatRow::Summary { items, .. } => fold_rows(ctx, timeline, items),
+        ChatRow::Summary { items, .. } => fold_rows(ctx, timeline, bubble.ix, items),
         ChatRow::Item { id, item } => match &item.kind {
             ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
                 // The theme is part of the key: a new one draws the text anew.
@@ -1764,9 +1827,23 @@ fn chat_row(
                 };
             }
             ChatKind::Thinking => thinking(ctx, timeline, hide_content, id),
-            ChatKind::Command { .. } | ChatKind::FileChange { .. } => {
+            ChatKind::Command {
+                deviation: false,
+                status: CommandStatus::Completed | CommandStatus::Running | CommandStatus::Requested,
+                ..
+            }
+            | ChatKind::FileChange { .. } => {
+                fold_rows(ctx, timeline, bubble.ix, std::slice::from_ref(item))
+            }
+            ChatKind::Command { .. } => {
                 // A lone item opens on click to show its full command or path.
-                item_line(ctx, id, item, timeline.is_expanded(id))
+                item_line(
+                    ctx,
+                    id,
+                    item,
+                    timeline.is_expanded(id),
+                    timeline.activity_elapsed(bubble.ix),
+                )
             }
             ChatKind::Usage { .. } => div().into_any_element(),
         },
@@ -2727,12 +2804,51 @@ mod tests {
         use Part::*;
         for author in [ChatAuthor::Leader, ChatAuthor::Agent] {
             assert!(Activity.joins(Message(author), author));
-            assert!(Message(author).joins(Activity, author));
+            assert!(!Message(author).joins(Activity, author));
             assert!(!Message(author).joins(Message(author), author));
         }
         assert!(!Message(ChatAuthor::Leader).joins(Activity, ChatAuthor::Agent));
         assert!(!Message(ChatAuthor::You).joins(Activity, ChatAuthor::Leader));
         assert!(!Activity.joins(Message(ChatAuthor::You), ChatAuthor::Leader));
+    }
+
+    #[test]
+    fn activity_starts_a_new_bubble_and_keeps_its_reply() {
+        let mut state = ChatState::new("/room", "j1", "chairs");
+        state.apply(crate::state::job_read::ReadOutcome {
+            items: vec![
+                msg("j1", "m0", "first"),
+                cmd("j1", "c1", "pwd"),
+                msg("j1", "m1", "second"),
+                cmd("j1", "c2", "ls"),
+                msg("j2", "m2", "other"),
+            ],
+            ..Default::default()
+        });
+        let edges = |i| {
+            let bubble = Bubble::at(state.timeline(), i, false).unwrap();
+            (bubble.first, bubble.last)
+        };
+        assert_eq!(edges(0), (true, true));
+        assert_eq!(edges(1), (true, false));
+        assert_eq!(edges(2), (false, true));
+        assert_eq!(edges(3), (true, true));
+        assert_eq!(edges(4), (true, true));
+    }
+
+    #[test]
+    fn spectrum_levels_and_sweep_repeat_at_their_own_periods() {
+        for (phase, scale) in [(0., 0.22), (0.5, 1.18), (1., 0.22)] {
+            let (x, y, w, h) = particle(Effect::Prism, phase, 8.5);
+            assert_eq!((x, y, w), (8.5, 0., 4.));
+            assert!((h - 12. * scale).abs() < 0.001);
+        }
+        let c = Theme::default().colors;
+        let colors = [c.muted, c.cyan, c.pink];
+        assert_eq!(sweep_color(colors, 0., 0.), c.muted);
+        assert_eq!(sweep_color(colors, 2.3 / 3., 0.), c.cyan);
+        assert_eq!(sweep_color(colors, 0., 2. / 3.), c.pink);
+        assert_eq!(sweep_color(colors, 0., 1.), c.muted);
     }
 
     #[test]
