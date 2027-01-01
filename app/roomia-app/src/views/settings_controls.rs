@@ -3,10 +3,8 @@
 //!
 //! Helpers are stateless: they take state from `state::settings_controls` plus plain flags such
 //! as "is the menu open", draw from the theme, and report through a callback receiving a small
-//! event enum; the caller owns state, applies the event and re-renders. Nothing here is wired
-//! into the settings window yet. Keyboard: Enter or Space activates; Up/Down move focus in a
-//! list; Shift+Up/Down move the focused item; Delete/Backspace removes it. Key handlers sit on
-//! the control's element, so the caller must give that element keyboard focus.
+//! event enum; the caller owns state, applies the event and re-renders. Keyboard: Enter or Space activates; Up/Down move focus in a
+//! list; Shift+Up/Down move the focused item; Delete/Backspace removes it. GPUI delivers keyboard clicks on focused controls.
 
 use std::rc::Rc;
 
@@ -16,7 +14,7 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 
-use super::widgets::{disclosure, hsla, menu_card, toggle};
+use super::widgets::{checkbox, disclosure, hsla, menu_card};
 use crate::state::settings_controls::{
     CheckboxState, DropdownOtherState, NumberState, OrderedListState, Unit,
 };
@@ -33,9 +31,9 @@ fn sink<E: 'static>(f: impl Fn(E, &mut Window, &mut App) + 'static) -> Sink<E> {
 // Pure logic: events, key mapping, labels.
 // ---------------------------------------------------------------------------------------------
 
-/// True for the keys that activate a control: Enter and Space.
-pub fn is_activate_key(key: &str) -> bool {
-    matches!(key, "enter" | "space")
+/// A saved choice remains removable when it disappears from the catalog.
+fn checkbox_enabled(available: bool, checked: bool) -> bool {
+    available || checked
 }
 
 /// A switch was flipped.
@@ -141,15 +139,11 @@ fn activatable<E: Clone + 'static>(
     event: E,
     on_event: &Sink<E>,
 ) -> Stateful<Div> {
-    let key_sink = on_event.clone();
-    let key_event = event.clone();
+    // GPUI converts Enter and Space to a click on focusable elements.
     let click = on_event.clone();
-    el.on_key_down(move |key: &KeyDownEvent, window, cx| {
-        if is_activate_key(&key.keystroke.key) {
-            key_sink(key_event.clone(), window, cx);
-        }
-    })
-    .on_click(move |_: &ClickEvent, window, cx| click(event.clone(), window, cx))
+    el.focusable()
+        .tab_stop(true)
+        .on_click(move |_: &ClickEvent, window, cx| click(event.clone(), window, cx))
 }
 
 /// A small square glyph button (the steppers and the list's up, down and remove).
@@ -168,13 +162,15 @@ fn icon_button(
         .items_center()
         .justify_center()
         .size(px(s.button + s.small))
-        .rounded(px(theme.radii.button))
+        .rounded(px(theme.radii.input))
         .border_1()
         .border_color(hsla(c.line))
-        .text_size(px(s.text_label))
+        .text_size(px(13.))
         .text_color(hsla(if enabled { c.text } else { c.faint }))
         .when(enabled, |el| {
-            el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+            el.focus_visible(|style| style.border_color(hsla(c.accent_2)))
+                .cursor_pointer()
+                .hover(|style| style.bg(hsla(c.hover)))
         })
         .child(glyph)
 }
@@ -189,38 +185,22 @@ fn text_box(theme: &Theme, id: impl Into<ElementId>, text: &str, editing: bool) 
         .px(px(s.pad_small))
         .flex()
         .items_center()
-        .rounded(px(theme.radii.button))
+        .rounded(px(theme.radii.input))
         .border_1()
-        .border_color(hsla(if editing { c.accent } else { c.line }))
+        .border_color(hsla(if editing { c.accent_2 } else { c.line }))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.border_color(hsla(c.accent_2)))
         .cursor_text()
         .overflow_hidden()
         .whitespace_nowrap()
-        .text_size(px(s.text_label))
+        .text_size(px(13.))
         .text_color(hsla(if text.is_empty() { c.faint } else { c.text }))
         .child(if text.is_empty() {
             "(empty)".to_string()
         } else {
             text.to_string()
         })
-}
-
-/// A checkbox square, filled with the accent and a tick when `checked`.
-fn check_box(theme: &Theme, checked: bool) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(s.button * 0.6))
-        .rounded(px(theme.radii.button * 0.5))
-        .border_1()
-        .border_color(hsla(if checked { c.accent_2 } else { c.line }))
-        .bg(hsla(if checked { c.accent } else { c.raised }))
-        .text_size(px(s.text_small))
-        .text_color(hsla(c.button_text))
-        .when(checked, |el| el.child("✓"))
 }
 
 /// One row of a dropdown menu around `content`, filled and ticked when selected.
@@ -240,7 +220,7 @@ pub(super) fn menu_row(
         .gap(px(s.icon_gap))
         .px(px(9.))
         .py(px(6.))
-        .rounded(px(theme.radii.button))
+        .rounded(px(theme.radii.input))
         .cursor_pointer()
         .text_size(px(13.))
         .map(|el| {
@@ -259,14 +239,18 @@ pub(super) fn menu_row(
 // The controls.
 // ---------------------------------------------------------------------------------------------
 
-/// A switch for a bool. Click, Enter or Space reports `SwitchEvent::Toggled`.
+/// A checkbox for a bool. Click, Enter or Space reports `SwitchEvent::Toggled`.
 pub fn switch_control(
     theme: &Theme,
     id: impl Into<ElementId>,
     on: bool,
     on_event: impl Fn(SwitchEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    activatable(toggle(theme, id, on), SwitchEvent::Toggled, &sink(on_event))
+    activatable(
+        checkbox(theme, id, on, true),
+        SwitchEvent::Toggled,
+        &sink(on_event),
+    )
 }
 
 /// A collapsible group header: an arrow, the title and an optional `(on of all)` count. Click,
@@ -288,10 +272,11 @@ pub fn group_header(
         .gap(px(s.icon_gap))
         .py(px(s.tiny))
         .cursor_pointer()
-        .text_size(px(s.text_label))
+        .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(c.text))
         .hover(|style| style.text_color(hsla(c.accent_2)))
+        .focus_visible(|style| style.bg(hsla(c.wash)))
         .child(disclosure(theme, expanded))
         .child(group_title(title, selected));
     activatable(header, GroupEvent::Toggled, &sink(on_event))
@@ -329,14 +314,15 @@ pub fn dropdown_other(
         .items_center()
         .justify_between()
         .gap(px(s.icon_gap))
-        .rounded(px(theme.radii.button))
+        .rounded(px(theme.radii.input))
         .border_1()
-        .border_color(hsla(if open { c.accent } else { c.line }))
+        .border_color(hsla(if open { c.accent_2 } else { c.line }))
         .bg(hsla(c.raised))
         .cursor_pointer()
         .text_size(px(13.))
         .text_color(hsla(c.text))
         .hover(|style| style.bg(hsla(c.hover)))
+        .focus_visible(|style| style.border_color(hsla(c.accent_2)))
         .child(shown)
         .child(div().text_color(hsla(c.muted)).child("▾"));
     let button = activatable(button, DropdownEvent::ToggleMenu, &on_event);
@@ -411,7 +397,7 @@ pub fn checkbox_group(
     let on = rows.iter().filter(|row| row.checked).count();
     let mut body = div().flex().flex_col().pl(px(s.pad)).gap(px(s.tiny));
     for (index, row) in rows.iter().enumerate() {
-        let enabled = row.available || row.checked;
+        let enabled = checkbox_enabled(row.available, row.checked);
         let label = if row.unknown {
             format!("{} (not listed)", row.label)
         } else {
@@ -423,13 +409,19 @@ pub fn checkbox_group(
             .items_center()
             .gap(px(s.icon_gap))
             .py(px(s.tiny))
-            .text_size(px(s.text_label))
+            .text_size(px(13.))
             .text_color(hsla(if enabled { c.text } else { c.faint }))
-            .child(check_box(theme, row.checked))
+            .child(checkbox(
+                theme,
+                SharedString::from(format!("{id}-box-{index}")),
+                row.checked,
+                enabled,
+            ))
             .child(label);
         body = body.child(if enabled {
             activatable(
-                line.cursor_pointer(),
+                line.cursor_pointer()
+                    .focus_visible(|style| style.bg(hsla(c.wash))),
                 CheckboxEvent::Toggled(index),
                 &on_event,
             )
@@ -483,12 +475,15 @@ pub fn ordered_list(
         let key_sink = on_event.clone();
         let row = div()
             .id(SharedString::from(format!("{id}-item-{index}")))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.border_color(hsla(c.accent_2)))
             .flex()
             .items_center()
             .gap(px(s.icon_gap))
             .px(px(s.pad_small))
             .py(px(s.tiny))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(if focused == Some(index) {
                 c.accent
@@ -515,7 +510,7 @@ pub fn ordered_list(
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(s.text_label))
+                    .text_size(px(13.))
                     .text_color(hsla(c.text))
                     .child(item.clone()),
             )
@@ -594,10 +589,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activate_keys_are_enter_and_space() {
-        assert!(is_activate_key("enter"));
-        assert!(is_activate_key("space"));
-        assert!(!is_activate_key("a"));
+    fn missing_choices_can_only_be_unchecked() {
+        assert!(checkbox_enabled(true, true));
+        assert!(checkbox_enabled(true, false));
+        assert!(checkbox_enabled(false, true));
+        assert!(!checkbox_enabled(false, false));
     }
 
     #[test]

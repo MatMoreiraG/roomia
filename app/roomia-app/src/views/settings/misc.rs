@@ -7,11 +7,8 @@ impl SettingsWindow {
         let c = &theme.colors;
         if self.view.sub == SubTab::AgentRouting && self.room.is_none() {
             return div()
-                .flex_1()
-                .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(hsla(theme.backdrop(c.base)))
                 .child(self.file_header(Page::Room, cx))
                 .child(self.room_picker(cx))
                 .into_any_element();
@@ -23,10 +20,7 @@ impl SettingsWindow {
                 "misc-rows-{}",
                 self.misc_tab.label()
             )))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(s.pad + s.small))
+            .px(px(FILE_PAGE_INSET))
             .py(px(s.pad_small))
             .when(routing, |el| el.flex().flex_col().gap(px(s.small)));
         let data = self.misc_read.as_ref().map(|read| &read.data);
@@ -137,7 +131,7 @@ impl SettingsWindow {
                 if entries.is_empty() {
                     list = list.child(
                         div()
-                            .text_size(px(s.text_label))
+                            .text_size(px(13.))
                             .text_color(hsla(c.muted))
                             .child(words::no_trusted_workspaces()),
                     );
@@ -151,7 +145,7 @@ impl SettingsWindow {
                             .flex()
                             .items_center()
                             .gap(px(s.pad_small))
-                            .py(px(s.pad_small))
+                            .py(px(11.))
                             .border_b_1()
                             .border_color(hsla(c.line_soft))
                             .child(
@@ -166,7 +160,7 @@ impl SettingsWindow {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .font(self.fonts.mono.clone())
-                                    .text_size(px(s.text_label))
+                                    .text_size(px(13.))
                                     .text_color(hsla(c.text))
                                     .tooltip(wrapped_tip(
                                         full.into(),
@@ -206,11 +200,8 @@ impl SettingsWindow {
             _ => None,
         };
         div()
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
-            .bg(hsla(theme.backdrop(c.base)))
             .child(self.file_header(Page::Misc, cx))
             .when_some(command, |el, command| {
                 el.child(
@@ -219,7 +210,7 @@ impl SettingsWindow {
                         .flex()
                         .items_center()
                         .gap(px(s.pad_small))
-                        .px(px(s.pad + s.small))
+                        .px(px(FILE_PAGE_INSET))
                         .pt(px(s.pad_small))
                         .child(div().font(self.fonts.mono.clone()).child(command)),
                 )
