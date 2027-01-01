@@ -504,9 +504,11 @@ fn kept_lines(
             .ok()
             .filter(|record| record.compute_hash().as_ref() == Some(&record.hash))
     };
-    let up_to_head = lines.iter().enumerate().rev().find_map(|(n, line)| {
-        let record = record(line).filter(|record| record.seq <= head_seq)?;
-        Some((n + 1, record))
+    // The first one: a damaged tail can hold an older line again. Record 1 is the first.
+    let mut numbered = lines.iter().zip(1..).filter(|_| head_seq > 0);
+    let up_to_head = numbered.find_map(|(line, n)| {
+        let record = record(line).filter(|record| record.seq == head_seq)?;
+        Some((n, record))
     });
     let (mut kept, mut last) = match up_to_head {
         Some((kept, record)) => (kept, Some(record)),
@@ -598,6 +600,43 @@ mod tests {
         let report = verify(dir, "hello").unwrap();
         assert!(report.is_intact(), "{}", report.summary());
         assert_eq!((report.records, report.notes.len()), (4, 0));
+    }
+
+    #[test]
+    fn an_older_line_in_a_damaged_tail_is_cut_off() {
+        for records in [0, 2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let mut writer = open(dir);
+            write(&mut writer, records);
+            writer.close().unwrap();
+            let current = current_path(dir, "hello");
+            let mut log = fs::read_to_string(&current).unwrap();
+            let mut stale: Record = match log.lines().last() {
+                Some(line) => serde_json::from_str(line).unwrap(),
+                // Not one that any writer makes, but its hash is right.
+                None => {
+                    let other = tempfile::tempdir().unwrap();
+                    let mut writer = open(other.path());
+                    write(&mut writer, 1);
+                    writer.close().unwrap();
+                    let line = fs::read(current_path(other.path(), "hello")).unwrap();
+                    serde_json::from_slice(&line).unwrap()
+                }
+            };
+            if records == 0 {
+                stale.seq = 0;
+                stale.hash = stale.compute_hash().unwrap();
+            }
+            log.push_str(&stale.to_line());
+            fs::write(&current, log).unwrap();
+            assert!(verify(dir, "hello").unwrap().is_intact());
+            let mut writer = open(dir);
+            write(&mut writer, 1);
+            writer.close().unwrap();
+            let report = verify(dir, "hello").unwrap();
+            assert!(report.is_intact(), "{}", report.summary());
+        }
     }
 
     #[test]
