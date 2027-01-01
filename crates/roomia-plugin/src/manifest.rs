@@ -21,6 +21,10 @@ pub const FILE_NAME: &str = "manifest.toml";
 pub const MAX_BYTES: usize = 64 * 1024;
 
 /// The only target a plugin is built for.
+/// Longest name of a plugin or an author.
+const MAX_NAME_CHARS: usize = 64;
+const MAX_AUTHORS: usize = 16;
+const PLAIN: &str = "Use no control or text direction characters.";
 const TARGET: &str = "wasm32-unknown-unknown";
 /// Accepted by earlier Roomia versions although the runtime never offered WASI.
 const WASI_TARGET: &str = "wasm32-wasip2";
@@ -336,12 +340,20 @@ impl Manifest {
                 }
             }
         });
+        let previous = root.previous;
         Self {
             schema: root.number("schema", true, 1, 1).unwrap_or_default(),
             id: root.string("id", true, valid_id).unwrap_or_default(),
             origin: LEGACY_ORIGIN.into(),
-            name: root.string("name", true, nonempty).unwrap_or_default(),
-            version: root.string("version", true, semver).unwrap_or_default(),
+            name: root
+                .string("name", true, |value| short(value, previous))
+                .unwrap_or_default(),
+            version: root
+                .string("version", true, |value| {
+                    semver(value)?;
+                    short(value, previous)
+                })
+                .unwrap_or_default(),
             kind: kind.unwrap_or_default(),
             description: root
                 .string("description", true, |value| {
@@ -349,7 +361,13 @@ impl Manifest {
                     rule(value.chars().count() <= 160, "Use at most 160 characters.")
                 })
                 .unwrap_or_default(),
-            authors: root.list("authors", false, false, nonempty),
+            authors: {
+                let authors = root.list("authors", false, false, |value| short(value, previous));
+                if !previous && authors.len() > MAX_AUTHORS {
+                    root.issue("authors", "is too long", "List at most 16 authors.");
+                }
+                authors
+            },
             code_license: root
                 .string("code_license", true, |value| {
                     rule(
@@ -441,12 +459,18 @@ impl Permissions {
         let dangerous = fields.list("dangerous", false, false, |name| {
             permission(name, DANGEROUS, COMMON)
         });
+        let previous = fields.previous;
         Self {
             net: fields.scoped("net", has(&dangerous, "net"), |scope| Net {
                 hosts: scope.list("hosts", true, true, |host| {
                     rule(
                         parse_host_entry(host).is_some(),
                         "Use a hostname with an optional :port, without a URL, IP address or wildcard.",
+                    )?;
+                    // Two scripts can have letters that look the same.
+                    rule(
+                        previous || host.is_ascii(),
+                        "Use the ASCII form of the hostname, which starts with xn--.",
                     )
                 }),
                 requests_per_minute: scope
@@ -595,6 +619,28 @@ fn rule(valid: bool, suggestion: &str) -> Rule {
 
 fn nonempty(value: &str) -> Rule {
     rule(!value.trim().is_empty(), "Use a non-empty string.")
+}
+
+/// A name shown to the user when they decide. A longer one could push the question out of sight.
+fn short(value: &str, previous: bool) -> Rule {
+    nonempty(value)?;
+    rule(
+        previous || value.chars().count() <= MAX_NAME_CHARS,
+        "Use at most 64 characters.",
+    )
+}
+
+/// Whether `c` is a control, line separator or text direction character. Text with one can hide or
+/// reorder what is shown around it.
+pub fn redraws(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    ) || c.is_control()
 }
 
 fn one_of(value: &str, allowed: &[&str]) -> Rule {
@@ -747,6 +793,7 @@ pub(crate) fn is_hex(value: &str, length: usize) -> bool {
 
 pub(crate) fn valid_source(value: &str) -> bool {
     value.starts_with("https://")
+        && !value.chars().any(redraws)
         && parse_url(value).is_some_and(|url| {
             url.host().is_some()
                 && !url.path().trim_matches('/').is_empty()
@@ -874,6 +921,8 @@ impl<'a, 'p> Fields<'a, 'p> {
         };
         if value.contains(['\r', '\n']) {
             self.issue(key, "must be one line", "Remove the line breaks.");
+        } else if !self.previous && value.chars().any(redraws) {
+            self.issue(key, &format!("has an invalid value {value:?}"), PLAIN);
         } else if let Err(suggestion) = check(value) {
             self.issue(key, &format!("has an invalid value {value:?}"), suggestion);
         }
@@ -949,12 +998,8 @@ impl<'a, 'p> Fields<'a, 'p> {
                 }
                 continue;
             }
-            if value.chars().any(char::is_control) {
-                self.issue_at(
-                    at,
-                    format!("{path} contains a control character"),
-                    "Use a single-line entry.",
-                );
+            if value.chars().any(char::is_control) || !self.previous && value.chars().any(redraws) {
+                self.issue_at(at, format!("{path} has an invalid entry {value:?}"), PLAIN);
             } else if let Err(suggestion) = check(value) {
                 let reason = if NEVER.contains(&value)
                     && matches!(

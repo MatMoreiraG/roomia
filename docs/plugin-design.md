@@ -255,9 +255,12 @@ no `secrets` permission, `[secrets]` table, `secrets` interface or `roomia plugi
   deleted. The user can delete them with the OS keyring tool.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
-(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
-`roomia languages approve`, every command that grants refuses to run with `ROOMIA_ROLE` set or
-without a terminal.
+(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Every command
+that installs, grants or revokes, and each question in the terminal, needs a person: it is refused in
+a called job, in a leader's session and in a terminal that an agent or a script opened, as
+`roomia approvals` is. `plugin remove --yes` needs no terminal, but is refused in a job and in a
+leader's session. This stops mistakes and prompt injection, not a program that hides where it comes
+from; the sandbox is there for that.
 
 ## 4. Host API
 
@@ -573,11 +576,11 @@ The file may be at most 64 KiB.
 |---|---|---|
 | `schema` | yes | manifest format version, `1` |
 | `id` | yes | lowercase letters, digits, `-`; starts with a letter; at most 40 chars; unique in the index |
-| `name` | yes | display name |
+| `name` | yes | display name, at most 64 characters, no control or text direction characters |
 | `version` | yes | SemVer |
 | `kind` | yes | `plugin` or `connector` |
-| `description` | yes | one line, at most 160 chars |
-| `authors` | no | list of names |
+| `description` | yes | one line, at most 160 chars, no text direction characters |
+| `authors` | no | list of names, with the limits of `name` |
 | `code_license` | yes | SPDX expression of the plugin's code |
 | `homepage` | no | URL |
 | `source` | yes for marketplace | https git URL of the source |
@@ -735,6 +738,35 @@ Writes are buffered and flushed with `fsync` at most once per second. A crash ca
 second of records. At the next start the broker notices the unclean exit and writes a `load`
 record saying so; `verify` then reports a short tail as "lost in crash", not as tampering.
 
+Time: the broker does not take the PC's clock for granted. It writes a `load` record `log.clock`
+with result `untrusted-time`, the time it expected and the time it found, when
+
+- a record would be more than 2 seconds older than the newest one before it, also from an earlier
+  session, or
+- during a session, the clock and the time since the PC booted, sleep included, went apart by more
+  than a minute plus 43 seconds a day (`clock.rs`).
+
+The limits leave room for a clock that is read to the second when the PC wakes and for one that runs
+at a slightly wrong speed. A larger correction by network time does leave a record, and harms nothing.
+One jump gives one record: the next check starts from the new time. The record is part of the chain,
+and logs without one verify as before.
+
+A plugin with a jump is flagged by the file `ID.clock`. `plugin list` and `plugin run` then warn that
+some times may be wrong and name harmless causes, such as a corrected clock or a flat clock battery.
+The flag blocks nothing. `log accept-time ID`, from a person at a terminal, takes the flag away and
+leaves the records, which `verify` lists as a note. The app does not show the flag yet.
+
+What the time check does not see:
+
+- a clock that was wrong before the first record and stays consistent;
+- a clock set while the plugin does not run, unless the next record is older than the last one;
+- a clock that was set and put back between two records;
+- steps below the limits, which can add up over many sessions;
+- on WSL, whatever only the time since boot would show: it stops there while Windows sleeps, so only
+  the first check runs. Another virtual machine that was paused can show a jump that nobody made.
+
+The file `ID.clock` is only a reminder: who deletes it silences the warning, not the records.
+
 Frames: step 2 renders up to 60 frames a second. One record per frame would be 216,000 records an
 hour. The plan is one `export` record per surface per second with the frame count and a SHA-256
 over the concatenated frame digests (open question 3).
@@ -745,6 +777,7 @@ Commands:
 roomia plugin log show ID [--since TIME] [--call net.fetch] [--json]
 roomia plugin log verify [ID | --all]
 roomia plugin log export ID FILE
+roomia plugin log accept-time ID
 ```
 
 `verify` walks every segment, recomputes every hash, checks `seq` has no gaps, checks the last
@@ -756,8 +789,9 @@ one and exits 1 when any is broken. `export` writes the log into a new file, bro
 then prints and exits as `verify` does.
 
 What it does not stop: a program running as the user can rewrite the whole log, the head and the
-anchors together. That matches the README's own limit for the role sandbox. Signing heads with a
-key held in the keyring would raise the bar a little; it is left out of step 0.
+anchors together, and the marks of clock jumps go with it. That matches the README's own limit for the
+role sandbox. Signing heads with a key held in the keyring would raise the bar a little; it is left
+out of step 0.
 
 ## 8. Marketplace
 
@@ -1060,7 +1094,14 @@ The security review gate, before each next step opens:
   CPU hours per target, with no open crash.
 - A source review of the step's code by someone who did not write it (a different agent account
   at minimum, a person for steps that add a dangerous capability).
-- `roomia plugin log verify --all` clean after a week of real use by the owner.
+- `roomia plugin log verify --all` clean after a week of real use by the owner. For step 0 a
+  simulated week stands in for it (`crates/roomia-plugin-log/src/week.rs`): a real process writes
+  a plugin's log at the times of seven days of jobs and restarts, is killed in the middle of
+  writes, comes back and changes version. The log must verify, and one changed record must be
+  named. The repository holds an invented week, which describes the format. The owner runs it on
+  the times of the real room, in a file that stays on the owner's machine and is named by its full
+  path. A test that is interrupted leaves those times in the system's temporary folder.
+  `ROOMIA_PLUGIN_TIMELINE=FILE cargo test -p roomia-plugin-log --lib week -- --nocapture`.
 - Every finding fixed or accepted by the owner in writing.
 - The record goes in `docs/plugins/reviews/step-N.md`. There is no step switch in the code yet. It
   arrives with the first held capability (`notes`, `jobs` or `files`), which the runtime does not

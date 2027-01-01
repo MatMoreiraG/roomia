@@ -132,7 +132,15 @@ impl Merged {
 
 impl SessionLog {
     pub(crate) fn open(dir: &Path, plugin: Plugin) -> Result<Self> {
-        let writer = Writer::open(dir, plugin, Utc::now(), Options::default())?;
+        let writer = Writer::open(
+            dir,
+            plugin,
+            Utc::now(),
+            Options {
+                uptime: roomia_core::platform::os::crash::uptime,
+                ..Options::default()
+            },
+        )?;
         let mut log = Self {
             writer,
             dir: dir.to_owned(),
@@ -158,6 +166,13 @@ impl SessionLog {
         Ok(())
     }
 
+    /// Have every record on disk before a wait that can take long.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let _wait = BrokerWait::start();
+        self.writer.flush()?;
+        Ok(())
+    }
+
     /// Record a call or an export, on its own or, over the rate, together with others.
     pub(crate) fn call(&mut self, entry: Entry) -> Result<()> {
         self.call_at(entry, Instant::now())
@@ -165,7 +180,8 @@ impl SessionLog {
 
     fn call_at(&mut self, entry: Entry, now: Instant) -> Result<()> {
         let _wait = BrokerWait::start();
-        self.end_merge(now)?;
+        // The call already had its effect, so it is recorded also when the one before failed.
+        let ended = self.end_merge(now);
         if self.merged.is_none() && self.budget.take(now) {
             self.writer.append(entry)?;
         } else {
@@ -173,7 +189,7 @@ impl SessionLog {
                 .get_or_insert_with(|| Merged::new(now))
                 .add(entry);
         }
-        Ok(())
+        ended
     }
 
     fn end_merge(&mut self, now: Instant) -> Result<()> {
@@ -313,6 +329,30 @@ mod tests {
         assert_eq!(merged[0].args, "guest.on-event=1 storage.set=51");
         assert_eq!(merged[0].result, "failed: storage.set=1");
         assert_eq!(merged[0].bytes_in, 51);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_is_recorded_also_when_the_one_before_could_not_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path(), "hello");
+        let start = Instant::now();
+        for _ in 0..=CALL_BURST {
+            log.call_at(Entry::new(Kind::Call, "timer.set"), start)
+                .unwrap();
+        }
+        log.writer.flush().unwrap();
+        // The next head cannot replace a directory. The writer writes by itself after a second.
+        let head = roomia_plugin_log::head_path(dir.path(), "hello");
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir_all(head.join("x")).unwrap();
+        thread::sleep(MERGE_WINDOW + Duration::from_millis(100));
+        let last = Entry::new(Kind::Call, "timer.clear");
+        assert!(log.call_at(last, start + CALL_INTERVAL).is_err());
+        std::fs::remove_dir_all(&head).unwrap();
+        log.close().unwrap();
+        assert_eq!(calls(dir.path(), MERGED_CALLS)[0].args, "timer.set=1");
+        assert_eq!(calls(dir.path(), "timer.clear").len(), 1);
     }
 
     #[test]

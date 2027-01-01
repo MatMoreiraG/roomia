@@ -464,6 +464,12 @@ pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
 
 // ---- crash ----
 
+pub(crate) fn uptime() -> Option<std::time::Duration> {
+    // SAFETY: the call takes nothing and cannot fail. It counts sleep and hibernation.
+    let millis = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    Some(std::time::Duration::from_millis(millis))
+}
+
 /// The boot identifier: the System process's creation time as 16 hex digits. The kernel
 /// stores it once per boot, so setting the clock does not move it, unlike a boot time worked
 /// out from the uptime.

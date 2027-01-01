@@ -11,7 +11,7 @@ use crate::files::{
     split_lines,
 };
 use crate::record::{Record, genesis, hex_decode32};
-use crate::writer::{RECOVER_CALL, UNCLEAN_EXIT};
+use crate::writer::{CLOCK_CALL, RECOVER_CALL, UNCLEAN_EXIT, UNTRUSTED_TIME};
 
 /// Why a seq (or an anchor) is bad.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +97,8 @@ pub enum Note {
     TornTail { after_seq: u64, bytes: u64 },
     /// A `load` record reports an unclean exit before it; records buffered then were lost.
     UncleanExit { seq: u64 },
+    /// The clock jumped just before record `seq`, so times near it may be wrong.
+    UntrustedTime { seq: u64, jump: String },
     /// The head is behind the last record (a crash between the write and the head update).
     HeadBehind { head_seq: u64, last_seq: u64 },
     /// A torn line at the end of `anchors.jsonl`.
@@ -116,6 +118,13 @@ impl fmt::Display for Note {
                 write!(
                     f,
                     "lost in crash: seq {seq} reports an unclean exit before it"
+                )
+            }
+            Note::UntrustedTime { seq, jump } => {
+                write!(
+                    f,
+                    "untrusted time: the clock jumped at seq {seq} ({jump}); a corrected clock or \
+                     a flat clock battery can cause this"
                 )
             }
             Note::HeadBehind { head_seq, last_seq } => {
@@ -264,6 +273,10 @@ impl<'a> Walker<'a> {
         if record.call == RECOVER_CALL && record.result == UNCLEAN_EXIT {
             self.notes.push(Note::UncleanExit { seq });
         }
+        if record.call == CLOCK_CALL && record.result == UNTRUSTED_TIME {
+            let jump = record.args;
+            self.notes.push(Note::UntrustedTime { seq, jump });
+        }
         self.prev = record.hash;
         Ok(())
     }
@@ -321,10 +334,22 @@ fn check(
     let mut torn_tail = 0u64;
     for (i, (seg, bytes)) in segs.iter().enumerate() {
         let (lines, torn) = split_lines(bytes);
+        let mut good = 0;
         for line in lines {
             if let Err((seq, reason)) = walker.line(line) {
+                // The head is written last, so a power cut can damage what comes after it. The
+                // writer takes it for that too.
+                let after_head = matches!(&head, HeadState::Present(head) if head.seq < seq);
+                if after_head && i + 1 == segs.len() {
+                    torn_tail = (bytes.len() - good) as u64;
+                    break;
+                }
                 return report(id, paths(), &walker, Status::Broken { seq, reason });
             }
+            good += line.len() + 1;
+        }
+        if torn_tail > 0 {
+            break;
         }
         if !torn.is_empty() {
             if i + 1 == segs.len() {
