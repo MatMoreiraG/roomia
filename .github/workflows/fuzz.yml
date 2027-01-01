@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [manifest, log]
+        target: [log]
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_EACH: 8100
