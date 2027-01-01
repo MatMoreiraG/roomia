@@ -105,11 +105,12 @@ impl ProjectView {
                             view.remember_scroll();
                             let scroll = view.listing.scroll();
                             view.listing.refresh(&read.index);
+                            view.sync_rows();
                             if scroll != view.listing.scroll() {
-                                view.scroll.scroll_to_item_strict(
-                                    view.listing.scroll(),
-                                    ScrollStrategy::Top,
-                                );
+                                view.scroll.scroll_to(ListOffset {
+                                    item_ix: view.listing.scroll(),
+                                    offset_in_item: px(0.),
+                                });
                             }
                         }
                         view.read = Some(read);
@@ -385,13 +386,7 @@ impl ProjectView {
             return;
         }
         // Only the folders of the rows on screen, one walk at a time.
-        let (top, page) = {
-            let scroll = self.scroll.0.borrow();
-            let row = px(self.list_row_height());
-            let top = -scroll.base_handle.offset().y / row;
-            let page = scroll.base_handle.bounds().size.height / row;
-            (top.max(0.) as usize, page.max(0.) as usize)
-        };
+        let (top, page) = self.visible_rows();
         let Some(dir) = self
             .listing
             .rows()

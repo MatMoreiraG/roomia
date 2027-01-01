@@ -1266,7 +1266,7 @@ impl RoomiaApp {
             PickLabel::Headline,
         );
         if only_default {
-            return div().max_w_full().min_w_0().child(trigger);
+            return div().w_full().min_w_0().child(trigger);
         }
 
         let menu = open.then(|| {
@@ -1391,8 +1391,9 @@ impl RoomiaApp {
             (card, navigation)
         });
 
+        // The column aligns its children to the start, so the model asks for the whole width.
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Model), trigger, menu, cx)
-            .max_w_full()
+            .w_full()
             .min_w_0()
     }
 
@@ -2287,11 +2288,12 @@ fn seat_pick(
 ) -> Stateful<Div> {
     let c = &theme.colors;
     let text = div().whitespace_nowrap().child(label.to_owned());
-    // A name never shrinks: in a column as wide as its content, an ellipsis left only "...".
-    let text = if style == PickLabel::Name {
-        text.flex_none()
-    } else {
+    // Only the model, which has the whole column, may shrink: in a box as wide as its content,
+    // an ellipsis cuts a label that has room.
+    let text = if style == PickLabel::Headline {
         text.min_w_0().overflow_hidden().text_ellipsis()
+    } else {
+        text.flex_none()
     };
     div()
         .id(id.clone())
@@ -2302,7 +2304,8 @@ fn seat_pick(
         .px(px(5.0))
         .py(px(2.0))
         .mx(px(-5.0))
-        .when(style != PickLabel::Name, |el| el.max_w_full().min_w_0())
+        // No width cap: the stretched box takes back what the negative margins remove.
+        .when(style == PickLabel::Headline, |el| el.min_w_0())
         .rounded(px(theme.radii.button))
         .when(style == PickLabel::Headline, |el| {
             el.text_size(px(16.0))
