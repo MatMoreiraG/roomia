@@ -425,6 +425,7 @@ impl RoomiaApp {
         let frost = Rc::new(Frost {
             card: Default::default(),
             hint: Default::default(),
+            info: Default::default(),
             base: c.base,
             cache: self.graph_scene.nav.frost.clone(),
         });
@@ -561,6 +562,7 @@ impl RoomiaApp {
                         .child(text),
                 )
             });
+        let info_bounds = frost.clone();
         let card = selected
             .filter(|_| !flat)
             .and_then(|node| self.graph_card(node, frost, cx));
@@ -619,6 +621,15 @@ impl RoomiaApp {
                     .mt(px(5.))
                     .text_size(px(12.))
                     .child(words::visible_count(&visible_total, &vault_total)),
+            )
+            .child(
+                // Prepaint runs before the graph paints, so its labels see these bounds.
+                canvas(
+                    move |bounds, _, _| info_bounds.info.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             );
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),

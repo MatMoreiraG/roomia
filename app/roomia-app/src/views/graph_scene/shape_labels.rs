@@ -48,6 +48,7 @@ impl Callouts {
         width: f32,
         occupied: &[Hit],
         card: Option<Vec2>,
+        info: Option<[f32; 4]>,
     ) -> Option<[f32; 4]> {
         let camera = &self.camera;
         let [w, h] = camera.viewport;
@@ -74,6 +75,9 @@ impl Callouts {
                 || top > h - 36.
                 || right > w - 52.
                 || card.is_some_and(|[l, b]| right > l - 8. && top < b + 5.)
+                || info.is_some_and(|[l, t, r, b]| {
+                    left < r + 6. && right > l - 6. && top < b + 6. && top + 24. > t - 6.
+                })
                 || occupied.iter().any(|&([l, t, r, _], _)| {
                     left < r + 6. && right > l - 6. && (top - t).abs() < 29.
                 })
@@ -180,15 +184,33 @@ mod tests {
         let calls = Callouts::new(camera);
         let mut placed = Vec::new();
         for expected in [-37., 16., -72., 51., 86.] {
-            let rect = calls.place([600., 400.], true, 80., &placed, None).unwrap();
+            let rect = calls
+                .place([600., 400.], true, 80., &placed, None, None)
+                .unwrap();
             assert_eq!(rect[1], 400. + expected);
             placed.push((rect, LabelTarget::Region(0)));
         }
         assert!(
             calls
-                .place([600., 400.], true, 80., &placed, None)
+                .place([600., 400.], true, 80., &placed, None, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn labels_keep_clear_of_the_information_block() {
+        let calls = Callouts::new(camera(GraphShape::Galaxy));
+        let info = Some([21., 21., 121., 59.]);
+        let top = |y, info| {
+            calls
+                .place([200., y], true, 80., &[], None, info)
+                .unwrap()[1]
+        };
+        assert_eq!(top(60., None), 23.);
+        assert_eq!(top(60., info), 76.);
+        // 6px below the block is free; 5px is not.
+        assert_eq!(top(102., info), 65.);
+        assert_eq!(top(101., info), 117.);
     }
 
     #[test]
@@ -196,11 +218,13 @@ mod tests {
         let calls = Callouts::new(camera(GraphShape::Galaxy));
         assert!(
             calls
-                .place([1100., 100.], true, 80., &[], Some([836., 300.]))
+                .place([1100., 100.], true, 80., &[], Some([836., 300.]), None)
                 .is_none()
         );
         assert_eq!(
-            calls.place([1100., 100.], true, 80., &[], None).unwrap()[2],
+            calls
+                .place([1100., 100.], true, 80., &[], None, None)
+                .unwrap()[2],
             1140.
         );
     }

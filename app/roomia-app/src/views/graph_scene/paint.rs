@@ -239,13 +239,21 @@ pub(in crate::views) fn paint_scene(
                     f32::from(b.bottom() - origin.y),
                 ]
             });
+            let info = frost.info.get().map(|b| {
+                [
+                    f32::from(b.origin.x - origin.x),
+                    f32::from(b.origin.y - origin.y),
+                    f32::from(b.right() - origin.x),
+                    f32::from(b.bottom() - origin.y),
+                ]
+            });
             let mut hits = calls.hits.borrow_mut();
             hits.clear();
             for (label, &(target, tint)) in scene.labels.iter().zip(&calls.targets) {
                 let line = label_line(label, true, window);
                 let width = f32::from(line.width()) + 16.;
                 let Some(rect @ [left, top, right, _]) =
-                    calls.place(label.at, label.bold, width, &hits, card)
+                    calls.place(label.at, label.bold, width, &hits, card, info)
                 else {
                     continue;
                 };
@@ -690,6 +698,8 @@ pub(in crate::views) struct Frost {
     pub cache: Rc<FrostCache>,
     pub card: std::cell::Cell<Option<Bounds<Pixels>>>,
     pub hint: std::cell::Cell<Option<Bounds<Pixels>>>,
+    /// The section information's measured bounds, which labels keep clear of. No glass.
+    pub info: std::cell::Cell<Option<Bounds<Pixels>>>,
     pub base: Color,
 }
 
