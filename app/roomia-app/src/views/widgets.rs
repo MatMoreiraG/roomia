@@ -18,7 +18,7 @@ use gpui::{
     IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
     PathBuilder, PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled,
     Window, WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder, px, relative,
+    multi_stop_linear_gradient, point, prelude::FluentBuilder, px, relative,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -572,23 +572,21 @@ pub fn tint_dot(theme: &Theme, tint: Color, filled: bool) -> Div {
         .when(!filled, |el| el.border_1().border_color(hsla(tint)))
 }
 
-/// A three-stop wash: GPUI gradients take two stops, so the card is split at the middle stop.
+/// A top-to-bottom wash with three stops, the second one at `middle` of the height.
 fn wash(tint: Color, stops: [f32; 3], middle: f32) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .child(div().flex_none().h(relative(middle)).bg(linear_gradient(
-            180.,
+    let whole = gpui::Bounds {
+        origin: point(0., 0.),
+        size: gpui::size(1., 1.),
+    };
+    div().absolute().inset_0().bg(multi_stop_linear_gradient(
+        180.,
+        whole,
+        [
             linear_color_stop(hsla(tint.alpha(stops[0])), 0.),
-            linear_color_stop(hsla(tint.alpha(stops[1])), 1.),
-        )))
-        .child(div().flex_1().bg(linear_gradient(
-            180.,
-            linear_color_stop(hsla(tint.alpha(stops[1])), 0.),
-            linear_color_stop(hsla(tint.alpha(stops[2])), 1.),
-        )))
+            linear_color_stop(hsla(tint.alpha(stops[1])), middle),
+        ],
+        [linear_color_stop(hsla(tint.alpha(stops[2])), 1.)],
+    ))
 }
 
 pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoElement) -> Div {

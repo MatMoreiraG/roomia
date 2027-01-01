@@ -1,4 +1,4 @@
-use gpui::{Bounds, linear_color_stop, linear_gradient};
+use gpui::{Bounds, linear_color_stop, linear_gradient, multi_stop_linear_gradient};
 
 use super::*;
 use crate::state::chair_dock::{self, DockKey, Seat};
@@ -304,25 +304,28 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
         );
     }
     let (purple, cyan) = (motion::purple(c), motion::cyan(c));
-    let stops = [
-        purple.fade(0.0),
-        purple,
-        cyan,
-        c.accent_3,
-        c.accent_2,
-        c.accent_2.fade(0.0),
-    ];
-    let segment = width * stretch / (stops.len() - 1) as f32;
-    for (index, pair) in stops.windows(2).enumerate() {
-        window.paint_quad(fill(
-            rect(left + segment * index as f32, y, segment, 2.0),
-            linear_gradient(
-                90.0,
-                linear_color_stop(hsla(pair[0].fade(fade)), 0.0),
-                linear_color_stop(hsla(pair[1].fade(fade)), 1.0),
-            ),
-        ));
-    }
+    let stop = |color: crate::theme::Color, at| linear_color_stop(hsla(color.fade(fade)), at);
+    let rainbow = multi_stop_linear_gradient(
+        90.0,
+        Bounds {
+            origin: point(0.0, 0.0),
+            size: size(1.0, 1.0),
+        },
+        [stop(purple.fade(0.0), 0.0), stop(purple, 0.2)],
+        [
+            stop(cyan, 0.4),
+            stop(c.accent_3, 0.6),
+            stop(c.accent_2, 0.8),
+            stop(c.accent_2.fade(0.0), 1.0),
+        ],
+    );
+    window.paint_multi_stop_gradient(
+        fill(
+            rect(left, y, width * stretch, 2.0),
+            gpui::Background::default(),
+        ),
+        &rainbow,
+    );
     // The rays go down as the dock rises and up as it lowers.
     let direction = if lift.opening { 1.0 } else { -1.0 };
     let rays = if lift.style == Effect::Prism { 38 } else { 19 };

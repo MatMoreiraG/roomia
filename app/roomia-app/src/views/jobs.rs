@@ -97,9 +97,9 @@ fn job_feedback(el: Div, changed: Option<&Instant>, theme: &Theme) -> Div {
     }
 }
 
-/// Five adjacent diagonal paths reproduce the six CSS stops on a 390% wide plane.
+/// The six CSS stops on a 390% wide plane that slides across the box.
 pub(super) fn sweep(theme: &Theme, t: f32) -> Div {
-    use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
+    use gpui::{Bounds, linear_color_stop, multi_stop_linear_gradient, point, size};
     let wash = theme.colors.wash;
     let clear = wash.alpha(0.);
     let cyan = motion::cyan(&theme.colors).alpha(0.26);
@@ -109,53 +109,28 @@ pub(super) fn sweep(theme: &Theme, t: f32) -> Div {
         1. - motion::bezier(motion::EASE_IN_OUT, (t - 0.4) / 0.6)
     };
     let progress = motion::bezier(motion::EASE_IN_OUT, t);
+    let plane = Bounds {
+        origin: point(-2.9 * (1. - progress), 0.),
+        size: size(3.9, 1.),
+    };
+    let stop = |color, at| linear_color_stop(hsla(color), at);
+    // `size_full` gives the element its height when it is laid out as a root.
     div()
         .absolute()
         .inset_0()
-        .overflow_hidden()
+        .size_full()
         .opacity(opacity)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let w = bounds.size.width;
-                    let skew = bounds.size.height * 21_f32.to_radians().tan();
-                    let span = w * 3.9 + skew;
-                    let x = bounds.left() - w * (2.9 * (1. - progress));
-                    let stops = [
-                        (0.29, clear),
-                        (0.40, wash),
-                        (0.47, cyan),
-                        (0.48, clear),
-                        (0.52, wash),
-                        (0.68, clear),
-                    ];
-                    for pair in stops.windows(2) {
-                        let [(a, from), (b, to)] = [pair[0], pair[1]];
-                        let l = x + span * a;
-                        let r = x + span * b;
-                        let mut path = PathBuilder::fill();
-                        path.move_to(point(l, bounds.top()));
-                        path.line_to(point(r, bounds.top()));
-                        path.line_to(point(r - skew, bounds.bottom()));
-                        path.line_to(point(l - skew, bounds.bottom()));
-                        path.close();
-                        if let Ok(path) = path.build() {
-                            let inset = f32::from(skew) / f32::from(r - l + skew * 2.);
-                            window.paint_path(
-                                path,
-                                linear_gradient(
-                                    111.,
-                                    linear_color_stop(hsla(from), inset),
-                                    linear_color_stop(hsla(to), 1. - inset),
-                                ),
-                            );
-                        }
-                    }
-                },
-            )
-            .size_full(),
-        )
+        .bg(multi_stop_linear_gradient(
+            111.,
+            plane,
+            [stop(clear, 0.29), stop(wash, 0.40)],
+            [
+                stop(cyan, 0.47),
+                stop(clear, 0.48),
+                stop(wash, 0.52),
+                stop(clear, 0.68),
+            ],
+        ))
 }
 
 /// Cover the outside of the iris with the tab background. GPUI clips subtrees
