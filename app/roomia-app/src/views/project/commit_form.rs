@@ -47,7 +47,7 @@ use crate::{
 };
 
 /// Minimum height of the multiline commit message box.
-const INPUT_MIN_HEIGHT: f32 = 64.0;
+const INPUT_MIN_HEIGHT: f32 = 85.0;
 /// Maximum height of the multiline commit message box before scrolling.
 const INPUT_MAX_HEIGHT: f32 = 120.0;
 /// Height of the error or warning list before it scrolls.
@@ -493,10 +493,6 @@ impl CommitForm {
             return Some(
                 div()
                     .flex_none()
-                    .px(px(s.pad))
-                    .py(px(s.pad_small))
-                    .border_t_1()
-                    .border_color(hsla(c.line_soft))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.good))
                     .child(notice),
@@ -576,11 +572,7 @@ impl CommitForm {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(s.pad_small))
-                .px(px(s.pad))
-                .py(px(s.pad_small))
-                .border_t_1()
-                .border_color(hsla(c.line_soft))
+                .gap(px(s.gap))
                 .when(conflicts, |el| {
                     el.child(
                         div()
@@ -602,10 +594,10 @@ impl CommitForm {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_between()
                         .gap(px(s.pad_small))
                         .child(ask_btn)
-                        .child(commit_btn),
+                        .child(div().ml_auto().child(commit_btn)),
                 ),
         )
     }
@@ -805,9 +797,9 @@ fn commit_input_box(theme: &Theme, text: &ComposerState, focused: bool) -> State
         .min_h(px(INPUT_MIN_HEIGHT))
         .max_h(px(INPUT_MAX_HEIGHT))
         .overflow_y_scroll()
-        .px(px(s.pad_small))
-        .py(px(s.pad_small))
-        .rounded(px(theme.radii.button))
+        .px(px(10.))
+        .py(px(s.pad))
+        .rounded(px(theme.radii.input))
         .border_1()
         .border_color(hsla(if focused { c.accent } else { c.line }))
         .bg(hsla(c.raised))
