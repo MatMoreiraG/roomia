@@ -703,7 +703,7 @@ impl ProjectCi {
                         div()
                             .flex_none()
                             .text_size(px(s.text))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(result_color(theme, run.result)))
                             .child(result_label(run.result)),
                     ),

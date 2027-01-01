@@ -54,8 +54,11 @@ const CHECK_LINE_HEIGHT: f32 = 20.0;
 const CHECK_GAP: f32 = 8.0;
 /// Maximum height of the checks list: four whole rows, so none is cut at rest.
 const CHECKS_MAX_HEIGHT: f32 = 4.0 * CHECK_LINE_HEIGHT + 3.0 * CHECK_GAP;
-/// Maximum height of the changed-files list above the diff viewport.
-const FILES_LIST_MAX_HEIGHT: f32 = 180.0;
+/// Height of one file in the changed-files list, and the gap between two.
+const FILE_LINE_HEIGHT: f32 = 20.0;
+const FILE_GAP: f32 = 8.0;
+/// Maximum height of the changed-files list above the diff viewport: seven whole rows.
+const FILES_LIST_MAX_HEIGHT: f32 = 7.0 * FILE_LINE_HEIGHT + 6.0 * FILE_GAP;
 /// Maximum height of the PR description/conversation box above review threads.
 const CONVERSATION_MAX_HEIGHT: f32 = 200.0;
 
@@ -1655,6 +1658,7 @@ impl ProjectPrs {
                     .children(check_badge.map(|(label, outcome)| {
                         div()
                             .flex_none()
+                            .text_size(px(s.text))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(check_outcome_color(theme, outcome)))
                             .child(label)
@@ -1777,7 +1781,7 @@ impl ProjectPrs {
                 .max_h(px(FILES_LIST_MAX_HEIGHT))
                 .flex()
                 .flex_col()
-                .gap(px(s.pad_small))
+                .gap(px(FILE_GAP))
                 .children(detail.files.iter().enumerate().map(|(ix, file)| {
                     self.render_file_row(theme, ix, file, selected_file == Some(&file.path), cx)
                 }))
@@ -1806,6 +1810,8 @@ impl ProjectPrs {
             .items_center()
             .gap(px(9.))
             .whitespace_nowrap()
+            .h(px(FILE_LINE_HEIGHT))
+            .line_height(px(FILE_LINE_HEIGHT))
             .text_size(px(s.text))
             .when(selected, |el| super::selected_row(el, theme))
             .child(icon(

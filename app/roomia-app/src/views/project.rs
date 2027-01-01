@@ -15,10 +15,10 @@ use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
     Font, FontWeight, HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem,
-    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, Render, RenderImage, Resource, ScrollStrategy, SharedString, Styled,
-    StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas, div, img, point,
-    prelude::*, px, relative, uniform_list,
+    IntoElement, ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, RenderImage, Resource,
+    ScrollStrategy, SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle,
+    Window, canvas, div, img, list, point, prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -117,6 +117,41 @@ fn detail_box(theme: &Theme) -> Div {
         .gap(px(theme.sizes.pad_small))
 }
 
+fn tree_list(theme: &Theme) -> ListState {
+    // The height hint sizes the rows not measured yet.
+    ListState::new(0, ListAlignment::Top, px(200.))
+        .with_uniform_item_height(px(theme.sizes.project_row_height))
+}
+
+/// Where to scroll so row `ix` shows whole, from `top` (first row and the pixels of it above the
+/// view) in a view `room` high. `None` when it already does, or before the first layout.
+fn nearest_offset(
+    heights: &[f32],
+    top: (usize, f32),
+    ix: usize,
+    room: f32,
+) -> Option<(usize, f32)> {
+    if ix >= heights.len() || room <= 0. {
+        return None;
+    }
+    if ix < top.0 || (ix == top.0 && top.1 > 0.) {
+        return Some((ix, 0.));
+    }
+    let below: f32 = heights[top.0..=ix].iter().sum();
+    if below - top.1 <= room {
+        return None;
+    }
+    // The row's bottom goes to the view's bottom.
+    let mut left = room;
+    for row in (0..=ix).rev() {
+        if heights[row] >= left {
+            return Some((row, heights[row] - left));
+        }
+        left -= heights[row];
+    }
+    Some((0, 0.))
+}
+
 /// What the Project pane takes from the app's settings and hardware level.
 pub(super) struct ProjectConfig {
     pub room: Option<PathBuf>,
@@ -206,7 +241,10 @@ pub(super) struct ProjectView {
     theme: Arc<Theme>,
     listing: ProjectTab,
     read: Option<Result<ProjectRead, String>>,
-    scroll: UniformListScrollHandle,
+    /// The tree's list: its rows differ in height.
+    scroll: ListState,
+    /// The row heights the list was last told about.
+    row_heights: Vec<f32>,
     focus: FocusHandle,
     find_focus: FocusHandle,
     every: Duration,
@@ -274,7 +312,8 @@ impl ProjectView {
             title: String::new(),
             listing: ProjectTab::new(theme.layout.project_blame),
             read: None,
-            scroll: UniformListScrollHandle::new(),
+            scroll: tree_list(&theme),
+            row_heights: Vec::new(),
             focus: cx.focus_handle(),
             find_focus: cx.focus_handle(),
             every: Duration::ZERO,
@@ -386,7 +425,8 @@ impl ProjectView {
             self.source = source;
             self.listing = ProjectTab::new(self.listing.blame_on());
             self.read = None;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll = tree_list(theme);
+            self.row_heights.clear();
             self.watch = None;
             self.drop_file();
             self.preview = ProjectPreview::default();
@@ -549,19 +589,87 @@ impl ProjectView {
         }
     }
 
-    fn list_row_height(&self) -> f32 {
-        // The row, the tree's gap and a folder's top margin: 42px at the default sizes.
-        self.theme.sizes.project_row_height + 3. * self.theme.sizes.tiny
+    /// A row with the space above it. The mockup has the tree's gap between the root's rows only,
+    /// and a margin over every folder.
+    fn row_height(&self, nested: bool, is_dir: bool) -> f32 {
+        let s = &self.theme.sizes;
+        let gap = if nested { 0. } else { s.tiny };
+        let margin = if is_dir { 2. * s.tiny } else { 0. };
+        s.project_row_height + gap + margin
+    }
+
+    /// Tells the list which rows changed height. Rows outside the splice keep their place.
+    fn sync_rows(&mut self) {
+        let heights: Vec<f32> = self
+            .listing
+            .rows()
+            .iter()
+            .map(|row| self.row_height(row.depth > 0, row.child.is_dir))
+            .collect();
+        if heights == self.row_heights {
+            return;
+        }
+        let old = &self.row_heights;
+        let head = heights
+            .iter()
+            .zip(old)
+            .take_while(|(new, old)| new == old)
+            .count();
+        let tail = heights[head..]
+            .iter()
+            .rev()
+            .zip(old[head..].iter().rev())
+            .take_while(|(new, old)| new == old)
+            .count();
+        let top = self.scroll.logical_scroll_top();
+        self.scroll
+            .splice(head..old.len() - tail, heights.len() - tail - head);
+        // At the very top, rows added above the first one show.
+        if top.item_ix == 0 && top.offset_in_item == px(0.) {
+            self.scroll.scroll_to(top);
+        }
+        self.row_heights = heights;
+    }
+
+    /// The first row on screen and how many whole rows fit from it.
+    fn visible_rows(&self) -> (usize, usize) {
+        let top = self.scroll.logical_scroll_top().item_ix;
+        let room = self.scroll.viewport_bounds().size.height;
+        let mut used = px(0.);
+        let page = self
+            .row_heights
+            .iter()
+            .skip(top)
+            .take_while(|height| {
+                used += px(**height);
+                used <= room
+            })
+            .count();
+        (top, page)
+    }
+
+    /// Scrolls the tree as little as it takes to show the whole selected row.
+    fn reveal_selected(&mut self) {
+        self.sync_rows();
+        let top = self.scroll.logical_scroll_top();
+        let to = nearest_offset(
+            &self.row_heights,
+            (top.item_ix, f32::from(top.offset_in_item)),
+            self.listing.selected(),
+            f32::from(self.scroll.viewport_bounds().size.height),
+        );
+        if let Some((item_ix, offset)) = to {
+            self.scroll.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(offset),
+            });
+        }
     }
 
     fn remember_scroll(&mut self) {
-        let scroll = self.scroll.0.borrow();
-        let row = px(self.list_row_height());
-        let top = -scroll.base_handle.offset().y / row;
-        self.listing.set_scroll(top.max(0.) as usize);
-        let page = scroll.base_handle.bounds().size.height / row;
-        drop(scroll);
-        self.listing.set_page(page.floor() as usize);
+        let (top, page) = self.visible_rows();
+        self.listing.set_scroll(top);
+        self.listing.set_page(page);
     }
 
     /// A folder row was clicked: it opens or closes in place; an open file stays beside it.
@@ -774,6 +882,7 @@ impl Render for ProjectView {
                 .children(remotes)
                 .child(body);
         }
+        self.sync_rows();
         self.load_history(cx);
         let file = self.listing.file().cloned();
         if file.is_none() && (self.data.is_some() || self.image.file().is_some()) {
@@ -808,12 +917,14 @@ impl Render for ProjectView {
                 };
                 self.message(text).into_any_element()
             }
-            (_, Some(Ok(_))) => uniform_list(
-                "project-rows",
-                self.listing.rows().len(),
-                cx.processor(|view, range, _, cx| view.rows(range, cx)),
+            (_, Some(Ok(_))) => list(
+                self.scroll.clone(),
+                cx.processor(|view, ix: usize, _, cx| {
+                    view.rows(ix..ix + 1, cx)
+                        .pop()
+                        .unwrap_or_else(|| div().into_any_element())
+                }),
             )
-            .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0()
             .w_full()
@@ -934,6 +1045,17 @@ impl Render for ProjectView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_offset_moves_only_as_far_as_the_row_needs() {
+        let rows = [42., 36., 36., 40., 36.];
+        assert_eq!(nearest_offset(&rows, (0, 0.), 1, 100.), None);
+        assert_eq!(nearest_offset(&rows, (0, 0.), 2, 100.), Some((0, 14.)));
+        assert_eq!(nearest_offset(&rows, (0, 0.), 4, 76.), Some((3, 0.)));
+        assert_eq!(nearest_offset(&rows, (3, 0.), 1, 100.), Some((1, 0.)));
+        assert_eq!(nearest_offset(&rows, (1, 5.), 1, 100.), Some((1, 0.)));
+        assert_eq!(nearest_offset(&rows, (0, 0.), 4, 0.), None);
+    }
 
     #[test]
     fn frame_log_prints_one_line_a_second_with_mean_and_worst() {
