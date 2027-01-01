@@ -1,8 +1,9 @@
 use super::*;
+use crate::views::existing::WAITING_INSET;
 
 impl RoomiaApp {
-    /// Left: the Start control in the leader terminal's place. Right: the room's facts and its
-    /// unfinished jobs.
+    /// The waiting state, centred: left, the Start control in the leader terminal's place; right,
+    /// the room's facts and its unfinished jobs. A split pane stacks them.
     pub(super) fn room_body(
         &self,
         details: &RoomDetails,
@@ -99,16 +100,21 @@ impl RoomiaApp {
             .map(|(account, error)| format!("{account}: {error}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let facts = div().flex().flex_col().gap(px(s.tiny)).children(
+        let facts = div().flex().flex_col().children(
             facts
                 .into_iter()
                 .chain(leader_tokens.into_iter().flatten())
                 .chain(skipped)
-                .map(|(label, value)| {
+                .enumerate()
+                .map(|(i, (label, value))| {
                     div()
                         .flex()
                         .gap(px(s.pad_small))
+                        .py(px(s.small))
                         .text_size(px(s.text_label))
+                        .when(i > 0, |el| {
+                            el.border_t_1().border_color(hsla(c.line_soft))
+                        })
                         .child(
                             div()
                                 .min_w(px(label_width))
@@ -153,41 +159,50 @@ impl RoomiaApp {
                     .map(|(i, job)| self.job_row(i, job)),
             );
 
+        // Equal columns side by side; their own height when stacked.
+        let column = || {
+            div()
+                .min_w_0()
+                .when(split, |el| el.w_full().flex_none())
+                .when(!split, |el| el.flex_1())
+        };
+        let facts = column()
+            .p(px(WAITING_INSET))
+            .when_some(details.load_error.as_deref(), |el, error| {
+                el.child(self.load_error_note(error).pb(px(s.pad_small)))
+            })
+            .child(facts)
+            .when(!issues.is_empty(), |el| {
+                el.child(
+                    note(&theme, issues)
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad)),
+                )
+            })
+            .child(jobs);
+
         div()
             .id("room-body")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
-            .when(split, |el| el.flex_col().overflow_y_scroll())
-            .child(if split {
-                div().flex().flex_none().child(start).into_any_element()
-            } else {
-                start
-            })
+            .flex_col()
+            .overflow_y_scroll()
             .child(
+                // Auto margins centre it, and leave its top reachable when it is too tall.
                 div()
-                    .id("room-facts")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .pl(px(if split { s.pad } else { 0.0 }))
-                    .when(split, |el| el.flex_none())
-                    .when(!split, |el| el.overflow_y_scroll())
+                    .m_auto()
+                    .flex_none()
+                    .w(gpui::relative(0.9))
+                    .max_w(px(880.))
                     .py(px(s.pad))
-                    .pr(px(s.pad + s.tiny))
-                    .when_some(details.load_error.as_deref(), |el, error| {
-                        el.child(self.load_error_note(error).pb(px(s.pad_small)))
-                    })
-                    .child(facts)
-                    .when(!issues.is_empty(), |el| {
-                        el.child(
-                            note(&theme, issues)
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.bad)),
-                        )
-                    })
-                    .child(jobs),
+                    .flex()
+                    .items_center()
+                    .gap(px(32.))
+                    .when(split, |el| el.flex_col())
+                    .child(column().child(start))
+                    .child(facts),
             )
     }
 

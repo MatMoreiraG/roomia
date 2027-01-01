@@ -325,7 +325,10 @@ impl Composer {
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
-        if Arc::ptr_eq(&self.theme, &theme) && self.fonts.ui == fonts.ui {
+        if Arc::ptr_eq(&self.theme, &theme)
+            && self.fonts.ui == fonts.ui
+            && self.fonts.read == fonts.read
+        {
             return;
         }
         self.theme = theme;
@@ -964,7 +967,7 @@ impl Element for ComposerTextElement {
                 let (_, visual_lines, _) = shape_paragraphs(
                     view.state.text(),
                     &view.placeholder,
-                    view.fonts.ui.clone(),
+                    view.fonts.read.clone(),
                     font_size,
                     line_height,
                     hsla(c.text),
@@ -1014,7 +1017,7 @@ impl Element for ComposerTextElement {
         let (paragraphs, _, content_height) = shape_paragraphs(
             &text_owned,
             &view.placeholder,
-            view.fonts.ui.clone(),
+            view.fonts.read.clone(),
             font_size,
             line_height,
             text_color,
