@@ -1,6 +1,4 @@
-//! The Leader tab: the dotted canvas with the operations cards around the leader region. The
-//! region holds the open rooms: each shows its leader terminal or the room's state and Start
-//! control (`terminal.rs`).
+//! Leader workspace with a queue, room panes and the resizable chairs dock.
 
 use std::{
     cell::{Cell, RefCell},
@@ -80,6 +78,7 @@ pub(super) struct Center {
     motion: Rc<RefCell<dock::DockMotion>>,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
     close_prompt: Option<PaneClosePrompt>,
+    session_menu: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -123,6 +122,7 @@ impl Center {
             motion: Rc::default(),
             room_drag_preview: None,
             close_prompt: None,
+            session_menu: None,
         }
     }
 
@@ -141,6 +141,7 @@ impl Center {
             self.close_prompt = None;
         }
         self.save_layout(&layout, cx);
+        self.session_menu = None;
         self.layout = (!layout.panes.is_empty()).then_some(layout);
         true
     }
@@ -222,35 +223,6 @@ impl RoomiaApp {
     ) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
-        let dot = hsla(theme.colors.canvas_dot);
-        let (step, dot_size) = (s.canvas_step, s.canvas_dot);
-        let grid = canvas(
-            |_, _, _| (),
-            move |bounds, _, window: &mut Window, _| {
-                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                let mut y = step * 0.5;
-                while y < h {
-                    let mut x = step * 0.5;
-                    while x < w {
-                        window.paint_quad(
-                            fill(
-                                gpui::Bounds {
-                                    origin: bounds.origin + point(px(x), px(y)),
-                                    size: size(px(dot_size), px(dot_size)),
-                                },
-                                dot,
-                            )
-                            .corner_radii(px(dot_size * 0.5)),
-                        );
-                        x += step;
-                    }
-                    y += step;
-                }
-            },
-        )
-        .absolute()
-        .size_full();
-
         // `layout.top_cards`: order and which are shown (`switch_leader` is the pane-head menu).
         let cards: Vec<TopCard> = theme
             .layout
@@ -263,7 +235,9 @@ impl RoomiaApp {
             .collect();
         let top = (!cards.is_empty()).then(|| {
             div()
-                .h(px(s.top_strip_height()))
+                // The queue offsets itself into this padding and adds its own side inset.
+                .pt(px(s.gap))
+                .mx(px(-(s.small + 1.0)))
                 .flex_none()
                 .flex()
                 .gap(px(s.gap))
@@ -281,7 +255,6 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(s.gap))
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<dock::DockDrag>, _, cx| {
                     let changed = this.center.dock.drag_to(
@@ -300,25 +273,17 @@ impl RoomiaApp {
             ));
         // A live meeting on screen takes the chairs' place with its participants. A raised chair
         // keeps the dock.
+        let menu_visible = self.center.session_menu.as_deref().is_some_and(|room| {
+            self.raised_chair().map_or_else(
+                || layout.is_some_and(|layout| layout.panes.iter().any(|pane| pane.room == room)),
+                |(raised, _)| raised == room,
+            )
+        });
         let participants = focused_room
             .filter(|_| self.raised_chair().is_none())
             .and_then(|room| self.meeting_participants(room, cx));
         let panes = match participants {
-            Some(participants) => panes
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .p(px(s.pad_small + s.tiny))
-                        .rounded(px(theme.radii.region))
-                        .border_1()
-                        .border_color(hsla(theme.colors.line_soft))
-                        .bg(hsla(theme.colors.region))
-                        .child(self.pane_grid(layout, cx)),
-                )
-                .child(participants),
+            Some(participants) => panes.child(self.pane_grid(layout, cx)).child(participants),
             None => panes.children(self.dock_panes(layout, focused_room, conversation, cx)),
         };
 
@@ -328,14 +293,21 @@ impl RoomiaApp {
             .relative()
             .flex()
             .flex_col()
-            .gap(px(s.gap))
-            .pt(px(s.gap))
-            .px(px(s.gap + s.tiny))
-            .pb(px(s.bottom_edge()))
+            .px(px(s.page_pad))
+            .pb(px(s.gap))
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .track_focus(&self.center.focus)
-            .capture_key_down(cx.listener(Self::pane_shortcut))
-            .child(grid)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && this.dropdown.open().is_none()
+                    && this.center.session_menu.take().is_some()
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                this.pane_shortcut(event, window, cx);
+            }))
             .children(
                 layout
                     .filter(|layout| !layout.minimized.is_empty())
@@ -343,5 +315,18 @@ impl RoomiaApp {
             )
             .children(top)
             .child(panes)
+            .when(menu_visible, |el| {
+                // Behind the menu and its nested account and chat popovers.
+                el.child(
+                    deferred(div().absolute().inset_0().occlude().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.center.session_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .with_priority(0),
+                )
+            })
     }
 }

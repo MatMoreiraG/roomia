@@ -1,5 +1,12 @@
 use super::*;
-use crate::views::widgets::{disabled, pressable};
+use crate::views::widgets::pressable;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PaneMode {
+    Single,
+    Split,
+    Strip,
+}
 
 impl RoomiaApp {
     /// The account of the leader running for `room`: this app's live pane, else one running
@@ -34,40 +41,39 @@ impl RoomiaApp {
         }
     }
 
-    pub(in crate::views) fn pane_header_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        glyph: impl IntoElement,
-        enabled: bool,
-    ) -> gpui::Stateful<Div> {
+    fn session_options(&self) -> gpui::Stateful<Div> {
         let theme = &self.theme;
-        let s = &theme.sizes;
-        div()
-            .id(id)
+        let button = div()
+            .id("session-options")
             .flex()
             .flex_none()
-            .size(px(s.chair_line_height()))
+            .size(px(24.0))
             .items_center()
             .justify_center()
+            .gap(px(2.0))
             .rounded(px(theme.radii.button))
-            .when(enabled, |el| pressable(el, theme, theme.radii.button))
-            .when(!enabled, |el| disabled(el, theme, false))
             .tooltip(wrapped_tip(
-                label.into(),
+                roomia_i18n::t("leader_chat.options", "Leader options").into(),
                 theme.clone(),
                 self.fonts.ui.clone(),
-                s.chair_tooltip_width,
+                theme.sizes.chair_tooltip_width,
             ))
-            .child(glyph)
+            .children((0..3).map(|_| {
+                div()
+                    .size(px(3.))
+                    .rounded_full()
+                    .bg(hsla(theme.colors.muted))
+            }));
+        pressable(button, theme, theme.radii.button)
     }
 
     pub(super) fn pane(
         &self,
         room: Option<&Path>,
-        split: bool,
+        mode: PaneMode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let split = mode == PaneMode::Split;
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -80,9 +86,6 @@ impl RoomiaApp {
                 .items_center()
                 .justify_center()
                 .gap(px(s.icon_gap))
-                .rounded(px(theme.radii.pane))
-                .border_1()
-                .border_color(hsla(c.line))
                 .text_color(hsla(c.faint))
                 .child(
                     div()
@@ -133,34 +136,6 @@ impl RoomiaApp {
                 Some(Leader::Problem(_)) if !elsewhere => words::leader_unreadable().into(),
                 _ => "".into(),
             });
-        let leader_control = self
-            .switching
-            .get(selected)
-            .zip(terminal)
-            .map(|(switch, pane)| {
-                self.switching_control(selected, &pane.launch.account, switch.phase, cx)
-            })
-            .or_else(|| {
-                terminal
-                    .filter(|pane| pane.live() && self.theme.layout.shows_card("switch_leader"))
-                    .and_then(|_| {
-                        ready
-                            .filter(|details| {
-                                details.existing.is_empty() && details.lead_choices.len() > 1
-                            })
-                            .and_then(|details| {
-                                active_account.map(|current| {
-                                    self.leader_switch_control(details, current, focused, cx)
-                                })
-                            })
-                    })
-            })
-            .unwrap_or_else(|| {
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(c.muted))
-                    .child(leader.clone())
-            });
         let folder = ready
             .map(|details| self.short(&details.workspace))
             .unwrap_or_else(|| self.short(selected));
@@ -178,29 +153,59 @@ impl RoomiaApp {
                 }
             })
         };
-        let (focus_header, focus_body, focus_more) = (focus_pane(), focus_pane(), focus_pane());
+        let (focus_header, focus_body) = (focus_pane(), focus_pane());
+        let program = terminal.map(|pane| pane.program.as_str()).or_else(|| {
+            match ready.map(|details| &details.leader) {
+                Some(Leader::Configured { program, .. }) => Some(program.as_str()),
+                _ => None,
+            }
+        });
         let head_content = div()
+            .id("leader-identity")
             .flex()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .items_center()
-            .gap(px(s.icon_gap))
-            .when(split, |el| el.capture_any_mouse_down(focus_header))
-            // The mockup's `.session .dot`: a crisp ring in place of the shared dot's glow.
-            .child(tint_dot(&theme, tint, running).when(running, |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10))).spread_radius(px(3.)),
-                ])
-            }))
+            .gap(px(9.))
+            .when(mode == PaneMode::Strip, |el| {
+                el.cursor_pointer()
+                    .tooltip(wrapped_tip(
+                        words::expand_leader().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                        s.chair_tooltip_width,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_chat(cx)))
+            })
+            .when_some(program, |el, program| {
+                el.child(draw_agent_icon(
+                    icon_style::icon(&theme, leader.as_ref(), program),
+                    20.,
+                    tint,
+                ))
+            })
             .child(
                 div()
-                    .when(split, |el| {
-                        el.flex_none().max_w(gpui::relative(0.55)).truncate()
-                    })
+                    .min_w_0()
+                    .max_w(relative(0.55))
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(s.text_label))
+                    .text_size(px(15.))
                     .child(name),
             )
+            .when(running, |el| {
+                el.child(tint_dot(&theme, c.good, true).shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), hsla(c.good.alpha(0.10))).spread_radius(px(3.)),
+                ]))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(hsla(c.good))
+                        .child(roomia_i18n::t("center.live", "Live")),
+                )
+            })
             .when(split && busy > 0, |el| {
                 el.child(pill(
                     &theme,
@@ -209,183 +214,238 @@ impl RoomiaApp {
                     c.warn.alpha(theme.opacity.pill_soft),
                 ))
             })
-            .child(leader_control)
-            .map(|el| {
-                if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    let wake_tip = words::wake_tip(
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hsla(c.faint))
+                    .child(folder),
+            );
+
+        let switching = self.switching.get(selected).zip(terminal);
+        let progress = switching.map(|(switch, pane)| {
+            self.switching_control(selected, &pane.launch.account, switch.phase, cx)
+                .id("leader-switch-progress")
+                .gap(px(s.tiny))
+                .text_size(px(11.0))
+                .tooltip(wrapped_tip(
+                    words::switch_leader_help().into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+        });
+        let badge = |id: &str, label: SharedString, color: Color, tip: SharedString| {
+            pill(&theme, label, color, color.alpha(theme.opacity.pill_soft))
+                .id(SharedString::from(format!("{id}-{}", selected.display())))
+                .px(px(4.0))
+                .text_size(px(11.0))
+                .whitespace_nowrap()
+                .tooltip(wrapped_tip(
+                    tip,
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+        };
+        let live = terminal.filter(|pane| pane.live());
+        let mut notices = Vec::new();
+        if let Some(pane) = live {
+            if let Some(reason) = &pane.wake_unavailable {
+                notices.push(badge(
+                    "wake-failed",
+                    words::wake_unavailable().into(),
+                    c.bad,
+                    reason.clone().into(),
+                ));
+            } else if let Some(reason) = &pane.wake_failure {
+                notices.push(badge(
+                    "wake-failed",
+                    words::wake_failed().into(),
+                    c.bad,
+                    words::wake_failed_tip(reason).into(),
+                ));
+            }
+            if pane.idle_mail_shown {
+                notices.push(badge(
+                    "idle-mail",
+                    words::idle_mail().into(),
+                    c.warn,
+                    words::idle_mail_tip().into(),
+                ));
+            }
+            if pane.wake_pending {
+                notices.push(badge(
+                    "wake-pending",
+                    words::wake_pending().into(),
+                    c.muted,
+                    words::wake_tip(
                         &pane.program,
                         pane.wake_unavailable.is_some(),
                         pane.wake_delivery,
-                    );
-                    let wake_id = format!("wake-state-{}", selected.display());
-                    el.child(
-                        leader_status(&theme, pane.status.as_ref())
-                            .id(SharedString::from(wake_id))
-                            .tooltip(wrapped_tip(
-                                wake_tip.into(),
-                                theme.clone(),
-                                self.fonts.ui.clone(),
-                                s.chair_tooltip_width,
-                            )),
                     )
-                    .when(pane.idle_mail_shown, |el| {
-                        let id = format!("idle-mail-{}", selected.display());
+                    .into(),
+                ));
+            }
+        } else {
+            if elsewhere {
+                let label = words::leader_running_elsewhere();
+                notices.push(badge(
+                    "leader-elsewhere",
+                    label.into(),
+                    c.warn,
+                    label.into(),
+                ));
+            }
+            if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
+                let label: SharedString =
+                    words::leader_exit(&super::terminal::exit_text(exit)).into();
+                notices.push(badge("leader-exit", label.clone(), c.bad, label));
+            }
+        }
+
+        let no_notices = notices.is_empty();
+        let session = |cx: &mut Context<Self>| {
+            let leader_control = live
+                .filter(|_| switching.is_none() && self.theme.layout.shows_card("switch_leader"))
+                .and(ready)
+                .filter(|details| details.existing.is_empty() && details.lead_choices.len() > 1)
+                .and_then(|details| {
+                    active_account
+                        .map(|current| self.leader_switch_control(details, current, focused, cx))
+                })
+                .unwrap_or_else(|| {
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(c.muted))
+                        .child(leader.clone())
+                });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.icon_gap))
+                .p(px(s.pad_small))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(leader_control)
+                        .children(self.leader_more_button(selected, cx)),
+                )
+                .map(|el| {
+                    if let Some(pane) = live {
+                        let wake_tip = words::wake_tip(
+                            &pane.program,
+                            pane.wake_unavailable.is_some(),
+                            pane.wake_delivery,
+                        );
+                        let wake_id = format!("wake-state-{}", selected.display());
                         el.child(
-                            pill(
-                                &theme,
-                                words::idle_mail(),
-                                c.warn,
-                                c.warn.alpha(theme.opacity.pill_soft),
-                            )
-                            .id(SharedString::from(id))
-                            .tooltip(wrapped_tip(
-                                words::idle_mail_tip().into(),
-                                theme.clone(),
-                                self.fonts.ui.clone(),
-                                s.chair_tooltip_width,
-                            )),
+                            leader_status(&theme, pane.status.as_ref())
+                                .id(SharedString::from(wake_id))
+                                .tooltip(wrapped_tip(
+                                    wake_tip.into(),
+                                    theme.clone(),
+                                    self.fonts.ui.clone(),
+                                    s.chair_tooltip_width,
+                                )),
                         )
-                    })
-                    .when(pane.wake_pending, |el| {
-                        el.child(pill(
-                            &theme,
-                            words::wake_pending(),
-                            c.muted,
-                            c.muted.alpha(theme.opacity.pill_soft),
-                        ))
-                    })
-                    .when_some(
-                        match (&pane.wake_unavailable, &pane.wake_failure) {
-                            (Some(reason), _) => Some((words::wake_unavailable(), reason.clone())),
-                            (None, Some(reason)) => {
-                                Some((words::wake_failed(), words::wake_failed_tip(reason)))
-                            }
-                            (None, None) => None,
-                        },
-                        |el, (label, tip)| {
-                            let id = format!("wake-failed-{}", selected.display());
-                            el.child(
-                                pill(&theme, label, c.bad, c.bad.alpha(theme.opacity.pill_soft))
-                                    .id(SharedString::from(id))
-                                    .tooltip(wrapped_tip(
-                                        tip.into(),
-                                        theme.clone(),
-                                        self.fonts.ui.clone(),
-                                        s.chair_tooltip_width,
-                                    )),
-                            )
-                        },
-                    )
-                } else if elsewhere {
-                    el.child(pill(
-                        &theme,
-                        words::leader_running_elsewhere(),
-                        c.warn,
-                        c.warn.alpha(theme.opacity.pill_soft),
-                    ))
-                } else if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
-                    el.child(pill(
-                        &theme,
-                        words::leader_exit(&super::terminal::exit_text(exit)),
-                        c.bad,
-                        c.bad.alpha(theme.opacity.pill_soft),
-                    ))
-                } else if !running {
-                    el.child(
-                        div()
-                            .px(px(s.icon_gap))
-                            .rounded(px(theme.radii.button))
-                            .border_1()
-                            .border_color(hsla(c.line))
-                            .text_color(hsla(c.faint))
-                            .child(words::no_live_jobs()),
-                    )
-                } else {
-                    el
-                }
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.icon_gap))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(hsla(c.faint))
-                    .child(icon(Icon::Folder, s.icon_small, c.faint))
-                    .child(folder),
-            );
-        let style = &theme.card;
-        // A pane with a leader session or Planning open is a plain surface, so the terminal or
-        // Planning view in it does not sit in a tinted frame; the agent's hue stays on the dot and
-        // the pane border.
-        let plain = terminal.is_some() || self.shows_planning(selected);
-        let close_room = selected.to_owned();
-        let minimize_room = selected.to_owned();
+                    } else if !running && no_notices {
+                        el.child(
+                            div()
+                                .px(px(s.icon_gap))
+                                .rounded(px(theme.radii.button))
+                                .border_1()
+                                .border_color(hsla(c.line))
+                                .text_color(hsla(c.faint))
+                                .child(words::no_live_jobs()),
+                        )
+                    } else {
+                        el
+                    }
+                })
+        };
+        let menu_room = selected.to_owned();
+        let options = self
+            .session_options()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.center.session_menu = Some(menu_room.clone());
+                cx.notify();
+            }));
         let head = div()
+            .relative()
             .h(px(s.pane_head_height))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.tiny))
-            .pl(px(s.pad))
-            .pr(px(s.pad_small))
-            .when(!plain, |el| {
-                el.bg(hsla(tint.alpha(style.pane_head)))
-                    .border_b_1()
-                    .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
-            })
+            .gap(px(s.icon_gap))
+            .when(split, |el| el.capture_any_mouse_down(focus_header))
             .text_size(px(s.text_small))
             .child(head_content)
+            .children(notices)
+            .children(progress)
             .child(self.leader_view_button(
                 selected,
                 terminal.map(|pane| pane.program.as_str()),
                 cx,
             ))
-            .when_some(self.leader_more_button(selected, cx), |el, more| {
-                // Room settings reads the selected room, so a press selects this pane first.
-                el.child(
-                    div()
-                        .flex_none()
-                        .when(split, |el| el.capture_any_mouse_down(focus_more))
-                        .child(more),
-                )
-            })
-            .when(split, |el| {
-                el.child(
-                    self.pane_header_button(
-                        "minimize-pane",
-                        words::minimize_pane(),
-                        div()
-                            .w(px(s.icon_small * 0.6))
-                            .h(px(s.card_border_width))
-                            .rounded_full()
-                            .bg(hsla(c.faint)),
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.minimize_pane(&minimize_room, window, cx);
-                    })),
-                )
-            })
-            .child(
-                self.pane_header_button(
-                    "close-pane",
-                    if split {
-                        words::close_pane()
-                    } else {
-                        words::last_pane_stays_open()
-                    },
-                    icon(Icon::Close, s.icon_small, c.faint),
-                    split,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.request_close_pane(&close_room, window, cx);
-                })),
+            .child(options)
+            .when(
+                self.center.session_menu.as_deref() == Some(selected)
+                    && (mode == PaneMode::Strip || self.raised_chair().is_none()),
+                |el| {
+                    let close_room = selected.to_owned();
+                    let minimize_room = selected.to_owned();
+                    let menu = crate::views::widgets::menu_surface(&theme)
+                        .id("leader-session-menu")
+                        .absolute()
+                        .top(relative(1.))
+                        .right_0()
+                        .occlude()
+                        .child(session(cx))
+                        .when(split, |menu| {
+                            menu.child(
+                                div()
+                                    .flex()
+                                    .gap(px(s.icon_gap))
+                                    .child(
+                                        button(
+                                            &theme,
+                                            "minimize-pane",
+                                            words::minimize_pane(),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.center.session_menu = None;
+                                                this.minimize_pane(&minimize_room, window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(&theme, "close-pane", words::close_pane(), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.center.session_menu = None;
+                                                this.request_close_pane(&close_room, window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(mode == PaneMode::Single, |menu| {
+                            menu.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.faint))
+                                    .child(words::last_pane_stays_open()),
+                            )
+                        });
+                    el.child(deferred(menu).with_priority(1))
+                },
             );
+        if mode == PaneMode::Strip {
+            return head.into_any_element();
+        }
 
         let body: AnyElement = if self.shows_planning(selected) {
             self.planning_view(selected, cx)
@@ -441,60 +501,12 @@ impl RoomiaApp {
             .relative()
             .flex()
             .flex_col()
-            .rounded(px(theme.radii.pane))
             .overflow_hidden()
-            .border_1()
-            .border_color(hsla(if split && focused {
-                c.accent_2
-            } else {
-                tint.alpha(style.pane_border)
-            }))
-            .bg(hsla(if plain { c.base } else { c.card_base }))
-            .when(super::motion::shadow(), |el| {
-                let mut shadows = Vec::with_capacity(2);
-                if super::motion::glow() {
-                    shadows.push(
-                        BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
-                            .blur_radius(px(style.pane_glow_blur)),
-                    );
-                }
-                shadows.push(
-                    BoxShadow::new(px(0.), px(style.pane_shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.pane_shadow_blur)),
-                );
-                el.shadow(shadows)
+            .when(split, |el| {
+                el.border_1()
+                    .border_color(hsla(c.accent_2.alpha(if focused { 0.45 } else { 0.0 })))
             })
-            .when(!plain, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex_none()
-                                .h(gpui::relative(style.pane_wash_middle))
-                                .bg(gpui::linear_gradient(
-                                    180.,
-                                    gpui::linear_color_stop(
-                                        hsla(tint.alpha(style.pane_wash[0])),
-                                        0.,
-                                    ),
-                                    gpui::linear_color_stop(
-                                        hsla(tint.alpha(style.pane_wash[1])),
-                                        1.,
-                                    ),
-                                )),
-                        )
-                        .child(div().flex_1().bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
-                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
-                        ))),
-                )
-            })
-            .child(head.relative())
+            .child(head)
             .children(
                 self.center
                     .close_prompt
