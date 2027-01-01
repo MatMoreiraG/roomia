@@ -72,6 +72,11 @@ mod words {
         .replace("{links}", &links.to_string())
         .replace("{zoom}", &format!("{zoom:.0}"))
     }
+    pub fn legend_count(name: &str, notes: usize) -> String {
+        t("memory_graph.legend_count", "{name} · {notes} notes")
+            .replace("{notes}", &notes.to_string())
+            .replace("{name}", name)
+    }
     pub fn legend_more(groups: usize, notes: usize) -> String {
         t("memory_graph.legend_more", "+{groups} more · {notes} notes")
             .replace("{groups}", &groups.to_string())
@@ -168,6 +173,11 @@ thread_local! {
 pub(super) const CARD_LIMITS: CardLimits = CardLimits {
     point_limit: POINT_LIMIT,
 };
+
+/// The page inset of the toolbar, the section information and the gesture line.
+const INSET: f32 = 21.0;
+/// The legend's height, its top border included.
+const LEGEND_HEIGHT: f32 = 45.0;
 
 /// A list the toolbar drops over the graph.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -567,8 +577,8 @@ impl RoomiaApp {
         let land_colors = c.land_colors(lands.keys());
         let info = div()
             .absolute()
-            .top(px(s.pad))
-            .left(px(s.pad))
+            .top(px(INSET))
+            .left(px(INSET))
             .text_size(px(13.))
             .text_color(hsla(c.muted))
             .child(if let Some(region) = section {
@@ -720,7 +730,8 @@ impl RoomiaApp {
                     .position(|r| r.members.iter().any(|m| m.folder_key == folder))
             })
         };
-        let land_entry = |folder: &str, cx: &mut Context<Self>| {
+        // In the bar a group's count is in its tooltip; the list of the others shows it.
+        let land_entry = |folder: &str, listed_below: bool, cx: &mut Context<Self>| {
             let hidden = filter.hides_land(folder);
             let target = region_of(folder);
             let active = target.is_some() && target == nav.section;
@@ -738,7 +749,7 @@ impl RoomiaApp {
                 .gap(px(6.))
                 .px(px(8.))
                 .py(px(5.))
-                .rounded(px(6.5))
+                .rounded(px(theme.radii.button))
                 .hover(|el| el.bg(hsla(c.hover)))
                 .cursor_pointer()
                 .text_color(hsla(text_color))
@@ -746,11 +757,22 @@ impl RoomiaApp {
                 .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
                 .child(div().size(px(6.)).rounded_full().bg(hsla(color)))
                 .child(lands.name(folder))
-                .child(
-                    div()
-                        .text_color(hsla(c.faint.fade(0.7)))
-                        .child(lands.count(folder).to_string()),
-                )
+                .map(|el| {
+                    if listed_below {
+                        el.child(
+                            div()
+                                .text_color(hsla(c.faint.fade(0.7)))
+                                .child(lands.count(folder).to_string()),
+                        )
+                    } else {
+                        el.tooltip(tip(
+                            words::legend_count(&lands.name(folder), lands.count(folder))
+                                .into(),
+                            theme.clone(),
+                            self.fonts.ui.clone(),
+                        ))
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.graph_scene.nav.more_open = false;
                     if flat || hidden || target.is_none() {
@@ -778,7 +800,7 @@ impl RoomiaApp {
                     .id("graph-all")
                     .cursor_pointer()
                     .flex_none()
-                    .rounded(px(6.5))
+                    .rounded(px(theme.radii.button))
                     .px(px(8.))
                     .py(px(5.))
                     .when(
@@ -816,7 +838,7 @@ impl RoomiaApp {
                         .py(px(5.))
                         .flex_none()
                         .cursor_pointer()
-                        .rounded(px(6.5))
+                        .rounded(px(theme.radii.button))
                         .when(active, |el| el.bg(hsla(c.hover)).text_color(hsla(c.text)))
                         .hover(|el| el.bg(hsla(c.hover)))
                         .child(
@@ -832,7 +854,7 @@ impl RoomiaApp {
                         }))
                 }))
             })
-            .children(listed.iter().map(|&i| land_entry(&groups[i], cx)));
+            .children(listed.iter().map(|&i| land_entry(&groups[i], false, cx)));
         let more = (!others.is_empty()).then(|| {
             let open = nav.more_open;
             let notes = others.iter().map(|&i| counts[i]).sum();
@@ -846,7 +868,7 @@ impl RoomiaApp {
                         .id("graph-legend-more")
                         .px(px(8.))
                         .py(px(5.))
-                        .rounded(px(6.5))
+                        .rounded(px(theme.radii.button))
                         .cursor_pointer()
                         .hover(|el| el.bg(hsla(c.hover)))
                         .when(open || active, |el| {
@@ -876,7 +898,7 @@ impl RoomiaApp {
                             this.graph_scene.nav.more_open = false;
                             cx.notify();
                         }))
-                        .children(others.iter().map(|&i| land_entry(&groups[i], cx)));
+                        .children(others.iter().map(|&i| land_entry(&groups[i], true, cx)));
                     el.child(deferred(list).with_priority(1))
                 })
         });
@@ -885,8 +907,8 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(4.))
+            .h(px(LEGEND_HEIGHT))
             .px(px(s.gap))
-            .py(px(9.))
             .border_t_1()
             .border_color(hsla(c.line))
             .text_size(px(12.))
@@ -926,7 +948,7 @@ impl RoomiaApp {
                             div()
                                 .absolute()
                                 .bottom(px(12.))
-                                .left(px(s.pad))
+                                .left(px(INSET))
                                 .text_size(px(12.))
                                 .text_color(hsla(c.muted))
                                 .child(gestures),
@@ -1044,7 +1066,7 @@ impl RoomiaApp {
                 .items_center()
                 .gap(px(2.0))
                 .p(px(3.0))
-                .rounded(px(theme.radii.button))
+                .rounded(px(theme.radii.pill))
                 .bg(hsla(c.sidebar))
                 .children(GRAPH_SHAPES.into_iter().map(|shape| {
                     let active = active_shape == shape;
@@ -1104,7 +1126,7 @@ impl RoomiaApp {
             .items_center()
             .min_h(px(50.))
             .gap(px(7.))
-            .px(px(s.pad))
+            .px(px(INSET))
             .py(px(10.))
             .border_b_1()
             .border_color(hsla(c.line))
@@ -1772,7 +1794,7 @@ fn glass_panel(theme: &Theme, frost: Rc<Frost>, card: bool) -> gpui::Div {
     div()
         .absolute()
         .max_h(relative(0.92))
-        .rounded(px(9.))
+        .rounded(px(theme.radii.card))
         .border_1()
         .border_color(hsla(c.strong))
         .bg(hsla(c.raised.alpha(0.94)))
@@ -1986,7 +2008,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(3.))
             .p(px(5.))
-            .rounded(px(9.))
+            .rounded(px(theme.radii.card))
             .bg(hsla(c.raised))
             .border_1()
             .border_color(hsla(c.line))
@@ -2009,7 +2031,7 @@ impl RoomiaApp {
                     .id(("graph-action", i))
                     .cursor_pointer()
                     .p(px(6.))
-                    .rounded(px(6.5))
+                    .rounded(px(theme.radii.button))
                     .when(selected, |el| el.bg(hsla(c.hover)))
                     .hover(|el| el.bg(hsla(c.hover)))
                     .tooltip(tip(title.into(), theme.clone(), self.fonts.ui.clone()))
@@ -2101,7 +2123,7 @@ impl RoomiaApp {
                         .items_center()
                         .gap(px(5.))
                         .cursor_pointer()
-                        .rounded(px(6.5))
+                        .rounded(px(theme.radii.button))
                         .p(px(4.))
                         .hover(|el| el.bg(hsla(c.hover)))
                         .child(graph_icon(GraphIcon::Links, 13., c.muted))
@@ -2147,7 +2169,7 @@ impl RoomiaApp {
                                     .id("graph-clear")
                                     .cursor_pointer()
                                     .p(px(6.))
-                                    .rounded(px(6.5))
+                                    .rounded(px(theme.radii.button))
                                     .hover(|el| el.bg(hsla(c.hover)))
                                     .child(graph_icon(GraphIcon::Close, 16., c.muted))
                                     .tooltip(tip(
@@ -2603,6 +2625,11 @@ mod tests {
 
     fn map_of(notes: &[CardNote]) -> BiomeMap {
         build(&card_map_input(7, notes))
+    }
+
+    #[test]
+    fn a_legend_tooltip_keeps_the_group_count() {
+        assert_eq!(words::legend_count("Files", 12), "Files · 12 notes");
     }
 
     #[test]
