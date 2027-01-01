@@ -239,6 +239,13 @@ pub enum ChatRow {
 }
 
 impl ChatRow {
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Item { item, .. } => &item.job_id,
+            Self::Summary { items, .. } => &items[0].job_id,
+        }
+    }
+
     /// "3 commands, 2 files" for a summary, `None` for an item.
     #[allow(dead_code)] // The chat view draws summaries as activity folds.
     pub fn label(&self) -> Option<String> {
@@ -292,6 +299,8 @@ pub struct ChatTimeline {
     row_by_id: HashMap<String, usize>,
     /// Index of the newest `ChatKind::Thinking` row while the chat is thinking.
     thinking_row: Option<usize>,
+    elapsed: HashMap<usize, std::time::Duration>,
+    live_tool: Option<usize>,
     /// Snapshot of expanded row/entry/context keys matching `rows` and `entries`.
     expanded: HashSet<String>,
     /// Non-leader job ids appearing in this timeline, for link resolution.
@@ -312,6 +321,8 @@ impl ChatTimeline {
             entries: Vec::new(),
             row_by_id: HashMap::new(),
             thinking_row: None,
+            elapsed: HashMap::new(),
+            live_tool: None,
             expanded: HashSet::new(),
             link_tasks: HashSet::new(),
             link_files: HashSet::new(),
@@ -351,6 +362,13 @@ impl ChatTimeline {
                     if item.job_id != LEADER_JOB {
                         link_tasks.insert(item.job_id.clone());
                     }
+                    // Usage is metadata. It must not break a tool run or hide its live tail.
+                    if matches!(item.kind, ChatKind::Usage { .. }) {
+                        continue;
+                    }
+                    if run.first().is_some_and(|first| first.job_id != item.job_id) {
+                        flush_run(&mut run, &mut rows, expanded, &mut seen_ids);
+                    }
                     if foldable(&item) {
                         run.push(item);
                     } else {
@@ -375,8 +393,12 @@ impl ChatTimeline {
                 else {
                     continue;
                 };
-                let block = format!("activity:{}", row_id(&items[0]));
+                let first = row_id(&items[0]);
+                let block = format!("activity:{first}");
                 for id in items.iter().map(row_id) {
+                    if id != first && expanded.remove(&format!("activity:{id}")) {
+                        expanded.insert(block.clone());
+                    }
                     if expanded.remove(&id) {
                         expanded.insert(entry_key(&id));
                         expanded.insert(block.clone());
@@ -386,13 +408,56 @@ impl ChatTimeline {
             }
         }
 
-        let thinking_row = if is_thinking {
+        let mut thinking_row = if is_thinking {
             rows.iter().rposition(|row| {
                 matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
             })
         } else {
             None
         };
+
+        // The log has no per-tool timestamps. Show the recorded job total once,
+        // on its final activity row, even when messages split it into several runs.
+        let mut last_tool = HashMap::new();
+        for (ix, row) in rows.iter().enumerate() {
+            let item = match row {
+                ChatRow::Summary { items, .. } => &items[0],
+                ChatRow::Item { item, .. }
+                    if matches!(
+                        item.kind,
+                        ChatKind::Command { .. } | ChatKind::FileChange { .. }
+                    ) =>
+                {
+                    item
+                }
+                _ => continue,
+            };
+            last_tool.insert(item.job_id.as_str(), ix);
+        }
+        let mut live_tool = rows
+            .len()
+            .checked_sub(1)
+            .filter(|ix| last_tool.values().any(|n| n == ix));
+        let mut elapsed = HashMap::new();
+        for turn in history {
+            let entry = &turn.entry;
+            if entry.finished.is_some()
+                && thinking_row.is_some_and(|ix| rows[ix].job_id() == entry.job_id)
+            {
+                thinking_row = None;
+            }
+            let Some(&ix) = last_tool.get(entry.job_id.as_str()) else {
+                continue;
+            };
+            if entry.finished.is_some() && live_tool == Some(ix) {
+                live_tool = None;
+            }
+            if let Some(duration) =
+                super::chat_activity::observed_elapsed(Some(entry.started), entry.finished)
+            {
+                elapsed.insert(ix, duration);
+            }
+        }
 
         let mut row_by_id = HashMap::with_capacity(rows.len());
         let mut entries = Vec::with_capacity(rows.len());
@@ -415,7 +480,14 @@ impl ChatTimeline {
                     (id.clone(), first)
                 }
             };
-            let fingerprint = row_fingerprint(row, row_ix, thinking_row, expanded, &additions);
+            let fingerprint = row_fingerprint(
+                row,
+                row_ix,
+                thinking_row,
+                elapsed.get(&row_ix).copied(),
+                expanded,
+                &additions,
+            );
             entries.push(RowEntry {
                 row_id: id,
                 anchor_id,
@@ -429,6 +501,8 @@ impl ChatTimeline {
             entries,
             row_by_id,
             thinking_row,
+            elapsed,
+            live_tool,
             expanded: expanded.clone(),
             link_tasks,
             link_files,
@@ -497,6 +571,14 @@ impl ChatTimeline {
                 id.strip_prefix("context:")
                     .and_then(|job| self.row_by_id.get(&format!("task-{job}")).copied())
             })
+    }
+
+    pub fn activity_elapsed(&self, ix: usize) -> Option<std::time::Duration> {
+        self.elapsed.get(&ix).copied()
+    }
+
+    pub fn live_tool(&self) -> Option<usize> {
+        self.live_tool
     }
 
     pub fn thinking_row(&self) -> Option<usize> {
@@ -936,6 +1018,7 @@ impl ChatState {
                 &tl.rows[row_ix],
                 row_ix,
                 tl.thinking_row,
+                tl.elapsed.get(&row_ix).copied(),
                 &tl.expanded,
                 &tl.additions,
             );
@@ -1408,10 +1491,12 @@ fn row_fingerprint(
     row: &ChatRow,
     row_ix: usize,
     thinking_row: Option<usize>,
+    elapsed: Option<std::time::Duration>,
     expanded: &HashSet<String>,
     additions: &HashMap<String, Vec<PromptPartView>>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    elapsed.hash(&mut hasher);
     match row {
         ChatRow::Item { id, item } => {
             0u8.hash(&mut hasher);
@@ -1421,6 +1506,15 @@ fn row_fingerprint(
             item.event_id.hash(&mut hasher);
             hash_chat_kind(&item.kind, &mut hasher);
             expanded.contains(id.as_str()).hash(&mut hasher);
+            if matches!(
+                item.kind,
+                ChatKind::Command { .. } | ChatKind::FileChange { .. }
+            ) {
+                expanded
+                    .contains(&format!("activity:{id}"))
+                    .hash(&mut hasher);
+                expanded.contains(&entry_key(id)).hash(&mut hasher);
+            }
             (Some(row_ix) == thinking_row).hash(&mut hasher);
             if *id == format!("task-{}", item.job_id)
                 && let Some(parts) = additions.get(&item.job_id)
@@ -1944,6 +2038,33 @@ mod tests {
         ));
         s.toggle("group:c1");
         assert!(!s.is_expanded("group:c1"));
+    }
+
+    #[test]
+    fn only_the_final_activity_gets_the_recorded_job_duration() {
+        let mut s = state();
+        s.apply(read(vec![
+            cmd("c1", "ls", CommandStatus::Completed, false),
+            agent("a1", "progress"),
+            cmd("c2", "pwd", CommandStatus::Completed, false),
+            usage(),
+            cmd("c3", "ls", CommandStatus::Running, false),
+        ]));
+        assert_eq!(s.timeline().live_tool(), Some(2));
+        assert_eq!(s.timeline().activity_elapsed(2), None);
+        s.apply(read(vec![plain(ChatKind::Thinking)]));
+        assert!(s.timeline().thinking_row().is_some());
+        let mut job = history().pop().unwrap();
+        job.revisions.clear();
+        job.finished = Some(job.started + chrono::Duration::seconds(65));
+        s.set_history(vec![job]);
+        assert_eq!(s.timeline().thinking_row(), None);
+        assert_eq!(s.timeline().live_tool(), None);
+        assert_eq!(s.timeline().activity_elapsed(1), None);
+        assert_eq!(
+            s.timeline().activity_elapsed(3),
+            Some(std::time::Duration::from_secs(65))
+        );
     }
 
     fn history() -> Vec<HistoryEntry> {

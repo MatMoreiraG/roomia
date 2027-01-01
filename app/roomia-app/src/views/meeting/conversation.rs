@@ -45,6 +45,8 @@ use crate::{
 #[path = "participants.rs"]
 mod participants;
 
+/// The reading column of the discussion, its floor and its message box.
+const READ_WIDTH: f32 = 810.;
 const INITIAL_WINDOW_ROWS: usize = 200;
 const EARLIER_WINDOW_STEP: usize = 200;
 
@@ -446,9 +448,8 @@ fn discussion(meeting: &Meeting) -> Vec<Message<'_>> {
 struct Column(Div);
 
 impl RenderOnce for Column {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
-        self.0.w(relative(0.96)).max_w(px(width)).mx_auto()
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.0.w(relative(0.96)).max_w(px(READ_WIDTH)).mx_auto()
     }
 }
 
@@ -1074,7 +1075,7 @@ impl RoomiaApp {
             .flex_col()
             .px(px(14.))
             .py(px(10.))
-            .rounded(px(9.))
+            .rounded(px(theme.radii.card))
             .bg(hsla(c.quiet))
             .text_size(px(13.))
             .text_color(hsla(c.text))
@@ -1398,25 +1399,11 @@ impl RoomiaApp {
             .as_ref()
             .and_then(|p| p.seat)
             .map(|seat| self.seat_agent(room, seat));
-        let badge = if speaker == Speaker::Person {
-            div()
-                .flex_none()
-                .size(px(29.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(c.wash))
-                .rounded_full()
-                .child(icon(Icon::Person, 21., c.highlight))
-                .into_any_element()
-        } else {
-            chat::avatar(theme, author, agent, 29., 21.)
-        };
         let mut sender = div()
             .flex()
             .items_center()
             .flex_wrap()
-            .min_h(px(25.))
+            .min_h(px(29.))
             .gap(px(9.))
             .text_size(px(14.))
             .text_color(hsla(c.text));
@@ -1473,28 +1460,55 @@ impl RoomiaApp {
                     .child(message.at.with_timezone(&Local).format("%H:%M").to_string()),
             );
         let size = 16. * if speaker == Speaker::Roomia { 0.95 } else { 1. };
+        let line = if speaker == Speaker::Leader {
+            1.58
+        } else {
+            1.5
+        };
+        let radius = theme.radii.card;
         let body = div()
             .min_w_0()
             .text_size(px(size))
-            .line_height(px(size * 1.5))
+            .line_height(px(size * line))
             .text_color(hsla(c.ink))
-            .when(speaker == Speaker::Person, |el| {
-                el.self_start()
-                    .max_w_full()
-                    .px(px(15.))
-                    .py(px(10.))
-                    .bg(hsla(c.wash))
-                    .rounded(px(9.))
-                    .rounded_tl(px(3.))
-            })
-            .when(speaker == Speaker::Roomia, |el| {
-                el.px(px(14.))
+            .rounded(px(radius))
+            .map(|el| match speaker {
+                Speaker::Person => el
+                    .max_w(relative(0.84))
+                    .px(px(18.))
+                    .py(px(13.))
+                    .bg(hsla(c.accent_2.mix(c.base, 0.24)))
+                    .rounded_br(px(3.)),
+                Speaker::Roomia => el
+                    .px(px(14.))
                     .py(px(9.))
                     .bg(hsla(c.quiet))
-                    .rounded(px(9.))
-                    .text_color(hsla(c.muted))
+                    .text_color(hsla(c.muted)),
+                Speaker::Leader | Speaker::Guest(_) => el
+                    .px(px(19.))
+                    .py(px(16.))
+                    .bg(hsla(c.raised))
+                    .rounded_tl(px(4.)),
             })
             .child(message.text.to_string());
+        // The person's own messages stand on the right, without an avatar.
+        if speaker == Speaker::Person {
+            return div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(5.))
+                .child(sender)
+                .child(body);
+        }
+        let badge = div()
+            .flex_none()
+            .size(px(30.))
+            .rounded_full()
+            .bg(hsla(c.sidebar))
+            .child(chat::avatar(theme, author, agent, 30., 22.));
         chat::message_row(badge, sender, body, 11., 4.).flex_none()
     }
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
     ParentElement, PathBuilder, PathStyle, StatefulInteractiveElement, StrokeOptions, Styled,
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    canvas, div, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     adapter::Effort,
@@ -32,7 +32,6 @@ use crate::{
         meeting::{ActiveView, SetupDraft},
     },
     theme::Color,
-    views::motion::mix,
 };
 
 const CARD_MIN_WIDTH: f32 = 182.0;
@@ -250,6 +249,7 @@ impl RoomiaApp {
             .flex()
             .gap(px(10.))
             .pt(px(2.))
+            .pb(px(14.))
             .overflow_x_scroll()
             .children(cards);
         Some(
@@ -274,7 +274,6 @@ impl RoomiaApp {
     ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let lower = mix(c.raised, c.base, 0.4);
         let Card {
             speaker,
             name,
@@ -331,15 +330,12 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .gap(px(4.))
+            .min_h(px(104.))
             .px(px(14.))
             .pt(px(12.))
             .pb(px(10.))
-            .rounded(px(9.))
-            .bg(linear_gradient(
-                145.0,
-                linear_color_stop(hsla(c.raised), 0.0),
-                linear_color_stop(hsla(lower), 1.0),
-            ))
+            .rounded(px(theme.radii.chair))
+            .bg(hsla(c.raised))
             .border_1()
             .border_color(hsla(c.line))
             .whitespace_nowrap()
@@ -350,7 +346,17 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(badge)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(hsla(c.sidebar))
+                            .child(badge),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -379,7 +385,11 @@ impl RoomiaApp {
                     .child(
                         div()
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
                             .text_color(hsla(color))
+                            .child(div().size(px(6.)).rounded_full().bg(hsla(color)))
                             .child(doing.label()),
                     )
                     .child(

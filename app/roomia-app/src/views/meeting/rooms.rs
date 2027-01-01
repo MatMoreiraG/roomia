@@ -20,7 +20,7 @@ use roomia_core::meeting::{
 
 use super::super::{
     RoomiaApp, hsla,
-    widgets::{Icon, agent_icon, button, disabled, icon, note, wrapped_tip},
+    widgets::{Icon, agent_icon, button, disabled, icon, note, quiet_button, wrapped_tip},
 };
 use crate::{
     state::icon_style,
@@ -93,7 +93,9 @@ impl RoomiaApp {
             SharedString::from(format!("planning-all-rooms-{}", room.display())),
             overview_selected,
         )
-        .py(px(8.))
+        .flex_none()
+        .h(px(38.))
+        .justify_center()
         .child(
             div()
                 .flex()
@@ -134,7 +136,6 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(6.))
             .pt(px(11.))
-            .pl(px(10.))
             .pr(px(10.))
             .border_r_1()
             .border_color(hsla(c.line))
@@ -161,11 +162,10 @@ impl RoomiaApp {
         } else if tab.can_configure_rooms() && !self.start_pending(room) {
             let room_path = room.to_owned();
             rail = rail.child(
-                button(
+                quiet_button(
                     theme,
                     SharedString::from(format!("planning-add-room-{}", room.display())),
                     words::add_room(),
-                    false,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_room_field(&room_path, None, window, cx);
@@ -203,6 +203,9 @@ impl RoomiaApp {
             && tab.can_configure_rooms()
             && !self.start_pending(room)
             && !self.proposal_pending(room, &slot.name);
+        // Rename shows while the card is hovered or the control has the keyboard. It is made
+        // transparent, not invisible, so that Tab still reaches it.
+        let group = SharedString::from(format!("planning-room-card-{index}-{}", room.display()));
         let rename = renamable.then(|| {
             let room_path = room.to_owned();
             let target = slot.name.clone();
@@ -212,6 +215,11 @@ impl RoomiaApp {
                     room.display()
                 )))
                 .flex_none()
+                .focusable()
+                .tab_stop(true)
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .focus_visible(|style| style.opacity(1.))
                 .tooltip(wrapped_tip(
                     words::rename_room().into(),
                     theme.clone(),
@@ -232,6 +240,10 @@ impl RoomiaApp {
             SharedString::from(format!("planning-slot-{index}-{}", room.display())),
             is_current,
         )
+        .group(group)
+        .flex_none()
+        .min_h(px(64.))
+        .justify_center()
         .py(px(11.))
         .child(
             div()
@@ -321,7 +333,7 @@ impl RoomiaApp {
             .gap(px(3.))
             .px(px(11.))
             .py(px(9.))
-            .rounded(px(6.48))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(c.accent_2))
             .bg(hsla(c.raised))
@@ -523,7 +535,7 @@ impl RoomiaApp {
                     .min_w_0()
                     .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
+                    .text_color(hsla(c.ink))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -546,7 +558,7 @@ impl RoomiaApp {
             header = div()
                 .text_size(px(s.h2))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.text))
+                .text_color(hsla(c.ink))
                 .child(words::rooms_title());
         }
 
@@ -800,7 +812,7 @@ impl RoomiaApp {
                         .min_w_0()
                         .p(px(16.))
                         .mb(px(7.))
-                        .rounded(px(6.48))
+                        .rounded(px(theme.radii.button))
                         .bg(hsla(c.quiet))
                         .child(
                             div()
@@ -937,7 +949,7 @@ fn rail_button_shell(
         .flex_col()
         .gap(px(3.))
         .px(px(11.))
-        .rounded(px(6.48))
+        .rounded(px(theme.radii.button))
         .border_1()
         .cursor_pointer()
         .when(current, |el| {
@@ -1041,7 +1053,7 @@ impl RoomiaApp {
             .gap(px(14.))
             .p(px(16.))
             .mb(px(7.))
-            .rounded(px(6.48))
+            .rounded(px(theme.radii.button))
             .bg(hsla(c.quiet))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
@@ -1049,7 +1061,7 @@ impl RoomiaApp {
                 div()
                     .flex_none()
                     .p(px(9.))
-                    .rounded(px(9.))
+                    .rounded_full()
                     .bg(hsla(c.wash))
                     .child(planning_icon(
                         if ended {
@@ -1171,31 +1183,50 @@ fn meeting_headline(meeting: &Meeting) -> &str {
 }
 
 fn meeting_preview(meeting: &Meeting) -> Option<String> {
-    if let Some(decision) = meeting
-        .plan()
-        .map(|plan| plan.decision.trim())
-        .filter(|text| !text.is_empty())
-    {
-        return Some(single_line(decision));
-    }
-    if let Some(turn) = meeting
-        .turns()
-        .iter()
-        .rev()
-        .find(|turn| !turn.text.trim().is_empty())
-    {
-        return Some(single_line(&turn.text));
-    }
     meeting
-        .minutes()
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(single_line)
+        .plan()
+        .and_then(|plan| plain_preview(&plan.decision))
+        .or_else(|| {
+            meeting
+                .turns()
+                .iter()
+                .rev()
+                .find_map(|turn| plain_preview(&turn.text))
+        })
+        .or_else(|| minutes_preview(meeting.minutes()))
 }
 
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The first line of the minutes that says more than the row already shows: the topic and the
+/// participants are passed over.
+fn minutes_preview(minutes: &str) -> Option<String> {
+    let mut passed_over = false;
+    minutes.lines().find_map(|line| {
+        if let Some(section) = line.trim().strip_prefix("## ") {
+            passed_over = matches!(section, "Topic" | "Participants");
+        }
+        if passed_over {
+            None
+        } else {
+            plain_preview(line)
+        }
+    })
+}
+
+/// `text` on one line, without Markdown headings, list markers or emphasis; `None` if nothing
+/// else is left.
+fn plain_preview(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let rest = line.trim_start_matches('#');
+            rest.len() == line.len() || !(rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+        .flat_map(|line| line.strip_prefix("- ").unwrap_or(line).split_whitespace())
+        .collect();
+    let joined = words.join(" ").replace("**", "");
+    let plain = joined.trim_matches('_');
+    (!plain.is_empty()).then(|| plain.to_owned())
 }
 
 mod words {
@@ -1338,5 +1369,34 @@ mod words {
     }
     pub fn minutes() -> &'static str {
         t("meeting.minutes", "Minutes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_have_no_markdown_markers() {
+        assert_eq!(
+            plain_preview("## Decision\n- **Ship** the app\nfirst").as_deref(),
+            Some("Ship the app first")
+        );
+        assert_eq!(
+            plain_preview("#12 is still open").as_deref(),
+            Some("#12 is still open")
+        );
+        assert_eq!(plain_preview("# Minutes: Atlas\n"), None);
+    }
+
+    #[test]
+    fn minutes_preview_passes_over_the_title_topic_and_participants() {
+        let minutes = "# Minutes: Atlas\n\n## Topic\n\nShip it?\n\n## Participants\n\n\
+                       - Person\n\n## Round 1\n\n_Round incomplete._\n";
+        assert_eq!(
+            minutes_preview(minutes).as_deref(),
+            Some("Round incomplete.")
+        );
+        assert_eq!(minutes_preview("# Minutes\n\n## Topic\n\nShip it?\n"), None);
     }
 }

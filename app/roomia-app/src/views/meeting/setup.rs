@@ -40,7 +40,9 @@ use roomia_core::{
 use super::{
     super::{
         Details, MOTION_FRAME, MotionFrame, RoomiaApp, hsla,
-        widgets::{agent_icon, button, card_shadow, disabled, note, pressable, wrapped_tip},
+        widgets::{
+            agent_icon, button, card_shadow, checkbox, disabled, note, pressable, wrapped_tip,
+        },
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
@@ -61,8 +63,6 @@ use crate::{
 
 // Sizes of the mockup's `.setup` page.
 const SETUP_MAX_WIDTH: f32 = 704.0;
-const CARD_RADIUS: f32 = 9.0;
-const BUTTON_RADIUS: f32 = 6.5;
 const SPINNER_PERIOD_S: f32 = 1.25;
 const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
@@ -326,7 +326,7 @@ impl RoomiaApp {
             .bg(hsla(c.raised))
             .border_1()
             .border_color(hsla(if topic_focused { c.accent_2 } else { c.line }))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(theme.radii.card))
             .child(self.setup_topic_field(room, slot, draft, ui, cx))
             .child(self.setup_leader_row(room, draft, room_leader, catalog));
 
@@ -808,12 +808,12 @@ impl RoomiaApp {
                 .gap(px(6.0))
                 .px(px(9.0))
                 .py(px(6.0))
-                .rounded(px(BUTTON_RADIUS))
+                .rounded(px(theme.radii.button))
                 .text_size(px(13.0))
                 .text_color(hsla(c.muted))
                 .when(!can_add, |el| disabled(el, theme, false))
                 .when(can_add, |el| {
-                    pressable(el, theme, BUTTON_RADIUS)
+                    pressable(el, theme, theme.radii.button)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.setup_add_guest(&room_add, &slot_add, cx);
@@ -957,8 +957,8 @@ impl RoomiaApp {
             .items_center()
             .justify_center()
             .p(px(6.0))
-            .rounded(px(BUTTON_RADIUS))
-            .map(|el| pressable(el, theme, BUTTON_RADIUS))
+            .rounded(px(theme.radii.button))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(wrapped_tip(
                 words::remove_guest().into(),
                 theme.clone(),
@@ -1638,7 +1638,15 @@ impl RoomiaApp {
                     cx.notify();
                 }
             }))
-            .child(check_box(theme, checked))
+            .child(checkbox(
+                theme,
+                SharedString::from(format!(
+                    "planning-setup-include-me-box-{}",
+                    room.display()
+                )),
+                checked,
+                true,
+            ))
             .child(words::include_me());
 
         let start_enabled = blocker.is_none() && !starting;
@@ -2231,24 +2239,6 @@ pub(super) fn spinner(theme: &Theme, frame: Rc<MotionFrame>) -> impl IntoElement
     .flex_none()
 }
 
-fn check_box(theme: &Theme, checked: bool) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(s.button * 0.6))
-        .rounded(px(theme.radii.button * 0.5))
-        .border_1()
-        .border_color(hsla(if checked { c.accent_2 } else { c.line }))
-        .bg(hsla(if checked { c.accent_2 } else { c.raised }))
-        .text_size(px(s.text_small))
-        .text_color(hsla(c.text))
-        .when(checked, |el| el.child(glyph(Glyph::Check, 14., c.text)))
-}
-
 /// How a [`seat_pick`] shows its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickLabel {
@@ -2287,7 +2277,7 @@ fn seat_pick(
         .py(px(2.0))
         .mx(px(-5.0))
         .when(style != PickLabel::Name, |el| el.max_w_full().min_w_0())
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(theme.radii.button))
         .when(style == PickLabel::Headline, |el| {
             el.text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2401,7 +2391,7 @@ fn seat_menu_card(theme: &Theme, id: SharedString) -> Stateful<Div> {
         .p(px(5.0))
         .text_size(px(13.0))
         .text_color(hsla(c.text))
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(theme.radii.card))
         .border_1()
         .border_color(hsla(c.strong))
         .bg(hsla(c.raised))
@@ -2422,7 +2412,7 @@ fn menu_row(theme: &Theme, id: ElementId, label: &str, selected: bool) -> Statef
         .gap(px(8.0))
         .px(px(9.0))
         .py(px(6.0))
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(theme.radii.button))
         .cursor_pointer()
         .text_size(px(13.0))
         .text_color(hsla(if selected { c.highlight } else { c.text }))

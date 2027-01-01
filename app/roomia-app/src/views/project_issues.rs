@@ -24,7 +24,7 @@ use super::{
         issue_form::{IssueActions, NewIssueForm, words as form_words},
         search_icon,
     },
-    widgets::{button, disabled, hsla, menu_card},
+    widgets::{button, disabled, hsla, menu_card, quiet_button, tip},
 };
 use crate::{
     state::{
@@ -87,6 +87,12 @@ mod words {
     pub fn filter_placeholder() -> &'static str {
         t("project_issues.filter_placeholder", "Filter by title")
     }
+    pub fn row_open() -> &'static str {
+        t("project_issues.row_open", "Open")
+    }
+    pub fn row_closed() -> &'static str {
+        t("project_issues.row_closed", "Closed")
+    }
     pub fn count_of(shown: usize, total: usize) -> String {
         t("project_issues.count_of", "{shown} of {total}")
             .replace("{shown}", &shown.to_string())
@@ -142,6 +148,15 @@ const MAIN_REFS: [&str; 4] = [
     "refs/heads/master",
     "refs/remotes/origin/master",
 ];
+
+/// What a row leaves to its tooltip: the work state and the labels.
+fn row_detail(work: Work, labels: &[String]) -> String {
+    if labels.is_empty() {
+        work.label().to_owned()
+    } else {
+        format!("{} · {}", work.label(), labels.join(", "))
+    }
+}
 
 /// The issues cited by the current branch, with two log reads however many issues there are.
 fn read_cited(root: &Path) -> Result<Cited, String> {
@@ -913,10 +928,8 @@ impl ProjectIssues {
         let input = div()
             .id("issues-title-filter")
             .track_focus(&self.input_focus)
-            .flex_none()
-            .w(relative(0.16))
+            .w(px(224.))
             .min_w(px(145.))
-            .max_w(px(270.))
             .h(px(32.))
             .px(px(10.))
             .gap(px(7.))
@@ -965,7 +978,7 @@ impl ProjectIssues {
             .flex()
             .flex_wrap()
             .items_center()
-            .min_h(px(50.))
+            .min_h(px(53.))
             .gap(px(7.))
             .px(px(s.page_pad))
             .py(px(10.))
@@ -976,7 +989,8 @@ impl ProjectIssues {
             .child(self.filter(theme, Menu::Category, cx))
             .child(self.filter(theme, Menu::Work, cx))
             .child(div().flex_1())
-            .when(self.state.data().is_some(), |el| {
+            // The count says something only when a filter hides issues.
+            .when(self.state.visible().len() < total, |el| {
                 el.child(
                     div()
                         .flex_none()
@@ -986,7 +1000,7 @@ impl ProjectIssues {
                 )
             })
             .child(
-                button(
+                quiet_button(
                     theme,
                     "issues-refresh",
                     if self.is_loading() {
@@ -994,7 +1008,6 @@ impl ProjectIssues {
                     } else {
                         words::refresh()
                     },
-                    false,
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus(window, cx);
@@ -1047,27 +1060,32 @@ impl ProjectIssues {
             Menu::Work => (words::filter_work(), "issues-work"),
         };
         let choices = self.choices(menu);
+        // A filter that hides nothing shows its name alone.
         let value = choices
             .iter()
+            .skip(1)
             .find(|choice| choice.chosen(self.state.filters()))
-            .map_or_else(String::new, Choice::label);
+            .map(Choice::label);
         let open = self.dropdown.open() == Some(menu);
         let trigger = div()
             .id(id)
-            .h(px(s.button + s.small))
+            .h(px(32.))
             .px(px(s.pad_small))
             .flex()
             .items_center()
-            .gap(px(s.tiny))
+            .gap(px(s.small))
             .whitespace_nowrap()
             .rounded(px(theme.radii.button))
-            .border_1()
-            .border_color(hsla(if open { c.accent } else { c.line }))
+            .when(open, |el| el.bg(hsla(c.hover)))
             .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
-            .text_size(px(s.text_label))
-            .child(div().text_color(hsla(c.faint)).child(name))
-            .child(value)
+            .hover(|style| style.bg(hsla(c.quiet)))
+            .text_size(px(13.))
+            .child(
+                div()
+                    .text_color(hsla(if value.is_some() { c.faint } else { c.muted }))
+                    .child(name),
+            )
+            .children(value)
             .child(
                 div()
                     .text_size(px(s.text_small))
@@ -1156,7 +1174,7 @@ impl ProjectIssues {
 
     fn rows(
         &self,
-        theme: &Theme,
+        theme: &Arc<Theme>,
         mono: &Font,
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
@@ -1177,21 +1195,23 @@ impl ProjectIssues {
                 let number = issue.number;
                 let selected = self.state.selected() == Some(number);
                 let work = Work::of(issue, &data.cited);
-                let (mark, mark_color) = match issue.state {
-                    IssueState::Open => ("●", c.good),
-                    IssueState::Closed => ("✓", c.accent),
+                let (state_word, mark_color) = match issue.state {
+                    IssueState::Open => (words::row_open(), c.good),
+                    IssueState::Closed => (words::row_closed(), c.muted),
                 };
-                let work_color = match work {
-                    Work::Committed => c.warn,
-                    Work::Landed => c.good,
-                    Work::NoCommit | Work::Closed => c.faint,
-                };
+                let detail = row_detail(work, &issue.labels);
                 crate::views::project::list_row(div().id(("project-issue", ix)), theme, selected)
                     .items_center()
                     .gap(px(15.))
                     .whitespace_nowrap()
                     .text_size(px(s.project_list_text))
-                    .child(div().flex_none().text_color(hsla(mark_color)).child(mark))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(mark_color)),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -1211,30 +1231,12 @@ impl ProjectIssues {
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .flex()
-                            .gap(px(s.tiny))
-                            .overflow_hidden()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .children(issue.labels.iter().map(|label| {
-                                div()
-                                    .flex_none()
-                                    .px(px(s.tiny))
-                                    .rounded(px(theme.radii.row))
-                                    .bg(hsla(c.raised))
-                                    .border_1()
-                                    .border_color(hsla(c.line_soft))
-                                    .child(label.clone())
-                            })),
-                    )
-                    .child(
-                        div()
                             .flex_none()
                             .text_size(px(s.text_small))
-                            .text_color(hsla(work_color))
-                            .child(work.label()),
+                            .text_color(hsla(c.muted))
+                            .child(state_word),
                     )
+                    .tooltip(tip(detail.into(), theme.clone(), mono.clone()))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
                         view.issues.select(number, &view.repo, cx);
@@ -1379,6 +1381,15 @@ impl ProjectIssues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_detail_keeps_the_work_state_and_labels() {
+        assert_eq!(row_detail(Work::Landed, &[]), "on main");
+        assert_eq!(
+            row_detail(Work::NoCommit, &["bug".to_owned(), "ui".to_owned()]),
+            "no commit · bug, ui"
+        );
+    }
 
     #[test]
     fn work_state_reads_the_branch_and_main_of_a_repository() {

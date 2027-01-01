@@ -73,6 +73,43 @@ pub(super) fn brain_dot(projection: &CameraProjection, z: f32) -> (f32, f32) {
     )
 }
 
+/// How `graph.js` draws a land's dot in the preview: its radius and alpha, before the shape's
+/// own shading. `hot` says whether the pointer is over this land (`Some(true)`), over another
+/// one (`Some(false)`) or over none. The Brain takes its radius from [`brain_dot`].
+fn land_dot(shape: GraphShape, hot: Option<bool>) -> (f32, f32) {
+    let radius = if hot == Some(true) { 1.55 } else { 1.13 };
+    match (shape, hot) {
+        (GraphShape::World, Some(true)) => (radius, 1.0),
+        (GraphShape::World, Some(false)) => (radius, 0.10),
+        (GraphShape::World, None) => (radius, 0.88),
+        (GraphShape::Brain, Some(true)) => (1.0, 1.8),
+        (GraphShape::Brain, Some(false)) => (1.0, 0.16),
+        (GraphShape::Brain, None) => (1.0, 1.0),
+        (GraphShape::Galaxy, Some(true)) => (0.7, 1.0),
+        (GraphShape::Galaxy, Some(false)) => (0.7, 0.10),
+        (GraphShape::Galaxy, None) => (0.7, 0.8),
+    }
+}
+
+/// The device pixels a small disc at (`x`, `y`) covers, with how much of each, taken from a
+/// square of the disc's area. GPUI snaps quads to device pixels, so a tiny disc painted as one
+/// quad would jump and change size as the shape turns.
+fn splat([x, y]: [f32; 2], radius: f32, mut emit: impl FnMut(f32, f32, f32)) {
+    let half = radius * std::f32::consts::PI.sqrt() / 2.0;
+    let (left, right, top, bottom) = (x - half, x + half, y - half, y + half);
+    let overlap =
+        |pixel: i32, from: f32, to: f32| to.min(pixel as f32 + 1.0) - from.max(pixel as f32);
+    for row in top.floor() as i32..bottom.ceil() as i32 {
+        let height = overlap(row, top, bottom);
+        for column in left.floor() as i32..right.ceil() as i32 {
+            let coverage = overlap(column, left, right) * height;
+            if coverage > 0.0 {
+                emit(column as f32, row as f32, coverage.min(1.0));
+            }
+        }
+    }
+}
+
 /// The land whose nearest dot is under the pointer at (`x`, `y`).
 pub(super) fn land_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
     let mut best = None;
@@ -178,29 +215,6 @@ impl Preview {
         let height = f32::from(bounds.size.height);
         let left = f32::from(bounds.origin.x);
         let top = f32::from(bounds.origin.y);
-        let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
-            window.paint_quad(
-                fill(
-                    Bounds {
-                        origin: point(px(x - radius), px(y - radius)),
-                        size: size(px(radius * 2.0), px(radius * 2.0)),
-                    },
-                    hsla(color),
-                )
-                .corner_radii(px(radius)),
-            );
-        };
-        for i in 0..STARS {
-            let side = if i % 7 == 0 { 1.6 } else { 1.0 };
-            let x = left + random(i + 30) * width;
-            let y = top + random(i + 600) * height;
-            dot(
-                x,
-                y,
-                side / 2.0,
-                muted.alpha(0.07 + 0.29 * random(1000 + i)),
-            );
-        }
         let world;
         let cloud = match shape_cloud {
             Some(cloud) => cloud,
@@ -213,43 +227,90 @@ impl Preview {
         let projection = GraphCamera::mini_preview(cloud.shape, self.turn)
             .mini_projection(cloud.shape, viewport);
         let diameter = (projection.scale / 260.0).clamp(0.55, 1.9);
-        let spacing = if cloud.shape == GraphShape::Galaxy {
-            1
-        } else {
+        // Only the globe is thinned; `graph.js` draws every dot of the other shapes.
+        let spacing = if cloud.shape == GraphShape::World {
             SPACING
+        } else {
+            1
         };
-        self.hits.clear();
-        let mut stipple = |points: &[[f32; 3]], radius: f32, color: Color, land: Option<usize>| {
-            for &p in points.iter().step_by(spacing) {
-                let q = projection.project(p);
-                if !projection.is_visible(q) {
-                    continue;
+        let scale = window.scale_factor();
+        // One layer, so the thousands of dots skip the ordering between overlapping quads.
+        window.paint_layer(|window| {
+            let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
+                if radius * scale > 1.5 {
+                    window.paint_quad(
+                        fill(
+                            Bounds {
+                                origin: point(px(x - radius), px(y - radius)),
+                                size: size(px(radius * 2.0), px(radius * 2.0)),
+                            },
+                            hsla(color),
+                        )
+                        .corner_radii(px(radius)),
+                    );
+                    return;
                 }
-                let (x, y) = (left + q.x, top + q.y);
-                if let Some(land) = land {
-                    self.hits.push(Hit { x, y, land });
-                }
-                match cloud.shape {
-                    GraphShape::World => {
-                        dot(x, y, radius * diameter * (0.64 + 0.36 * q.depth), color)
-                    }
-                    GraphShape::Brain => {
-                        let (size, alpha) = brain_dot(&projection, p[2]);
-                        dot(x, y, radius * size, color.alpha(color.a * alpha))
-                    }
-                    GraphShape::Galaxy => dot(x, y, radius * 0.62, color),
-                }
-            }
-        };
-        stipple(&cloud.background, 1.03, muted.alpha(0.45), None);
-        for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
-            let (radius, alpha) = match hot {
-                Some(hot) if hot == i => (1.55, 1.0),
-                Some(_) => (1.13, 0.10),
-                None => (1.13, 0.88),
+                splat(
+                    [x * scale, y * scale],
+                    radius * scale,
+                    |column, row, coverage| {
+                        // Under half a step of an 8-bit channel nothing shows.
+                        if color.a * coverage >= 0.002 {
+                            let pixel = Bounds {
+                                origin: point(px(column / scale), px(row / scale)),
+                                size: size(px(1.0 / scale), px(1.0 / scale)),
+                            };
+                            window.paint_quad(fill(pixel, hsla(color.alpha(color.a * coverage))));
+                        }
+                    },
+                );
             };
-            stipple(points, radius, land.color.alpha(alpha), Some(i));
-        }
+            for i in 0..STARS {
+                let side = if i % 7 == 0 { 1.6 } else { 1.0 };
+                let x = left + random(i + 30) * width;
+                let y = top + random(i + 600) * height;
+                dot(
+                    x,
+                    y,
+                    side / 2.0,
+                    muted.alpha(0.07 + 0.29 * random(1000 + i)),
+                );
+            }
+            self.hits.clear();
+            // `gain` is applied after the shape's shading: the Brain's goes over 1.
+            let mut stipple = |points: &[[f32; 3]],
+                               radius: f32,
+                               color: Color,
+                               gain: f32,
+                               land: Option<usize>| {
+                for &p in points.iter().step_by(spacing) {
+                    let q = projection.project(p);
+                    if !projection.is_visible(q) {
+                        continue;
+                    }
+                    let (x, y) = (left + q.x, top + q.y);
+                    if let Some(land) = land {
+                        self.hits.push(Hit { x, y, land });
+                    }
+                    match cloud.shape {
+                        GraphShape::World => {
+                            let radius = radius * diameter * (0.64 + 0.36 * q.depth);
+                            dot(x, y, radius, color.alpha(color.a * gain))
+                        }
+                        GraphShape::Brain => {
+                            let (size, alpha) = brain_dot(&projection, p[2]);
+                            dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
+                        }
+                        GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
+                    }
+                }
+            };
+            stipple(&cloud.background, 1.03, muted, 0.45, None);
+            for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
+                let (radius, gain) = land_dot(cloud.shape, hot.map(|hot| hot == i));
+                stipple(points, radius, land.color, gain, Some(i));
+            }
+        });
     }
 }
 
@@ -286,6 +347,30 @@ mod tests {
         ];
         assert_eq!(land_at(&hits, 12.5, 10.0), Some(1));
         assert_eq!(land_at(&hits, 30.0, 10.0), None);
+    }
+
+    #[test]
+    fn preview_dots_follow_the_mockup() {
+        assert_eq!(land_dot(GraphShape::World, None), (1.13, 0.88));
+        assert_eq!(land_dot(GraphShape::World, Some(true)), (1.55, 1.0));
+        assert_eq!(land_dot(GraphShape::Brain, None), (1.0, 1.0));
+        assert_eq!(land_dot(GraphShape::Brain, Some(true)), (1.0, 1.8));
+        assert_eq!(land_dot(GraphShape::Brain, Some(false)), (1.0, 0.16));
+        assert_eq!(land_dot(GraphShape::Galaxy, None), (0.7, 0.8));
+    }
+
+    #[test]
+    fn a_splat_keeps_the_area_of_a_tiny_disc() {
+        for radius in [0.3, 0.65, 0.95, 1.5] {
+            for at in [[0.0, 0.0], [0.5, 0.5], [12.3, 7.9]] {
+                let mut area = 0.0;
+                splat(at, radius, |_, _, coverage| {
+                    assert!((0.0..=1.0).contains(&coverage));
+                    area += coverage;
+                });
+                assert!((area - std::f32::consts::PI * radius * radius).abs() < 1e-4);
+            }
+        }
     }
 
     #[test]

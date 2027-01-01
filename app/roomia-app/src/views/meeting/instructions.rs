@@ -15,8 +15,8 @@ use super::{
     super::{
         RoomiaApp, hsla,
         widgets::{
-            Icon, button, focus_ring, icon, modal_backdrop, modal_buttons, modal_card, modal_title,
-            pressable, wrapped_tip,
+            Icon, button, checkbox, focus_ring, icon, modal_backdrop, modal_buttons, modal_card,
+            modal_title, pressable, wrapped_tip,
         },
     },
     setup::{Glyph, glyph},
@@ -148,8 +148,8 @@ impl RoomiaApp {
             .gap(px(4.0))
             .px(px(9.0))
             .py(px(3.0))
-            .rounded(px(6.5))
-            .map(|el| pressable(el, theme, 6.5))
+            .rounded(px(theme.radii.button))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(wrapped_tip(
                 format!("{} · {}", words::instructions(), guest.role).into(),
                 theme.clone(),
@@ -295,12 +295,15 @@ impl RoomiaApp {
                     }))
             })
             .child(
-                check_box(
+                checkbox(
                     theme,
+                    "planning-instructions-can-edit-box",
                     open && editor.can_edit,
-                    open && editor.field == Field::CanEdit,
+                    open,
                 )
-                .when(!open, |el| el.opacity(0.5)),
+                .when(open && editor.field == Field::CanEdit, |el| {
+                    el.shadow(vec![focus_ring(theme)])
+                }),
             )
             .child(
                 div()
@@ -512,25 +515,6 @@ fn labelled(theme: &Theme, label: &'static str, control: impl IntoElement) -> Di
         .child(control)
 }
 
-fn check_box(theme: &Theme, checked: bool, focused: bool) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(s.button * 0.6))
-        .rounded(px(theme.radii.button * 0.5))
-        .border_1()
-        .border_color(hsla(if checked { c.accent_2 } else { c.line }))
-        .bg(hsla(if checked { c.accent_2 } else { c.raised }))
-        .text_size(px(s.text_small))
-        .text_color(hsla(c.text))
-        .when(focused, |el| el.shadow(vec![focus_ring(theme)]))
-        .when(checked, |el| el.child("✓"))
-}
-
 /// A text box showing the selection and, when focused, the caret.
 fn input_box(
     theme: &Theme,
@@ -564,7 +548,7 @@ fn input_box(
         .flex()
         .flex_none()
         .px(px(s.pad_small))
-        .rounded(px(theme.radii.button))
+        .rounded(px(theme.radii.input))
         .border(px(if focused { 2.0 } else { 1.0 }))
         .border_color(hsla(if focused { c.accent_2 } else { c.line }))
         .bg(hsla(c.raised))
