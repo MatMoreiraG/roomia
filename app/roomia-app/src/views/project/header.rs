@@ -1,4 +1,37 @@
 use super::*;
+use crate::views::widgets::{pressable, quiet_button, tip};
+
+/// Height of the toolbar, its bottom line included.
+const TOOLBAR_HEIGHT: f32 = 53.;
+/// Height of the boxed actions at the right, which fill the toolbar's padding.
+const ACTION_HEIGHT: f32 = 32.;
+
+/// The git branch symbol on the same 24-unit grid as the shared icons.
+fn branch_icon(color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = 15. / 24.;
+            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+            let radius = |r: f32| point(px(r * scale), px(r * scale));
+            let mut path = gpui::PathBuilder::stroke(px(1.7 * scale));
+            path.move_to(at(6., 3.));
+            path.line_to(at(6., 15.));
+            for (x, y) in [(18., 6.), (6., 18.)] {
+                path.move_to(at(x + 3., y));
+                path.arc_to(radius(3.), px(0.), false, true, at(x - 3., y));
+                path.arc_to(radius(3.), px(0.), false, true, at(x + 3., y));
+            }
+            path.move_to(at(18., 9.));
+            path.arc_to(radius(9.), px(0.), false, true, at(9., 18.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(15.))
+    .flex_none()
+}
 
 fn sub_label(sub: ProjectSub) -> &'static str {
     match sub {
@@ -16,7 +49,7 @@ fn sub_label(sub: ProjectSub) -> &'static str {
 pub(super) fn toolbar(theme: &Theme) -> Div {
     div()
         .flex_none()
-        .min_h(px(50.))
+        .min_h(px(TOOLBAR_HEIGHT))
         .flex()
         .flex_wrap()
         .items_center()
@@ -119,7 +152,7 @@ impl ProjectView {
                     .text_color(hsla(self.theme.colors.muted))
                     .child(self.title.clone()),
             )
-            // Branch, sync state and Push stay together at the right, also on a second line.
+            // Branch, sync state and actions stay together at the right, also on a second line.
             .child(
                 div()
                     .flex()
@@ -130,43 +163,55 @@ impl ProjectView {
                     .min_w_0()
                     .max_w_full()
                     .ml_auto()
-                    .children(self.repo_summary())
+                    .children(self.repo_summary(cx))
+                    .children(self.sub_actions(cx))
                     .children(self.remote_actions(cx)),
             )
     }
 
-    /// The branch picker, Fetch and Push, shown for a readable repository.
+    /// The header's slot for the shown sub-tab's own actions, placed before Push. A sub-tab
+    /// that moves an action to the header returns it from its arm.
+    fn sub_actions(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        match self.sub {
+            ProjectSub::Files
+            | ProjectSub::Changes
+            | ProjectSub::Issues
+            | ProjectSub::Prs
+            | ProjectSub::Ci
+            | ProjectSub::Commits => None,
+        }
+    }
+
+    /// Fetch and Push, shown for a readable repository. The branch picker opens from the
+    /// branch name in [`Self::repo_summary`].
     fn remote_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
         let ahead = self.repo.state()?.ahead() > 0;
         let theme = &self.theme;
         let busy = self.remotes.busy();
-        let action = |id: &'static str, label: &'static str, primary: bool| {
-            button(theme, id, label, primary)
-                .h(px(theme.sizes.button))
-                .text_size(px(theme.sizes.text_small))
-                .when(busy, |el| el.text_color(hsla(theme.colors.faint)))
-        };
+        let faint = hsla(theme.colors.faint);
         Some(
             div()
                 .flex()
                 .flex_none()
-                .gap(px(theme.sizes.icon_gap))
+                .items_center()
+                .gap(px(7.))
                 .child(
-                    action("project-branches", words::remotes_branches(), false)
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_branches(cx))),
-                )
-                .child(
-                    action("project-fetch", words::remotes_fetch(), false)
+                    quiet_button(theme, "project-fetch", words::remotes_fetch())
+                        .text_size(px(theme.sizes.text_small))
+                        .when(busy, |el| el.text_color(faint))
                         .on_click(cx.listener(|view, _, _, cx| view.start_fetch(cx))),
                 )
                 .child(
-                    action("project-push", words::remotes_push(), ahead)
+                    button(theme, "project-push", words::remotes_push(), ahead)
+                        .h(px(ACTION_HEIGHT))
+                        .text_size(px(13.))
+                        .when(busy, |el| el.text_color(faint))
                         .on_click(cx.listener(|view, _, _, cx| view.start_push(cx))),
                 ),
         )
     }
 
-    fn repo_summary(&self) -> Option<AnyElement> {
+    fn repo_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -191,59 +236,62 @@ impl ProjectView {
             ),
             RepoHeader::Ready(ready) => {
                 let sep = || div().flex_none().text_color(hsla(c.faint)).child("·");
-                let mut row = div()
+                // The branch name and commit are one control, which opens the branch picker.
+                let color = if self.remotes.busy() {
+                    c.faint
+                } else {
+                    c.text
+                };
+                let mut head = pressable(div().id("project-branches"), theme, theme.radii.button)
                     .flex()
                     .items_center()
                     .gap(px(s.icon_gap))
                     .min_w_0()
-                    .max_w_full()
-                    .text_size(px(s.text_small));
-                if ready.detached {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_color(hsla(c.warn))
-                            .child(ready.head_label),
-                    );
-                } else {
-                    row = row.child(
+                    .px(px(6.))
+                    .py(px(6.))
+                    .rounded(px(theme.radii.button))
+                    .text_size(px(13.))
+                    .text_color(hsla(color))
+                    .child(branch_icon(hsla(c.muted)))
+                    .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(hsla(c.text))
+                            .when(ready.detached, |el| el.text_color(hsla(c.warn)))
                             .child(ready.head_label),
-                    );
-                }
+                    )
+                    .tooltip(tip(
+                        words::remotes_branches().into(),
+                        theme.clone(),
+                        self.code.font.clone(),
+                    ))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_branches(cx)));
                 if let Some(sha) = ready.short_oid {
-                    row = row.child(sep()).child(
-                        div()
-                            .flex_none()
-                            .font(self.code.font.clone())
-                            .text_color(hsla(c.muted))
-                            .child(sha),
-                    );
+                    head = head.child(sep()).child(div().flex_none().child(sha));
                 } else if ready.empty {
-                    row = row.child(sep()).child(
+                    head = head.child(sep()).child(
                         div()
                             .flex_none()
                             .text_color(hsla(c.faint))
                             .child(words::repo_empty()),
                     );
                 }
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .min_w_0()
+                    .max_w_full()
+                    .text_size(px(s.text_small))
+                    .child(head);
                 if ready.upstream_gone {
-                    row = row.child(sep()).child(pill(
-                        theme,
-                        words::repo_upstream_gone(),
-                        c.warn,
-                        c.raised,
-                    ));
-                } else if ready.ahead > 0 || ready.behind > 0 {
-                    row = row.child(sep());
+                    row = row.child(pill(theme, words::repo_upstream_gone(), c.warn, c.raised));
+                } else {
                     if ready.ahead > 0 {
                         row = row.child(
                             div()
                                 .flex_none()
-                                .text_color(hsla(c.accent))
+                                .text_color(hsla(c.muted))
                                 .child(words::repo_ahead(ready.ahead)),
                         );
                     }
@@ -251,7 +299,7 @@ impl ProjectView {
                         row = row.child(
                             div()
                                 .flex_none()
-                                .text_color(hsla(c.warn))
+                                .text_color(hsla(c.muted))
                                 .child(words::repo_behind(ready.behind)),
                         );
                     }

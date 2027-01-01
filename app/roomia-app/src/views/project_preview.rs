@@ -3,15 +3,15 @@
 use std::{ops::Range, path::Path};
 
 use gpui::{
-    AnyElement, Context, Div, HighlightStyle, IntoElement, ListHorizontalSizingBehavior,
-    ParentElement, SharedString, Styled, StyledText, Task, UniformListScrollHandle, div,
-    prelude::*, px, uniform_list,
+    AnyElement, Context, Div, FontWeight, HighlightStyle, IntoElement, ListHorizontalSizingBehavior,
+    ParentElement, SharedString, Styled, StyledText, Task, UniformListScrollHandle, div, prelude::*,
+    px, uniform_list,
 };
 use roomia_term::element::CellMetrics;
 
 use super::{
     project::{ProjectView, render_claims_panel, words as file_words},
-    widgets::hsla,
+    widgets::{Icon, hsla, icon},
 };
 use crate::{
     state::{
@@ -48,6 +48,8 @@ mod words {
 #[derive(Clone, Copy)]
 struct RowStyle {
     pad: f32,
+    /// Space left of the numbers and right of the code.
+    inset: f32,
     raised: gpui::Hsla,
     hover: gpui::Hsla,
     muted: gpui::Hsla,
@@ -112,6 +114,7 @@ impl ProjectPreview {
     ) -> Vec<AnyElement> {
         let RowStyle {
             pad,
+            inset,
             raised,
             hover,
             muted,
@@ -130,7 +133,7 @@ impl ProjectPreview {
         let selected_line = self.claims.target().map(|(_, line)| line);
         let number_width =
             line_numbers.last().map_or(1, |line| line.ilog10() + 1) as f32 * cell.width + pad;
-        let width = *max_cols as f32 * cell.width + number_width + 2. * pad;
+        let width = *max_cols as f32 * cell.width + number_width + 2. * inset;
         range
             .filter_map(|ix| rows.get(ix).map(|line| (ix, line)))
             .map(|(ix, line)| {
@@ -159,7 +162,7 @@ impl ProjectPreview {
                     .items_center()
                     .h(px(cell.height))
                     .w(px(width))
-                    .px(px(pad))
+                    .px(px(inset))
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .when(active, |el| el.bg(raised))
@@ -193,8 +196,11 @@ impl ProjectPreview {
         let s = &theme.sizes;
         let c = &theme.colors;
         let pad = s.pad;
+        // The reader's inset, shared with the open file's pane.
+        let inset = s.page_pad;
         let style = RowStyle {
             pad,
+            inset,
             raised: hsla(c.raised),
             hover: hsla(c.hover),
             muted: hsla(c.muted),
@@ -214,7 +220,7 @@ impl ProjectPreview {
         let message = |text: SharedString| {
             div()
                 .flex_none()
-                .px(px(pad))
+                .px(px(inset))
                 .py(px(s.pad_small))
                 .text_color(hsla(c.muted))
                 .child(text)
@@ -229,21 +235,40 @@ impl ProjectPreview {
             .border_l_1()
             .border_color(hsla(c.line));
         let Some(path) = &self.path else {
-            return pane.child(message(words::select_file().into()));
+            // The reader's empty state: muted, in the middle of the pane.
+            return pane.items_center().justify_center().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .text_center()
+                    .child(icon(Icon::File, 24., c.faint))
+                    .child(message(words::select_file().into())),
+            );
         };
+        // The same toolbar line as an open file's.
         let pane = pane.child(
             div()
                 .flex_none()
-                .h(px(s.bar_height))
-                .px(px(pad))
+                .px(px(inset))
+                .pt(px(inset))
+                .pb(px(10.))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(s.pad_small))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
+                .gap(px(10.))
                 .text_size(px(s.text_small))
-                .child(div().min_w_0().truncate().child(path.clone()))
+                .child(icon(Icon::File, s.icon, c.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(s.text))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(c.ink))
+                        .child(path.clone()),
+                )
                 .children(actions),
         );
         let pane = pane.children(self.result.as_ref().and_then(|result| {
