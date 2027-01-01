@@ -39,6 +39,78 @@ fn paint_planes(layer: &flight::PlaneLayer, origin: Point<Pixels>, window: &mut 
     }
 }
 
+/// GPUI snaps quad bounds to device pixels. For tiny discs that can erase the dot
+/// or double its width. Use the mean chord of the circle within each pixel row,
+/// then split only the two partial columns off the solid run.
+fn disc_runs([x, y]: Vec2, radius: f32, mut emit: impl FnMut(f32, f32, f32, f32)) {
+    let top = y - radius;
+    let bottom = y + radius;
+    // Integral of sqrt(r² - h²), measured from the centre.
+    let quarter = std::f32::consts::FRAC_PI_4 * radius * radius;
+    let mut area = -quarter;
+    for row in top.floor() as i32..bottom.ceil() as i32 {
+        let row = row as f32;
+        let end = (row + 1.).min(bottom);
+        let height = end - row.max(top);
+        let next = if end == bottom {
+            quarter
+        } else {
+            let h = (end - y).clamp(-radius, radius);
+            0.5 * (h * (radius * radius - h * h).sqrt() + radius * radius * (h / radius).asin())
+        };
+        let half = ((next - area) / height).clamp(0., radius);
+        area = next;
+        for (column, width, coverage) in pixel_runs(x - half, x + half) {
+            emit(column, row, width, coverage * height);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_discs_keep_their_area_between_pixels() {
+    for radius in [0.2, 0.65, 0.95, 1.5] {
+        for at in [[0., 0.], [0.5, 0.5], [12.3, 7.9]] {
+            let mut area = 0.;
+            disc_runs(at, radius, |_, _, width, coverage| {
+                assert!((0.0..=1.0).contains(&coverage));
+                area += width * coverage;
+            });
+            assert!((area - std::f32::consts::PI * radius * radius).abs() < 1e-4);
+        }
+    }
+}
+
+fn paint_shape_dots(nodes: &[NodeDraw], origin: Point<Pixels>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let pixel = px(1. / scale);
+    window.paint_layer(|window| {
+        for node in nodes {
+            let radius = node.radius * scale;
+            let color = hsla(node.fill);
+            if radius > 1.5 {
+                window.paint_quad(
+                    fill(disc(origin, node.at, node.radius), color).corner_radii(px(node.radius)),
+                );
+                continue;
+            }
+            let centre = [
+                (f32::from(origin.x) + node.at[0]) * scale,
+                (f32::from(origin.y) + node.at[1]) * scale,
+            ];
+            disc_runs(centre, radius, |x, y, width, coverage| {
+                if node.fill.a * coverage >= STAR_MIN_ALPHA {
+                    let area = Bounds::new(
+                        point(px(x / scale), px(y / scale)),
+                        size(px(width / scale), pixel),
+                    );
+                    window.paint_quad(fill(area, color.opacity(coverage)));
+                }
+            });
+        }
+    });
+}
+
 /// Paints a scene with GPUI's GPU primitives: shadows for halos, glows and depth, analytic
 /// anti-aliased fill paths for the links, rounded quads for the nodes, shaped text for labels.
 pub(in crate::views) fn paint_scene(
@@ -67,6 +139,22 @@ pub(in crate::views) fn paint_scene(
                     paint_radial(Radial::glow(glow.color), area, window, cx);
                 }
             });
+        }
+        if scene.sky.is_some() {
+            paint_shape_dots(&scene.decorative, origin, window);
+            if !scene.halos.is_empty() {
+                window.paint_layer(|window| {
+                    for halo in &scene.halos {
+                        paint_radial(
+                            Radial::glow(halo.color),
+                            disc(origin, halo.at, halo.radius),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }
+            paint_shape_dots(&scene.nodes, origin, window);
         }
         // Links first, so a continent fill fades them and its border, the dots and the
         // names stay readable on top.
@@ -101,46 +189,48 @@ pub(in crate::views) fn paint_scene(
                 window.paint_path(path.clone(), hsla(stroke));
             }
         }
-        for halo in &scene.halos {
-            let area = disc(origin, halo.at, halo.radius);
-            window.paint_drop_shadows(
-                area,
-                Corners::all(px(halo.radius)),
-                &[BoxShadow::new(px(0.0), px(0.0), hsla(halo.color))
-                    .blur_radius(px(halo.radius * 0.6))],
-            );
-        }
-        for label in &scene.folders {
-            paint_label(label, origin, window, cx);
-        }
-        for node in scene.decorative.iter().chain(&scene.nodes) {
-            let area = disc(origin, node.at, node.radius);
-            let round = Corners::all(px(node.radius));
-            if let Some(shadow) = node.shadow {
+        if scene.sky.is_none() {
+            for halo in &scene.halos {
+                let area = disc(origin, halo.at, halo.radius);
                 window.paint_drop_shadows(
                     area,
-                    round,
-                    &[
-                        BoxShadow::new(px(0.0), px(node.radius * 0.3 + 0.5), hsla(shadow))
-                            .blur_radius(px(node.radius * 0.7 + 1.0)),
-                    ],
+                    Corners::all(px(halo.radius)),
+                    &[BoxShadow::new(px(0.0), px(0.0), hsla(halo.color))
+                        .blur_radius(px(halo.radius * 0.6))],
                 );
             }
-            if let Some(glow) = node.glow {
-                window.paint_drop_shadows(
-                    area,
-                    round,
-                    &[BoxShadow::new(px(0.0), px(0.0), hsla(glow))
-                        .blur_radius(px(node.radius * 1.4 + 4.0))
-                        .spread_radius(px(node.radius * 0.25))],
+            for label in &scene.folders {
+                paint_label(label, origin, window, cx);
+            }
+            for node in &scene.nodes {
+                let area = disc(origin, node.at, node.radius);
+                let round = Corners::all(px(node.radius));
+                if let Some(shadow) = node.shadow {
+                    window.paint_drop_shadows(
+                        area,
+                        round,
+                        &[
+                            BoxShadow::new(px(0.0), px(node.radius * 0.3 + 0.5), hsla(shadow))
+                                .blur_radius(px(node.radius * 0.7 + 1.0)),
+                        ],
+                    );
+                }
+                if let Some(glow) = node.glow {
+                    window.paint_drop_shadows(
+                        area,
+                        round,
+                        &[BoxShadow::new(px(0.0), px(0.0), hsla(glow))
+                            .blur_radius(px(node.radius * 1.4 + 4.0))
+                            .spread_radius(px(node.radius * 0.25))],
+                    );
+                }
+                window.paint_quad(
+                    fill(area, hsla(node.fill))
+                        .corner_radii(px(node.radius))
+                        .border_widths(px(node.ring_width))
+                        .border_color(hsla(node.ring)),
                 );
             }
-            window.paint_quad(
-                fill(area, hsla(node.fill))
-                    .corner_radii(px(node.radius))
-                    .border_widths(px(node.ring_width))
-                    .border_color(hsla(node.ring)),
-            );
         }
         if let Some(calls) = callouts {
             let card = frost.card.get().map(|b| {
@@ -672,7 +762,12 @@ impl Frost {
                 );
             }
         }
-        for halo in scene.core_glows.iter().chain(&scene.arm_glows) {
+        for halo in scene
+            .core_glows
+            .iter()
+            .chain(&scene.arm_glows)
+            .chain(scene.sky.iter().flat_map(|_| &scene.halos))
+        {
             let [x, y] = halo.at;
             let r = halo.radius;
             let cols = (((x - r - x0) / STEP) as usize)..w.min(((x + r - x0) / STEP) as usize + 1);
