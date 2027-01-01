@@ -1227,7 +1227,7 @@ fn a_review_of_all_reads_what_a_model_may_and_marks_no_party() -> Result<()> {
     let sensitive = unreviewed_job(&fx, &jobs, "sandbox.toml")?;
 
     let plan = jobs.bulk_review_plan(&fx.room, "claude")?;
-    assert_eq!(plan.jobs, [plain.clone()]);
+    assert_eq!(plan.jobs, std::slice::from_ref(&plain));
     assert_eq!(plan.skipped, 1);
     assert!(plan.tokens > 0);
     // The provider that wrote them reads none.
@@ -1235,7 +1235,7 @@ fn a_review_of_all_reads_what_a_model_may_and_marks_no_party() -> Result<()> {
     assert_eq!((own.jobs.len(), own.skipped), (0, 2));
 
     let done = review_all(&fx, &plan.jobs, "CLEAR")?;
-    assert_eq!(done.reviewed, [plain.clone()], "{done:?}");
+    assert_eq!(done.reviewed, std::slice::from_ref(&plain), "{done:?}");
     assert!(done.failed.is_empty(), "{done:?}");
     let review = review_of(&fx, &plain, jobs::Status::Done)?;
     assert!(review.tags.auto_cleared, "{:?}", review.tags);
@@ -1276,7 +1276,7 @@ fn a_review_of_all_leaves_a_waiting_job_in_review_on_its_chair() -> Result<()> {
     let before = chair()?;
 
     let done = review_all(&fx, std::slice::from_ref(&id), "ESCALATE drops a check")?;
-    assert_eq!(done.reviewed, [id.clone()], "{done:?}");
+    assert_eq!(done.reviewed, std::slice::from_ref(&id), "{done:?}");
     assert_eq!(chair()?, before);
     let review = review_of(&fx, &id, jobs::Status::Review)?;
     assert!(
@@ -1287,7 +1287,7 @@ fn a_review_of_all_leaves_a_waiting_job_in_review_on_its_chair() -> Result<()> {
 
     let later = chrono::Utc::now() + chrono::Duration::hours(2);
     let sent = jobs.ask_leader_overdue(&fx.room, chrono::Duration::hours(1), later)?;
-    assert_eq!(sent, [id.clone()]);
+    assert_eq!(sent, std::slice::from_ref(&id));
     assert!(review_of(&fx, &id, jobs::Status::Review)?.asked_leader);
     Ok(())
 }

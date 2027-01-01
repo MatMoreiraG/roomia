@@ -1218,35 +1218,6 @@ pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> ModalBac
     }
 }
 
-#[cfg(test)]
-mod modal_tests {
-    use super::*;
-
-    #[test]
-    fn dialog_and_backdrop_contain_overflow() {
-        let theme = Theme::default();
-        let mut card = modal_card(&theme, 420.);
-        let mut backdrop = modal_backdrop(&theme, "test-dialog");
-        for style in [card.style(), backdrop.style()] {
-            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
-        }
-        assert_eq!(card.style().corner_radii.top_left, Some(px(20.).into()));
-    }
-
-    #[test]
-    fn dialog_shadow_uses_scrim_and_css_blur_units() {
-        let mut theme = Theme::default();
-        let shadow = surface_shadow(&theme);
-        assert_eq!(shadow.color, hsla(theme.colors.scrim));
-        assert!((shadow.color.a - 0.34).abs() < 0.001);
-        assert_eq!(shadow.offset, point(px(0.), px(12.)));
-        assert_eq!(shadow.blur_radius, px(18.));
-        theme.card.shade_blur = 24.;
-        assert_eq!(surface_shadow(&theme).blur_radius, px(12.));
-    }
-}
-
 fn modal_bar(theme: &Theme) -> Div {
     div()
         .flex_none()
@@ -1431,4 +1402,33 @@ pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> MenuCard {
         .max_h(px(s.top_menu_max_height))
         .overflow_y_scroll()
         .occlude()
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_and_backdrop_contain_overflow() {
+        let theme = Theme::default();
+        let mut card = modal_card(&theme, 420.);
+        let mut backdrop = modal_backdrop(&theme, "test-dialog");
+        for style in [card.style(), backdrop.style()] {
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+        assert_eq!(card.style().corner_radii.top_left, Some(px(20.).into()));
+    }
+
+    #[test]
+    fn dialog_shadow_uses_scrim_and_css_blur_units() {
+        let mut theme = Theme::default();
+        let shadow = surface_shadow(&theme);
+        assert_eq!(shadow.color, hsla(theme.colors.scrim));
+        assert!((shadow.color.a - 0.34).abs() < 0.001);
+        assert_eq!(shadow.offset, point(px(0.), px(12.)));
+        assert_eq!(shadow.blur_radius, px(18.));
+        theme.card.shade_blur = 24.;
+        assert_eq!(surface_shadow(&theme).blur_radius, px(12.));
+    }
 }

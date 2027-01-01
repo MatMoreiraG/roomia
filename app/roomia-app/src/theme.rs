@@ -1402,12 +1402,6 @@ impl Sizes {
         self.card_head_height + 2.0 * self.card_border_width
     }
 
-    /// Distance between the bottom cards (chairs strip in the center, vault card in the
-    /// sidebar) and the window's bottom edge. Both use it so their lower lines meet.
-    pub fn bottom_edge(&self) -> f32 {
-        self.gap + self.tiny
-    }
-
     /// The closed Merge queue card: one line and its border.
     pub fn top_strip_height(&self) -> f32 {
         self.top_card_height + 2.0 * self.card_border_width

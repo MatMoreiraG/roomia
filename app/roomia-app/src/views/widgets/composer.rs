@@ -1867,9 +1867,11 @@ mod tests {
 
     #[test]
     fn context_counts_show_usage_percent_and_short_tokens() {
-        let mut context = ContextReading::default();
-        context.used = Some(76000);
-        context.window = Some(200000);
+        let context = ContextReading {
+            used: Some(76000),
+            window: Some(200000),
+            ..Default::default()
+        };
         assert_eq!(context_counts(context), "38% used · 76k of 200k tokens");
     }
 
