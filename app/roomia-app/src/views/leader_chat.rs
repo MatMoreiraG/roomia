@@ -1170,7 +1170,7 @@ impl RoomiaApp {
                         .flex_col()
                         .mx_auto()
                         .w(gpui::relative(0.96))
-                        .max_w(px((self.leader_chats.window_width * 0.62).clamp(660., 960.)))
+                        .max_w(px(810.))
                         .mt(px(8.))
                         .mb(px(s.pad))
                         .when_some(self.leader_chats.errors.get(room), |el, error| {
