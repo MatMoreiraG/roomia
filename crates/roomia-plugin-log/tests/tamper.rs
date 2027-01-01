@@ -626,6 +626,32 @@ fn a_log_that_rotates_while_it_is_read_verifies_and_exports_whole() {
 }
 
 #[test]
+fn an_export_leaves_out_what_a_power_cut_damaged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("log");
+    let mut writer = open(&dir, Options::default());
+    writer.append(entry(1)).unwrap();
+    writer.flush().unwrap();
+    let head = fs::read(head_path(&dir, ID)).unwrap();
+    writer.append(entry(2)).unwrap();
+    writer.close().unwrap();
+    // The head is written last. The line after the one it names is whole but not what was written.
+    fs::write(head_path(&dir, ID), head).unwrap();
+    let path = current_path(&dir, ID);
+    let mut log = fs::read(&path).unwrap();
+    let whole = log.len();
+    log[whole - 40..whole - 20].fill(0);
+    for torn in [&b""[..], b"{\"seq\":3"] {
+        fs::write(&path, [&log[..], torn].concat()).unwrap();
+        let dest = tmp.path().join(format!("{}.jsonl", torn.len()));
+        let exported = export(&dir, ID, &dest).unwrap();
+        assert!(exported.report.is_intact());
+        assert_eq!((exported.lines, exported.report.records), (1, 1));
+        assert!(verify_export(&dest, ID).unwrap().is_intact());
+    }
+}
+
+#[test]
 fn verify_all_reports_broken_anchors_that_name_no_plugin() {
     let tmp = tempfile::tempdir().unwrap();
     assert!(verify_all(tmp.path()).unwrap().is_empty());
