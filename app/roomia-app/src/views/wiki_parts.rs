@@ -20,11 +20,11 @@ use super::{
     RoomiaApp,
     memory::{NOTE_REFRESH_POLL, words as memory_words},
     room_menu::check_box,
-    widgets::{button, hsla, toggle},
+    widgets::{Icon, button, hsla, icon, pressable},
 };
 use crate::{
     state::{
-        memory::{MemoryView, thousands},
+        memory::{MemoryNote, MemoryView, note_folder, note_title, thousands},
         memory_read,
         wiki_parts::{ExplainDone, WikiChange, WikiRead, age, coverage},
     },
@@ -34,8 +34,11 @@ use crate::{
 mod words {
     use roomia_i18n::t;
 
-    pub fn title() -> &'static str {
-        t("wiki_parts.title", "Wiki parts")
+    pub fn sections() -> &'static str {
+        t("wiki_parts.sections", "Sections")
+    }
+    pub fn manage() -> &'static str {
+        t("wiki_parts.manage", "Manage generation")
     }
     pub fn auto_update() -> &'static str {
         t(
@@ -139,6 +142,22 @@ mod words {
 /// Where the thread of a run leaves how it ended.
 type ExplainOutcome = Arc<Mutex<Option<Result<ExplainDone, String>>>>;
 
+/// Keep vault order and link each section to its most recently dated note.
+fn section_notes(notes: &[MemoryNote]) -> Vec<&MemoryNote> {
+    let mut sections = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for note in notes {
+        let index = *positions.entry(note_folder(&note.path)).or_insert_with(|| {
+            sections.push(note);
+            sections.len() - 1
+        });
+        if note.note.created() > sections[index].note.created() {
+            sections[index] = note;
+        }
+    }
+    sections
+}
+
 impl RoomiaApp {
     /// The header button: opens the screen and reads it again, or goes back to the notes.
     pub(super) fn toggle_wiki_parts(&mut self, cx: &mut Context<Self>) {
@@ -150,6 +169,7 @@ impl RoomiaApp {
         if self.shell.selected().is_none() {
             return;
         }
+        self.memory.wiki.managing = false;
         self.memory.set_view(MemoryView::Wiki);
         self.read_wiki_parts(None, cx);
     }
@@ -220,41 +240,55 @@ impl RoomiaApp {
             Some(Ok(WikiRead::Off)) => Some(false),
             _ => None,
         };
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(words::title()),
-            )
-            .when_some(on, |el, on| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(words::switch_label()),
-                )
+        let managing = self.memory.wiki.managing;
+        let running = self
+            .memory
+            .wiki
+            .run()
+            .is_some_and(|(room, _)| Some(room) == self.shell.selected());
+        let setting = |id: &'static str, label: &'static str, checked: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(43.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(hsla(c.line))
+                .cursor_pointer()
+                .hover(|el| el.bg(hsla(c.hover)))
+                .child(label)
                 .child(
-                    toggle(&theme, "memory-wiki-switch", on).on_click(cx.listener(
-                        move |this, _, _, cx| this.read_wiki_parts(Some(WikiChange::Wiki(!on)), cx),
-                    )),
+                    check_box(&theme, Some(checked))
+                        .size(px(14.))
+                        .rounded(px(4.))
+                        .when(checked, |el| {
+                            el.child(icon(Icon::Check, 12., c.button_text))
+                        }),
                 )
-            });
+        };
         let column = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(header);
+            .p(px(s.page_pad))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(memory_words::view_wiki()),
+            )
+            .when_some(on, |el, on| {
+                el.child(
+                    setting("memory-wiki-switch", words::switch_label(), on).on_click(cx.listener(
+                        move |this, _, _, cx| this.read_wiki_parts(Some(WikiChange::Wiki(!on)), cx),
+                    )),
+                )
+            });
         let message = |text: &str, color: Color| {
             div()
                 .flex_1()
@@ -266,6 +300,9 @@ impl RoomiaApp {
                 .text_color(hsla(color))
                 .child(text.to_owned())
         };
+        let column = column.when(running && on != Some(true), |el| {
+            el.child(self.wiki_run_row(cx))
+        });
         match read {
             None => column.child(message(words::listing(), c.faint)),
             Some(Err(error)) => column.child(message(error, c.bad)),
@@ -277,30 +314,59 @@ impl RoomiaApp {
                 ..
             })) => {
                 let auto = *auto_update;
-                let auto_row = div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .px(px(s.pad))
-                    .py(px(s.pad_small))
-                    .border_b_1()
-                    .border_color(hsla(c.line))
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .child(div().flex_1().min_w_0().child(words::auto_update()))
+                let column = column
                     .child(
-                        toggle(&theme, "memory-wiki-auto", auto).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        setting("memory-wiki-auto", words::auto_update(), auto).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.read_wiki_parts(Some(WikiChange::AutoUpdate(!auto)), cx)
-                            },
-                        )),
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mt(px(18.))
+                            .mb(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if managing {
+                                        words::manage()
+                                    } else {
+                                        words::sections()
+                                    }),
+                            )
+                            .child(
+                                button(
+                                    &theme,
+                                    "memory-wiki-manage",
+                                    if managing {
+                                        words::sections()
+                                    } else {
+                                        words::manage()
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.memory.wiki.managing = !managing;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     );
-                let column = column.child(auto_row);
-                // With nothing to explain the footer's buttons would do nothing: the reason
-                // stands alone.
-                if listing.parts.is_empty() {
-                    column.child(message(words::no_parts(), c.faint))
+                if !managing {
+                    column
+                        .child(self.wiki_sections(cx))
+                        .when(running, |el| el.child(self.wiki_run_row(cx)))
+                } else if listing.parts.is_empty() {
+                    column
+                        .child(message(words::no_parts(), c.faint))
+                        .when(running, |el| el.child(self.wiki_run_row(cx)))
                 } else {
                     column
                         .child(self.wiki_part_rows(&listing.parts, cx))
@@ -309,6 +375,67 @@ impl RoomiaApp {
             }
         }
         .into_any_element()
+    }
+
+    fn wiki_sections(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let sections = section_notes(self.memory.notes());
+        div()
+            .id("memory-wiki-sections")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .when(sections.is_empty(), |el| {
+                el.child(memory_words::no_notes_yet())
+            })
+            .children(sections.into_iter().enumerate().map(|(index, note)| {
+                let path = note.path.clone();
+                let folder = note_folder(&path);
+                let mut chars = folder.chars();
+                let name = match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                };
+                pressable(
+                    div().id(("memory-wiki-section", index)),
+                    theme,
+                    theme.radii.row,
+                )
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(42.))
+                .gap(px(9.))
+                .border_b_1()
+                .border_color(hsla(c.line))
+                .text_color(hsla(c.muted))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(hsla(c.folder_color(folder))),
+                )
+                .child(div().min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .truncate()
+                        .child(note_title(note)),
+                )
+                .child("›")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.memory.select(&path);
+                    this.memory_input = super::MemoryInput::None;
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
     }
 
     fn wiki_part_rows(&self, parts: &[Part], cx: &mut Context<Self>) -> AnyElement {
@@ -582,5 +709,46 @@ impl RoomiaApp {
             .child(picks)
             .when_some(models, |el, models| el.child(models))
             .child(self.wiki_run_row(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roomia_core::vault::{note::Note, stale::Staleness};
+
+    #[test]
+    fn section_opens_the_newest_created_note() {
+        let notes = ["2026-10-10", "2026-12-10", "2026-11-10"].map(|date| MemoryNote {
+            path: format!("sessions/{date}.md"),
+            note: Note::parse(&format!("---\ncreated: {date}\n---\n# Title")),
+            state: Staleness::Fresh,
+        });
+        assert_eq!(section_notes(&notes)[0].path, "sessions/2026-12-10.md");
+    }
+
+    #[test]
+    fn sections_keep_vault_order_and_group_nested_pages_by_top_folder() {
+        let notes = [
+            "sessions/a.md",
+            "wiki/Home.md",
+            "decisions/b.md",
+            "wiki/files/src/a.rs.md",
+            "root.md",
+        ]
+        .map(|path| MemoryNote {
+            path: path.into(),
+            note: Note::parse("# Title"),
+            state: Staleness::Fresh,
+        });
+        let paths: Vec<_> = section_notes(&notes)
+            .into_iter()
+            .map(|note| note.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["sessions/a.md", "wiki/Home.md", "decisions/b.md", "root.md"]
+        );
+        assert!(section_notes(&[]).is_empty());
     }
 }

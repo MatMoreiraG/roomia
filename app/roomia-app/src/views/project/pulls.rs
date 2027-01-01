@@ -42,7 +42,9 @@ use crate::{
         project_repo::{ProjectRepoState, RepoStatus},
     },
     theme::{Color, Theme},
-    views::widgets::{Icon, button, disabled, hsla, icon, no_ligatures, pill, tint_dot},
+    views::widgets::{
+        Icon, button, disabled, hsla, icon, no_ligatures, pill, quiet_button, tint_dot, tip,
+    },
 };
 
 /// Rows moved by Page Up and Page Down.
@@ -237,12 +239,36 @@ fn check_summary_label(summary: CheckSummary) -> Option<(&'static str, CheckOutc
 }
 
 fn pr_dot_color(theme: &Theme, pull: &PullSummary) -> Color {
-    if pull.state == PullState::Open
-        && let Some(outcome) = pull.checks.and_then(CheckSummary::overall)
-    {
+    if let Some(outcome) = pull.checks.and_then(CheckSummary::overall) {
         return check_outcome_color(theme, outcome);
     }
     state_color(theme, pull.state)
+}
+
+fn row_metadata(
+    number: u64,
+    author: &str,
+    state: PullState,
+    checks: Option<CheckSummary>,
+) -> String {
+    let mut meta = format!("#{number} · {author}");
+    if state != PullState::Open {
+        meta.push_str(" · ");
+        meta.push_str(state_label(state));
+    }
+    if let Some((check_text, _)) = checks.and_then(check_summary_label) {
+        meta.push_str(" · ");
+        meta.push_str(check_text);
+    }
+    meta
+}
+
+pub(super) fn card(theme: &Theme) -> Div {
+    super::detail_box(theme)
+        .flex_none()
+        .rounded(px(17.))
+        .px(px(14.))
+        .py(px(12.))
 }
 
 /// Controller for the PRs sub-tab: repository binding, resolved GitHub target, pure PR state,
@@ -521,6 +547,7 @@ impl ProjectPrs {
                 .background_spawn(async move { request.run(|gh| gh.view_pull(number)) })
                 .await;
             this.update(cx, |view, cx| {
+                let expanded = view.prs.state.selected_file().is_some();
                 if view.prs.state.apply_bound_detail(
                     &view.repo,
                     &target,
@@ -529,6 +556,10 @@ impl ProjectPrs {
                     remote_result,
                 ) {
                     view.prs.detail_task = None;
+                    // The state preselects the first file. Keep the overview until a row is opened.
+                    if !expanded {
+                        view.prs.state.select_file(None);
+                    }
                     if let DetailState::Ready(detail) = view.prs.state.detail() {
                         let oid = detail.pull.head_oid.clone();
                         let is_open =
@@ -686,9 +717,8 @@ impl ProjectPrs {
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
-        if !self.state.select_file(Some(path)) {
-            return;
-        }
+        let open = self.state.selected_file() != Some(path.as_str());
+        self.state.select_file(open.then_some(path));
         self.sync_selected_file_diff(repo, cx);
         cx.notify();
     }
@@ -1119,8 +1149,6 @@ impl ProjectPrs {
             RepoStatus::Ready(_) => {}
         }
 
-        // The toolbar belongs to the list's column, so the detail runs the full height, and it
-        // stays in place while the list loads, is empty or fails.
         let list_pane = div()
             .flex_none()
             .w(relative(0.32))
@@ -1129,8 +1157,7 @@ impl ProjectPrs {
             .min_h_0()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .child(self.render_toolbar(theme, cx));
+            .overflow_hidden();
         let no_detail = || {
             div()
                 .flex_1()
@@ -1249,83 +1276,67 @@ impl ProjectPrs {
         split(list_pane, detail_pane).children(modal)
     }
 
-    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
+    pub(super) fn repository(&self) -> Option<&str> {
+        self.state.repository()
+    }
+
+    pub(super) fn render_toolbar(&self, view: &ProjectView, cx: &mut Context<ProjectView>) -> Div {
+        let theme = &view.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
         let refreshing = self.remote_task.is_some() || self.list_task.is_some();
         let active_filter = self.state.filter();
-        let filter_switch = div()
-            .flex()
-            .flex_none()
-            .h(px(s.button))
-            .rounded(px(theme.radii.button))
-            .overflow_hidden()
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_small))
-            .children(
-                PullFilterState::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, filter)| {
-                        let active = active_filter == filter;
-                        div()
-                            .id(("pulls-filter", ix))
-                            .flex()
-                            .items_center()
-                            .px(px(s.pad_small))
-                            .cursor_pointer()
-                            .text_color(hsla(if active { c.text } else { c.muted }))
-                            .bg(hsla(if active { c.raised } else { c.bar }))
-                            .when(ix > 0, |el| el.border_l_1().border_color(hsla(c.line)))
-                            .hover(|el| el.bg(hsla(c.hover)))
-                            .child(filter_label(filter))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.focus(window, cx);
-                                view.prs.set_filter(filter, &view.repo, cx);
-                            }))
-                    }),
-            );
-
+        let next = match active_filter {
+            PullFilterState::Open => PullFilterState::Closed,
+            PullFilterState::Closed => PullFilterState::All,
+            PullFilterState::All => PullFilterState::Open,
+        };
         div()
-            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .min_h(px(50.))
-            .gap(px(7.))
-            .px(px(s.page_pad))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .child(filter_switch)
+            .gap(px(4.))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .children(self.state.repository().map(str::to_owned)),
-            )
-            .child(
-                button(
+                quiet_button(
                     theme,
-                    "pulls-refresh",
-                    if refreshing {
-                        labels::refreshing()
-                    } else {
-                        labels::refresh()
-                    },
-                    false,
+                    "pulls-filter",
+                    format!("{} ⇄", filter_label(active_filter)),
                 )
-                .on_click(cx.listener(|view, _, window, cx| {
+                .text_size(px(s.text_small))
+                .px(px(4.))
+                .tooltip(tip(
+                    PullFilterState::ALL.map(filter_label).join(" → ").into(),
+                    theme.clone(),
+                    view.code.font.clone(),
+                ))
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.focus(window, cx);
-                    view.prs.refresh(&view.repo, cx);
+                    view.prs.set_filter(next, &view.repo, cx);
                 })),
             )
             .child(
+                quiet_button(theme, "pulls-refresh", if refreshing { "…" } else { "⟳" })
+                    .px(px(4.))
+                    .text_color(hsla(c.muted))
+                    .tooltip(tip(
+                        if refreshing {
+                            labels::refreshing()
+                        } else {
+                            labels::refresh()
+                        }
+                        .into(),
+                        theme.clone(),
+                        view.code.font.clone(),
+                    ))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus(window, cx);
+                        view.prs.refresh(&view.repo, cx);
+                    })),
+            )
+            .child(
                 button(theme, "pulls-new", action_words::new_pull(), false)
+                    .h(px(32.))
+                    .text_size(px(13.))
                     .when(self.state.repository().is_none(), |el| {
                         disabled(el, theme, false)
                     })
@@ -1358,16 +1369,8 @@ impl ProjectPrs {
                     .author
                     .as_deref()
                     .unwrap_or_else(|| labels::unknown_author());
-                let mut meta = format!(
-                    "#{} · {} → {} · {}",
-                    pr.number, pr.head_ref, pr.base_ref, author
-                );
-                if let Some((check_text, _)) = pr.checks.and_then(check_summary_label) {
-                    meta.push_str(" · ");
-                    meta.push_str(check_text);
-                }
+                let meta = row_metadata(pr.number, author, pr.state, pr.checks);
                 let number = pr.number;
-                let state_fg = state_color(theme, pr.state);
                 let theme_click = theme.clone();
 
                 crate::views::project::list_row(
@@ -1375,13 +1378,14 @@ impl ProjectPrs {
                     theme,
                     is_selected,
                 )
+                .h(px(72.))
                 .items_start()
-                .gap(px(s.pad))
+                .gap(px(12.))
                 .font_features(features.clone())
                 .child(
                     div()
                         .flex_none()
-                        .pt(px(5.0))
+                        .pt(px(1.))
                         .child(tint_dot(theme, dot_color, true)),
                 )
                 .child(
@@ -1390,29 +1394,15 @@ impl ProjectPrs {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(s.icon_gap))
+                        .gap(px(4.))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(s.tiny))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(s.text_label))
-                                        .text_color(hsla(c.ink))
-                                        .child(pr.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(s.text_small))
-                                        .text_color(hsla(state_fg))
-                                        .child(state_label(pr.state)),
-                                ),
+                                .w_full()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .text_color(hsla(c.ink))
+                                .child(pr.title.clone()),
                         )
                         .child(
                             div()
@@ -1444,7 +1434,7 @@ impl ProjectPrs {
         let c = &theme.colors;
         let features = no_ligatures();
 
-        let header = self.render_detail_header(theme, pull, cx);
+        let header = self.render_detail_header(theme, code, pull, cx);
         let body = match self.state.detail() {
             DetailState::Idle | DetailState::Loading { .. } => div()
                 .flex_1()
@@ -1505,19 +1495,30 @@ impl ProjectPrs {
             .min_w_0()
             .min_h_0()
             .flex()
-            .flex_col()
-            .overflow_hidden()
             .border_l_1()
             .border_color(hsla(c.line))
             .font_features(features)
-            .child(header)
-            .child(body)
-            .children(actions_bar)
+            .child(
+                div()
+                    .id(("pulls-reader", pull.number))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .gap(px(14.))
+                    .p(px(21.))
+                    .child(header)
+                    .child(body)
+                    .children(actions_bar),
+            )
     }
 
     fn render_detail_header(
         &self,
         theme: &Arc<Theme>,
+        code: &Code,
         pull: &PullSummary,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -1527,6 +1528,7 @@ impl ProjectPrs {
             .author
             .as_deref()
             .unwrap_or_else(|| labels::unknown_author());
+        let metadata = format!("GitHub · {author} · {} → {}", pull.head_ref, pull.base_ref);
         let check_badge = pull.checks.and_then(check_summary_label);
         let theme_files = theme.clone();
         let theme_threads = theme.clone();
@@ -1580,11 +1582,9 @@ impl ProjectPrs {
 
         div()
             .flex_none()
-            .px(px(s.page_pad))
-            .pt(px(s.page_pad))
             .flex()
             .flex_col()
-            .gap(px(s.gap))
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
@@ -1603,7 +1603,7 @@ impl ProjectPrs {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(s.h1))
+                                    .text_size(px(24.))
                                     .text_color(hsla(c.ink))
                                     .child(pull.title.clone()),
                             )
@@ -1620,8 +1620,7 @@ impl ProjectPrs {
                                 state_color(theme, pull.state),
                                 c.raised,
                             )),
-                    )
-                    .child(tabs),
+                    ),
             )
             .child(
                 div()
@@ -1633,10 +1632,13 @@ impl ProjectPrs {
                     .child(
                         div()
                             .min_w_0()
+                            .id("pulls-branches")
                             .truncate()
                             .text_color(hsla(c.muted))
-                            .child(format!("{author} · {} → {}", pull.head_ref, pull.base_ref)),
+                            .child(metadata.clone())
+                            .tooltip(tip(metadata.into(), theme.clone(), code.font.clone())),
                     )
+                    .child(tabs)
                     .children(check_badge.map(|(label, outcome)| {
                         div()
                             .flex_none()
@@ -1655,24 +1657,27 @@ impl ProjectPrs {
         cx: &mut Context<ProjectView>,
     ) -> Div {
         div()
-            .flex_1()
+            .flex_none()
             .min_w_0()
-            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(theme.sizes.gap))
-            .pt(px(theme.sizes.gap))
-            .px(px(theme.sizes.page_pad))
+            .gap(px(14.))
             .children((!detail.checks.is_empty()).then(|| self.render_checks_box(theme, detail)))
             .child(self.render_changed_files(theme, detail, cx))
-            .child(self.render_diff_section(theme, code, cx))
+            .when(self.state.selected_file().is_some(), |el| {
+                el.child(
+                    self.render_diff_section(theme, code, cx)
+                        .flex_none()
+                        .h(px(360.)),
+                )
+            })
+            .children(self.render_conversation(theme, detail))
     }
 
     fn render_checks_box(&self, theme: &Theme, detail: &PullDetailData) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
-        super::detail_box(theme)
-            .flex_none()
+        card(theme)
             .child(
                 div()
                     .flex_none()
@@ -1762,10 +1767,7 @@ impl ProjectPrs {
                 .into_any_element()
         };
 
-        super::detail_box(theme)
-            .flex_none()
-            .child(header)
-            .child(list)
+        card(theme).flex_none().child(header).child(list)
     }
 
     fn render_file_row(
@@ -1789,7 +1791,11 @@ impl ProjectPrs {
             .whitespace_nowrap()
             .text_size(px(s.text))
             .when(selected, |el| super::selected_row(el, theme))
-            .child(icon(Icon::File, s.icon, c.muted))
+            .child(icon(
+                if selected { Icon::Down } else { Icon::File },
+                s.icon,
+                c.muted,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1903,7 +1909,6 @@ impl ProjectPrs {
 
         let mut font = code.font.clone();
         font.features = no_ligatures();
-        let font_size = theme.terminal.font_size;
         let theme = theme.clone();
         let line_count = parsed.len();
         let list = uniform_list(
@@ -1917,7 +1922,7 @@ impl ProjectPrs {
         .min_h_0()
         .w_full()
         .font(font)
-        .text_size(px(font_size));
+        .text_size(px(13.));
 
         container.children(truncated_banner).child(list)
     }
@@ -1929,36 +1934,30 @@ impl ProjectPrs {
         render_diff_rows(theme, code, parsed, range, "pull-diff-line")
     }
 
-    fn render_threads_tab(
+    fn render_conversation(
         &self,
         theme: &Theme,
-        repo: &ProjectRepoState,
         detail: &PullDetailData,
-    ) -> Div {
+    ) -> Option<gpui::Stateful<Div>> {
         let s = &theme.sizes;
         let c = &theme.colors;
         let has_conversation =
             !detail.body.is_empty() || !detail.reviews.is_empty() || !detail.comments.is_empty();
 
-        let conversation = has_conversation.then(|| {
+        has_conversation.then(|| {
             div()
                 .id("pulls-detail-conversation")
                 .track_scroll(&self.conversation_scroll)
                 .overflow_y_scroll()
                 .flex_none()
                 .max_h(px(CONVERSATION_MAX_HEIGHT))
-                .px(px(s.page_pad))
-                .py(px(s.pad_small))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
                 .flex()
                 .flex_col()
-                .gap(px(s.gap))
+                .gap(px(14.))
                 .text_size(px(s.text))
                 .when(!detail.body.is_empty(), |el| {
                     el.child(
-                        super::detail_box(theme)
-                            .flex_none()
+                        card(theme)
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1973,7 +1972,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.gap))
+                            .gap(px(14.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1985,8 +1984,7 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                super::detail_box(theme)
-                                    .flex_none()
+                                card(theme)
                                     .child(
                                         div()
                                             .font_weight(FontWeight::BOLD)
@@ -2008,7 +2006,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.gap))
+                            .gap(px(14.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2020,8 +2018,7 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                super::detail_box(theme)
-                                    .flex_none()
+                                card(theme)
                                     .child(
                                         div()
                                             .font_weight(FontWeight::BOLD)
@@ -2034,8 +2031,15 @@ impl ProjectPrs {
                             })),
                     )
                 })
-        });
+        })
+    }
 
+    fn render_threads_tab(
+        &self,
+        theme: &Theme,
+        repo: &ProjectRepoState,
+        detail: &PullDetailData,
+    ) -> Div {
         let threads_view = self.state.current_target(repo).and_then(|target| {
             self.threads
                 .as_ref()
@@ -2046,12 +2050,34 @@ impl ProjectPrs {
         });
 
         div()
-            .flex_1()
+            .flex_none()
             .min_w_0()
-            .min_h_0()
             .flex()
             .flex_col()
-            .children(conversation)
+            .gap(px(14.))
+            .children(self.render_conversation(theme, detail))
             .children(threads_view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_preserves_drafts_and_check_outcomes_without_branch_clutter() {
+        let passed = CheckSummary {
+            total: 1,
+            passed: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            row_metadata(401, "Codex", PullState::Open, Some(passed)),
+            format!("#401 · Codex · {}", labels::checks_passed())
+        );
+        assert_eq!(
+            row_metadata(7, "Ada", PullState::Draft, None),
+            format!("#7 · Ada · {}", labels::state_draft())
+        );
     }
 }
