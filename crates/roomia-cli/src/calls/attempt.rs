@@ -843,7 +843,14 @@ reply_lines = 6
         };
         for background in [false, true] {
             let result = preview(false, background)?;
-            assert_eq!(result["would_start"], true, "{result}");
+            // A machine without the CLI, such as CI, refuses for that and nothing else.
+            let refusals = result["refusals"].as_array().context("refusals")?;
+            assert!(
+                refusals.iter().all(|refusal| refusal
+                    .as_str()
+                    .is_some_and(|text| text.contains("not found on PATH"))),
+                "{result}"
+            );
             assert_eq!(result["agent"], "codex");
         }
         assert!(
