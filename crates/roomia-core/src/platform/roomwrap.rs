@@ -77,6 +77,11 @@ mod os {
     /// container's own TEMP.
     pub const CLAUDE_TEMP: bool = false;
 
+    /// What OpenCode has to load first to work in an app container. Bun, which OpenCode is built
+    /// with, takes the file from BUN_INSPECT_PRELOAD. Bun doesn't document it, but a built program
+    /// ignores its other ways to do this (tried with 2.5.0 and 2.6.7).
+    pub const OPENCODE_PRELOAD: Option<&str> = Some(include_str!("opencode-windows.js"));
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -129,6 +134,8 @@ mod os {
     /// `/tmp` whatever TMPDIR says, outside the sandbox, unless CLAUDE_CODE_TMPDIR names another.
     /// roomwrap's own per-run TMPDIR is not known before the run.
     pub const CLAUDE_TEMP: bool = true;
+
+    pub const OPENCODE_PRELOAD: Option<&str> = None;
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -360,14 +367,15 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
             wrapper.env(key, value);
         }
     }
-    for (key, value) in &mounts.env {
-        wrapper.env(key, value);
-    }
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),
             None => wrapper.env_remove(key),
         };
+    }
+    // After the command's own, which can remove a variable the user has set.
+    for (key, value) in &mounts.env {
+        wrapper.env(key, value);
     }
     // Last, so what was set on the command loses a proxy login too.
     crate::adapter::restrict_env(&mut wrapper, &[], &[]);
@@ -770,6 +778,30 @@ pub(crate) fn sandbox_args(
         }
     }
     mounts.bind("--ro-bind", policy.routing);
+    // A file of the run's own: roomwrap keeps it open, so another run couldn't replace it.
+    if let Some(preload) = os::OPENCODE_PRELOAD
+        && super::runs_opencode(policy.cli)
+    {
+        let given: Vec<_> = mounts
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--bind" || pair[0] == "--ro-bind")
+            .map(|pair| pair[1].to_string_lossy())
+            .collect();
+        let packages = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
+        let packages = Path::new(&packages).join("Packages");
+        // Without it Windows has made no run's folder there either.
+        let packages = canonical(&packages)?.unwrap_or(packages);
+        let head = format!(
+            "const given = {}, packages = {};\n",
+            serde_json::to_string(&given)?,
+            serde_json::to_string(&packages.to_string_lossy())?
+        );
+        let path = fresh_dir(&state_folder("opencode-preload")?)?.join("preload.js");
+        fs::write(&path, head + preload)?;
+        mounts.bind("--ro-bind", &path);
+        mounts.env.push(("BUN_INSPECT_PRELOAD".into(), path.into()));
+    }
     mounts.flag("--chdir");
     mounts.args.push(workspace.into());
     Ok(mounts)
@@ -976,7 +1008,8 @@ mod tests {
             env: vec![("HOME".into(), "h".into())],
         };
         let mut cmd = Command::new("agent");
-        cmd.arg("--flag").env("KEY", "value").env_remove("GONE");
+        cmd.arg("--flag").env("KEY", "value");
+        cmd.env_remove("GONE").env_remove("HOME");
         let wrapped = wrap(Path::new(os::BINARY), &mounts, cmd);
         assert_eq!(wrapped.get_program(), os::BINARY);
         let args: Vec<_> = wrapped.get_args().collect();
@@ -1475,6 +1508,137 @@ mod roomwrap_tests {
         );
         assert_eq!(board_state(&board)?, before, "{detail}");
         assert!(!room.path().join("moved.md").exists(), "{detail}");
+        Ok(())
+    }
+
+    /// `node` stands in for OpenCode: it has the same functions, and the container refuses them
+    /// the same way.
+    #[cfg(windows)]
+    #[test]
+    fn opencodes_preload_does_what_the_container_refuses() -> Result<()> {
+        const SCRIPT: &str = r#"
+            const fs = require("fs"), path = require("path"), { exec, execFile, spawn } = require("child_process");
+            const assert = require("assert"), { promisify } = require("util");
+            (async () => {
+                assert.throws(() => fs.statSync("C:\\Users"), { code: "EPERM" });
+                const target = process.argv[2];
+                for (const name of [target, path.join("link", "sub")]) {
+                    assert.equal(fs.realpathSync.native(name), target);
+                    assert.equal(await fs.promises.realpath(name), target);
+                    assert.equal(await promisify(fs.realpath)(name), target);
+                }
+                await assert.rejects(fs.promises.realpath("none"), { code: "ENOENT" });
+                await promisify(fs.access)("C:\\Users");
+                await assert.rejects(fs.promises.access("C:\\Users", fs.constants.R_OK));
+                await assert.rejects(fs.promises.access("none"), { code: "ENOENT" });
+                // Windows says what is at a refused name, or that nothing is. Where a link leads,
+                // and whether a file in a closed folder is there, it doesn't.
+                const real = [fs.realpathSync, fs.realpathSync.native, promisify(fs.realpath), fs.promises.realpath];
+                for (const name of ["closed-link", "closed-link\\sub", "closed\\there"]) {
+                    for (const f of real) await assert.rejects(async () => f(name), { code: "EPERM" }, name);
+                }
+                for (const f of real) await assert.rejects(async () => f("closed\\none"), { code: "ENOENT" });
+                await assert.rejects(fs.promises.access("closed\\there"), { code: "EPERM" });
+                await assert.rejects(fs.promises.access("closed\\none"), { code: "ENOENT" });
+                await assert.rejects(fs.promises.realpath("loop"), { code: "ELOOP" });
+                // With a private home, Windows names one there but doesn't make it.
+                fs.mkdirSync(process.env.TEMP, { recursive: true });
+                assert.equal(await fs.promises.realpath(process.env.TEMP), path.resolve(process.env.TEMP));
+                for (const stop of [
+                    (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
+                    (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
+                    (pid, done) => promisify(exec)(`taskkill /pid ${pid} /T /F`).then(() => done(null), done),
+                    (pid, done) => promisify(execFile)("taskkill", ["/pid", String(pid)]).then(() => done(null), done),
+                ]) {
+                    const child = spawn("cmd.exe", ["/d", "/c", "for /l %i in (1,0,1) do @rem"], { stdio: "ignore" });
+                    assert(child.pid);
+                    const ended = new Promise((done) => child.once("exit", done));
+                    await promisify(stop)(child.pid);
+                    await ended;
+                    await assert.rejects(promisify(stop)(child.pid), { code: "ESRCH" });
+                }
+                console.log("all good");
+            })();
+        "#;
+        if find_roomwrap().is_none() {
+            assert!(std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none());
+            eprintln!("skipping: roomwrap not found");
+            return Ok(());
+        }
+        let Some(node) = roomia_platform::programs::find(
+            "node",
+            &std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ) else {
+            assert!(std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none());
+            eprintln!("skipping: node not found");
+            return Ok(());
+        };
+        let fixture = crate::canonical_tempdir()?;
+        let state = fixture.path().join("state");
+        fs::create_dir(&state)?;
+        let _state = crate::state::test_state::StateHome::set(state);
+        let home = fixture.path().join("made up");
+        let work = home.join("work");
+        fs::create_dir_all(work.join("real/sub"))?;
+        let routing = work.join("routing.toml");
+        fs::write(&routing, "")?;
+        fs::create_dir(work.join("closed"))?;
+        fs::write(work.join("closed/there"), "")?;
+        // Only for its owner and administrators, not for the container.
+        let closed = "/inheritance:r /grant:r *S-1-3-4:F *S-1-5-32-544:F";
+        for script in [
+            "mklink /j link real".to_owned(),
+            "mklink /j closed-link real".to_owned(),
+            "mklink /j loop loop".to_owned(),
+            format!("icacls closed /t {closed}"),
+            format!("icacls closed-link /l {closed}"),
+        ] {
+            let done = Command::new("cmd.exe")
+                .args(["/d", "/c", &script])
+                .current_dir(&work)
+                .output()?;
+            assert!(done.status.success(), "{done:?}");
+        }
+        for mode in [SandboxHome::HideSecrets, SandboxHome::Private] {
+            let mounts = sandbox_args(
+                &work,
+                &work,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                    keyring: false,
+                    cli: Some("opencode"),
+                },
+                HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: &[],
+                },
+                &[],
+            )?;
+            let (_, preload) = mounts
+                .env
+                .iter()
+                .find(|(key, _)| key.as_os_str() == OsStr::new("BUN_INSPECT_PRELOAD"))
+                .context("no preload")?;
+            let mut cmd = Command::new(&node);
+            let script = work.join("test.js");
+            fs::write(&script, SCRIPT)?;
+            // Without these flags, Node itself looks at `C:\\` before it loads a file.
+            cmd.args(["--preserve-symlinks", "--preserve-symlinks-main", "-r"]);
+            cmd.arg(preload)
+                .arg(script)
+                .arg(work.join("real").join("sub"));
+            let output = wrap(&roomwrap()?, &mounts, cmd).output()?;
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("all good"),
+                "{output:?}"
+            );
+            assert_eq!(rule_at(&mounts.args, Path::new(preload)), Some("ro"));
+        }
         Ok(())
     }
 }
