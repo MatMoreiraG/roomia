@@ -4,13 +4,14 @@
 //! backticks and fence lines included). Colours, sizes and fonts come from the theme.
 #![allow(dead_code)]
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{cell::RefCell, ops::DerefMut, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, RenderOnce, SharedString, Styled, StyledText, TextLayout,
-    Window, canvas, div, point, prelude::FluentBuilder, px,
+    App, AvailableSpace, Bounds, Context, Element, ElementId, FocusHandle, Font, FontStyle,
+    FontWeight, GlobalElementId, HighlightStyle, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce, ShapedLine, SharedString, Size,
+    Style, Styled, TextAlign, Window, div, point, prelude::FluentBuilder, px,
 };
 
 use super::{Fonts, hsla};
@@ -80,7 +81,7 @@ pub struct ChatProse {
     anchor: Option<usize>,
     head: Option<usize>,
     dragging: bool,
-    layout: TextLayout,
+    layout: Rc<RefCell<Layout>>,
     focus_handle: FocusHandle,
 }
 
@@ -97,7 +98,7 @@ impl ChatProse {
             anchor: None,
             head: None,
             dragging: false,
-            layout: TextLayout::default(),
+            layout: Default::default(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -141,9 +142,7 @@ impl ChatProse {
     }
 
     fn index_at(&self, position: gpui::Point<gpui::Pixels>) -> usize {
-        match self.layout.index_for_position(position) {
-            Ok(index) | Err(index) => index,
-        }
+        self.layout.borrow().index_at(position)
     }
 
     fn on_mouse_down(
@@ -270,80 +269,289 @@ fn merge_highlights(
     merged
 }
 
-/// GPUI shapes one size per block. Keep its advances for selection and wrapping
-/// and draw smaller code glyphs on the same baseline, inside their original cells.
-fn inline_code(
-    layout: TextLayout,
-    ranges: Vec<(Range<usize>, Hsla)>,
+/// GPUI's system face is a virtual family, absent from the installed names.
+fn reading_font(theme: &Theme, cx: &App) -> Font {
+    let mut installed = None;
+    for family in &theme.fonts.read {
+        if matches!(family.as_str(), "system-ui" | "sans-serif") {
+            return Font::default();
+        }
+        if installed
+            .get_or_insert_with(|| cx.text_system().all_font_names())
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            return gpui::font(family.clone());
+        }
+    }
+    Font::default()
+}
+
+/// Never change a cached system layout. Add tracking once per shaped
+/// cluster, keeping combining glyphs at their offsets within the cluster.
+fn track(line: &mut ShapedLine, spacing: Pixels) {
+    let mut layout = LineLayout {
+        font_size: line.font_size,
+        width: line.width(),
+        ascent: line.ascent,
+        descent: line.descent,
+        runs: line.runs.clone(),
+        len: line.len(),
+    };
+    let mut previous = None;
+    let mut shift = px(0.);
+    for glyph in layout.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        if previous.is_some_and(|index| index != glyph.index) {
+            shift += spacing;
+        }
+        previous = Some(glyph.index);
+        glyph.position.x += shift;
+    }
+    if previous.is_some() {
+        layout.width += shift + spacing;
+    }
+    *line.deref_mut() = Arc::new(layout);
+}
+
+struct Segment {
+    start: usize,
+    line: ShapedLine,
     height: Pixels,
-) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
-            let origin = layout.bounds().origin;
-            let mut top = origin.y;
-            let mut start = 0;
-            let mut spans = ranges.iter().peekable();
-            for line in layout.line_layouts() {
-                let text = &line.unwrapped_layout;
-                let baseline = (height + text.ascent - text.descent) * 0.5;
-                let mut wraps = line.wrap_boundaries.iter().peekable();
-                let mut left = origin.x;
-                for (run_ix, run) in text.runs.iter().enumerate() {
-                    for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                        if wraps
-                            .next_if(|b| b.run_ix == run_ix && b.glyph_ix == glyph_ix)
-                            .is_some()
-                        {
-                            top += height;
-                            left = origin.x - glyph.position.x;
+    newline: bool,
+}
+
+struct Fragment {
+    start: usize,
+    x: Pixels,
+    line: ShapedLine,
+}
+
+struct Row {
+    start: usize,
+    top: Pixels,
+    height: Pixels,
+    width: Pixels,
+    fragments: Vec<Fragment>,
+}
+
+#[derive(Default)]
+struct Layout {
+    origin: Point<Pixels>,
+    rows: Vec<Row>,
+    size: Size<Pixels>,
+}
+
+impl Layout {
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        let pos = position - self.origin;
+        let Some(row) = self.rows.iter().rev().find(|r| pos.y >= r.top) else {
+            return 0;
+        };
+        let Some(piece) = row
+            .fragments
+            .iter()
+            .rev()
+            .find(|f| pos.x >= f.x || pos.y >= self.size.height)
+        else {
+            return row.start;
+        };
+        if pos.y >= self.size.height {
+            return piece.start + piece.line.len();
+        }
+        piece.start + piece.line.closest_index_for_x(pos.x - piece.x)
+    }
+
+    fn new_row(&mut self, start: usize, height: Pixels) {
+        self.rows.push(Row {
+            start,
+            top: self.size.height,
+            height,
+            width: px(0.),
+            fragments: vec![],
+        });
+        self.size.height += height;
+    }
+
+    fn push(&mut self, start: usize, line: ShapedLine) {
+        let row = self.rows.last_mut().unwrap();
+        let width = line.width();
+        row.fragments.push(Fragment {
+            start,
+            x: row.width,
+            line,
+        });
+        row.width += width;
+        self.size.width = self.size.width.max(row.width);
+    }
+
+    fn wrap(segments: &[Segment], limit: Pixels) -> Self {
+        let mut layout = Self::default();
+        for segment in segments {
+            let Segment {
+                start,
+                line,
+                height,
+                newline,
+            } = segment;
+            if *newline || layout.rows.is_empty() {
+                layout.new_row(*start, *height);
+            }
+            if line.len() == 0 {
+                continue;
+            }
+            let row = layout.rows.last_mut().unwrap();
+            if row.fragments.is_empty() {
+                layout.size.height += *height - row.height;
+                row.height = *height;
+            }
+            let used = row.width;
+            if used + line.width() <= limit {
+                layout.push(*start, line.clone());
+                continue;
+            }
+            // Split only at cluster boundaries. Prefer a word break, but
+            // wrap long paths and code even if they contain no whitespace.
+            let mut cursor = line.cursor();
+            let mut from = 0;
+            let mut left = -used;
+            let mut word = None;
+            let mut previous = 0;
+            let mut previous_x = px(0.);
+            for (index, x) in line
+                .runs
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .map(|g| (g.index, g.position.x))
+                .chain([(line.len(), line.width())])
+            {
+                if index <= previous {
+                    continue;
+                }
+                if x - left > limit {
+                    let (cut, at) = word.take().unwrap_or((previous, previous_x));
+                    if cut > from || left < px(0.) {
+                        if cut > from {
+                            layout.push(*start + from, cursor.take_until(cut));
                         }
-                        let index = start + glyph.index;
-                        while spans.next_if(|(span, _)| span.end <= index).is_some() {}
-                        let Some((span, color)) = spans.peek() else {
-                            return;
-                        };
-                        // GPUI paints colour emoji independently of the text colour.
-                        if glyph.is_emoji || index < span.start {
-                            continue;
-                        }
-                        let at = point(
-                            left + glyph.position.x + text.font_size * 0.035,
-                            top + baseline + glyph.position.y,
-                        );
-                        let _ = window.paint_glyph(
-                            at,
-                            run.font_id,
-                            glyph.id,
-                            text.font_size * 0.88,
-                            *color,
-                        );
+                        layout.new_row(*start + cut, *height);
+                        from = cut;
+                        left = at;
                     }
                 }
-                start += text.len + 1;
-                top += height;
+                if line.text[previous..index].ends_with(char::is_whitespace) {
+                    word = Some((index, x));
+                }
+                previous = index;
+                previous_x = x;
             }
-        },
-    )
-    .absolute()
-    .inset_0()
+            if from < line.len() {
+                layout.push(*start + from, cursor.take_until(line.len()));
+            }
+        }
+        layout
+    }
+}
+
+/// The measured fragments are also used for painting and pointer hits.
+struct ReadingText {
+    segments: Rc<[Segment]>,
+    layout: Rc<RefCell<Layout>>,
+}
+
+impl Element for ReadingText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.layout.clone();
+        let segments = self.segments.clone();
+        let id = window.request_measured_layout(Style::default(), move |known, available, _, _| {
+            let limit = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(w) => w,
+                _ => px(f32::MAX),
+            });
+            let measured = Layout::wrap(&segments, limit);
+            let dimensions = measured.size;
+            *layout.borrow_mut() = measured;
+            dimensions
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        // A flex layout may probe several widths before committing to one.
+        let mut layout = self.layout.borrow_mut();
+        if layout.size.width > bounds.size.width + px(0.5) {
+            *layout = Layout::wrap(&self.segments, bounds.size.width);
+        }
+        layout.origin = bounds.origin;
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.layout.borrow();
+        for row in &layout.rows {
+            for piece in &row.fragments {
+                let origin = layout.origin + point(piece.x, row.top);
+                let _ = piece.line.paint_background(
+                    origin,
+                    row.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                let _ = piece
+                    .line
+                    .paint(origin, row.height, TextAlign::Left, None, window, cx);
+            }
+        }
+    }
 }
 
 impl Render for ChatProse {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
-        let mono = self.fonts.mono.family.clone();
+        let mut reading = reading_font(&theme, cx);
+        reading.features = super::no_ligatures();
 
         let mut highlights = Vec::new();
-        let mut families = Vec::new();
         for run in &self.runs {
             let range = run.display.clone();
             match run.kind {
                 SpanKind::Strong { .. } => highlights.push((
                     range,
                     HighlightStyle {
-                        font_weight: Some(FontWeight::BOLD),
+                        font_weight: Some(FontWeight::SEMIBOLD),
                         ..Default::default()
                     },
                 )),
@@ -355,7 +563,6 @@ impl Render for ChatProse {
                     },
                 )),
                 SpanKind::InlineCode { .. } => {
-                    families.push((range.clone(), mono.clone()));
                     highlights.push((
                         range,
                         HighlightStyle {
@@ -366,11 +573,10 @@ impl Render for ChatProse {
                     ));
                 }
                 SpanKind::FencedCode { .. } => {
-                    families.push((range.clone(), mono.clone()));
                     highlights.push((
                         range,
                         HighlightStyle {
-                            background_color: Some(hsla(c.raised)),
+                            background_color: Some(hsla(c.quiet)),
                             ..Default::default()
                         },
                     ));
@@ -427,44 +633,85 @@ impl Render for ChatProse {
                 },
             ));
         }
-        let mut highlights = merge_highlights(highlights);
-        let mut code = Vec::new();
-        let mut inline = self
-            .runs
-            .iter()
-            .filter(|run| matches!(run.kind, SpanKind::InlineCode { .. }))
-            .peekable();
-        for (range, style) in &mut highlights {
-            while inline
-                .next_if(|run| run.display.end <= range.start)
-                .is_some()
-            {}
-            if inline
-                .peek()
-                .is_some_and(|run| run.display.start <= range.start)
-            {
-                code.push((range.clone(), style.color.unwrap_or_else(|| hsla(c.cyan))));
-                style.fade_out = Some(1.);
-            } else if let Some(color) = style.color
-                && color.a < 1.
-            {
-                // Highlight colours blend with the inherited text. Fade the
-                // resulting glyph as well during the first part of the ink wave.
-                style.fade_out = Some(1. - color.a);
+        let highlights = merge_highlights(highlights);
+        let mut segments = Vec::new();
+        let mut base = window.text_style();
+        base.color = hsla(c.text);
+        base.font_weight = FontWeight(theme.sizes.text_weight);
+        base.font_style = FontStyle::Normal;
+        for run in &self.runs {
+            let size = theme.sizes.text;
+            let (font, em, height) = match run.kind {
+                SpanKind::InlineCode { .. } => {
+                    (&self.fonts.mono, size * 0.88, theme.chat.line_height)
+                }
+                SpanKind::FencedCode { .. } => {
+                    (&self.fonts.mono, size * 13. / 16., size * 13. / 16. * 1.75)
+                }
+                _ => (&reading, size, theme.chat.line_height),
+            };
+            base.font_family = font.family.clone();
+            base.font_features = font.features.clone();
+            base.font_fallbacks = font.fallbacks.clone();
+            let mut start = run.display.start;
+            for part in self.display[run.display.clone()].split('\n') {
+                let end = start + part.len();
+                let mut runs = Vec::new();
+                let mut offset = start;
+                let first = highlights.partition_point(|(r, _)| r.end <= start);
+                for (range, style) in &highlights[first..] {
+                    if range.start >= end {
+                        break;
+                    }
+                    if offset < range.start {
+                        runs.push(base.to_run(range.start - offset));
+                    }
+                    let mut style = *style;
+                    if let Some(color) = style.color
+                        && color.a < 1.
+                    {
+                        style.fade_out = Some(1. - color.a);
+                    }
+                    offset = range.end.min(end);
+                    runs.push(
+                        base.clone()
+                            .highlight(style)
+                            .to_run(offset - range.start.max(start)),
+                    );
+                }
+                if offset < end {
+                    runs.push(base.to_run(end - offset));
+                }
+                let mut line = if part.is_empty() {
+                    ShapedLine::default()
+                } else {
+                    window.text_system().shape_line(
+                        SharedString::from(part.to_owned()),
+                        px(em),
+                        &runs,
+                        None,
+                    )
+                };
+                track(&mut line, px(em * 0.01));
+                segments.push(Segment {
+                    start,
+                    line,
+                    height: px(height),
+                    newline: start > run.display.start,
+                });
+                start = end + 1;
             }
         }
-
-        let text = StyledText::new(self.display.clone())
-            .with_highlights(highlights)
-            .with_font_family_overrides(families);
-        // Mouse positions are resolved against the layout of the last paint.
-        self.layout = text.layout().clone();
+        let text = ReadingText {
+            segments: segments.into(),
+            layout: self.layout.clone(),
+        };
 
         div()
             .track_focus(&self.focus_handle)
             .w_full()
             .min_w_0()
-            .font(self.fonts.ui.clone())
+            .font(reading)
             .text_size(px(theme.sizes.text))
             .line_height(px(theme.chat.line_height))
             .text_color(hsla(c.text))
@@ -473,21 +720,60 @@ impl Render for ChatProse {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(text)
-            .when(!code.is_empty(), |el| {
-                el.child(inline_code(
-                    self.layout.clone(),
-                    code,
-                    px(theme.chat.line_height),
-                ))
-            })
             .when(wave.is_some(), |el| el.child(motion::frames()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build, merge_highlights};
-    use gpui::HighlightStyle;
+    use super::{Layout, Segment, build, merge_highlights, track};
+    use gpui::{
+        FontId, GlyphId, HighlightStyle, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, point, px,
+    };
+    use std::{ops::DerefMut, sync::Arc};
+
+    #[test]
+    fn tracking_wraps_and_selects_at_utf8_cluster_boundaries() {
+        let mut line = ShapedLine::default();
+        line.text = "éab".into();
+        let glyphs = [(0, 0.), (0, 1.), (2, 8.), (3, 16.)]
+            .into_iter()
+            .map(|(index, x)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(x), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        *line.deref_mut() = Arc::new(LineLayout {
+            width: px(24.),
+            len: 4,
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            ..Default::default()
+        });
+        let original = line.clone();
+        track(&mut line, px(0.5));
+        assert_eq!(original.width(), px(24.));
+        assert_eq!(line.runs[0].glyphs[1].position.x, px(1.));
+        assert_eq!(line.runs[0].glyphs[2].position.x, px(8.5));
+        assert_eq!(line.width(), px(25.5));
+        let layout = Layout::wrap(
+            &[Segment {
+                start: 0,
+                line,
+                height: px(24.),
+                newline: false,
+            }],
+            px(24.),
+        );
+        assert_eq!(layout.size.height, px(48.));
+        assert_eq!(layout.index_at(point(px(8.5), px(2.))), 2);
+        assert_eq!(layout.index_at(point(px(0.), px(26.))), 3);
+        assert_eq!(layout.index_at(point(px(15.), px(26.))), 4);
+    }
 
     #[test]
     fn text_after_a_fenced_block_starts_on_its_own_line() {

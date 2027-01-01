@@ -111,17 +111,12 @@ mod words {
     }
 }
 
-/// Below this usable width messages take the full width and carry a smaller avatar.
+/// Compact width threshold for chat controls.
 pub const COMPACT_BELOW: f32 = 480.0;
 /// Space between one message and what is above it in the leader's chat, in pixels.
 const LEADER_GAP: f32 = 20.3;
 /// The same in a chair's chat.
 const CHAIR_GAP: f32 = 14.0;
-/// Widest a line of prose gets, in `ch`: replies, and the person's prompts to the leader.
-const REPLY_CH: f32 = 87.0;
-const PROMPT_CH: f32 = 81.0;
-/// Approximate width of one `ch` as a share of the text size.
-const CH_EM: f32 = 0.55;
 /// Number of thinking particles.
 pub const DOTS: usize = 3;
 /// Time between repaints while the particles move.
@@ -191,10 +186,6 @@ pub struct ChatCtx<'a> {
 }
 
 impl ChatCtx<'_> {
-    fn compact(&self) -> bool {
-        is_compact(self.usable_width)
-    }
-
     /// Only the leader's chat names the person.
     fn leader_chat(&self) -> bool {
         self.prompt_name.is_some()
@@ -822,7 +813,7 @@ fn chat_message_row(
     let theme = ctx.theme;
     let c = &theme.colors;
     let s = &theme.sizes;
-    let size_px = s.text_label * if ctx.compact() { 1.7 } else { 2.1 };
+
     let (name, small) = match author {
         ChatAuthor::You => (ctx.prompt_name.unwrap_or(words::you()), note),
         ChatAuthor::Leader => (
@@ -836,14 +827,14 @@ fn chat_message_row(
         ChatAuthor::Agent => (ctx.agent_name, note),
     };
     let sender = div()
-        .h(px(size_px))
+        .h(px(29.))
         .flex()
         .items_center()
         .gap(px(9.))
         .child(
             div()
                 .text_size(px(s.text_label))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla(theme.bubble_text()))
                 .child(SharedString::from(name.to_owned())),
         )
@@ -869,19 +860,29 @@ fn chat_message_row(
         ChatAuthor::Leader => ctx.prompt_name.is_some(),
         ChatAuthor::You | ChatAuthor::Roomia => false,
     };
-    // The mockup's 29 px avatar draws the person at 17 px and everyone else at 22 px.
-    let glyph = if author == ChatAuthor::You {
-        17.0
-    } else {
-        22.0
-    };
-    let badge = avatar(
-        theme,
-        author,
-        program.then_some((ctx.agent_name, ctx.agent_name)),
-        size_px,
-        size_px * glyph / 29.0,
-    );
+    if author == ChatAuthor::You {
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(5.))
+            .child(sender)
+            .child(body)
+            .into_any_element();
+    }
+    let badge = div()
+        .flex_none()
+        .size(px(30.))
+        .rounded_full()
+        .bg(hsla(c.sidebar))
+        .child(avatar(
+            theme,
+            author,
+            program.then_some((ctx.agent_name, ctx.agent_name)),
+            30.,
+            22.,
+        ));
     message_row(badge, sender, body, 11.0, 4.0).into_any_element()
 }
 
@@ -931,13 +932,14 @@ fn link_tag(ctx: &ChatCtx, id: String, target: LinkTarget) -> AnyElement {
     let (fill, ink) = if file {
         (c.quiet, c.blue)
     } else {
-        (c.raised, c.accent)
+        (c.quiet, c.highlight)
     };
     div()
         .id(SharedString::from(id))
         .cursor_pointer()
         .hover(|style| style.bg(hsla(c.hover)))
         .on_click(open)
+        .my(px(8.))
         .max_w_full()
         .flex()
         .items_center()
@@ -984,13 +986,14 @@ fn task_list(ctx: &ChatCtx, key: &str, ids: Vec<String>) -> AnyElement {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hsla(hover)))
                 .on_click(open)
-                .when(n > 0, |el| el.border_t_1().border_color(hsla(c.line)))
+                .rounded(px(theme.radii.card))
+                .bg(hsla(c.quiet))
                 .child(agent_icon(drawn, 16.0, c.text))
                 .child(
                     div()
                         .flex_none()
                         .min_w(px(68.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::from(task.name.clone())),
                 )
                 .child(
@@ -1026,12 +1029,8 @@ fn task_list(ctx: &ChatCtx, key: &str, ids: Vec<String>) -> AnyElement {
         .my(px(s.pad_small))
         .flex()
         .flex_col()
-        .overflow_hidden()
-        .border_1()
-        .border_color(hsla(c.line))
-        .rounded(px(theme.radii.card))
-        .bg(hsla(c.raised.alpha(0.5)))
-        .text_size(px(s.text_label * 13. / 14.))
+        .gap(px(4.))
+        .text_size(px(s.text_label))
         .text_color(hsla(c.text))
         .children(rows)
         .into_any_element()
@@ -1043,7 +1042,7 @@ struct MessageTiming {
     wave: Option<Instant>,
 }
 
-/// A prompt or reply: the person's own on a tinted bubble, the others as plain prose.
+/// Prose and its links share the same bubble.
 fn message(
     ctx: &ChatCtx,
     rich: &Rich,
@@ -1060,7 +1059,7 @@ fn message(
     } else {
         &rich.chair_prose
     };
-    let text_size = prose_theme.sizes.text;
+
     let mut targets = Vec::new();
     for span in resolve_message(text, &rich.links) {
         for (_, target) in span.links() {
@@ -1089,43 +1088,25 @@ fn message(
             _ => true,
         });
     }
-    // The person's bubble fits its text; other prose takes the column, up to its cap.
-    let cap = if own {
-        ctx.leader_chat().then_some(PROMPT_CH)
-    } else {
-        Some(REPLY_CH)
-    };
-    let bubble = div()
-        .when(!own, |el| el.w_full())
-        .when(own, |el| {
-            el.self_start()
-                .max_w_full()
-                .px(px(15.))
-                .py(px(10.))
-                .rounded(px(theme.radii.card))
-                .rounded_tl(px(3.))
-                .bg(hsla(theme.colors.wash))
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(s.tiny))
+        .child(prose)
+        .when(!tasks.is_empty(), |el| {
+            el.child(task_list(ctx, &tag_key, tasks))
         })
-        .child(prose);
-    let body =
-        div()
-            .w_full()
-            .when_some(cap, |el, ch| el.max_w(px(ch * CH_EM * text_size)))
-            .flex()
-            .flex_col()
-            .gap(px(s.tiny))
-            .child(bubble)
-            .when(!tasks.is_empty(), |el| {
-                el.child(task_list(ctx, &tag_key, tasks))
-            })
-            .when(!targets.is_empty(), |el| {
-                el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
+        .when(!targets.is_empty(), |el| {
+            el.child(
+                div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
                     targets.into_iter().enumerate().map(|(n, target)| {
                         link_tag(ctx, format!("chat-tag-{tag_key}-{n}"), target)
                     }),
-                ))
-            });
-    chat_message_row(ctx, author, None, timing.recorded, body)
+                ),
+            )
+        })
+        .into_any_element()
 }
 
 /// Lines of a `design.js` icon, in its 24 px box.
@@ -1639,7 +1620,105 @@ fn thinking(ctx: &ChatCtx, timeline: &ChatTimeline, hide_content: bool, id: &str
     live_line(ctx, id, label, steps, timeline.is_expanded(id))
 }
 
-/// One row of the chat.
+// A single visible bubble can span independently measured list items. Keep
+// activity folds and live updates addressable by their original row ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Message(ChatAuthor),
+    Activity,
+}
+
+impl Part {
+    fn joins(self, other: Self, agent: ChatAuthor) -> bool {
+        use Part::*;
+        match (self, other) {
+            (Activity, Activity) => true,
+            (Activity, Message(author)) | (Message(author), Activity) => author == agent,
+            (Message(_), Message(_)) => false,
+        }
+    }
+}
+
+fn part(timeline: &ChatTimeline, ix: usize) -> Option<Part> {
+    match timeline.rows().get(ix)? {
+        ChatRow::Summary { .. } => Some(Part::Activity),
+        ChatRow::Item { item, .. } => match item.kind {
+            ChatKind::Usage { .. } => None,
+            ChatKind::Thinking if timeline.thinking_row() != Some(ix) => None,
+            ChatKind::LeaderMessage { .. } | ChatKind::AgentMessage { .. } => {
+                Some(Part::Message(timeline.author_of(item)))
+            }
+            _ => Some(Part::Activity),
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bubble {
+    author: ChatAuthor,
+    first: bool,
+    last: bool,
+}
+
+impl Bubble {
+    fn at(timeline: &ChatTimeline, ix: usize, leader: bool) -> Option<Self> {
+        let current = part(timeline, ix)?;
+        let prev = (0..ix).rev().find_map(|i| part(timeline, i));
+        let next = (ix + 1..timeline.len()).find_map(|i| part(timeline, i));
+        let agent = if leader {
+            ChatAuthor::Leader
+        } else {
+            ChatAuthor::Agent
+        };
+        let author = match current {
+            Part::Message(author) => author,
+            Part::Activity => agent,
+        };
+        Some(Self {
+            author,
+            first: !prev.is_some_and(|p| current.joins(p, agent)),
+            last: !next.is_some_and(|p| current.joins(p, agent)),
+        })
+    }
+
+    fn draw(
+        self,
+        ctx: &ChatCtx,
+        recorded: Option<DateTime<Utc>>,
+        content: AnyElement,
+    ) -> AnyElement {
+        let c = &ctx.theme.colors;
+        let radius = px(ctx.theme.radii.card);
+        let body = div().min_w_0().child(content);
+        if self.author == ChatAuthor::You {
+            let prompt = body
+                .max_w(gpui::relative(0.84))
+                .px(px(18.))
+                .py(px(13.))
+                .rounded(radius)
+                .rounded_br(px(3.))
+                .bg(hsla(c.accent_2.mix(c.base, 0.24)));
+            return chat_message_row(ctx, self.author, None, recorded, prompt);
+        }
+        let reply = body
+            .w_full()
+            .bg(hsla(c.raised))
+            .px(px(19.))
+            .when(self.first, |el| {
+                el.pt(px(16.)).rounded_tl(px(4.)).rounded_tr(radius)
+            })
+            .when(self.last, |el| {
+                el.pb(px(16.)).rounded_bl(radius).rounded_br(radius)
+            })
+            .when(!self.last, |el| el.pb(px(8.)));
+        if self.first {
+            chat_message_row(ctx, self.author, None, recorded, reply)
+        } else {
+            div().w_full().pl(px(41.)).child(reply).into_any_element()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chat_row(
     ctx: &ChatCtx,
@@ -1649,20 +1728,25 @@ fn chat_row(
     job_id: &str,
     hide_content: bool,
     row: &ChatRow,
+    bubble: Bubble,
     timing: MessageTiming,
 ) -> AnyElement {
-    match row {
+    let content = match row {
         ChatRow::Summary { items, .. } => fold_rows(ctx, timeline, items),
         ChatRow::Item { id, item } => match &item.kind {
             ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
                 // The theme is part of the key: a new one draws the text anew.
                 let key = prose_key(room, job_id, id, ctx.theme);
                 let author = timeline.author_of(item);
-                let drawn = message(ctx, rich, key, author, item, text, timing);
+                let drawn = bubble.draw(
+                    ctx,
+                    timing.recorded,
+                    message(ctx, rich, key, author, item, text, timing),
+                );
                 let added = (*id == format!("task-{}", item.job_id))
                     .then(|| timeline.additions_for(&item.job_id, hide_content))
                     .flatten();
-                match added {
+                return match added {
                     Some(parts) => {
                         let key = format!("context:{}", item.job_id);
                         let folded = timeline.is_expanded(&key);
@@ -1677,7 +1761,7 @@ fn chat_row(
                             .into_any_element()
                     }
                     None => drawn,
-                }
+                };
             }
             ChatKind::Thinking => thinking(ctx, timeline, hide_content, id),
             ChatKind::Command { .. } | ChatKind::FileChange { .. } => {
@@ -1686,18 +1770,16 @@ fn chat_row(
             }
             ChatKind::Usage { .. } => div().into_any_element(),
         },
-    }
+    };
+    bubble.draw(ctx, timing.recorded, content)
 }
 
-/// The centred reading column of the mockup: 62% of the window kept between 660 and 960 px,
-/// never more than 96% of its pane.
 #[derive(IntoElement)]
 struct ReadingColumn(gpui::Div);
 
 impl RenderOnce for ReadingColumn {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let width = (f32::from(window.viewport_size().width) * 0.62).clamp(660., 960.);
-        self.0.w(gpui::relative(0.96)).max_w(px(width)).mx_auto()
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.0.w(gpui::relative(0.96)).max_w(px(810.)).mx_auto()
     }
 }
 
@@ -1910,8 +1992,11 @@ impl ChatViewport {
             || earlier_history != self.synced_earlier_history;
         let hide_changed = hide_content != self.synced_hide_content;
         let next_sig = ThemeSignature::of(theme);
-        let theme_changed = next_sig != self.theme_sig;
-        let metrics_changed = next_sig.text_size != self.theme_sig.text_size
+        let fonts_changed = self.rich.theme.fonts != theme.fonts
+            || self.rich.theme.sizes.text_weight != theme.sizes.text_weight;
+        let theme_changed = next_sig != self.theme_sig || fonts_changed;
+        let metrics_changed = fonts_changed
+            || next_sig.text_size != self.theme_sig.text_size
             || next_sig.pad_small != self.theme_sig.pad_small;
 
         if timeline_changed || hide_changed || theme_changed {
@@ -1951,7 +2036,19 @@ impl ChatViewport {
                         ViewportOp::Splice {
                             old_range,
                             new_count,
-                        } => self.list.splice(old_range, new_count),
+                        } => {
+                            // The two surviving edges can gain or lose padding
+                            // and a sender when activity joins a reply.
+                            let start = old_range.start;
+                            self.list.splice(old_range, new_count);
+                            if start > 0 {
+                                self.list.remeasure_items(start - 1..start);
+                            }
+                            let end = start + new_count;
+                            if end < self.list.item_count() {
+                                self.list.remeasure_items(end..end + 1);
+                            }
+                        }
                         ViewportOp::Remeasure(range) => self.list.remeasure_items(range),
                     }
                 }
@@ -2078,7 +2175,8 @@ impl RenderOnce for ChatBodyList {
             )
         });
 
-        let pad = self.theme.sizes.pad;
+        let leader = self.prompt_name.is_some();
+        let pad = if leader { 14. } else { self.theme.sizes.pad };
         let pad_small = self.theme.sizes.pad_small;
         let room = self.room;
         let job_id = self.job_id;
@@ -2124,6 +2222,21 @@ impl RenderOnce for ChatBodyList {
             Some((index, at, style, slide))
         });
 
+        // Measure only already-laid-out endpoints. Long conversations keep
+        // their normal viewport and never require an eager pass over history.
+        let center = move |list: &ListState| {
+            if leader
+                && let Some(last) = list.item_count().checked_sub(1)
+                && let Some(first) = list.bounds_for_item(0)
+                && let Some(end) = list.bounds_for_item(last)
+            {
+                let height = f32::from(end.bottom() - first.top()) - pad_small;
+                ((f32::from(list.viewport_bounds().size.height) - height) * 0.5 - pad).max(0.)
+            } else {
+                0.
+            }
+        };
+        let inset = center(&list_state);
         let virtual_list = list(list_state.clone(), move |ix, _, _| {
             let ctx = ChatCtx {
                 theme: &theme_for_rows,
@@ -2164,19 +2277,12 @@ impl RenderOnce for ChatBodyList {
             let Some(row) = timeline.visible_row(row_ix, hide_content) else {
                 return div().into_any_element();
             };
-            if matches!(row.as_ref(), ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Usage { .. }))
-            {
+            let Some(bubble) = Bubble::at(&timeline, row_ix, ctx.leader_chat()) else {
                 return div().into_any_element();
-            }
-            if matches!(row.as_ref(), ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
-                && timeline.thinking_row() != Some(row_ix)
-            {
-                return div().into_any_element();
-            }
+            };
             // The entrance of this row, when it is the one that just arrived.
-            let arrived = entering.and_then(|(index, at, style, _)| {
-                (index == row_ix).then_some((at, style))
-            });
+            let arrived =
+                entering.and_then(|(index, at, style, _)| (index == row_ix).then_some((at, style)));
             // Prism's ink wave colours the words of a short message instead of moving the row.
             let wave = arrived.and_then(|(at, style)| {
                 let short = matches!(
@@ -2189,6 +2295,26 @@ impl RenderOnce for ChatBodyList {
                 );
                 (style == Effect::Prism && short).then_some(at)
             });
+            // When activity opens a bubble, show its reply's timestamp
+            // on the shared sender line.
+            let timestamp = recorded.get(&row_ix).copied().or_else(|| {
+                if !bubble.first
+                    || bubble.last
+                    || !matches!(part(&timeline, row_ix), Some(Part::Activity))
+                {
+                    return None;
+                }
+                (row_ix + 1..timeline.len())
+                    .find_map(|i| match part(&timeline, i) {
+                        Some(Part::Message(author)) => Some(if author == bubble.author {
+                            recorded.get(&i).copied()
+                        } else {
+                            None
+                        }),
+                        _ => None,
+                    })
+                    .flatten()
+            });
             let drawn = chat_row(
                 &ctx,
                 &rich,
@@ -2197,8 +2323,9 @@ impl RenderOnce for ChatBodyList {
                 &job_id,
                 hide_content,
                 row.as_ref(),
+                bubble,
                 MessageTiming {
-                    recorded: recorded.get(&row_ix).copied(),
+                    recorded: timestamp,
                     wave,
                 },
             );
@@ -2211,11 +2338,10 @@ impl RenderOnce for ChatBodyList {
             );
             let mut body = div()
                 .px(px(3.))
-                // The first row already has the list's top padding.
-                .when(speaks && ix > 0, |el| {
+                .when(bubble.first && ix > 0, |el| {
                     el.pt(px((ctx.message_gap() - pad_small).max(0.)))
                 })
-                .pb(px(pad_small))
+                .when(bubble.last, |el| el.pb(px(pad_small)))
                 .child(drawn);
             if let Some((at, style)) = arrived
                 && wave.is_none()
@@ -2229,15 +2355,12 @@ impl RenderOnce for ChatBodyList {
             {
                 body = body.relative().top(px(slide)).child(motion::frames());
             }
-            div()
-                .w_full()
-                .child(ReadingColumn(body))
-                .into_any_element()
+            div().w_full().child(ReadingColumn(body)).into_any_element()
         })
         .flex_1()
         .w_full()
         .min_h_0()
-        .pt(px(pad))
+        .pt(px(pad + inset))
         .pb(px((pad - pad_small).max(0.)));
 
         div()
@@ -2249,6 +2372,9 @@ impl RenderOnce for ChatBodyList {
             .on_children_prepainted(move |_, window, cx| {
                 if list_state.item_count() == 0 {
                     return;
+                }
+                if (center(&list_state) - inset).abs() > 0.5 {
+                    window.request_animation_frame();
                 }
                 let (offset_y, at_end) = list_scroll_metrics(&list_state);
                 let handle_y = px(-offset_y);
@@ -2595,6 +2721,19 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_joins_the_reply_without_swallowing_prompts() {
+        use Part::*;
+        for author in [ChatAuthor::Leader, ChatAuthor::Agent] {
+            assert!(Activity.joins(Message(author), author));
+            assert!(Message(author).joins(Activity, author));
+            assert!(!Message(author).joins(Message(author), author));
+        }
+        assert!(!Message(ChatAuthor::Leader).joins(Activity, ChatAuthor::Agent));
+        assert!(!Message(ChatAuthor::You).joins(Activity, ChatAuthor::Leader));
+        assert!(!Activity.joins(Message(ChatAuthor::You), ChatAuthor::Leader));
+    }
 
     #[test]
     fn bubble_width_compact_and_wide() {
