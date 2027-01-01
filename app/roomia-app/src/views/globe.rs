@@ -9,9 +9,9 @@ use std::{
     time::Instant,
 };
 
-use gpui::{Bounds, Pixels, Styled, Window, canvas, fill, point, px, size};
+use gpui::{Bounds, Pixels, PointShape, PointSprite, Styled, Window, canvas, px};
 
-use super::{GLOBE_FRAME, widgets::hsla};
+use super::{GLOBE_FRAME, graph_scene::point_sprite, widgets::hsla};
 use crate::{
     state::{
         graph_camera::{CameraProjection, GraphCamera},
@@ -88,25 +88,6 @@ fn land_dot(shape: GraphShape, hot: Option<bool>) -> (f32, f32) {
         (GraphShape::Galaxy, Some(true)) => (0.7, 1.0),
         (GraphShape::Galaxy, Some(false)) => (0.7, 0.10),
         (GraphShape::Galaxy, None) => (0.7, 0.8),
-    }
-}
-
-/// The device pixels a small disc at (`x`, `y`) covers, with how much of each, taken from a
-/// square of the disc's area. GPUI snaps quads to device pixels, so a tiny disc painted as one
-/// quad would jump and change size as the shape turns.
-fn splat([x, y]: [f32; 2], radius: f32, mut emit: impl FnMut(f32, f32, f32)) {
-    let half = radius * std::f32::consts::PI.sqrt() / 2.0;
-    let (left, right, top, bottom) = (x - half, x + half, y - half, y + half);
-    let overlap =
-        |pixel: i32, from: f32, to: f32| to.min(pixel as f32 + 1.0) - from.max(pixel as f32);
-    for row in top.floor() as i32..bottom.ceil() as i32 {
-        let height = overlap(row, top, bottom);
-        for column in left.floor() as i32..right.ceil() as i32 {
-            let coverage = overlap(column, left, right) * height;
-            if coverage > 0.0 {
-                emit(column as f32, row as f32, coverage.min(1.0));
-            }
-        }
     }
 }
 
@@ -234,80 +215,57 @@ impl Preview {
             1
         };
         let scale = window.scale_factor();
-        // One layer, so the thousands of dots skip the ordering between overlapping quads.
-        window.paint_layer(|window| {
-            let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
-                if radius * scale > 1.5 {
-                    window.paint_quad(
-                        fill(
-                            Bounds {
-                                origin: point(px(x - radius), px(y - radius)),
-                                size: size(px(radius * 2.0), px(radius * 2.0)),
-                            },
-                            hsla(color),
-                        )
-                        .corner_radii(px(radius)),
-                    );
-                    return;
-                }
-                splat(
-                    [x * scale, y * scale],
-                    radius * scale,
-                    |column, row, coverage| {
-                        // Under half a step of an 8-bit channel nothing shows.
-                        if color.a * coverage >= 0.002 {
-                            let pixel = Bounds {
-                                origin: point(px(column / scale), px(row / scale)),
-                                size: size(px(1.0 / scale), px(1.0 / scale)),
-                            };
-                            window.paint_quad(fill(pixel, hsla(color.alpha(color.a * coverage))));
-                        }
-                    },
-                );
-            };
-            for i in 0..STARS {
-                let side = if i % 7 == 0 { 1.6 } else { 1.0 };
-                let x = left + random(i + 30) * width;
-                let y = top + random(i + 600) * height;
-                dot(
-                    x,
-                    y,
-                    side / 2.0,
-                    muted.alpha(0.07 + 0.29 * random(1000 + i)),
-                );
-            }
-            self.hits.clear();
-            // `gain` is applied after the shape's shading: the Brain's goes over 1.
-            let mut stipple =
-                |points: &[[f32; 3]], radius: f32, color: Color, gain: f32, land: Option<usize>| {
-                    for &p in points.iter().step_by(spacing) {
-                        let q = projection.project(p);
-                        if !projection.is_visible(q) {
-                            continue;
-                        }
-                        let (x, y) = (left + q.x, top + q.y);
-                        if let Some(land) = land {
-                            self.hits.push(Hit { x, y, land });
-                        }
-                        match cloud.shape {
-                            GraphShape::World => {
-                                let radius = radius * diameter * (0.64 + 0.36 * q.depth);
-                                dot(x, y, radius, color.alpha(color.a * gain))
-                            }
-                            GraphShape::Brain => {
-                                let (size, alpha) = brain_dot(&projection, p[2]);
-                                dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
-                            }
-                            GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
-                        }
+        // The stars are the mockup's squares, from their top left corner.
+        let mut sprites: Vec<PointSprite> = (0..STARS)
+            .map(|i| {
+                let half = if i % 7 == 0 { 0.8 } else { 0.5 };
+                let x = left + random(i + 30) * width + half;
+                let y = top + random(i + 600) * height + half;
+                let color = muted.alpha(0.07 + 0.29 * random(1000 + i));
+                point_sprite([x, y], half, hsla(color), PointShape::Square, scale)
+            })
+            .collect();
+        let mut dot = |x: f32, y: f32, radius: f32, color: Color| {
+            sprites.push(point_sprite(
+                [x, y],
+                radius,
+                hsla(color),
+                PointShape::Circle,
+                scale,
+            ));
+        };
+        self.hits.clear();
+        // `gain` is applied after the shape's shading: the Brain's goes over 1.
+        let mut stipple =
+            |points: &[[f32; 3]], radius: f32, color: Color, gain: f32, land: Option<usize>| {
+                for &p in points.iter().step_by(spacing) {
+                    let q = projection.project(p);
+                    if !projection.is_visible(q) {
+                        continue;
                     }
-                };
-            stipple(&cloud.background, 1.03, muted, 0.45, None);
-            for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
-                let (radius, gain) = land_dot(cloud.shape, hot.map(|hot| hot == i));
-                stipple(points, radius, land.color, gain, Some(i));
-            }
-        });
+                    let (x, y) = (left + q.x, top + q.y);
+                    if let Some(land) = land {
+                        self.hits.push(Hit { x, y, land });
+                    }
+                    match cloud.shape {
+                        GraphShape::World => {
+                            let radius = radius * diameter * (0.64 + 0.36 * q.depth);
+                            dot(x, y, radius, color.alpha(color.a * gain))
+                        }
+                        GraphShape::Brain => {
+                            let (size, alpha) = brain_dot(&projection, p[2]);
+                            dot(x, y, radius * size, color.alpha(color.a * alpha * gain))
+                        }
+                        GraphShape::Galaxy => dot(x, y, radius, color.alpha(color.a * gain)),
+                    }
+                }
+            };
+        stipple(&cloud.background, 1.03, muted, 0.45, None);
+        for (i, (land, points)) in lands.iter().zip(&cloud.regions).enumerate() {
+            let (radius, gain) = land_dot(cloud.shape, hot.map(|hot| hot == i));
+            stipple(points, radius, land.color, gain, Some(i));
+        }
+        window.paint_points(&sprites);
     }
 }
 
@@ -354,20 +312,6 @@ mod tests {
         assert_eq!(land_dot(GraphShape::Brain, Some(true)), (1.0, 1.8));
         assert_eq!(land_dot(GraphShape::Brain, Some(false)), (1.0, 0.16));
         assert_eq!(land_dot(GraphShape::Galaxy, None), (0.7, 0.8));
-    }
-
-    #[test]
-    fn a_splat_keeps_the_area_of_a_tiny_disc() {
-        for radius in [0.3, 0.65, 0.95, 1.5] {
-            for at in [[0.0, 0.0], [0.5, 0.5], [12.3, 7.9]] {
-                let mut area = 0.0;
-                splat(at, radius, |_, _, coverage| {
-                    assert!((0.0..=1.0).contains(&coverage));
-                    area += coverage;
-                });
-                assert!((area - std::f32::consts::PI * radius * radius).abs() < 1e-4);
-            }
-        }
     }
 
     #[test]

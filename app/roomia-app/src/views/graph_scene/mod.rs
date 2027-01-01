@@ -13,8 +13,8 @@ use std::{
 
 use gpui::{
     Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, Image, ImageFormat,
-    PathBuilder, PathStyle, Pixels, Point, RenderImage, SharedString, TextAlign, Window, fill,
-    point, px, size,
+    PathBuilder, PathStyle, Pixels, Point, PointShape, PointSprite, RenderImage, SharedString,
+    TextAlign, Window, fill, linear_color_stop, point, px, radial_gradient, size,
 };
 
 use super::widgets::hsla;
