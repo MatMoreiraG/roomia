@@ -24,8 +24,6 @@ use crate::{
     theme::{Color, Theme},
 };
 
-/// The mockup's corner radius for a row.
-const ROW_RADIUS: f32 = 6.5;
 /// The space at each side of a provider flag.
 const FLAG_PX: f32 = 6.0;
 
@@ -119,6 +117,11 @@ impl Detail {
     }
 }
 
+/// The Quota head's clock tooltip: how old the newest reading is.
+fn freshness_tip(age: i64) -> String {
+    format!("{} · {}", text::updated(&clock(age)), text::age_tooltip())
+}
+
 fn window_detail(window: &QuotaWindow) -> String {
     let mut lines = vec![if window.used_percent.is_some() {
         text::used(&window.label)
@@ -203,7 +206,6 @@ impl RoomiaApp {
     fn quota_head(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
         let running = self.quota_refresh.is_running();
         let enabled = !running && self.shell.selected().is_some();
         let tooltip = if running {
@@ -215,11 +217,11 @@ impl RoomiaApp {
             .id("refresh-quota")
             .flex_none()
             .p(px(4.))
-            .rounded(px(6.5))
+            .rounded(px(theme.radii.button))
             .tooltip(tip(tooltip.into(), theme.clone(), self.fonts.ui.clone()))
             .when(!enabled, |el| disabled(el, theme, false))
             .when(enabled, |el| {
-                pressable(el, theme, 6.5)
+                pressable(el, theme, theme.radii.button)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
             })
             .child(glyph(Glyph::Refresh, 16., 1.7, c.muted));
@@ -227,10 +229,10 @@ impl RoomiaApp {
             .id("open-model-test")
             .flex_none()
             .p(px(4.))
-            .rounded(px(6.5))
+            .rounded(px(theme.radii.button))
             .text_size(px(12.))
             .text_color(hsla(c.muted))
-            .map(|el| pressable(el, theme, 6.5))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(tip(
                 text::test_model_tooltip().into(),
                 theme.clone(),
@@ -281,18 +283,14 @@ impl RoomiaApp {
                 el.child(
                     div()
                         .id("quota-age")
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(s.quota_text.min(11.5)))
-                        .text_color(hsla(c.faint))
+                        .flex_none()
+                        .p(px(4.))
                         .tooltip(tip(
-                            text::age_tooltip().into(),
+                            freshness_tip(age).into(),
                             theme.clone(),
                             self.fonts.ui.clone(),
                         ))
-                        .child(text::updated(&clock(age))),
+                        .child(glyph(Glyph::Clock, 13., 1.7, c.faint)),
                 )
             })
             .child(test)
@@ -499,6 +497,7 @@ impl RoomiaApp {
                     div()
                         .max_w_full()
                         .min_w_0()
+                        .text_size(px(11.5))
                         .text_color(hsla(c.faint))
                         .child(format!("· {plan}")),
                 )
@@ -508,6 +507,7 @@ impl RoomiaApp {
                     div()
                         .max_w_full()
                         .min_w_0()
+                        .text_size(px(11.5))
                         .text_color(hsla(c.muted))
                         .child(credits.clone()),
                 )
@@ -530,7 +530,8 @@ impl RoomiaApp {
             });
         let detail = Detail::new(self.shell.selected().map(PathBuf::from), block);
         let expanded = self.quota_detail.as_ref() == Some(&detail);
-        pressable(div().id(("quota-account", index)), theme, ROW_RADIUS)
+        pressable(div().id(("quota-account", index)), theme, theme.radii.row)
+            .rounded(px(theme.radii.row))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)),
             )
@@ -661,7 +662,7 @@ impl RoomiaApp {
         pressable(
             div().id(format!("quota-opencode-{}", detail.account_id)),
             theme,
-            ROW_RADIUS,
+            theme.radii.row,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)))
         .flex()
@@ -999,6 +1000,13 @@ mod tests {
         assert!(detail.contains("Resets "));
         assert!(detail.contains(":12:13"));
         assert!(detail.contains("Read 2m ago · Stale reading"));
+    }
+
+    #[test]
+    fn the_freshness_tooltip_keeps_the_age_and_says_what_it_measures() {
+        let tip = freshness_tip(120);
+        assert!(tip.starts_with(&text::updated(&clock(120))));
+        assert!(tip.ends_with(text::age_tooltip()));
     }
 
     #[test]
