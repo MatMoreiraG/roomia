@@ -1780,6 +1780,8 @@
 "meeting.rooms_title" = "Salas de reunião"
 "meeting.round" = "Rodada {n}"
 "meeting.round_topic" = "Rodada {n} · {topic}"
+"meeting.guest_read_shell" = "Este agente precisa de um shell para ler arquivos"
+"meeting.guest_shell_unavailable" = "{account} não pode participar da reunião porque o Roomia não consegue garantir um shell somente leitura nesta plataforma."
 "meeting.setup_add_guest" = "Adicionar convidado"
 "meeting.setup_blocker_blank_role" = "O convidado {n} precisa de um papel."
 "meeting.setup_blocker_guest_seat" = "Convidado {n}: {reason}"

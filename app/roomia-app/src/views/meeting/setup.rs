@@ -29,7 +29,8 @@ use roomia_core::{
     contract,
     instances::Agent,
     meeting::{
-        Actor, Guest, MAX_GUESTS, Meeting, Seat, slots::RunningUpdate, validate::Participant,
+        Actor, Guest, MAX_GUESTS, Meeting, Seat, permissions, slots::RunningUpdate,
+        validate::Participant,
     },
     roles,
     room::Room,
@@ -1005,6 +1006,17 @@ impl RoomiaApp {
 
         let files = self.setup_room_files(room);
         let account = &guest.runs_on.account;
+        if let Some(note) = Agent::parse(&program)
+            .ok()
+            .and_then(permissions::shell_note)
+        {
+            config = config.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(note),
+            );
+        }
         let rejected = validation
             .err()
             .map(|rejection| seat_rejection_reason(&rejection))
@@ -1153,7 +1165,8 @@ impl RoomiaApp {
 
             let files = self.setup_room_files(room);
             for (index, account) in accounts.into_iter().enumerate() {
-                let refusal = guest_refusal(files, account, &program_of(catalog, account));
+                let program = program_of(catalog, account);
+                let refusal = guest_refusal(files, account, &program);
                 let selectable = refusal.is_none()
                     && catalog
                         .for_account(account)
@@ -1168,7 +1181,20 @@ impl RoomiaApp {
                     let slot_pick = slot.to_owned();
                     let picked_account = account.to_owned();
                     menu.choice(
-                        menu_row(theme, row_id, account, selected),
+                        menu_row(theme, row_id, account, selected).when_some(
+                            Agent::parse(&program)
+                                .ok()
+                                .and_then(permissions::shell_note),
+                            |row, note| {
+                                row.flex_wrap().child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme.sizes.text_small))
+                                        .text_color(hsla(theme.colors.muted))
+                                        .child(note),
+                                )
+                            },
+                        ),
                         selected,
                         theme,
                         cx,
@@ -2669,7 +2695,7 @@ fn catalog_to_participants(catalog: &ParticipantCatalog) -> Vec<Participant> {
 /// room's files are read, only what the CLI itself rules out is known.
 fn guest_refusal(room: Option<&EditRoom>, account: &str, program: &str) -> Option<String> {
     let adapter = Agent::parse(program).ok()?;
-    if !contract::of(adapter).shell_off {
+    if !permissions::needs_shell_to_read(adapter) && !contract::of(adapter).shell_off {
         return Some(words::guest_no_shell(program));
     }
     let room = room?;

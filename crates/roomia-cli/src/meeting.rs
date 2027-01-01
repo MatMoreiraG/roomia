@@ -24,8 +24,8 @@ use roomia_core::{
     leader_input::{MAX_TEXT_BYTES, Target},
     leaders,
     meeting::{
-        Actor, Approval, Guest, Limits, MAX_GUESTS, Meeting, Seat, Setup, Status, edits, plan,
-        validate::Participant,
+        Actor, Approval, Guest, Limits, MAX_GUESTS, Meeting, Seat, Setup, Status, edits,
+        permissions::shell_note, plan, validate::Participant,
     },
     posture::Rules,
     registry::RoomPaths,
@@ -367,13 +367,42 @@ fn plain_text(text: &str) -> String {
 /// The room's meetings oldest first, as JSON. Unreadable files are reported by `Meeting::list`.
 fn list_command(room: &Path) -> Result<String> {
     let listing = Meeting::list(room)?;
-    Ok(serde_json::to_string_pretty(&listing.meetings)?)
+    let routing = Routing::load(room).ok();
+    let rows = listing
+        .meetings
+        .iter()
+        .map(|meeting| meeting_output(room, routing.as_ref(), meeting))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::to_string_pretty(&rows)?)
 }
 
 /// One meeting as JSON.
 fn show_command(room: &Path, meeting: &str) -> Result<String> {
     let meeting = Meeting::load(room, meeting)?;
-    Ok(serde_json::to_string_pretty(&meeting)?)
+    let shown = meeting_output(room, Routing::load(room).ok().as_ref(), &meeting)?;
+    Ok(serde_json::to_string_pretty(&shown)?)
+}
+
+fn meeting_output(
+    room: &Path,
+    routing: Option<&Routing>,
+    meeting: &Meeting,
+) -> Result<serde_json::Value> {
+    // Keep the note out of stored meetings. Older records remain readable even
+    // when an account or its routing configuration has since disappeared.
+    let mut shown = serde_json::to_value(meeting)?;
+    if let Some(routing) = routing
+        && let Some(rows) = shown["setup"]["guests"].as_array_mut()
+    {
+        for (row, guest) in rows.iter_mut().zip(&meeting.setup().guests) {
+            if let Ok(instance) = Instance::resolve_at(room, routing, &guest.runs_on.account)
+                && let Some(note) = shell_note(instance.adapter())
+            {
+                row["shell_note"] = note.into();
+            }
+        }
+    }
+    Ok(shown)
 }
 
 /// Saves a draft and returns its id. It never starts the meeting.
@@ -437,7 +466,12 @@ fn add_guest_command(room: &Room, meeting: &str, guest: Guest) -> Result<String>
         setup.guests.push(Guest { seat, ..guest });
         Ok(seat)
     })?;
-    Ok(format!("Added guest {seat} to meeting {meeting}."))
+    let mut message = format!("Added guest {seat} to meeting {meeting}.");
+    if let Some(note) = shell_note(instance.adapter()) {
+        message.push('\n');
+        message.push_str(note);
+    }
+    Ok(message)
 }
 
 fn remove_guest_command(room: &Path, meeting: &str, seat: u8) -> Result<String> {
@@ -786,6 +820,13 @@ mod tests {
             add_guest_command(&room, &id, guest("codex"))?;
         }
         assert_eq!(seats()?, [1, 2, 3]);
+        let shown: Value = serde_json::from_str(&show_command(room.path(), &id)?)?;
+        assert_eq!(
+            shown["setup"]["guests"][0]["shell_note"],
+            shell_note(instances::Agent::Codex).unwrap()
+        );
+        let listed: Value = serde_json::from_str(&list_command(room.path())?)?;
+        assert_eq!(listed[0]["setup"]["guests"], shown["setup"]["guests"]);
         assert!(add_guest_command(&room, &id, guest("codex")).is_err());
         remove_guest_command(room.path(), &id, 2)?;
         assert!(remove_guest_command(room.path(), &id, 2).is_err());

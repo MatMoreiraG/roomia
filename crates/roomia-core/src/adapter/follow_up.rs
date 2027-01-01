@@ -1110,8 +1110,7 @@ mod tests {
         Ok(())
     }
 
-    /// What the agent of a guest's call gets: no shell, and a sandbox that keeps the room
-    /// read-only also when the account turns its own off.
+    /// The sandbox stays required even when the account turns its own off.
     fn assert_guest_restrictions(
         room: &Room,
         config: &Config,
@@ -1120,7 +1119,13 @@ mod tests {
     ) {
         use crate::platform::{SandboxMode, effective_sandbox_mode};
         assert_eq!(role.role, roles::Role::Contributor);
-        assert!(role.capabilities.shell.is_empty());
+        if config.read_only {
+            assert!(role.capabilities.unrestricted_shell());
+            assert!(role.capabilities.can.is_empty());
+            assert!(!role.capabilities.network);
+        } else {
+            assert!(role.capabilities.shell.is_empty());
+        }
         assert!(!role.capabilities.room_writes);
         assert!(!role.room_writable());
         assert_eq!(
@@ -1138,10 +1143,17 @@ mod tests {
             Some(role),
         );
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
-        assert!(
-            args.iter().any(|arg| arg == "features.shell_tool=false"),
-            "{args:?}"
-        );
+        let shell = if config.read_only {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--sandbox", "read-only"])
+            );
+            assert!(!args.iter().any(|arg| arg == "--add-dir"));
+            "features.shell_tool=true"
+        } else {
+            "features.shell_tool=false"
+        };
+        assert!(args.iter().any(|arg| arg == shell), "{args:?}");
         assert_eq!(args.iter().any(|arg| arg == "resume"), resume.is_some());
     }
 

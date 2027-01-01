@@ -231,7 +231,7 @@ impl Codex {
             // Private scratch changes the mounts, never the role's tools.
             if Self::shell_enforced_off(&role.capabilities) {
                 cmd.args(["-c", "features.shell_tool=false"]);
-            } else if Self::private_review(role) {
+            } else if Self::private_review(role) || (self.0.meeting_guest && self.0.read_only) {
                 cmd.args(["-c", "features.shell_tool=true"]);
             }
             if !role.capabilities.delegate {

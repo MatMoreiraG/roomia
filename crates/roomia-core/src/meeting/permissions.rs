@@ -19,18 +19,33 @@ pub struct Permissions {
     pub capabilities: Capabilities,
 }
 
-/// Takes the shell and the room writes from the role of a guest's call, or refuses the call when
-/// the adapter cannot enforce that. Every attempt of a guest's job goes through here, also one
-/// that resumes it. Without room writes the call always gets the required sandbox.
+/// Codex reads files through its shell tool (see Codex::headless_cmd).
+pub fn needs_shell_to_read(adapter: Agent) -> bool {
+    matches!(adapter, Agent::Codex)
+}
+
+pub fn shell_note(adapter: Agent) -> Option<&'static str> {
+    needs_shell_to_read(adapter).then(|| {
+        roomia_i18n::t(
+            "meeting.guest_read_shell",
+            "This agent needs a shell to read files",
+        )
+    })
+}
+
+/// Shared by setup and every launch, including resumed attempts. Removing room
+/// writes forces SandboxMode::Required even when the account disables it.
 pub(crate) fn restrict(
     account: &str,
     adapter: Agent,
     role: Role,
+    read_only: bool,
     capabilities: &mut Capabilities,
 ) -> Result<()> {
     let contract = contract::of(adapter);
+    let read_shell = read_only && needs_shell_to_read(adapter);
     ensure!(
-        contract.shell_off,
+        read_shell || contract.shell_off,
         "{account} cannot be a meeting guest: {} cannot turn its shell off",
         contract.adapter
     );
@@ -41,6 +56,22 @@ pub(crate) fn restrict(
     );
     capabilities.shell.clear();
     capabilities.room_writes = false;
+    if read_only {
+        capabilities.restrict_to_read_only();
+        if read_shell {
+            ensure!(
+                cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                "{}",
+                roomia_i18n::t(
+                    "meeting.guest_shell_unavailable",
+                    "{account} cannot be a meeting guest because Roomia cannot enforce a read-only shell on this platform.",
+                ).replace("{account}", account)
+            );
+            // Codex only supports an on/off switch. Roomia confines the entire process.
+            capabilities.network = false;
+            capabilities.shell.push("*".into());
+        }
+    }
     Ok(())
 }
 
@@ -70,7 +101,7 @@ impl Guest {
             role = Role::Viewer;
         }
         let mut capabilities = policy.of(role).clone();
-        restrict(account, adapter, role, &mut capabilities)?;
+        restrict(account, adapter, role, !self.can_edit, &mut capabilities)?;
         if let Some(limit) = agent_limits::role_lock(contract.adapter, role) {
             bail!("{account} cannot run as {role}: {}", limit.reason);
         }
@@ -80,8 +111,6 @@ impl Guest {
                 capabilities.scope() == EditScope::Workspace,
                 "{account} cannot edit workspace files as {role}"
             );
-        } else {
-            capabilities.restrict_to_read_only();
         }
         Ok(Permissions { role, capabilities })
     }
@@ -109,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn senior_account_runs_as_junior_without_shell_or_room_writes() -> Result<()> {
+    fn codex_gets_a_shell_only_when_all_writes_are_refused() -> Result<()> {
         let settings = Settings::parse_at("[codex]\nrole = 'senior'", Path::new("."))?;
         let policy = Policy::from_table(toml::from_str("[roles]\nsenior = true")?, true)?;
         for can_edit in [false, true] {
@@ -117,13 +146,15 @@ mod tests {
                 guest("codex", can_edit).permissions(Agent::Codex, &settings, &policy)?;
             assert_eq!(permissions.role, Role::Contributor);
             let caps = permissions.capabilities;
-            assert!(caps.shell.is_empty());
+            assert_eq!(caps.unrestricted_shell(), !can_edit);
             assert!(!caps.room_writes);
             if can_edit {
+                assert!(caps.shell.is_empty());
                 assert_eq!(caps.scope(), EditScope::Workspace);
             } else {
                 assert_eq!(caps.scope(), EditScope::ReadOnly);
                 assert!(caps.can.is_empty());
+                assert!(!caps.delegate && !caps.network);
             }
         }
         Ok(())
@@ -141,6 +172,8 @@ mod tests {
         let permissions = guest.permissions(Agent::Claude, &settings, &policy)?;
         assert_eq!(permissions.role, Role::Viewer);
         assert_eq!(permissions.capabilities.scope(), EditScope::ReadOnly);
+        assert!(permissions.capabilities.shell.is_empty());
+        assert!(shell_note(Agent::Claude).is_none());
         guest.can_edit = true;
         assert!(
             guest

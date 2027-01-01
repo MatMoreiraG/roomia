@@ -40,7 +40,7 @@ pub struct Config {
     pub role: Option<String>,
     /// Forbid workspace and room writes for this call.
     pub read_only: bool,
-    /// The call is a meeting guest's: it gets no shell and no room writes, whatever its role has.
+    /// Meeting guests get no room writes. Only readers that need a shell get one.
     pub meeting_guest: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
@@ -238,10 +238,10 @@ impl Config {
                 self.agent(adapter),
                 crate::instances::Agent::parse(adapter)?,
                 role.role,
+                self.read_only,
                 &mut role.capabilities,
             )?;
-        }
-        if self.read_only {
+        } else if self.read_only {
             role.capabilities.restrict_to_read_only();
         }
         Ok(())
