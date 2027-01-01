@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::files::{LogError, check_id, io_err, read_segments, split_lines};
 use crate::record::Record;
-use crate::verify::{Status, VerifyReport, verify, verify_segments};
+use crate::verify::{Note, Status, VerifyReport, verify, verify_segments};
 
 /// `--since TIME` and `--call NAME`. `call` matches the exact name, or every function of an
 /// interface when it names only the interface (`net` matches `net.fetch`).
@@ -122,17 +122,23 @@ pub struct Exported {
     pub report: VerifyReport,
 }
 
-/// Writes every complete line of every segment, in chain order, into the new file `dest`. Fails
-/// when `dest` exists. [`crate::verify_export`] checks such a file.
+/// Writes every complete line of every segment, in chain order, into the new file `dest`, without
+/// a tail that a power cut damaged. Fails when `dest` exists. [`crate::verify_export`] checks such
+/// a file.
 pub fn export(dir: &Path, id: &str, dest: &Path) -> Result<Exported, LogError> {
     let (report, segs) = verify_segments(dir, id)?;
+    let damaged = report.notes.iter().find_map(|note| match note {
+        Note::TornTail { bytes, .. } => usize::try_from(*bytes).ok(),
+        _ => None,
+    });
     let mut out = Vec::new();
-    let mut lines_copied = 0;
-    for (_, bytes) in &segs {
-        let (lines, torn) = split_lines(bytes);
-        out.extend_from_slice(&bytes[..bytes.len() - torn.len()]);
-        lines_copied += lines.len() as u64;
+    for (i, (_, bytes)) in segs.iter().enumerate() {
+        let tail = damaged
+            .filter(|_| i + 1 == segs.len())
+            .unwrap_or_else(|| split_lines(bytes).1.len());
+        out.extend_from_slice(&bytes[..bytes.len() - tail]);
     }
+    let lines_copied = split_lines(&out).0.len() as u64;
     let mut file = File::create_new(dest).map_err(io_err(dest))?;
     if let Err(error) = file.write_all(&out).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(dest);
