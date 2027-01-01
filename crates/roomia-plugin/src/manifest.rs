@@ -1052,6 +1052,17 @@ mod tests {
         assert!(problems.is_sorted_by_key(|problem| problem.line));
     }
 
+    #[test]
+    fn a_header_after_many_mistakes_is_an_error_and_not_a_panic() {
+        // toml_edit 0.25.21 panicked on this one.
+        let text = ["={n\ni,", &".".repeat(79), ",\u{2}}\n["].concat();
+        assert!(
+            !Manifest::parse(Path::new("m"), &text)
+                .unwrap_err()
+                .is_empty()
+        );
+    }
+
     fn manifest_with_hosts(hosts: &[&str]) -> Result<Manifest, Vec<Problem>> {
         let entries = hosts
             .iter()
