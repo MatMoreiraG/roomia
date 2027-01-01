@@ -3,7 +3,7 @@
 //!
 //! Only links between notes the vault really connects are drawn, each as its own straight line
 //! (no bundles). The Brain draws thin links between notes of one region, more of them as the
-//! camera gets closer, and the Galaxy faint ones between any two notes; the World draws none here
+//! camera gets closer, and the Galaxy faint ones between any two notes; the World draws only focused links here
 //! (its links are flight arcs and [`streets`](super::streets)). The selected note's links are
 //! stronger, reach any region and are drawn whatever the shape's ordinary links have left of the
 //! budget. A link needs both of its notes projected and on screen, so the ends culled by
@@ -34,22 +34,14 @@ pub(super) fn revealed_links(zoom: f32) -> usize {
 /// The width and opacity of one kind of link.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LinkStyle {
-    /// Pixels, before perspective.
+    /// Screen pixels.
     pub(super) width: f32,
     pub(super) alpha: f32,
 }
 
-const BRAIN_LINK: LinkStyle = LinkStyle {
-    width: 0.7,
-    alpha: 0.30,
-};
-const GALAXY_LINK: LinkStyle = LinkStyle {
-    width: 0.6,
-    alpha: 0.12,
-};
 const SELECTED_LINK: LinkStyle = LinkStyle {
-    width: 1.5,
-    alpha: 0.85,
+    width: 1.2,
+    alpha: 0.88,
 };
 
 /// One link on screen, between the projected places of two notes.
@@ -61,7 +53,7 @@ pub(super) struct ShapeEdge {
     pub(super) to: Vec2,
     /// Mean camera-space depth of the two ends (`+` toward the viewer).
     pub(super) depth: f32,
-    /// The kind's width scaled by the mean perspective of the two ends.
+    /// Width in screen pixels.
     pub(super) width: f32,
     pub(super) alpha: f32,
     /// Whether it touches the selected note.
@@ -82,10 +74,27 @@ pub(super) fn shape_edges(
     zoom: f32,
     limit: usize,
 ) -> Vec<ShapeEdge> {
-    let ordinary = match buffer.shape {
-        GraphShape::Brain => BRAIN_LINK,
-        GraphShape::Galaxy => GALAXY_LINK,
-        GraphShape::World => return Vec::new(),
+    if limit == 0 || (buffer.shape == GraphShape::World && selected.is_none()) {
+        return Vec::new();
+    }
+    let ordinary = match (buffer.shape, zoom > 2.3) {
+        (GraphShape::Brain, false) => LinkStyle {
+            width: 0.85,
+            alpha: 0.36,
+        },
+        (GraphShape::Brain, true) => LinkStyle {
+            width: 1.,
+            alpha: 0.42,
+        },
+        (GraphShape::Galaxy, false) => LinkStyle {
+            width: 0.7,
+            alpha: 0.07,
+        },
+        (GraphShape::Galaxy, true) => LinkStyle {
+            width: 1.,
+            alpha: 0.16,
+        },
+        (GraphShape::World, _) => SELECTED_LINK,
     };
     // Each projected note with its place in the importance order.
     let shown: HashMap<usize, (usize, &LitNote)> = points
@@ -107,7 +116,7 @@ pub(super) fn shape_edges(
             from: a.screen(),
             to: b.screen(),
             depth: (a.depth + b.depth) * 0.5,
-            width: style.width * (a.perspective + b.perspective) * 0.5,
+            width: style.width,
             alpha: style.alpha,
             selected,
         }
@@ -125,6 +134,9 @@ pub(super) fn shape_edges(
         })
         .take(limit)
         .collect();
+    if buffer.shape == GraphShape::World {
+        return lit;
+    }
     let selected = selected.map(|&(_, note)| note.node);
     let by_region = buffer.shape == GraphShape::Brain;
     let region = |node: usize| buffer.note(node).map(|note| note.region);
@@ -231,6 +243,28 @@ mod tests {
         assert!(galaxy[0].alpha < brain[0].alpha);
         assert!(brain.iter().all(|edge| !edge.selected));
         assert!(draw(GraphShape::World).is_empty());
+    }
+
+    #[test]
+    fn widths_are_screen_pixels_and_zoom_changes_style_only_above_2_3() {
+        let (mut buffer, mut points) = frame(&FOUR);
+        points.notes[0].point.perspective = 1.5;
+        for (shape, far, near) in [
+            (GraphShape::Brain, (0.85, 0.36), (1., 0.42)),
+            (GraphShape::Galaxy, (0.7, 0.07), (1., 0.16)),
+        ] {
+            buffer.shape = shape;
+            for (zoom, expected) in [(2.3, far), (2.31, near)] {
+                let edges = shape_edges(&buffer, &points, &adjacency(), None, zoom, 1);
+                assert_eq!((edges[0].width, edges[0].alpha), expected);
+            }
+        }
+        for shape in [GraphShape::Brain, GraphShape::World, GraphShape::Galaxy] {
+            buffer.shape = shape;
+            let edges = shape_edges(&buffer, &points, &adjacency(), Some(0), 3., 1);
+            assert_eq!(pairs(&edges), [[0, 1]]);
+            assert_eq!((edges[0].width, edges[0].alpha), (1.2, 0.88));
+        }
     }
 
     #[test]
