@@ -201,11 +201,7 @@ mod tests {
     fn labels_keep_clear_of_the_information_block() {
         let calls = Callouts::new(camera(GraphShape::Galaxy));
         let info = Some([21., 21., 121., 59.]);
-        let top = |y, info| {
-            calls
-                .place([200., y], true, 80., &[], None, info)
-                .unwrap()[1]
-        };
+        let top = |y, info| calls.place([200., y], true, 80., &[], None, info).unwrap()[1];
         assert_eq!(top(60., None), 23.);
         assert_eq!(top(60., info), 76.);
         // 6px below the block is free; 5px is not.

@@ -912,9 +912,7 @@ impl RoomiaApp {
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.open_queued_job(&id, cx)))
-            .when(index > 0, |el| {
-                el.border_t_1().border_color(hsla(c.line))
-            })
+            .when(index > 0, |el| el.border_t_1().border_color(hsla(c.line)))
             // In the indent, level with the middle of the first line.
             .child(
                 div()

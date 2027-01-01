@@ -217,10 +217,9 @@ impl ProjectView {
     /// that moves an action to the header returns it from its arm.
     fn sub_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.sub {
-            ProjectSub::Files
-            | ProjectSub::Changes
-            | ProjectSub::Issues
-            | ProjectSub::Commits => None,
+            ProjectSub::Files | ProjectSub::Changes | ProjectSub::Issues | ProjectSub::Commits => {
+                None
+            }
             ProjectSub::Prs => Some(self.prs.render_toolbar(self, cx).into_any_element()),
             ProjectSub::Ci => (matches!(self.source, ProjectSource::Workspace(_))
                 && matches!(self.repo.status(), RepoStatus::Ready(_)))

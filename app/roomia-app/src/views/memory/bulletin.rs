@@ -117,7 +117,7 @@ impl RoomiaApp {
             .h(px(BULLETIN_HEADING_HEIGHT))
             .py(px(0.))
             .text_size(px(13.))
-            .when(open,|el| el.bg(hsla(c.hover)).text_color(hsla(c.ink)))
+            .when(open, |el| el.bg(hsla(c.hover)).text_color(hsla(c.ink)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if open {
                     this.memory.about_focused = false;
