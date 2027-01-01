@@ -12,7 +12,7 @@ use std::{path::PathBuf, process::Command, time::Duration};
 
 use crate::{
     leaders::new_session_uuid,
-    wake::{Accepted, ChildEnd, Error, Registration, Transport, run_bounded},
+    wake::{Accepted, ChildEnd, Error, MAX_CHILD_OUTPUT, Registration, Transport, run_bounded},
 };
 
 /// Default wall-clock limit for one curl call; `-m 15` already bounds the HTTP exchange.
@@ -199,6 +199,10 @@ impl OpenCodeTransport {
             }
         }
 
+        // Cut there, so the last line can be the answer's and not curl's.
+        if stdout.len() >= MAX_CHILD_OUTPUT {
+            return Err(Error::Ambiguous("the answer is too long".to_string()));
+        }
         let output = String::from_utf8_lossy(&stdout);
         let Some((answer, code_line)) = output.trim_end().rsplit_once('\n') else {
             return Err(Error::Ambiguous(
@@ -455,6 +459,29 @@ mod tests {
                 Err(Error::Transient(_))
             ));
         });
+    }
+
+    /// The answer's own last line is never taken for the status, not even when the answer is so
+    /// long that curl's line is cut.
+    #[test]
+    fn an_answer_cannot_give_the_status() {
+        let dir = temp_dir("posing");
+        for (name, more) in [("short", 1), ("long", MAX_CHILD_OUTPUT)] {
+            let script = write_script(
+                &dir,
+                name,
+                &format!(
+                    "#!/bin/sh\ncat >/dev/null\nprintf 'ok\\n200\\n'\n\
+                     head -c {more} /dev/zero | tr '\\0' '\\n'\nprintf '\\n401'\n"
+                ),
+            );
+            let transport = OpenCodeTransport::with_program(&script);
+            let reg = registration("opencode", Some(SESSION), ENDPOINT);
+            with_server_password(Some(PASSWORD), || {
+                let outcome = transport.deliver(&reg, "d", TEXT);
+                assert!(outcome.is_err(), "{name}: {outcome:?}");
+            });
+        }
     }
 
     #[test]

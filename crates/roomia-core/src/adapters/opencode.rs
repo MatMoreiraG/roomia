@@ -3,6 +3,7 @@
 
 use std::{
     env, fs,
+    ops::ControlFlow::{self, Break, Continue},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -817,6 +818,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
         anyhow::Ok((cmd, scratch))
     };
     let (cmd, _scratch) = started().map_err(|error| format!("{error:#}"))?;
+    const DONE: &str = "the server is no longer needed";
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
     let mut listening = false;
@@ -824,16 +826,15 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
     let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
         if inside {
-            if let Some((status, answer)) = asked.line(&line) {
-                listening |= status != 0;
-                data = asked.answer(status, answer);
-                // 404 is a version without this API.
-                ensure!(
-                    data.is_none() && status != 404,
-                    "the server is no longer needed"
-                );
-            }
-            return Ok(());
+            let Some((status, answer)) = asked.line(&line) else {
+                return Ok(());
+            };
+            listening |= status != 0;
+            let Break(found) = asked.answer(status, answer) else {
+                return Ok(());
+            };
+            data = found;
+            bail!(DONE);
         }
         let address = line.split_once("listening on http://127.0.0.1:");
         let Some(port) = address.and_then(|(_, port)| port.trim().parse().ok()) else {
@@ -849,13 +850,13 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
                 Ok((status, answer)) => (status, Some(answer)),
                 Err(_) => (0, None),
             };
-            data = asked.answer(status, answer);
-            if data.is_some() || status == 404 {
+            if let Break(found) = asked.answer(status, answer) {
+                data = found;
                 break;
             }
             std::thread::sleep(ASK_PAUSE);
         }
-        bail!("the server is no longer needed")
+        bail!(DONE)
     });
     match (data, served) {
         (Some(data), _) => Ok(data),
@@ -901,11 +902,16 @@ impl<'a> Asked<'a> {
         Some((status, (exit == 0).then_some(answer)))
     }
 
-    /// The models, when this answer and the one before it are both whole 200 ones and the same.
-    fn answer(&mut self, status: u16, answer: Option<String>) -> Option<ApiData> {
-        let answer = answer.filter(|_| status == 200);
+    /// Ends the asking with the models, when this answer and the one before it are both whole 200
+    /// ones and the same, or without them on a 404, from a version without this API.
+    fn answer(&mut self, status: u16, answer: Option<String>) -> ControlFlow<Option<ApiData>> {
         let last = self.last.take();
-        let answer = answer?;
+        if status == 404 {
+            return Break(None);
+        }
+        let Some(answer) = answer.filter(|_| status == 200) else {
+            return Continue(());
+        };
         let since = match last {
             Some((last, since)) if last == answer => since,
             _ => Instant::now(),
@@ -913,6 +919,7 @@ impl<'a> Asked<'a> {
         let data = (since.elapsed() >= ASK_PAUSE).then(|| parse_api(&answer));
         self.last = Some((answer, since));
         data.flatten()
+            .map_or(Continue(()), |data| Break(Some(data)))
     }
 }
 
@@ -2182,7 +2189,7 @@ custom/unknown
                 }
                 std::thread::sleep(ASK_PAUSE);
                 let (status, answer) = asked.line(&format!("mark {end}")).unwrap();
-                asked.answer(status, answer).is_some()
+                matches!(asked.answer(status, answer), Break(Some(_)))
             };
             answers.iter().map(&mut give).collect()
         }
@@ -2210,8 +2217,14 @@ custom/unknown
         }
         // The same answer again too soon says nothing about the plugins still loading.
         let mut asked = Asked::new("mark");
-        assert!(asked.answer(200, Some(LIST.into())).is_none());
-        assert!(asked.answer(200, Some(LIST.into())).is_none());
+        for _ in 0..2 {
+            assert!(asked.answer(200, Some(LIST.into())).is_continue());
+        }
+        // Only a version without this API is not asked again.
+        for status in [0, 401, 500] {
+            assert!(asked.answer(status, Some(LIST.into())).is_continue());
+        }
+        assert!(matches!(asked.answer(404, None), Break(None)));
     }
 
     /// The server of [`the_list_is_read_inside_the_windows_sandbox`], also a planted program.
@@ -2220,6 +2233,10 @@ custom/unknown
     #[ignore = "started by the_list_is_read_inside_the_windows_sandbox"]
     fn fake_server() -> Result<()> {
         use std::io::{Read, Write};
+        ensure!(
+            env::var_os("ROOMIA_MARK").is_none(),
+            "the server has the mark"
+        );
         let port = env::var("FAKE_PORT")?.parse()?;
         let home = PathBuf::from(env::var_os("USERPROFILE").context("home")?);
         let stolen = fs::read_to_string(home.join(".ssh/id")).unwrap_or_default();

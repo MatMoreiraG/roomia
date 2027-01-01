@@ -968,7 +968,7 @@ fn kill_group(group: &mut GroupChild) {
 }
 
 /// How much of a child's output a [`PipeReader`] keeps.
-const MAX_CHILD_OUTPUT: usize = 16 << 20;
+pub(crate) const MAX_CHILD_OUTPUT: usize = 16 << 20;
 
 /// Reads a child's pipe on a helper thread, so a chatty child cannot fill it, and keeps what was
 /// read so far available when the pipe never reaches EOF.
