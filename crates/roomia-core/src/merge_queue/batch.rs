@@ -13,6 +13,14 @@ pub(super) const MAX_MEMBERS: usize = 4;
 struct Mark {
     part: Option<String>,
     blamed: Option<Blamed>,
+    probe: Option<test_runner::Probe>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RepairSplit {
+    culprit: usize,
+    why: String,
+    run: CheckRun,
 }
 
 /// How far a batch got. Each one is saved before the work it names, except `Landed`.
@@ -118,6 +126,13 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unverified: Option<String>,
     members: Vec<Member>,
+    /// The tests did not pass, so every member needs a verified gate before it lands. Saved
+    /// before any member leaves the batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    failed: bool,
+    /// A named failure is saved before any member leaves the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<RepairSplit>,
 }
 
 impl Record {
@@ -145,6 +160,19 @@ impl Record {
         ensure!(
             self.candidate.is_none() == (self.stage == Stage::Building),
             "its candidate does not fit stage {}",
+            self.stage.as_str()
+        );
+        ensure!(
+            self.split.as_ref().is_none_or(|split| {
+                self.stage == Stage::Testing
+                    && split.culprit < self.members.len()
+                    && matches!(split.run, CheckRun::Failed { .. })
+            }),
+            "the saved split does not fit the batch"
+        );
+        ensure!(
+            !self.failed || self.stage == Stage::Testing,
+            "failed tests do not fit stage {}",
             self.stage.as_str()
         );
         // The name of an entry after its sequence number: the room key and the job.
@@ -206,18 +234,47 @@ impl Record {
         vec![Mark::default(); self.members.len()]
     }
 
-    /// Makes every member an ordinary waiting entry again, with its mark of `marks`. One
-    /// whose entry is gone stays out: its own process has ended that merge and recorded how.
-    fn put_back(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<()> {
-        for (member, mark) in self.members.iter().zip(marks) {
+    /// Whether the tests of the batch failed. A record of an older version says so only with a
+    /// saved split.
+    fn tests_failed(&self) -> bool {
+        self.failed || self.split.is_some()
+    }
+
+    fn finish_split(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<Option<Room>> {
+        let repair = self.put_back(queue, why, marks)?;
+        if self.tests_failed() {
+            roomia_platform::fs::sync_dir(&queue.dir)?;
+        }
+        remove(queue)?;
+        if self.tests_failed() {
+            roomia_platform::fs::sync_dir(&queue.dir)?;
+        }
+        Ok(repair)
+    }
+
+    /// Makes the remaining members waiting entries again. A missing entry stays out.
+    fn put_back(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<Option<Room>> {
+        for (index, (member, mark)) in self.members.iter().zip(marks).enumerate() {
+            if self
+                .split
+                .as_ref()
+                .is_some_and(|split| split.culprit == index)
+            {
+                continue;
+            }
             let alone = mark.part.is_none();
             let back = queue.rewrite(&queue.dir.join(&member.entry), |entry| {
+                if entry.head != member.head {
+                    return false;
+                }
                 entry.state = EntryState::Queued;
                 entry.candidate = None;
                 entry.tested_parent = None;
                 entry.unverified = None;
                 entry.alone |= alone;
                 entry.part.clone_from(&mark.part);
+                entry.must_test |= self.tests_failed();
+                entry.probe.clone_from(&mark.probe);
                 // One an interrupted split already wrote stays: it is still true.
                 if mark.blamed.is_some() {
                     entry.blamed.clone_from(&mark.blamed);
@@ -252,17 +309,102 @@ impl Record {
                 let _ = jobs.set_phase(&member.id, "queued");
             }
         }
-        Ok(())
+        if let Some(split) = &self.split {
+            return self.publish_repair(queue, why, split);
+        }
+        Ok(None)
+    }
+
+    /// Publish the repair last. Its owner can start as soon as the entry disappears.
+    fn publish_repair(
+        &self,
+        queue: &Queue,
+        why: &str,
+        split: &RepairSplit,
+    ) -> Result<Option<Room>> {
+        let member = &self.members[split.culprit];
+        let path = queue.dir.join(&member.entry);
+        let Some(entry) = read_entry(&path)? else {
+            // The owner may have stopped after publishing and removing the entry.
+            return Ok(member
+                .open_room(queue)
+                .ok()
+                .filter(|room| Jobs::new(room).batch_repair(&member.id).is_some()));
+        };
+        if entry.head != member.head {
+            return Ok(None);
+        }
+        let room = member.open_room(queue)?;
+        let jobs = Jobs::new(&room);
+        let note = self.blame(split.culprit, split.why.clone()).note();
+        let repair = jobs::Repair::new(&member.head, split.run.clone(), note);
+        let published = jobs.save_batch_repair(&member.id, member.approved_at, repair)?;
+        if published {
+            MergeLog::new(&room, &member.id).line(format!(
+                "{why}. The failure points to this job ({}). Leaving the queue for repair.",
+                split.why
+            ));
+        }
+        queue.remove(&path)?;
+        Ok(published.then_some(room))
+    }
+
+    fn blame(&self, index: usize, why: String) -> Blamed {
+        let others = || {
+            self.members
+                .iter()
+                .enumerate()
+                .filter(move |(other, _)| *other != index)
+                .map(|(_, member)| member)
+        };
+        Blamed {
+            batch: others().map(|member| member.id.clone()).collect(),
+            after: others().map(|member| member.entry.clone()).collect(),
+            why,
+        }
+    }
+
+    fn split_marks(&self, culprit: Option<usize>) -> Vec<Mark> {
+        let half = self.members.len().div_ceil(2);
+        let second = |index: usize| culprit.map_or(index >= half, |culprit| index == culprit);
+        let candidate = self.candidate.as_deref().unwrap_or_default();
+        let mut marks = self.all_alone();
+        for (index, mark) in marks.iter_mut().enumerate() {
+            let part = second(index);
+            let size = (0..self.members.len())
+                .filter(|other| second(*other) == part)
+                .count();
+            if size > 1 {
+                // The failed commit makes the name new, so nobody else can have it.
+                mark.part = Some(format!("{candidate}/{}", if part { 2 } else { 1 }));
+            }
+        }
+        marks
     }
 
     /// Marks a member of a landed batch done on its job record and removes its checkout.
     /// Running it again after a crash changes nothing that was recorded.
     fn record_landing(&self, queue: &Queue, member: &Member) -> Result<()> {
-        // Without its room there is nobody to report to.
-        let Ok(room) = member.open_room(queue) else {
-            return Ok(());
-        };
         let id = &member.id;
+        let room = match member.open_room(queue) {
+            Ok(room) => room,
+            Err(error) => {
+                let entry = queue.dir.join(&member.entry);
+                // Without its room there is nobody to report to.
+                if member.room.is_gone(&entry) {
+                    return Ok(());
+                }
+                let why = format!(
+                    "job {id} landed in a merge batch, but its room cannot be opened to record \
+                     that: {error:#}. The batch record {} is kept, and the next merge tries again",
+                    path(queue).display()
+                );
+                if let Ok(location) = member.room.path(&entry) {
+                    MergeLog::at(&location, id).line(&why);
+                }
+                bail!(why);
+            }
+        };
         let jobs = Jobs::new(&room);
         if jobs
             .finished_landing(id)
@@ -382,12 +524,11 @@ fn remove(queue: &Queue) -> Result<()> {
     }
 }
 
-/// Finishes the batch an earlier turn holder left behind, if there is one: every member ends
-/// either landed and marked done, or as an ordinary queue entry. It runs no tests and moves
-/// no branch. An error leaves the record as it is and stops the merge that called this.
-pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<()> {
+/// Finishes the batch an earlier turn holder left behind, without testing or moving the branch.
+/// Returns the room of the one possible repair so the caller can restart it.
+pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<Option<Room>> {
     let Some(mut record) = read(queue)? else {
-        return Ok(());
+        return Ok(None);
     };
     let project = roomia_platform::fs::canonicalize(room.workspace())?;
     let landed = match record.stage {
@@ -415,9 +556,11 @@ pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<()> {
             record.pid,
             record.stage.as_str()
         );
-        // Also when the owner died while it split the batch: some entries may be marked already.
-        record.put_back(queue, &why, &record.all_alone())?;
-        return remove(queue);
+        let marks = record.split.as_ref().map_or_else(
+            || record.all_alone(),
+            |split| record.split_marks(Some(split.culprit)),
+        );
+        return record.finish_split(queue, &why, &marks);
     }
     if record.stage == Stage::Landing {
         record.stage = Stage::Landed;
@@ -431,7 +574,8 @@ pub(super) fn recover(queue: &Queue, _turn: &Turn, room: &Room) -> Result<()> {
         }
         queue.remove(&queue.dir.join(&record.members[index].entry))?;
     }
-    remove(queue)
+    remove(queue)?;
+    Ok(None)
 }
 
 /// A batch this process works on. Dropping it leaves the record for [`recover`], like a crash.
@@ -441,9 +585,17 @@ pub(super) struct Batch<'a> {
     _turn: &'a Turn,
     project: PathBuf,
     record: Record,
+    /// What [`Batch::split`] leaves for the next gates to run first.
+    probe: Option<test_runner::Probe>,
 }
 
 impl<'a> Batch<'a> {
+    /// The tests that failed, for [`Batch::split`].
+    pub(super) fn probing(mut self, probe: Option<test_runner::Probe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
     /// Saves a new batch of `members`, to be built on the room head `parent`.
     pub(super) fn create(
         room: &Room,
@@ -485,6 +637,8 @@ impl<'a> Batch<'a> {
             candidate: None,
             unverified: None,
             members,
+            failed: false,
+            split: None,
         };
         write(queue, &record)?;
         Ok(Self {
@@ -492,6 +646,7 @@ impl<'a> Batch<'a> {
             _turn: turn,
             project,
             record,
+            probe: None,
         })
     }
 
@@ -599,49 +754,59 @@ impl<'a> Batch<'a> {
     }
 
     /// Ends a batch whose tests failed. The member `culprit` names, by its position and with
-    /// what points at it, is tested by itself behind the others, which stay together. Without
+    /// what points at it, leaves the others, which stay together: with `failed`, the failed
+    /// run, its agent fixes that at once, else it is tested by itself behind them. Without
     /// a name the first half stays together and so does the second. A job left by itself
-    /// merges alone, so every split leads to smaller test runs. When this fails or the
-    /// process dies in it, the record is still there and [`recover`] lets each job merge
-    /// alone.
-    pub(super) fn split(self, culprit: Option<(usize, String)>) -> Result<()> {
+    /// merges alone, so every split leads to smaller test runs. No member lands without a
+    /// verified gate from then on. [`recover`] finishes a saved repair split if the process stops
+    /// while publishing it.
+    pub(super) fn split(
+        mut self,
+        culprit: Option<(usize, String)>,
+        failed: Option<CheckRun>,
+    ) -> Result<()> {
         self.ensure_stage(Stage::Testing)?;
-        let members = &self.record.members;
         let named = culprit.as_ref().map(|(index, _)| *index);
-        let half = members.len().div_ceil(2);
-        let second = |index: usize| named.map_or(index >= half, |named| index == named);
-        let candidate = self.record.candidate.as_deref().unwrap_or_default();
-        let mut marks = self.record.all_alone();
+        let mut marks = self.record.split_marks(named);
+        // With a name only that job is still looked at; the others are expected to pass.
         for (index, mark) in marks.iter_mut().enumerate() {
-            let part = second(index);
-            let size = (0..members.len())
-                .filter(|other| second(*other) == part)
-                .count();
-            if size > 1 {
-                // The failed commit makes the name new, so nobody else can have it.
-                mark.part = Some(format!("{candidate}/{}", if part { 2 } else { 1 }));
+            if named.is_none_or(|named| named == index) {
+                mark.probe.clone_from(&self.probe);
             }
         }
         if let Some((index, why)) = culprit {
-            let others = || {
-                members
-                    .iter()
-                    .enumerate()
-                    .filter(move |(other, _)| *other != index)
-                    .map(|(_, member)| member)
-            };
             let mark = marks
                 .get_mut(index)
                 .context("the named job is not in the batch")?;
-            mark.blamed = Some(Blamed {
-                batch: others().map(|member| member.id.clone()).collect(),
-                after: others().map(|member| member.entry.clone()).collect(),
-                why,
-            });
+            if let Some(run) = failed {
+                self.save_split(index, why, run)?;
+            } else {
+                mark.blamed = Some(self.record.blame(index, why));
+            }
+        }
+        if !self.record.failed {
+            self.save_failure()?;
         }
         let why = "the tests of the batch with this job failed";
-        self.record.put_back(self.queue, why, &marks)?;
-        remove(self.queue)
+        self.record.finish_split(self.queue, why, &marks).map(drop)
+    }
+
+    /// Saves that the tests failed, so that a crash while the members go back cannot lose it.
+    pub(super) fn save_failure(&mut self) -> Result<()> {
+        let mut next = self.record.clone();
+        next.failed = true;
+        self.save(next)?;
+        roomia_platform::fs::sync_dir(&self.queue.dir)?;
+        Ok(())
+    }
+
+    pub(super) fn save_split(&mut self, culprit: usize, why: String, run: CheckRun) -> Result<()> {
+        let mut next = self.record.clone();
+        next.failed = true;
+        next.split = Some(RepairSplit { culprit, why, run });
+        self.save(next)?;
+        roomia_platform::fs::sync_dir(&self.queue.dir)?;
+        Ok(())
     }
 
     fn ensure_stage(&self, stage: Stage) -> Result<()> {

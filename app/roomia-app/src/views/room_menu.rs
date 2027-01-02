@@ -360,13 +360,21 @@ impl RoomiaApp {
                 view
             },
         );
-        match opened {
-            Ok(window) => self.delete_window = Some(window),
-            Err(error) => {
-                self.sidebar_state.creation_error =
-                    Some(words::could_not_open_delete(&format!("{error:#}")).into());
-            }
-        }
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            this.update(cx, |this, cx| {
+                match opened {
+                    Ok(window) => this.delete_window = Some(window),
+                    Err(error) => {
+                        this.sidebar_state.creation_error =
+                            Some(words::could_not_open_delete(&format!("{error:#}")).into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Hide: the room leaves the list now; Settings > Rooms shows it again.

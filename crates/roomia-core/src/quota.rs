@@ -381,6 +381,46 @@ impl Quota {
         ))
     }
 
+    /// The two readings used for the call, before it spends any quota.
+    pub fn call_usage(&self, now: DateTime<Utc>) -> String {
+        let used = |window: Option<&Window>| match window.map(|window| current_reading(window, now))
+        {
+            None | Some(Reading::Unknown) => "unknown".to_owned(),
+            Some(reading) => reading.to_string(),
+        };
+        format!(
+            "5 h {}, weekly {} used",
+            used(self.five_hour()),
+            used(self.weekly())
+        )
+    }
+
+    /// Whether a menu choice fits the known headroom. Use the same time-based
+    /// estimate as call warnings until there are enough measured jobs.
+    pub fn fits_call(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        estimate: Option<f64>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.windows.iter().all(|window| {
+            let Some((left, _)) = self.window_headroom(window, now) else {
+                return true;
+            };
+            let predicted = forecast
+                .for_window(&window.name)
+                .map(|prediction| prediction.low)
+                .or_else(|| {
+                    let minutes = estimate.filter(|_| window.is_five_hour())?;
+                    let before_reset = window.resets_at.map_or(minutes, |reset| {
+                        minutes.min((reset - now).num_seconds() as f64 / 60.0)
+                    });
+                    Some(before_reset * FIVE_HOUR_PERCENT_PER_MINUTE)
+                });
+            left > 0.0 && predicted.is_none_or(|needed| needed <= left)
+        })
+    }
+
     /// Warn about stale readings and jobs that may reach the 5 h cap. Use the rough
     /// time-based rate only while measured jobs are unavailable.
     pub fn call_warnings(
@@ -1000,6 +1040,38 @@ mod tests {
                 .to_string()
                 .starts_with("claude3 5 h quota is limited until"),
         );
+    }
+
+    #[test]
+    fn a_menu_uses_measurements_before_task_minutes_and_checks_both_windows() {
+        use crate::action_cost::{Prediction, QuotaForecast};
+        let now = time("2026-12-02T12:00:00Z");
+        let mut quota = five_hour(Reading::Exact(60.0), 0, 25, Some(80));
+        assert!(!quota.fits_call(Default::default(), Some(30.0), now));
+        quota.windows[0].resets_at = Some(now + chrono::TimeDelta::minutes(15));
+        assert!(quota.fits_call(Default::default(), Some(30.0), now));
+        quota.windows.push(Window {
+            name: "Weekly".into(),
+            used: Reading::Exact(95.0),
+            resets_at: None,
+            read_at: Some(now),
+            credits: None,
+        });
+        let mut forecast = QuotaForecast {
+            five_hour: Some(Prediction {
+                low: 10.0,
+                high: 15.0,
+            }),
+            weekly: Some(Prediction {
+                low: 6.0,
+                high: 7.0,
+            }),
+        };
+        assert!(!quota.fits_call(forecast, Some(30.0), now));
+        forecast.weekly = None;
+        quota.windows[0].resets_at = None;
+        assert!(quota.fits_call(forecast, Some(30.0), now));
+        assert_eq!(quota.call_usage(now), "5 h 60%, weekly 95% used");
     }
 
     #[test]

@@ -23,9 +23,7 @@ use roomia_core::{
     quota::{Budgets, Quota},
     room::Room,
     route,
-    scores::{
-        self, Candidate, Category, Configuration, Cost, DEFAULT_FAILURE_COST, Level, Observation,
-    },
+    scores::{self, Category, Configuration, Cost, Level, Observation},
     settings::{ModelPermission, Settings, SettingsFile},
     view::Mode,
 };
@@ -37,8 +35,6 @@ use crate::{calls::refuse_model_above_plan, choices::Choices};
 /// How long a menu can be picked from.
 const LIFETIME: TimeDelta = TimeDelta::minutes(10);
 const PAGE: usize = 5;
-/// More agents than this with unmarked models are counted together.
-const NAMED_AGENTS: usize = 3;
 
 static MENUS: Mutex<Menus> = Mutex::new(Menus(Vec::new()));
 
@@ -48,6 +44,7 @@ static MENUS: Mutex<Menus> = Mutex::new(Menus(Vec::new()));
 pub struct Ask {
     pub category: Option<Category>,
     pub level: Option<Level>,
+    pub score: Option<u8>,
     /// The id of the menu to pick from.
     pub menu: Option<String>,
     pub pick: Option<usize>,
@@ -59,6 +56,8 @@ pub struct Ask {
 pub struct Kind {
     pub category: Category,
     pub level: Level,
+    /// Minimum usable delivery score out of ten.
+    pub score: u8,
     /// The call left out one of the two.
     pub guessed: bool,
 }
@@ -70,6 +69,7 @@ impl Ask {
         Kind {
             category: self.category.unwrap_or(category),
             level: self.level.unwrap_or(level),
+            score: self.score.unwrap_or(0),
             guessed: self.category.is_none() || self.level.is_none(),
         }
     }
@@ -81,6 +81,7 @@ pub struct Scope {
     pub task: String,
     pub role: Option<String>,
     pub access: Option<JobAccess>,
+    pub estimate: Option<f64>,
 }
 
 const BUILD: &[&str] = &[
@@ -174,7 +175,7 @@ pub fn guess(task: &str) -> (Category, Level) {
 pub struct Offer {
     pub agent: String,
     pub config: Configuration,
-    /// Not marked direct, so the call needs a `model_reason`.
+    /// The user must approve the model or effort.
     pub ask: bool,
     pub outlook: Outlook,
 }
@@ -183,24 +184,20 @@ pub struct Offer {
 #[derive(Clone, Debug, Default)]
 pub struct Inputs {
     pub offers: Vec<Offer>,
-    /// Per agent, how many of its models have no mark and no test results.
-    pub unmarked: Vec<(String, usize)>,
-    /// Per agent, those of them a call can name: `roomia call` lists each with its command.
-    pub others: Vec<(String, Vec<String>)>,
     /// Agents that take no model, so they have no row.
     pub no_model: Vec<String>,
     pub observations: Vec<Observation>,
     pub edition: String,
 }
 
-/// The models and efforts of `account` that get a row, with whether each needs a reason: the
-/// models marked direct, those marked ask in the settings, and the tested configurations of its
-/// `service`. A blocked model or effort never gets one. `None` is the effort the CLI uses itself.
+/// Include catalog models even without a mark or test result. Explicitly marked and
+/// tested efforts get their own rows. Leave an unspecified effort to the CLI.
 fn configurations(
     settings: &Settings,
     account: &str,
     service: &str,
     observations: &[Observation],
+    known: &BTreeSet<String>,
     usable: impl Fn(&str) -> bool,
     efforts: impl Fn(&str) -> Vec<Effort>,
 ) -> Vec<(String, Option<Effort>, bool)> {
@@ -216,25 +213,25 @@ fn configurations(
             found.push(entry);
         }
     };
-    let asked = settings
-        .model_permissions
-        .get(account)
-        .into_iter()
-        .flat_map(|marks| &marks.models)
-        .filter(|(_, mark)| **mark == ModelPermission::Ask)
-        .map(|(model, _)| model.clone());
-    for model in direct_models(settings, account).into_iter().chain(asked) {
-        let direct: Vec<Effort> = efforts(&model)
-            .into_iter()
-            .filter(|effort| {
-                settings.effort_mark(account, effort.name()) == ModelPermission::Direct
-            })
-            .collect();
-        if direct.is_empty() {
-            add(&model, None);
-        }
-        for effort in direct {
+    let marks = settings.model_permissions.get(account);
+    let mut models = known.clone();
+    models.extend(direct_models(settings, account));
+    if let Some(marks) = marks {
+        models.extend(marks.models.keys().cloned());
+    }
+    for model in models {
+        let mut direct = false;
+        for effort in efforts(&model) {
+            match settings.effort_mark(account, effort.name()) {
+                ModelPermission::Direct => direct = true,
+                ModelPermission::Ask
+                    if marks.is_some_and(|m| m.efforts.contains_key(effort.name())) => {}
+                _ => continue,
+            }
             add(&model, Some(effort));
+        }
+        if !direct {
+            add(&model, None);
         }
     }
     let tested: BTreeSet<(&str, Option<&str>)> = observations
@@ -253,24 +250,6 @@ fn configurations(
     found
 }
 
-/// The `known` models that have no mark and no row.
-fn unmarked_models<'a>(
-    settings: &Settings,
-    account: &str,
-    known: &'a BTreeSet<String>,
-    found: &[(String, Option<Effort>, bool)],
-) -> Vec<&'a String> {
-    let marks = settings.model_permissions.get(account);
-    known
-        .iter()
-        .filter(|model| {
-            !marks.is_some_and(|marks| marks.models.contains_key(*model))
-                && settings.model_mark(account, model) == ModelPermission::Ask
-                && !found.iter().any(|(listed, _, _)| listed == *model)
-        })
-        .collect()
-}
-
 /// The results of the newest edition in the store. Without a store there are none.
 fn test_results() -> Option<(String, Vec<Observation>)> {
     let store = scores::Store::open().ok()?;
@@ -287,10 +266,12 @@ pub struct Source<'a> {
     /// The settings file, when there is one: the plans of the accounts are read from it.
     pub file: Option<&'a SettingsFile>,
     pub allow_unknown_model: bool,
+    pub mode: Mode,
+    pub strict: bool,
+    pub estimate: Option<f64>,
 }
 
-/// Read what the menu needs for `accounts`, each with the highest effort its role may use. Quota
-/// comes from the cached readings: a refresh may run a provider's CLI.
+/// Read models and per-provider quotas after refreshing the selected accounts.
 pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<String>) -> Inputs {
     let Source {
         room,
@@ -298,6 +279,9 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
         settings,
         file,
         allow_unknown_model,
+        mode,
+        strict,
+        estimate,
     } = *source;
     let (edition, observations) = test_results().unwrap_or_default();
     let budgets = Budgets::load(Some(room.path()));
@@ -312,19 +296,6 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
         let (agent, account) = (instance.name(), instance.account_name());
         let service = instance.adapter().name();
         let choices = Choices::load(instance, routing);
-        let found = configurations(
-            settings,
-            account,
-            service,
-            &observations,
-            |model| {
-                choices
-                    .model_warning(agent, Some(model), allow_unknown_model)
-                    .is_ok()
-                    && refuse_model_above_plan(file, instance, Some(model)).is_ok()
-            },
-            |model| choices.efforts(Some(model), *max_effort),
-        );
         let known: BTreeSet<String> = match choices.models() {
             Some(models) => models.into_iter().map(str::to_owned).collect(),
             None => models_for(service, "")
@@ -338,21 +309,25 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
                 })
                 .collect(),
         };
-        let unmarked = unmarked_models(settings, account, &known, &found);
-        if !unmarked.is_empty() {
-            inputs.unmarked.push((agent.to_owned(), unmarked.len()));
-            let callable = unmarked
-                .into_iter()
-                .filter(|model| refuse_model_above_plan(file, instance, Some(model)).is_ok())
-                .cloned()
-                .collect();
-            inputs.others.push((agent.to_owned(), callable));
-        }
+        let found = configurations(
+            settings,
+            account,
+            service,
+            &observations,
+            &known,
+            |model| {
+                choices
+                    .model_warning(agent, Some(model), allow_unknown_model)
+                    .is_ok()
+                    && refuse_model_above_plan(file, instance, Some(model)).is_ok()
+            },
+            |model| choices.efforts(Some(model), *max_effort),
+        );
         let mut quotas: BTreeMap<String, Quota> = BTreeMap::new();
         for (model, effort, ask) in found {
             let quota = quotas.entry(model.clone()).or_insert_with(|| {
                 instance
-                    .quota_for_call(room.path(), routing, &budgets, Mode::ReadOnly, Some(&model))
+                    .quota_for_call(room.path(), routing, &budgets, mode, Some(&model))
                     .for_model(Some(&model))
             });
             let mut config = Config {
@@ -362,7 +337,19 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
             };
             instance.configure(&mut config);
             let free = posture::is_free(service, quota.plan.as_deref(), Some(&model));
-            let outlook = history.forecast(service, &config).outlook(quota, free, now);
+            let forecast = history.forecast(service, &config);
+            let limits = if strict {
+                crate::mcp::check_quota(quota)
+            } else {
+                quota.check_limited()
+            };
+            if limits.is_err()
+                || quota.check_caps(forecast, now).is_err()
+                || !quota.fits_call(forecast, estimate, now)
+            {
+                continue;
+            }
+            let outlook = forecast.outlook(quota, free, now);
             let effort = effort.map(Effort::name);
             inputs.offers.push(Offer {
                 agent: agent.to_owned(),
@@ -388,19 +375,18 @@ pub struct Row {
     pub number: usize,
     pub agent: String,
     pub model: String,
+    pub provider: String,
+    pub cli: String,
     /// `None` is the effort the CLI uses by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    pub note: String,
+    pub score: String,
     pub cost: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub left: Option<String>,
+    pub left: String,
     #[serde(rename = "rec", skip_serializing_if = "std::ops::Not::not")]
     pub recommended: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
-    #[serde(skip)]
-    pub exhausted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -408,16 +394,10 @@ pub struct Menu {
     pub scope: Scope,
     pub kind: Kind,
     pub rows: Vec<Row>,
-    /// Whether any row has test results for the kind of task.
+    /// Whether any eligible row has a score in the category.
     tested: bool,
-    /// What has no row, and why.
-    unlisted: Vec<String>,
-    /// [`Inputs::others`].
-    others: Vec<(String, Vec<String>)>,
+    no_model: Vec<String>,
 }
-
-/// Most unmarked models of one agent that `roomia call` lists.
-const MAX_COMMANDS: usize = 20;
 
 /// `text` as one word of a POSIX shell command.
 fn shell_word(text: &str) -> String {
@@ -431,13 +411,7 @@ fn shell_word(text: &str) -> String {
 
 /// The `roomia call` command that starts this model for the call a menu answers. A task that
 /// does not fit one line is left as `"TASK"`.
-fn call_line(
-    scope: &Scope,
-    agent: &str,
-    model: &str,
-    effort: Option<&str>,
-    reason: bool,
-) -> String {
+fn call_line(scope: &Scope, agent: &str, model: &str, effort: Option<&str>) -> String {
     let task = if scope.task.chars().count() <= 80 && !scope.task.contains(['\n', '\r']) {
         shell_word(&scope.task)
     } else {
@@ -454,6 +428,9 @@ fn call_line(
     if let Some(effort) = effort {
         flag("--effort", effort);
     }
+    if let Some(estimate) = scope.estimate {
+        flag("--estimate", &estimate.to_string());
+    }
     if let Some(role) = &scope.role {
         flag("--role", role);
     }
@@ -467,9 +444,6 @@ fn call_line(
         for path in &access.read {
             flag("--read", path);
         }
-    }
-    if reason {
-        line.push_str(" --model-reason \"WHY\"");
     }
     line
 }
@@ -501,12 +475,6 @@ fn left_text(outlook: &Outlook, now: DateTime<Utc>) -> Option<String> {
     let reset = outlook
         .resets_at
         .map(|reset| posture::reset_time(reset, now));
-    if outlook.exhausted {
-        return Some(match reset {
-            Some(reset) => format!("out of quota until {reset}"),
-            None => "out of quota".to_owned(),
-        });
-    }
     let (left, window) = outlook.left.as_ref()?;
     let left = format!("{left:.0}% of {window}");
     Some(match reset {
@@ -515,108 +483,91 @@ fn left_text(outlook: &Outlook, now: DateTime<Utc>) -> Option<String> {
     })
 }
 
-fn note_text(inputs: &Inputs, config: &Configuration, kind: Kind) -> String {
-    scores::note(
-        &inputs.observations,
-        &inputs.edition,
-        config,
-        kind.category,
-        Some(kind.level),
-        None,
-    )
-    .words()
-}
-
-/// What the menu says about the models and agents that have no row.
-fn unlisted(inputs: &Inputs) -> Vec<String> {
-    let mut lines = Vec::new();
-    match inputs.unmarked.as_slice() {
-        [] => {}
-        [(agent, 1)] => lines.push(format!(
-            "1 more model of {agent} needs a reason; see agent_manual {agent}"
-        )),
-        [(agent, count)] => lines.push(format!(
-            "{count} more models of {agent} need a reason; see agent_manual {agent}"
-        )),
-        agents if agents.len() <= NAMED_AGENTS => {
-            let counts: Vec<String> = agents
-                .iter()
-                .map(|(agent, count)| format!("{count} of {agent}"))
-                .collect();
-            lines.push(format!(
-                "more models need a reason: {}; see agent_manual",
-                counts.join(", ")
-            ));
-        }
-        agents => {
-            let total: usize = agents.iter().map(|(_, count)| count).sum();
-            lines.push(format!(
-                "{total} more models of {} agents need a reason; see agent_manual",
-                agents.len()
-            ));
-        }
-    }
-    if !inputs.no_model.is_empty() {
-        lines.push(format!(
-            "{} takes no model: name it to call it",
-            inputs.no_model.join(", ")
-        ));
-    }
-    lines
-}
-
-/// The rows for a kind of task: the recommended one first, then by expected spend, and those out
-/// of quota last.
+/// Rank eligible rated models before unrated ones. Within each group, prefer free
+/// models, then the smallest predicted share of remaining quota. Unknown costs
+/// come last. Break ties by headroom and name so a menu has a stable order.
 pub fn build(scope: Scope, kind: Kind, inputs: &Inputs, now: DateTime<Utc>) -> Menu {
-    let candidates: Vec<Candidate> = inputs
-        .offers
-        .iter()
-        .map(|offer| Candidate {
-            config: offer.config.clone(),
-            account: offer.agent.clone(),
-            cost: offer.outlook.cost,
-            exhausted: offer.outlook.exhausted,
+    let mut eligible = Vec::new();
+    for offer in &inputs.offers {
+        if offer.outlook.exhausted {
+            continue;
+        }
+        let share = match offer.outlook.cost {
+            Cost::Free => -1.0,
+            Cost::Points {
+                predicted,
+                remaining,
+            } if predicted <= remaining && remaining > 0.0 => predicted / remaining,
+            Cost::Points { .. } => continue,
+            Cost::Unknown => f64::INFINITY,
+        };
+        // Level still describes duration for routing. A category score uses all
+        // measured levels, just like the category column of roomia scores.
+        let note = scores::note(
+            &inputs.observations,
+            &inputs.edition,
+            &offer.config,
+            kind.category,
+            None,
+            None,
+        );
+        if note
+            .percent
+            .is_some_and(|p| p < f64::from(kind.score) * 10.0)
+        {
+            continue;
+        }
+        let left = offer.outlook.left.as_ref().map_or(-1.0, |(left, _)| *left);
+        eligible.push((offer, note.percent, share, left));
+    }
+    eligible.sort_by(|(a, an, ac, al), (b, bn, bc, bl)| {
+        bn.is_some()
+            .cmp(&an.is_some())
+            .then_with(|| ac.total_cmp(bc))
+            .then_with(|| bl.total_cmp(al))
+            .then_with(|| a.agent.cmp(&b.agent))
+            .then_with(|| a.config.cmp(&b.config))
+    });
+    let tested = eligible
+        .first()
+        .is_some_and(|(_, percent, _, _)| percent.is_some());
+    let rows = eligible
+        .into_iter()
+        .enumerate()
+        .map(|(index, (offer, percent, _, _))| {
+            let config = &offer.config;
+            let provider = match config.service.as_str() {
+                "opencode" => {
+                    roomia_core::quota::model_provider(&config.model).unwrap_or("opencode")
+                }
+                "codex" => "openai",
+                "claude" => "anthropic",
+                "agy" => "google",
+                "copilot" => "github",
+                service => service,
+            };
+            Row {
+                number: index + 1,
+                agent: offer.agent.clone(),
+                model: config.model.clone(),
+                provider: provider.to_owned(),
+                cli: config.service.clone(),
+                effort: config.effort.clone(),
+                score: percent
+                    .map_or_else(|| "unrated".to_owned(), |p| format!("{:.1}/10", p / 10.0)),
+                cost: cost_text(&offer.outlook),
+                left: left_text(&offer.outlook, now).unwrap_or_else(|| "unknown".to_owned()),
+                recommended: index == 0,
+                ask: offer.ask,
+            }
         })
         .collect();
-    let ranked = scores::recommend(
-        &inputs.observations,
-        &inputs.edition,
-        kind.category,
-        kind.level,
-        &candidates,
-        DEFAULT_FAILURE_COST,
-    );
-    let tested = ranked.rows.iter().any(|row| row.tested);
-    let recommended = tested && ranked.winner().is_some();
-    let mut rows: Vec<Row> = Vec::new();
-    for place in &ranked.rows {
-        let Some(offer) = inputs
-            .offers
-            .iter()
-            .find(|offer| offer.agent == place.account && offer.config == place.config)
-        else {
-            continue;
-        };
-        rows.push(Row {
-            number: rows.len() + 1,
-            agent: offer.agent.clone(),
-            model: offer.config.model.clone(),
-            effort: offer.config.effort.clone(),
-            note: note_text(inputs, &offer.config, kind),
-            cost: cost_text(&offer.outlook),
-            left: left_text(&offer.outlook, now),
-            recommended: recommended && rows.is_empty(),
-            ask: offer.ask,
-            exhausted: place.exhausted,
-        });
-    }
     Menu {
         scope,
         kind,
         rows,
         tested,
-        unlisted: unlisted(inputs),
-        others: inputs.others.clone(),
+        no_model: inputs.no_model.clone(),
     }
 }
 
@@ -624,10 +575,7 @@ impl Menu {
     /// Whether the row still stands in this newer menu: listed, and its account has quota.
     pub fn still_offers(&self, picked: &Row) -> bool {
         self.rows.iter().any(|row| {
-            !row.exhausted
-                && row.agent == picked.agent
-                && row.model == picked.model
-                && row.effort == picked.effort
+            row.agent == picked.agent && row.model == picked.model && row.effort == picked.effort
         })
     }
 
@@ -646,56 +594,35 @@ impl Menu {
             let rows = if hidden == 1 { "row" } else { "rows" };
             more.push(format!("{hidden} more {rows}: {flag} {other}"));
         }
-        // `agent_manual` is an MCP tool: the command line lists those models instead.
-        let listed = |line: &&String| mcp || !line.contains("agent_manual");
-        more.extend(self.unlisted.iter().filter(listed).cloned());
-
+        if !self.no_model.is_empty() {
+            more.push(format!(
+                "{} takes no model: name it to call it",
+                self.no_model.join(", ")
+            ));
+        }
         let mut commands = Vec::new();
         if !mcp {
-            commands.extend(shown.iter().map(|row| {
-                let effort = row.effort.as_deref();
-                call_line(&self.scope, &row.agent, &row.model, effort, row.ask)
-            }));
-            if page == 1 {
-                for (agent, models) in &self.others {
-                    commands.extend(
-                        models
-                            .iter()
-                            .take(MAX_COMMANDS)
-                            .map(|model| call_line(&self.scope, agent, model, None, true)),
-                    );
-                    let left = models.len().saturating_sub(MAX_COMMANDS);
-                    if left > 0 {
-                        more.push(format!(
-                            "{left} more models of {agent} are not listed; --model takes any of \
-                             them"
-                        ));
-                    }
-                }
-            }
+            commands.extend(
+                shown.iter().map(|row| {
+                    call_line(&self.scope, &row.agent, &row.model, row.effort.as_deref())
+                }),
+            );
             if !commands.is_empty() && self.scope.access.is_none() {
                 more.push(
                     "a junior or senior call also needs --edit, --move or --read PATH".to_owned(),
                 );
             }
         }
-
-        let ask = shown.iter().any(|row| row.ask);
-        let mut next = match (mcp, shown.is_empty()) {
-            (true, true) => "name agent, model and effort, with model_reason".to_owned(),
-            (true, false) => format!(
-                "same task with menu \"{id}\" and pick N, or name agent, model and effort{}",
-                if ask {
-                    "; an ask row needs model_reason"
-                } else {
-                    ""
-                }
-            ),
-            (false, _) if commands.is_empty() => {
-                "name the agent, --model and --effort, with --model-reason".to_owned()
-            }
-            (false, _) => "run one of the commands above".to_owned(),
+        let mut next = if shown.is_empty() {
+            "nobody to call for this score and quota".to_owned()
+        } else if mcp {
+            format!("same task with menu \"{id}\" and pick N, or name agent, model and effort")
+        } else {
+            "run one of the commands above".to_owned()
         };
+        if shown.iter().any(|row| row.ask) {
+            next.push_str("; ask rows need user approval");
+        }
         if self.kind.guessed && mcp {
             next.push_str("; pass category and level to change the guess");
         }
@@ -706,6 +633,7 @@ impl Menu {
             "menu": id,
             "category": category,
             "level": level,
+            "score": self.kind.score,
             "guessed": self.kind.guessed,
             "rows": shown,
             "next": next,
@@ -716,8 +644,8 @@ impl Menu {
         if !commands.is_empty() {
             reply["commands"] = commands.into();
         }
-        if !self.tested {
-            reply["note"] = format!("no test results yet for {category} level {level}").into();
+        if !self.tested && !self.rows.is_empty() {
+            reply["note"] = format!("no rated choices for {category}").into();
         }
         if let Some(why) = why {
             reply["why"] = why.into();
@@ -746,31 +674,35 @@ pub fn table(reply: &Value) -> String {
         ""
     };
     lines.push(format!(
-        "category {}, level {}{guessed}",
+        "category {}, level {}{guessed}, minimum {}/10",
         text(&reply["category"]),
-        text(&reply["level"])
+        text(&reply["level"]),
+        text(&reply["score"])
     ));
     lines.extend(reply["note"].as_str().map(str::to_owned));
 
-    let header = ["#", "account", "model", "effort", "note", "cost", "left"];
+    let header = [
+        "#", "account", "provider", "CLI", "model", "effort", "score", "cost", "left",
+    ];
     let mut cells = vec![header.map(str::to_owned).to_vec()];
     for row in reply["rows"].as_array().into_iter().flatten() {
-        let mut line: Vec<String> = ["n", "agent", "model", "effort", "note", "cost", "left"]
-            .iter()
-            .map(|key| text(&row[*key]))
-            .collect();
-        if line[3].is_empty() {
-            line[3] = "default".to_owned();
-        }
-        if line[6].is_empty() {
-            line[6] = "unknown".to_owned();
+        let mut line: Vec<String> = [
+            "n", "agent", "provider", "cli", "model", "effort", "score", "cost", "left",
+        ]
+        .iter()
+        .map(|key| text(&row[*key]))
+        .collect();
+        if line[5].is_empty() {
+            line[5] = "default".to_owned();
         }
         let mut marks = Vec::new();
         if row["rec"] == true {
             marks.push("(recommended)");
         }
         if row["ask"] == true {
-            marks.push("needs a reason");
+            marks.push("needs user approval");
+        } else {
+            marks.push("direct");
         }
         line.push(marks.join(" "));
         cells.push(line);
@@ -782,7 +714,7 @@ pub fn table(reply: &Value) -> String {
         lines.push(format!("  {}", text(command)));
     }
     lines.extend(reply["more"].as_str().map(str::to_owned));
-    lines.push(format!("To pick: {}", text(&reply["next"])));
+    lines.push(text(&reply["next"]));
     lines.join("\n")
 }
 
@@ -864,7 +796,11 @@ pub enum Step {
     /// Show another page of a kept menu.
     Page { id: String, menu: Menu },
     /// Start the call with this row.
-    Start { kind: Kind, row: Row },
+    Start {
+        kind: Kind,
+        row: Row,
+        estimate: Option<f64>,
+    },
 }
 
 /// Decide the step of a call to `agent` (`auto` when it names none).
@@ -895,6 +831,10 @@ pub fn step(
         ("role", scope.role != menu.scope.role),
         ("access", scope.access != menu.scope.access),
         (
+            "estimate",
+            scope.estimate.is_some() && scope.estimate != menu.scope.estimate,
+        ),
+        (
             "category",
             ask.category
                 .is_some_and(|category| category != menu.kind.category),
@@ -902,6 +842,10 @@ pub fn step(
         (
             "level",
             ask.level.is_some_and(|level| level != menu.kind.level),
+        ),
+        (
+            "score",
+            ask.score.is_some_and(|score| score != menu.kind.score),
         ),
     ]
     .into_iter()
@@ -933,6 +877,7 @@ pub fn step(
     Ok(Step::Start {
         kind: menu.kind,
         row: row.clone(),
+        estimate: menu.scope.estimate,
     })
 }
 
@@ -953,6 +898,7 @@ mod tests {
             task: task.to_owned(),
             role: None,
             access: None,
+            estimate: None,
         }
     }
 
@@ -960,6 +906,7 @@ mod tests {
         Kind {
             category,
             level,
+            score: 0,
             guessed: false,
         }
     }
@@ -967,6 +914,7 @@ mod tests {
     const BUILD_TWO: Kind = Kind {
         category: Category::Build,
         level: Level::Two,
+        score: 0,
         guessed: true,
     };
 
@@ -1104,22 +1052,17 @@ mod tests {
             "claude",
             "claude",
             &tests,
+            &BTreeSet::from(["other".to_owned()]),
             |model| model != "gone",
             |_| Effort::ALL.to_vec(),
         );
         let medium = Some(Effort::Medium);
-        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found.len(), 4, "{found:?}");
         assert!(found.contains(&("claude-sonnet-5-6".to_owned(), medium, false)));
         assert!(found.contains(&("listed".to_owned(), medium, true)));
         assert!(found.contains(&("tested".to_owned(), Some(Effort::High), true)));
 
-        let known = ["claude-haiku-5-5", "listed", "tested", "other", "another"]
-            .map(str::to_owned)
-            .into();
-        assert_eq!(
-            unmarked_models(&settings, "claude", &known, &found).len(),
-            2
-        );
+        assert!(found.contains(&("other".to_owned(), medium, true)));
     }
 
     #[test]
@@ -1129,6 +1072,7 @@ mod tests {
             "claude",
             "claude",
             &[],
+            &BTreeSet::new(),
             |_| true,
             |_| Effort::ALL.to_vec(),
         );
@@ -1137,63 +1081,56 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_recommended_without_test_results() {
-        let offers = vec![
-            offer("claude", "a", 4.0, 50.0),
-            offer("claude2", "a", 1.0, 50.0),
+    fn unrated_models_compete_on_price_then_share_of_quota_left() {
+        let mut offers = vec![
+            offer("claude", "a", 2.0, 50.0),
+            offer("claude2", "a", 1.0, 10.0),
+            offer("claude3", "a", 1.0, 20.0),
         ];
+        offers[2].outlook.cost = Cost::Free;
         let menu = build(scope("t"), BUILD_TWO, &inputs(offers, Vec::new()), now());
-        assert_eq!(menu.rows[0].agent, "claude2");
-        assert!(menu.rows.iter().all(|row| !row.recommended));
-        assert!(menu.rows.iter().all(|row| row.note == "not tested"));
-        let reply = menu.reply("m1", 1, None, true);
-        assert_eq!(reply["note"], "no test results yet for build level 2");
-        assert_eq!(reply["guessed"], true);
-        assert!(reply["rows"][0].get("rec").is_none(), "{reply}");
-        assert!(!table(&reply).contains("(recommended)"));
-        assert!(
-            table(&reply).starts_with(
-                "category build, level 2 (guessed; pass category and level to change)"
-            )
+        assert_eq!(
+            menu.rows
+                .iter()
+                .map(|r| r.agent.as_str())
+                .collect::<Vec<_>>(),
+            ["claude3", "claude", "claude2"]
         );
+        assert!(menu.rows.iter().all(|row| row.score == "unrated"));
+        let reply = menu.reply("m1", 1, None, true);
+        assert_eq!(reply["rows"][0]["rec"], true);
+        assert_eq!(reply["rows"][0]["provider"], "anthropic");
+        assert_eq!(reply["rows"][0]["cli"], "claude");
+        assert_eq!(table(&reply).matches("(recommended)").count(), 1);
     }
 
     #[test]
-    fn test_results_recommend_the_first_row() {
-        let offers = vec![
+    fn score_is_inclusive_and_unrated_models_do_not_displace_qualified_ones() {
+        let mut offers = vec![
             offer("claude", "a", 1.0, 50.0),
-            offer("claude", "b", 1.0, 50.0),
+            offer("claude", "b", 2.0, 50.0),
             offer("claude2", "b", 1.0, 0.0),
+            offer("claude3", "b", 2.0, 1.0),
+            offer("claude", "c", 1.0, 50.0),
         ];
-        let mut tests = runs("a", Some("medium"), 2, 9);
-        tests.extend(runs("b", Some("medium"), 7, 9));
-        let menu = build(scope("t"), BUILD_TWO, &inputs(offers, tests.clone()), now());
-        let order: Vec<_> = menu
-            .rows
-            .iter()
-            .map(|row| (row.agent.as_str(), row.model.as_str(), row.recommended))
-            .collect();
-        assert_eq!(
-            order,
-            [
-                ("claude", "b", true),
-                ("claude", "a", false),
-                ("claude2", "b", false)
-            ]
-        );
-        assert_eq!(menu.rows[0].note, "78% of 9 ?");
-        assert_eq!(menu.rows[0].cost, "1% of week");
-        let out = menu.rows[2].left.as_deref().unwrap();
-        assert!(out.starts_with("out of quota until "), "{out}");
-        let reply = menu.reply("m1", 1, None, false);
-        assert!(reply.get("note").is_none());
-        assert!(table(&reply).contains("(recommended)"));
-
-        // Results for another level recommend nothing here.
-        let offers = vec![offer("claude", "b", 1.0, 50.0)];
-        let other = kind(Category::Build, Level::Three);
-        let menu = build(scope("t"), other, &inputs(offers, tests), now());
-        assert!(!menu.rows[0].recommended);
+        offers[4].outlook.cost = Cost::Free;
+        let mut tests = runs("a", Some("medium"), 7, 10);
+        // A score below the minimum still counts when the task size differs.
+        for run in &mut tests {
+            run.level = Level::One;
+        }
+        tests.extend(runs("b", Some("medium"), 8, 10));
+        let kind = Kind {
+            score: 8,
+            ..BUILD_TWO
+        };
+        let menu = build(scope("t"), kind, &inputs(offers, tests), now());
+        assert_eq!(menu.rows.len(), 2);
+        assert_eq!(menu.rows[0].model, "b");
+        assert_eq!(menu.rows[0].score, "8.0/10");
+        assert!(menu.rows[0].recommended);
+        assert_eq!(menu.rows[1].score, "unrated");
+        assert!(!menu.rows[1].recommended);
     }
 
     #[test]
@@ -1202,18 +1139,13 @@ mod tests {
             .map(|index| offer("claude2", &format!("claude-sonnet-5-{index}"), 1.5, 62.0))
             .collect();
         offers[0].ask = true;
-        let mut inputs = inputs(offers, Vec::new());
-        inputs.unmarked = vec![("opencode".to_owned(), 12)];
+        let inputs = inputs(offers, Vec::new());
         let menu = build(scope("t"), BUILD_TWO, &inputs, now());
         let first = menu.reply("1a2b3c4", 1, None, true);
         assert_eq!(first["rows"].as_array().unwrap().len(), 5);
-        assert_eq!(
-            first["more"],
-            "7 more rows: menu_page 2. 12 more models of opencode need a reason; see agent_manual \
-             opencode"
-        );
+        assert_eq!(first["more"], "7 more rows: menu_page 2");
         let text = first.to_string();
-        assert!(text.chars().count() < 1200, "{} {text}", text.len());
+        assert!(text.chars().count() < 1500, "{} {text}", text.len());
         assert!(!text.contains("null"), "{text}");
 
         let last = menu.reply("1a2b3c4", 3, None, true);
@@ -1228,29 +1160,6 @@ mod tests {
         assert!(more.starts_with("10 more rows: menu_page 1"), "{more}");
         // A page past the end is the last one.
         assert_eq!(menu.reply("1a2b3c4", 9, None, true), last);
-    }
-
-    #[test]
-    fn many_agents_with_unmarked_models_share_one_line() {
-        let mut inputs = Inputs {
-            unmarked: vec![("codex".to_owned(), 3), ("agy".to_owned(), 4)],
-            no_model: vec!["local".to_owned()],
-            ..Inputs::default()
-        };
-        assert_eq!(
-            unlisted(&inputs),
-            [
-                "more models need a reason: 3 of codex, 4 of agy; see agent_manual",
-                "local takes no model: name it to call it"
-            ]
-        );
-        inputs
-            .unmarked
-            .extend([("claude".to_owned(), 1), ("opencode".to_owned(), 12)]);
-        assert_eq!(
-            unlisted(&inputs)[0],
-            "20 more models of 4 agents need a reason; see agent_manual"
-        );
     }
 
     fn pick(menu: &str, pick: usize) -> Ask {
@@ -1274,7 +1183,10 @@ mod tests {
             offer("claude", "a", 1.0, 50.0),
             offer("claude2", "b", 2.0, 50.0),
         ];
-        let menu = build(scope("t"), BUILD_TWO, &inputs(offers, Vec::new()), now());
+        let mut request = scope("t");
+        request.estimate = Some(25.0);
+        let menu = build(request, BUILD_TWO, &inputs(offers, Vec::new()), now());
+        assert!(table(&menu.reply("m", 1, None, false)).contains("--estimate 25"));
         let mut menus = Menus::default();
         let id = menus.keep(menu.clone(), now());
         assert_ne!(menus.keep(menu, now()), id);
@@ -1282,7 +1194,7 @@ mod tests {
         let later = now() + TimeDelta::minutes(9);
         let started = step(&pick(&id, 2), &scope("t"), "auto", &menus, later)?;
         assert!(
-            matches!(&started, Step::Start { row, .. } if row.agent == "claude2" && row.model == "b"),
+            matches!(&started, Step::Start { row, estimate, .. } if row.agent == "claude2" && row.model == "b" && *estimate == Some(25.0)),
             "{started:?}"
         );
         assert!(step(&pick(&id, 3), &scope("t"), "auto", &menus, later).is_err());
@@ -1295,6 +1207,11 @@ mod tests {
             ..pick(&id, 2)
         };
         assert!(why(step(&level, &scope("t"), "auto", &menus, later)?).contains("another level"));
+        let score = Ask {
+            score: Some(8),
+            ..pick(&id, 2)
+        };
+        assert!(why(step(&score, &scope("t"), "auto", &menus, later)?).contains("another score"));
         let role = Scope {
             role: Some("senior".to_owned()),
             ..scope("t")
@@ -1333,5 +1250,15 @@ mod tests {
         assert!(!built(0.0).still_offers(&picked));
         let empty = build(scope("t"), BUILD_TWO, &Inputs::default(), now());
         assert!(!empty.still_offers(&picked));
+    }
+
+    #[test]
+    fn an_empty_menu_offers_no_command() {
+        let menu = build(scope("t"), BUILD_TWO, &Inputs::default(), now());
+        for mcp in [false, true] {
+            let reply = menu.reply("m1", 1, None, mcp);
+            assert!(reply["next"].as_str().unwrap().contains("nobody to call"));
+            assert!(reply.get("commands").is_none());
+        }
     }
 }

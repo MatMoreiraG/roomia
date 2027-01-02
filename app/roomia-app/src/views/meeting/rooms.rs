@@ -1,13 +1,16 @@
 //! Planning room list and overview: a left rail listing "All rooms" and each configured room slot,
 //! paired with the overview page on the right ("In progress" and "Recent minutes").
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, LineCap,
-    LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, SharedString,
-    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
+    AnyElement, App, Context, Div, FontWeight, Global, InteractiveElement, IntoElement,
+    KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle,
+    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, relative,
 };
 use roomia_core::meeting::{
@@ -17,7 +20,7 @@ use roomia_core::meeting::{
 
 use super::super::{
     RoomiaApp, hsla,
-    widgets::{Icon, agent_icon, button, icon, note, wrapped_tip},
+    widgets::{Icon, agent_icon, button, disabled, icon, note, quiet_button, wrapped_tip},
 };
 use crate::{
     state::icon_style,
@@ -31,6 +34,25 @@ use crate::{
 const RAIL_WIDTH_FRACTION: f32 = 0.20;
 const RAIL_MIN_WIDTH: f32 = 124.0;
 const OVERVIEW_MAX_WIDTH: f32 = 800.0;
+const ROW_TEXT_MIN_WIDTH: f32 = 160.0;
+const PAGE_ROWS: usize = 20;
+/// The overview lists shown in pages, by the name used in their keys.
+const RECENT: &str = "recent";
+const DAMAGED: &str = "damaged";
+
+/// The page shown of each paged overview list of a workspace room, from 0.
+#[derive(Default)]
+struct ListPages(HashMap<(PathBuf, &'static str), usize>);
+
+impl Global for ListPages {}
+
+/// The page to show of a list with `count` rows: the chosen one, or the last if the list shrank.
+fn list_page(room: &Path, list: &'static str, count: usize, cx: &App) -> usize {
+    cx.try_global::<ListPages>()
+        .and_then(|pages| pages.0.get(&(room.to_owned(), list)).copied())
+        .unwrap_or(0)
+        .min(count.saturating_sub(1) / PAGE_ROWS)
+}
 
 impl RoomiaApp {
     /// Renders the Planning room rail on the left and the active Planning page on the right.
@@ -71,7 +93,9 @@ impl RoomiaApp {
             SharedString::from(format!("planning-all-rooms-{}", room.display())),
             overview_selected,
         )
-        .py(px(8.))
+        .flex_none()
+        .h(px(38.))
+        .justify_center()
         .child(
             div()
                 .flex()
@@ -112,7 +136,6 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(6.))
             .pt(px(11.))
-            .pl(px(10.))
             .pr(px(10.))
             .border_r_1()
             .border_color(hsla(c.line))
@@ -139,11 +162,10 @@ impl RoomiaApp {
         } else if tab.can_configure_rooms() && !self.start_pending(room) {
             let room_path = room.to_owned();
             rail = rail.child(
-                button(
+                quiet_button(
                     theme,
                     SharedString::from(format!("planning-add-room-{}", room.display())),
                     words::add_room(),
-                    false,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_room_field(&room_path, None, window, cx);
@@ -181,6 +203,9 @@ impl RoomiaApp {
             && tab.can_configure_rooms()
             && !self.start_pending(room)
             && !self.proposal_pending(room, &slot.name);
+        // Rename shows while the card is hovered or the control has the keyboard. It is made
+        // transparent, not invisible, so that Tab still reaches it.
+        let group = SharedString::from(format!("planning-room-card-{index}-{}", room.display()));
         let rename = renamable.then(|| {
             let room_path = room.to_owned();
             let target = slot.name.clone();
@@ -190,6 +215,11 @@ impl RoomiaApp {
                     room.display()
                 )))
                 .flex_none()
+                .focusable()
+                .tab_stop(true)
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .focus_visible(|style| style.opacity(1.))
                 .tooltip(wrapped_tip(
                     words::rename_room().into(),
                     theme.clone(),
@@ -210,6 +240,10 @@ impl RoomiaApp {
             SharedString::from(format!("planning-slot-{index}-{}", room.display())),
             is_current,
         )
+        .group(group)
+        .flex_none()
+        .min_h(px(64.))
+        .justify_center()
         .py(px(11.))
         .child(
             div()
@@ -299,7 +333,7 @@ impl RoomiaApp {
             .gap(px(3.))
             .px(px(11.))
             .py(px(9.))
-            .rounded(px(6.48))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(c.accent_2))
             .bg(hsla(c.raised))
@@ -384,7 +418,9 @@ impl RoomiaApp {
             return;
         };
         let outcome = if (m.control || m.platform) && key == "v" {
-            let pasted = cx.read_from_clipboard().and_then(|item| item.text());
+            let pasted = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text());
             for ch in pasted.iter().flat_map(|text| text.chars()) {
                 let ch = if ch.is_whitespace() { ' ' } else { ch };
                 let mut buf = [0u8; 4];
@@ -499,9 +535,9 @@ impl RoomiaApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(s.text_title))
+                    .text_size(px(s.h2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
+                    .text_color(hsla(c.ink))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -512,16 +548,19 @@ impl RoomiaApp {
                     .flex_none()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
-                    .child(words::slots_available(available, total)),
+                    // An unreadable room list has no slots to count.
+                    .when(total > 0, |el| {
+                        el.child(words::slots_available(available, total))
+                    }),
             );
 
         // Nothing is known about the rooms before the first read.
         let loaded = tab.is_loaded();
         if !loaded {
             header = div()
-                .text_size(px(s.text_title))
+                .text_size(px(s.h2))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.text))
+                .text_color(hsla(c.ink))
                 .child(words::rooms_title());
         }
 
@@ -534,6 +573,9 @@ impl RoomiaApp {
                     words::new_meeting(),
                     true,
                 )
+                // The label is already in the button, so the icon is added after and shown first.
+                .flex_row_reverse()
+                .child(icon(Icon::Plus, 15., c.button_text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(tab) = this.meetings.tab_mut(&room_path)
                         && tab.select_first_empty_slot().is_some()
@@ -570,7 +612,13 @@ impl RoomiaApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.))
                         .text_color(hsla(c.text))
-                        .child(words::in_progress(live_count)),
+                        .child(words::in_progress()),
+                )
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(live_count.to_string()),
                 ),
         );
 
@@ -645,7 +693,10 @@ impl RoomiaApp {
         if recent.is_empty() {
             recent_section = recent_section.child(note(theme, words::no_recent_minutes()));
         } else {
-            for (index, meeting) in recent.into_iter().enumerate() {
+            let count = recent.len();
+            let page = list_page(room, RECENT, count, cx);
+            let rows = recent.into_iter().enumerate();
+            for (index, meeting) in rows.skip(page * PAGE_ROWS).take(PAGE_ROWS) {
                 let meta = match meeting.slot() {
                     Some(slot_name) => words::slot_ended(slot_name),
                     None => words::ended().to_owned(),
@@ -669,6 +720,9 @@ impl RoomiaApp {
                     })),
                 );
             }
+            let labels = [words::newer(), words::older()];
+            recent_section =
+                recent_section.children(self.list_pager(room, RECENT, labels, page, count, cx));
         }
 
         let mut content = div()
@@ -681,13 +735,51 @@ impl RoomiaApp {
             .flex_col()
             .child(header);
 
-        for error in [tab.load_error(), tab.room_warning()].into_iter().flatten() {
+        if let Some(error) = tab.load_error() {
+            let room_path = room.to_owned();
+            content = content.child(
+                div()
+                    .pt(px(s.pad_small))
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.bad))
+                            .child(error.to_owned()),
+                    )
+                    .child(
+                        button(
+                            theme,
+                            SharedString::from(format!("planning-retry-{}", room.display())),
+                            words::retry(),
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_planning(&room_path, cx);
+                        })),
+                    ),
+            );
+        }
+        if let Some(warning) = tab.room_warning() {
             content = content.child(
                 div()
                     .pt(px(s.pad_small))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
-                    .child(error.to_owned()),
+                    .child(warning.to_owned()),
+            );
+        }
+        if self.meetings.nextest_hints.contains(room) {
+            content = content.child(
+                div()
+                    .pt(px(s.pad_small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(words::nextest_hint()),
             );
         }
 
@@ -708,7 +800,9 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(words::damaged_records(damaged.len())),
             );
-            for record in damaged {
+            let count = damaged.len();
+            let page = list_page(room, DAMAGED, count, cx);
+            for record in damaged.into_iter().skip(page * PAGE_ROWS).take(PAGE_ROWS) {
                 let problems = if record.problems.is_empty() {
                     words::unreadable().to_owned()
                 } else {
@@ -720,7 +814,7 @@ impl RoomiaApp {
                         .min_w_0()
                         .p(px(16.))
                         .mb(px(7.))
-                        .rounded(px(6.48))
+                        .rounded(px(theme.radii.button))
                         .bg(hsla(c.quiet))
                         .child(
                             div()
@@ -736,6 +830,8 @@ impl RoomiaApp {
                         ),
                 );
             }
+            let labels = [words::previous(), words::next()];
+            section = section.children(self.list_pager(room, DAMAGED, labels, page, count, cx));
             content = content.child(section);
         }
 
@@ -750,6 +846,68 @@ impl RoomiaApp {
             .overflow_y_scroll()
             .child(content)
             .into_any_element()
+    }
+
+    /// The page buttons and row range under a list of `count` rows, or nothing if one page holds
+    /// them all. `labels` name the page before and the page after.
+    fn list_pager(
+        &self,
+        room: &Path,
+        list: &'static str,
+        labels: [&'static str; 2],
+        page: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if count <= PAGE_ROWS {
+            return None;
+        }
+        let theme = &self.theme;
+        let first = page * PAGE_ROWS;
+        let last = count.min(first + PAGE_ROWS);
+        let [before, after] = labels;
+        let before = self.page_button(room, list, "before", before, page.checked_sub(1), cx);
+        let next_page = (last < count).then_some(page + 1);
+        let after = self.page_button(room, list, "after", after, next_page, cx);
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme.sizes.pad_small))
+                .child(before)
+                .child(note(theme, words::page_range(first + 1, last, count)))
+                .child(after),
+        )
+    }
+
+    /// A button that shows page `target` of `list`, disabled without one.
+    fn page_button(
+        &self,
+        room: &Path,
+        list: &'static str,
+        side: &str,
+        label: &'static str,
+        target: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = &self.theme;
+        let element = button(
+            theme,
+            SharedString::from(format!("planning-{list}-{side}-{}", room.display())),
+            label,
+            false,
+        );
+        let Some(target) = target else {
+            return disabled(element, theme, false);
+        };
+        let key = (room.to_owned(), list);
+        element.on_click(cx.listener(move |_, _, _, cx| {
+            cx.default_global::<ListPages>()
+                .0
+                .insert(key.clone(), target);
+            cx.notify();
+        }))
     }
 }
 
@@ -793,7 +951,7 @@ fn rail_button_shell(
         .flex_col()
         .gap(px(3.))
         .px(px(11.))
-        .rounded(px(6.48))
+        .rounded(px(theme.radii.button))
         .border_1()
         .cursor_pointer()
         .when(current, |el| {
@@ -822,9 +980,14 @@ impl RoomiaApp {
             .leader()
             .into_iter()
             .chain(meeting.setup().guests.iter().map(|guest| &guest.runs_on));
+        // On a narrow row the icons that do not fit wrap out of sight, so that the topic keeps
+        // its room.
         let attendees = div()
-            .flex_none()
+            .min_w_0()
+            .h(px(17.))
+            .overflow_hidden()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(9.))
             .children(seats.map(|seat| {
@@ -845,7 +1008,7 @@ impl RoomiaApp {
 
         let mut body = div()
             .flex_1()
-            .min_w_0()
+            .min_w(px(ROW_TEXT_MIN_WIDTH))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -892,7 +1055,7 @@ impl RoomiaApp {
             .gap(px(14.))
             .p(px(16.))
             .mb(px(7.))
-            .rounded(px(6.48))
+            .rounded(px(theme.radii.button))
             .bg(hsla(c.quiet))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
@@ -900,7 +1063,7 @@ impl RoomiaApp {
                 div()
                     .flex_none()
                     .p(px(9.))
-                    .rounded(px(9.))
+                    .rounded_full()
                     .bg(hsla(c.wash))
                     .child(planning_icon(
                         if ended {
@@ -938,14 +1101,14 @@ fn status_dot(color: Color) -> Div {
         .bg(hsla(color))
 }
 
-enum PlanningIcon {
+pub(super) enum PlanningIcon {
     Grid,
     Book,
     Chat,
     Right,
 }
 
-fn planning_icon(kind: PlanningIcon, size: f32, color: Color) -> impl IntoElement {
+pub(super) fn planning_icon(kind: PlanningIcon, size: f32, color: Color) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -1022,31 +1185,50 @@ fn meeting_headline(meeting: &Meeting) -> &str {
 }
 
 fn meeting_preview(meeting: &Meeting) -> Option<String> {
-    if let Some(decision) = meeting
-        .plan()
-        .map(|plan| plan.decision.trim())
-        .filter(|text| !text.is_empty())
-    {
-        return Some(single_line(decision));
-    }
-    if let Some(turn) = meeting
-        .turns()
-        .iter()
-        .rev()
-        .find(|turn| !turn.text.trim().is_empty())
-    {
-        return Some(single_line(&turn.text));
-    }
     meeting
-        .minutes()
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(single_line)
+        .plan()
+        .and_then(|plan| plain_preview(&plan.decision))
+        .or_else(|| {
+            meeting
+                .turns()
+                .iter()
+                .rev()
+                .find_map(|turn| plain_preview(&turn.text))
+        })
+        .or_else(|| minutes_preview(meeting.minutes()))
 }
 
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The first line of the minutes that says more than the row already shows: the topic and the
+/// participants are passed over.
+fn minutes_preview(minutes: &str) -> Option<String> {
+    let mut passed_over = false;
+    minutes.lines().find_map(|line| {
+        if let Some(section) = line.trim().strip_prefix("## ") {
+            passed_over = matches!(section, "Topic" | "Participants");
+        }
+        if passed_over {
+            None
+        } else {
+            plain_preview(line)
+        }
+    })
+}
+
+/// `text` on one line, without Markdown headings, list markers or emphasis; `None` if nothing
+/// else is left.
+fn plain_preview(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let rest = line.trim_start_matches('#');
+            rest.len() == line.len() || !(rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+        .flat_map(|line| line.strip_prefix("- ").unwrap_or(line).split_whitespace())
+        .collect();
+    let joined = words.join(" ").replace("**", "");
+    let plain = joined.trim_matches('_');
+    (!plain.is_empty()).then(|| plain.to_owned())
 }
 
 mod words {
@@ -1056,6 +1238,13 @@ mod words {
 
     pub fn loading() -> &'static str {
         t("meeting.rooms_loading", "Loading meeting rooms…")
+    }
+    pub fn nextest_hint() -> String {
+        t(
+            "meeting.nextest_hint",
+            "Optional: cargo-nextest runs the merge gate's tests side by side. It is missing or too old. Install it with: {command}",
+        )
+        .replace("{command}", roomia_core::test_runner::NEXTEST_INSTALL)
     }
     pub fn damaged_records(count: usize) -> String {
         t("meeting.damaged_records", "Damaged records ({count})")
@@ -1130,8 +1319,29 @@ mod words {
     pub fn new_meeting() -> &'static str {
         t("meeting.new_meeting", "New meeting")
     }
-    pub fn in_progress(count: usize) -> String {
-        t("meeting.in_progress", "In progress ({count})").replace("{count}", &count.to_string())
+    pub fn in_progress() -> &'static str {
+        t("meeting.in_progress_title", "In progress")
+    }
+    pub fn newer() -> &'static str {
+        t("meeting.recent_newer", "Newer")
+    }
+    pub fn older() -> &'static str {
+        t("meeting.recent_older", "Older")
+    }
+    pub fn previous() -> &'static str {
+        t("meeting.damaged_previous", "Previous")
+    }
+    pub fn next() -> &'static str {
+        t("meeting.damaged_next", "Next")
+    }
+    pub fn retry() -> &'static str {
+        t("meeting.rooms_retry", "Retry")
+    }
+    pub fn page_range(first: usize, last: usize, total: usize) -> String {
+        t("meeting.recent_range", "{first}–{last} of {total}")
+            .replace("{first}", &first.to_string())
+            .replace("{last}", &last.to_string())
+            .replace("{total}", &total.to_string())
     }
     pub fn none_in_progress() -> &'static str {
         t("meeting.none_in_progress", "No meetings in progress.")
@@ -1161,5 +1371,34 @@ mod words {
     }
     pub fn minutes() -> &'static str {
         t("meeting.minutes", "Minutes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_have_no_markdown_markers() {
+        assert_eq!(
+            plain_preview("## Decision\n- **Ship** the app\nfirst").as_deref(),
+            Some("Ship the app first")
+        );
+        assert_eq!(
+            plain_preview("#12 is still open").as_deref(),
+            Some("#12 is still open")
+        );
+        assert_eq!(plain_preview("# Minutes: Atlas\n"), None);
+    }
+
+    #[test]
+    fn minutes_preview_passes_over_the_title_topic_and_participants() {
+        let minutes = "# Minutes: Atlas\n\n## Topic\n\nShip it?\n\n## Participants\n\n\
+                       - Person\n\n## Round 1\n\n_Round incomplete._\n";
+        assert_eq!(
+            minutes_preview(minutes).as_deref(),
+            Some("Round incomplete.")
+        );
+        assert_eq!(minutes_preview("# Minutes\n\n## Topic\n\nShip it?\n"), None);
     }
 }

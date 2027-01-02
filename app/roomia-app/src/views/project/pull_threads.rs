@@ -316,14 +316,7 @@ impl Render for PullThreads {
                     Some(line) => format!("{}:{line}", first.path),
                     None => first.path.clone(),
                 });
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(s.pad_small))
-                    .pb(px(s.pad_small))
-                    .border_b_1()
-                    .border_color(hsla(c.line_soft))
+                super::pulls::card(&theme)
                     .children(
                         place.map(|place| div().font_weight(FontWeight::SEMIBOLD).child(place)),
                     )
@@ -349,13 +342,10 @@ impl Render for PullThreads {
             .collect();
         div()
             .id("pull-threads")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap(px(s.pad_small))
-            .p(px(s.pad))
+            .gap(px(14.))
             .text_color(hsla(c.text))
             .child(
                 div().flex().child(

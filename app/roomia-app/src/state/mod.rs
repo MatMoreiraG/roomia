@@ -96,6 +96,7 @@ pub mod settings_roles;
 pub mod settings_view;
 pub mod sysload;
 pub mod updates;
+pub mod usage_screen;
 pub mod vault_index;
 pub mod vault_index_sync;
 pub mod wake;

@@ -13,34 +13,6 @@ pub(super) struct PlannedAttempts {
     pub(super) above_reasons: BTreeMap<String, String>,
 }
 
-/// Decide a call by the marks of the model and effort it names. A value marked ask needs the
-/// written `reason`; with one the call runs at once and no approval card opens.
-fn check_model_permissions(
-    settings: &GeneralSettings,
-    account: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
-    reason: Option<&str>,
-) -> Result<()> {
-    let needs = match model_verdict(settings, account, model, effort) {
-        CallVerdict::Refuse { reason } => anyhow::bail!(reason),
-        CallVerdict::Ask { reason: needs } if reason.is_none() => needs,
-        CallVerdict::Direct | CallVerdict::Ask { .. } => return Ok(()),
-    };
-    let direct = direct_models(settings, account);
-    let direct = if direct.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nModels of {account} marked direct: {}.",
-            direct.join(", ")
-        )
-    };
-    anyhow::bail!(
-        "{needs} Add `model_reason` with one or two lines explaining why this is needed.{direct}"
-    )
-}
-
 /// Whether a call above a limit still needs the approval card: not when the limit is fixed
 /// (refused before this is asked) or when its mode takes the written reason.
 fn needs_card(mode: AboveDefault, reason: Option<&str>) -> bool {
@@ -133,7 +105,6 @@ pub(super) fn plan_attempts(
     let mut primary_shell = ShellNote::default();
     let mut above_reasons = BTreeMap::new();
     let mut ordinary = 0;
-    let reason = written_reason(options);
     let fallback;
     let general = match &cx.settings_file {
         Some(file) => file.settings(),
@@ -193,7 +164,7 @@ pub(super) fn plan_attempts(
             .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
             .or_else(|| preset_effort.map(Effort::name));
         let modes = general.above_modes(instance.name(), instance.account_name());
-        // The model of an earlier job needs no new reason, but a block since then holds.
+        // An inherited choice keeps its approval, but a later block still holds.
         let blocked = kept.and_then(|kept| {
             let effort = kept.effort.map(Effort::name);
             let account = instance.account_name();
@@ -205,31 +176,54 @@ pub(super) fn plan_attempts(
                 CallVerdict::Direct | CallVerdict::Ask { .. } => None,
             }
         });
-        let allowed = check_model_permissions(
+        let verdict = model_verdict(
             general,
             instance.account_name(),
             options.model.as_deref(),
             requested_effort,
-            reason.as_deref(),
         );
-        if let Err(error) = blocked.map_or(allowed, Err) {
+        let model_card = match verdict {
+            CallVerdict::Direct => false,
+            // Only the primary gets a card. A fallback must qualify on its own.
+            _ if index != 0 => continue,
+            CallVerdict::Ask { .. } => true,
+            CallVerdict::Refuse { reason } => {
+                DryRun::refuse_or_fail(dry, anyhow::anyhow!(reason))?;
+                false
+            }
+        };
+        if let Some(error) = blocked {
             if index != 0 {
                 continue;
             }
             DryRun::refuse_or_fail(dry, error)?;
         }
         if index == 0 {
-            primary_quota = (checked || read_ahead(instance)).then(|| {
-                instance.quota_for_call(
-                    room.path(),
-                    settings,
-                    budgets,
-                    quota_mode,
-                    config.model.as_deref(),
-                )
-            });
-        }
-        if index == 0 {
+            primary_quota =
+                (checked || read_ahead(instance) || options.leader.is_some()).then(|| {
+                    let read = || {
+                        instance.quota_for_call(
+                            room.path(),
+                            settings,
+                            budgets,
+                            quota_mode,
+                            config.model.as_deref(),
+                        )
+                    };
+                    let quota = read();
+                    let now = Utc::now();
+                    if options.leader.is_some()
+                        && !options.dry_run
+                        && (!quota.windows.is_empty() || options.exact)
+                        && crate::instances::is_stale(&quota, now)
+                        && quota.check_reported_caps(Default::default(), now).is_ok()
+                    {
+                        refresh_call_quotas(room, settings, std::slice::from_ref(instance));
+                        read()
+                    } else {
+                        quota
+                    }
+                });
             if let Some(dry) = dry.as_mut() {
                 dry.shell = shell.clone();
             }
@@ -299,6 +293,9 @@ pub(super) fn plan_attempts(
             // Auto can fall back if an attempt is refused. The adapter rechecks at dispatch.
             if index == 0 && checked {
                 check_primary_quota(cx, instance, &quota, forecast, &config, now, dry)?;
+                if options.exact && !quota.fits_call(forecast, options.estimate, now) {
+                    DryRun::refuse_or_fail(dry, anyhow::anyhow!("not enough quota for this task"))?;
+                }
             }
             if index == 0 {
                 let forecast = forecast.for_dispatch(config.override_quota_prediction);
@@ -317,6 +314,9 @@ pub(super) fn plan_attempts(
             continue;
         };
         // Asked last, so the user is not asked about a call that something else refuses.
+        if model_card {
+            approve_model(cx, instance, &config, options, dry.as_mut())?;
+        }
         if let Some(ceiling) = grant.above {
             if role_card {
                 approve_role(
@@ -379,6 +379,7 @@ pub(super) fn plan_attempts(
                         explicit_effort: requested_effort.is_some(),
                         allow_unknown_model: options.allow_unknown_model,
                         packet: options.packet,
+                        model_card,
                         role_card,
                         caps_card,
                     })
@@ -438,13 +439,14 @@ pub(super) fn recheck_reply_policy(
     if let CallVerdict::Refuse { reason } = model_verdict(&general, account, model, effort) {
         anyhow::bail!(reason);
     }
-    check_model_permissions(
+    if let CallVerdict::Ask { reason } = model_verdict(
         &general,
         account,
         model.filter(|_| target.explicit_model),
         effort.filter(|_| target.explicit_effort),
-        record["model_reason"].as_str(),
-    )?;
+    ) {
+        ensure!(target.model_card, "{reason} Submit the reply again.");
+    }
     let mut checked = config.clone();
     let (_, grant) = authorize_attempt(
         &cx,
@@ -719,92 +721,6 @@ mod tests {
         })
     }
     #[test]
-    fn model_permissions_refuse_blocked_model_and_blocked_effort() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = load_general_settings(
-            &dir,
-            r#"{
-                "model_permissions": {
-                    "accounts": {
-                        "claude": {
-                            "models": { "opus": "blocked", "sonnet": "direct" },
-                            "efforts": { "max": "blocked" }
-                        }
-                    }
-                }
-            }"#,
-        )?;
-        let settings = file.settings();
-
-        // A reason does not lift a block.
-        for reason in [None, Some("Needs it.")] {
-            let err = check_model_permissions(settings, "claude", Some("opus"), None, reason)
-                .unwrap_err();
-            assert_eq!(err.to_string(), "The model opus is blocked for claude.");
-
-            let err =
-                check_model_permissions(settings, "claude", Some("sonnet"), Some("max"), reason)
-                    .unwrap_err();
-            assert_eq!(err.to_string(), "The effort max is blocked for claude.");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn model_permissions_take_direct_marks_or_a_reason() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = load_general_settings(
-            &dir,
-            r#"{
-                "model_permissions": {
-                    "accounts": {
-                        "copilot": {
-                            "models": { "fast": "direct", "small": "direct" },
-                            "efforts": { "high": "direct" }
-                        }
-                    }
-                }
-            }"#,
-        )?;
-        let check = |model, effort, reason| {
-            check_model_permissions(file.settings(), "copilot", model, effort, reason)
-        };
-        check(Some("fast"), Some("high"), None)?;
-        check(None, Some("high"), None)?;
-        // A call that names neither needs no reason.
-        check(None, None, None)?;
-
-        // A value with no mark needs a reason.
-        for (model, effort, needs) in [
-            (Some("plain"), None, "The model plain needs"),
-            (Some("fast"), Some("medium"), "The effort medium needs"),
-            (None, Some("medium"), "The effort medium needs"),
-            (
-                Some("plain"),
-                Some("medium"),
-                "The model plain and the effort medium need",
-            ),
-        ] {
-            let err = check(model, effort, None).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "{needs} a written reason for copilot. Add `model_reason` with one or two lines explaining why this is needed.\nModels of copilot marked direct: fast, small."
-                )
-            );
-            check(model, effort, Some("Needs depth."))?;
-        }
-
-        // Without a direct model the refusal has no list.
-        let empty_dir = tempfile::tempdir()?;
-        let empty = load_general_settings(&empty_dir, "{}")?;
-        let err = check_model_permissions(empty.settings(), "copilot", Some("fast"), None, None)
-            .unwrap_err();
-        assert!(!err.to_string().contains("marked direct"), "{err}");
-        Ok(())
-    }
-
-    #[test]
     fn plan_attempts_clears_blocked_default_effort_for_adapter_ignoring_effort() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _state = crate::temp_state();
@@ -910,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_attempts_asks_for_a_reason_and_never_for_a_card() -> Result<()> {
+    fn an_ask_mark_requires_approval_even_with_a_reason() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
@@ -950,7 +866,7 @@ mod tests {
             ))
         };
 
-        // Direct marks need nothing; a value marked ask needs a reason.
+        // Direct marks need nothing. A preview never files a card.
         for (model, effort, asks) in [
             ("gpt-6-mini", None, false),
             ("gpt-6-mini", Some("medium"), false),
@@ -966,15 +882,16 @@ mod tests {
                 interactive: true,
                 ..Options::default()
             };
-            let bare = run_dry(&options(None))?;
-            assert_eq!(
-                bare["refusals"].to_string().contains("Add `model_reason`"),
-                asks,
-                "{bare}"
-            );
-            let reasoned = run_dry(&options(Some("Needs it.")))?;
-            assert_eq!(reasoned["refusals"], json!([]), "{reasoned}");
-            assert_eq!(reasoned["asks"], json!([]), "{reasoned}");
+            for reason in [None, Some("Needs it.")] {
+                let preview = run_dry(&options(reason))?;
+                assert_eq!(preview["refusals"], json!([]), "{preview}");
+                assert_eq!(
+                    preview["asks"].to_string().contains("user approval"),
+                    asks,
+                    "{preview}"
+                );
+            }
+            assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
         }
         Ok(())
     }

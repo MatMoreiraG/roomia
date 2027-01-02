@@ -3,11 +3,14 @@ use super::*;
 /// Run the planned commands in order and combine their results.
 ///
 /// A failing command is retried once when [`RunOpts::retry_failed`] is set; a pass on the retry
-/// gives [`TestState::PassedOnRetry`]. A timeout is never retried. No commands gives
+/// gives [`TestState::PassedOnRetry`]. A timeout is never retried. Once a command ends in a final
+/// failure or timeout, the remaining commands are not run and are recorded as
+/// [`TestState::Skipped`] with the reason (issue #339). No commands gives
 /// [`TestState::Unverified`].
 ///
 /// A plain `cargo test` command then runs with `--no-fail-fast`, so that every target runs, and
-/// its retry runs only the failed tests when the output names each of them.
+/// its retry runs only the failed tests when the output names each of them. With cargo-nextest
+/// installed it runs through nextest instead (see the `nextest` module).
 pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
     run_cancellable(checkout, cmds, opts, None, || false)
 }
@@ -42,11 +45,50 @@ pub(crate) fn run_with_progress(
     finished: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
+    run_plan(
+        checkout,
+        CommandPlan {
+            normal: cmds,
+            ..CommandPlan::default()
+        },
+        opts,
+        sandbox,
+        cancelled,
+        starting,
+        finished,
+        waiting,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct CommandPlan<'a> {
+    pub quick: &'a [TestCmd],
+    pub normal: &'a [TestCmd],
+    pub quick_timeout: Duration,
+    /// On a job's own checkout, a timeout or a missing tool is left to the candidate.
+    pub defer_unavailable: bool,
+    /// Tests that failed before. They run first, by themselves, when their command is planned and
+    /// can be filtered. If they fail again nothing else runs; otherwise the whole plan runs.
+    pub probe: Option<&'a Probe>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_plan(
+    checkout: &Path,
+    plan: CommandPlan<'_>,
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: impl Fn() -> bool,
+    starting: impl Fn(&TestCmd),
+    finished: impl Fn(&TestCmd),
+    waiting: impl Fn(&str),
+) -> TestOutcome {
     // Remove any waiting mark left before the run (e.g. by a slot or memory wait) even when
     // the run returns early because it was cancelled before `admission::acquire` ran.
     let _waiting = opts.admission.as_ref().and_then(admission::waiting_guard);
     let _queued = opts.admission.as_ref().and_then(admission::queued_guard);
-    if cmds.is_empty() {
+    let command_count = plan.quick.len() + plan.normal.len();
+    if command_count == 0 {
         return TestOutcome::unverified("no test command configured or detected");
     }
 
@@ -69,50 +111,154 @@ pub(crate) fn run_with_progress(
         },
         None => None,
     };
-    let commands: Vec<TestCommandOutcome> = cmds
-        .iter()
-        .take_while(|_| !cancelled())
-        .map_while(|cmd| {
-            // Held until the command ends. A cancel while waiting skips the command.
-            let _reservation = match &opts.admission {
-                Some(gate) => match admission::acquire(
-                    gate,
-                    &command_cost(checkout, cmd, opts, gate),
-                    arrived,
-                    admission::Snapshot::read,
-                    &waiting,
-                    &cancelled,
-                    (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
-                ) {
-                    admission::Admission::Admitted(reservation) => reservation,
-                    admission::Admission::Cancelled => return None,
-                },
-                None => None,
-            };
+    // The probed command's place in the plan and its outcome, when its tests failed again.
+    let mut probed: Option<(usize, TestCommandOutcome)> = None;
+    if let Some(probe) = plan.probe
+        && let Some((index, cmd)) = plan
+            .quick
+            .iter()
+            .chain(plan.normal)
+            .enumerate()
+            .find(|(_, cmd)| cmd.folder == probe.folder && cmd.command == probe.command)
+        && !cancelled()
+    {
+        let reservation = match &opts.admission {
+            Some(gate) => match admission::acquire(
+                gate,
+                &command_cost(checkout, cmd, opts, gate),
+                arrived,
+                admission::Snapshot::read,
+                &waiting,
+                &cancelled,
+                (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
+            ) {
+                admission::Admission::Admitted(reservation) => Some(reservation),
+                admission::Admission::Cancelled => None,
+            },
+            None => Some(None),
+        };
+        if let Some(_reservation) = reservation {
             starting(cmd);
-            // Counted as the command starts; a gate already running keeps what it started with.
             let share = opts.admission.as_ref().and_then(|gate| {
                 let cores = std::thread::available_parallelism().ok()?;
                 core_share(cores.get(), admission::held_gate_slots(gate))
             });
+            let test_threads = nextest::test_threads(opts, share);
             let opts = RunOpts {
+                timeout: if index < plan.quick.len() {
+                    plan.quick_timeout
+                } else {
+                    opts.timeout
+                },
                 gate_test_threads: opts.gate_test_threads.or(share),
                 ..opts.clone()
             };
-            let outcome = run_one(checkout, cmd, &opts, sandbox, &cancelled);
+            let folder = command_folder(checkout, cmd);
+            let root = checkout.join(cargo_root(checkout, &cmd.folder));
+            if let nextest::Choice::Nextest(steps) =
+                nextest::steps(&cmd.command, &folder, &root, &opts, sandbox, &cancelled)
+            {
+                let runner = nextest::Runner {
+                    cmd,
+                    dir: &folder,
+                    steps,
+                    opts: &opts,
+                    threads: test_threads,
+                    sandbox,
+                    cancelled: &cancelled,
+                    // A few tests need less than the whole command, so they teach nothing.
+                    learn: None,
+                };
+                probed = runner.probe(probe).map(|outcome| (index, outcome));
+            }
             finished(cmd);
-            Some(outcome)
-        })
-        .collect();
-    // A cancel that skipped commands must not read as a pass for the ones that never ran.
-    let skipped = commands.len() < cmds.len();
+        }
+    }
+    let mut commands = Vec::with_capacity(command_count);
+    let mut stop_reason: Option<String> = None;
+    for (index, cmd) in plan.quick.iter().chain(plan.normal).enumerate() {
+        if let Some((at, outcome)) = &probed {
+            commands.push(if index == *at {
+                outcome.clone()
+            } else {
+                TestCommandOutcome::skipped(
+                    cmd,
+                    format!(
+                        "tests of `{}` that failed before failed again",
+                        outcome.command
+                    ),
+                )
+            });
+            continue;
+        }
+        if let Some(reason) = &stop_reason {
+            commands.push(TestCommandOutcome::skipped(cmd, reason.clone()));
+            continue;
+        }
+        if cancelled() {
+            break;
+        }
+        // Held until the command ends. A cancel while waiting skips the command.
+        let _reservation = match &opts.admission {
+            Some(gate) => match admission::acquire(
+                gate,
+                &command_cost(checkout, cmd, opts, gate),
+                arrived,
+                admission::Snapshot::read,
+                &waiting,
+                &cancelled,
+                (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
+            ) {
+                admission::Admission::Admitted(reservation) => reservation,
+                admission::Admission::Cancelled => break,
+            },
+            None => None,
+        };
+        starting(cmd);
+        // Counted as the command starts; a gate already running keeps what it started with.
+        let share = opts.admission.as_ref().and_then(|gate| {
+            let cores = std::thread::available_parallelism().ok()?;
+            core_share(cores.get(), admission::held_gate_slots(gate))
+        });
+        let test_threads = nextest::test_threads(opts, share);
+        let quick = index < plan.quick.len();
+        let opts = RunOpts {
+            timeout: if quick {
+                plan.quick_timeout
+            } else {
+                opts.timeout
+            },
+            gate_test_threads: opts.gate_test_threads.or(share),
+            ..opts.clone()
+        };
+        let outcome = run_one(
+            checkout,
+            cmd,
+            &opts,
+            test_threads,
+            sandbox,
+            &cancelled,
+            quick && plan.defer_unavailable,
+        );
+        finished(cmd);
+        if matches!(outcome.state, TestState::Failed | TestState::TimedOut) && !cancelled() {
+            stop_reason = Some(skip_reason_for(&outcome));
+        }
+        commands.push(outcome);
+    }
+    // A cancel that stopped before every command ran must not read as a pass, nor may a run with
+    // any skipped command.
+    let cancelled_short = commands.len() < command_count;
+    let has_skipped = commands.iter().any(|cmd| cmd.state == TestState::Skipped);
 
     let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
         TestState::TimedOut
     } else if commands.iter().any(|cmd| cmd.state == TestState::Failed) {
         TestState::Failed
-    } else if skipped {
+    } else if cancelled_short {
         TestState::Unverified
+    } else if has_skipped {
+        TestState::Skipped
     } else if commands
         .iter()
         .any(|cmd| cmd.state == TestState::PassedOnRetry)
@@ -141,9 +287,8 @@ pub(crate) fn run_with_progress(
 
     let reason = (state == TestState::Unverified).then(|| {
         format!(
-            "cancelled after {} of {} test commands",
+            "cancelled after {} of {command_count} test commands",
             commands.len(),
-            cmds.len()
         )
     });
 
@@ -189,8 +334,11 @@ fn run_one(
     checkout: &Path,
     cmd: &TestCmd,
     opts: &RunOpts,
+    // How many tests cargo-nextest runs at a time.
+    test_threads: usize,
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
+    defer_unavailable: bool,
 ) -> TestCommandOutcome {
     let folder = command_folder(checkout, cmd);
     let cargo = is_cargo_test(&cmd.command);
@@ -205,6 +353,32 @@ fn run_one(
         });
 
     let learn = learn.map(|learn| (learn, cmd.command.as_str()));
+    let root = checkout.join(cargo_root(checkout, &cmd.folder));
+    let as_written = match nextest::steps(&cmd.command, &folder, &root, opts, sandbox, cancelled) {
+        nextest::Choice::Nextest(steps) => {
+            let mut outcome = nextest::Runner {
+                cmd,
+                dir: &folder,
+                steps,
+                opts,
+                threads: test_threads,
+                sandbox,
+                cancelled,
+                learn,
+            }
+            .run();
+            if defer_unavailable && outcome.timed_out {
+                outcome.state = TestState::Skipped;
+                outcome.timed_out = false;
+                outcome.skip_reason = Some(format!(
+                    "timed out after {} s on the job checkout; deferred to the candidate",
+                    opts.timeout.as_secs_f64()
+                ));
+            }
+            return outcome;
+        }
+        nextest::Choice::AsWritten(why) => why,
+    };
     // A retry of only the failed tests needs a first run that ran every test target, so that
     // none goes untested: cargo stops at the first failing one without `--no-fail-fast`.
     let targeted = opts.retry_failed && cargo_test_step(&cmd.command).is_some();
@@ -217,7 +391,7 @@ fn run_one(
     let mut execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     // A command the kernel killed did not fail a test: run it once more after a pause, without
     // marking it as a retry. A second kill leaves `killed` set for the caller to block on.
-    if execution.killed && !execution.timed_out && !cancelled() {
+    if execution.killed && execution.ceiling_hit.is_none() && !execution.timed_out && !cancelled() {
         std::thread::sleep(opts.kill_pause);
         execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     }
@@ -227,6 +401,7 @@ fn run_one(
     if !execution.success
         && !execution.timed_out
         && !execution.killed
+        && !(defer_unavailable && execution.program_missing)
         && opts.retry_failed
         && !cancelled()
     {
@@ -271,7 +446,19 @@ fn run_one(
         };
     }
 
-    let state = if execution.timed_out {
+    let skip_reason = if defer_unavailable && execution.timed_out {
+        Some(format!(
+            "timed out after {} s on the job checkout; deferred to the candidate",
+            opts.timeout.as_secs_f64()
+        ))
+    } else if defer_unavailable && execution.program_missing {
+        Some("program not found on the job checkout; deferred to the candidate".into())
+    } else {
+        None
+    };
+    let state = if skip_reason.is_some() {
+        TestState::Skipped
+    } else if execution.timed_out {
         TestState::TimedOut
     } else if execution.success {
         if retried {
@@ -284,21 +471,49 @@ fn run_one(
     };
 
     let counts = counts.or_else(|| crate::test_output::counts(&cmd.command, &execution.tail));
-    let excerpt = failure_excerpt(cargo, &execution);
+    let mut excerpt = failure_excerpt(cargo, &execution);
+    if let Some(why) = as_written {
+        nextest::push_line(
+            &mut excerpt,
+            &format!("roomia: ran this command as written, without cargo-nextest: {why}"),
+        );
+    }
 
     TestCommandOutcome {
         folder: cmd.folder.clone(),
         command: cmd.command.clone(),
         state,
         status: execution.status,
-        timed_out: execution.timed_out,
+        timed_out: execution.timed_out && skip_reason.is_none(),
         killed: execution.killed,
         low_memory: execution.low_memory,
+        ceiling_hit: execution.ceiling_hit,
         retried,
         first_failure,
         excerpt,
         counts,
+        skip_reason,
     }
+}
+
+/// Why later commands in the same run were skipped after `command` ended in a final failure.
+fn skip_reason_for(command: &TestCommandOutcome) -> String {
+    let place = if command.folder.as_os_str().is_empty() || command.folder == Path::new(".") {
+        String::new()
+    } else {
+        format!(
+            " in {}",
+            command.folder.display().to_string().replace('\\', "/")
+        )
+    };
+    let how = if command.timed_out {
+        "timed out"
+    } else if command.killed {
+        "was killed by a signal"
+    } else {
+        "failed"
+    };
+    format!("earlier command `{}`{place} {how}", command.command)
 }
 
 /// The excerpt for a run: for a failing cargo test command the `failures` block when there is
@@ -435,9 +650,15 @@ mod tests {
             .dir
             .join(format!("{}.slot", std::process::id()));
         let held_at_start = std::cell::Cell::new(0);
-        let outcome = run_with_progress(
+        let outcome = run_plan(
             dir.path(),
-            &[cmd("", "true"), cmd("", "true")],
+            CommandPlan {
+                quick: &[cmd("", "true")],
+                normal: &[cmd("", "true")],
+                quick_timeout: Duration::from_secs(5),
+                defer_unavailable: false,
+                probe: None,
+            },
             &options,
             None,
             || false,
@@ -558,7 +779,11 @@ mod tests {
         );
         let outcome = run(dir.path(), &[cmd("", "cargo test --workspace")], &options);
         let args = fs::read_to_string(dir.path().join("args"))?;
-        Ok((outcome, args.lines().map(str::to_owned).collect()))
+        // The question whether cargo-nextest is installed, which this cargo answers with a failure.
+        let asked = |line: &&str| *line == "nextest --version";
+        assert_eq!(args.lines().filter(asked).count(), 1);
+        let args = args.lines().filter(|line| !asked(line));
+        Ok((outcome, args.map(str::to_owned).collect()))
     }
 
     #[cfg(unix)]
@@ -892,6 +1117,38 @@ error: 1 target failed:
     }
 
     #[test]
+    fn a_probe_of_a_command_that_cannot_be_filtered_runs_the_whole_plan() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cmds = [cmd("", "echo run >> runs")];
+        let probe = Probe {
+            folder: PathBuf::new(),
+            command: cmds[0].command.clone(),
+            cases: BTreeSet::from([("calc".to_owned(), "adds".to_owned())]),
+            doctests: Vec::new(),
+        };
+        let outcome = run_plan(
+            dir.path(),
+            CommandPlan {
+                normal: &cmds,
+                probe: Some(&probe),
+                ..CommandPlan::default()
+            },
+            &opts(Duration::from_secs(5), true, 40),
+            None,
+            || false,
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("runs"))?.lines().count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn no_commands_is_unverified() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let outcome = run(dir.path(), &[], &RunOpts::default());
@@ -903,5 +1160,167 @@ error: 1 target failed:
                 .is_some_and(|reason| reason.contains("no test command"))
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_final_failure_skips_the_remaining_commands_and_keeps_order() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("app"))?;
+        let cmds = [
+            cmd("", "echo first >> order"),
+            cmd("app", "echo second >> ../order; exit 1"),
+            cmd("", "echo third >> order"),
+            cmd("", "echo fourth >> order"),
+        ];
+        let started = std::cell::RefCell::new(Vec::new());
+        let outcome = run_with_progress(
+            dir.path(),
+            &cmds,
+            &opts(Duration::from_secs(5), true, 40),
+            None,
+            || false,
+            |c| started.borrow_mut().push(c.command.clone()),
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(!outcome.is_passed());
+        assert!(outcome.has_skipped());
+        assert_eq!(started.borrow().len(), 2);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("order"))?
+                .lines()
+                .collect::<Vec<_>>(),
+            ["first", "second", "second"]
+        );
+        assert_eq!(outcome.commands.len(), 4);
+        assert_eq!(
+            outcome.commands.iter().map(|c| c.state).collect::<Vec<_>>(),
+            [
+                TestState::Passed,
+                TestState::Failed,
+                TestState::Skipped,
+                TestState::Skipped,
+            ]
+        );
+        assert_eq!(outcome.commands[0].folder, PathBuf::new());
+        assert_eq!(outcome.commands[1].folder, PathBuf::from("app"));
+        assert!(outcome.commands[1].retried);
+        assert_eq!(outcome.commands[2].command, cmds[2].command);
+        assert_eq!(outcome.commands[3].command, cmds[3].command);
+        for skipped in &outcome.commands[2..] {
+            assert_eq!(skipped.status, None);
+            assert!(!skipped.retried);
+            let reason = skipped.skip_reason.as_deref().expect("skip reason");
+            assert!(reason.contains("in app failed"), "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_that_passes_on_retry_does_not_skip_the_rest() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cmds = [
+            cmd(
+                "",
+                "if [ -f marker ]; then echo one-pass >> order; exit 0; \
+                 else touch marker; echo one-fail >> order; exit 1; fi",
+            ),
+            cmd("", "echo two >> order"),
+            cmd("", "echo three >> order"),
+        ];
+        let outcome = run(dir.path(), &cmds, &opts(Duration::from_secs(5), true, 40));
+        assert_eq!(outcome.state, TestState::PassedOnRetry);
+        assert!(outcome.is_passed());
+        assert!(!outcome.has_skipped());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("order"))?
+                .lines()
+                .collect::<Vec<_>>(),
+            ["one-fail", "one-pass", "two", "three"]
+        );
+        assert_eq!(
+            outcome.commands.iter().map(|c| c.state).collect::<Vec<_>>(),
+            [
+                TestState::PassedOnRetry,
+                TestState::Passed,
+                TestState::Passed
+            ]
+        );
+        assert!(outcome.commands.iter().all(|c| c.skip_reason.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_skips_the_remaining_commands() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "sleep 5"), cmd("", "touch ran")],
+            &opts(Duration::from_millis(150), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::TimedOut);
+        assert!(!outcome.is_passed());
+        assert!(outcome.has_skipped());
+        assert!(!dir.path().join("ran").exists());
+        assert_eq!(outcome.commands.len(), 2);
+        assert_eq!(outcome.commands[0].state, TestState::TimedOut);
+        assert_eq!(outcome.commands[1].state, TestState::Skipped);
+        assert!(
+            outcome.commands[1]
+                .skip_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("timed out"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
+    fn a_double_signal_kill_skips_the_rest_and_stays_killed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "kill -9 $$"), cmd("", "touch ran")],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(outcome.killed());
+        assert!(!outcome.is_passed());
+        assert!(outcome.has_skipped());
+        assert!(!dir.path().join("ran").exists());
+        assert_eq!(outcome.commands.len(), 2);
+        assert_eq!(outcome.commands[1].state, TestState::Skipped);
+        assert!(
+            outcome.commands[1]
+                .skip_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("signal"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_command_never_counts_as_passed() {
+        for state in [
+            TestState::Passed,
+            TestState::PassedOnRetry,
+            TestState::Skipped,
+            TestState::Unverified,
+        ] {
+            let outcome = TestOutcome {
+                state,
+                counts: None,
+                excerpt: String::new(),
+                reason: None,
+                commands: vec![TestCommandOutcome::skipped(
+                    &cmd("", "cargo test"),
+                    "earlier command failed",
+                )],
+                covered: Vec::new(),
+            };
+            assert!(outcome.has_skipped());
+            assert!(!outcome.is_passed(), "state {state:?} should not pass");
+        }
     }
 }

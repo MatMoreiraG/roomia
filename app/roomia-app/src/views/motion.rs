@@ -73,16 +73,32 @@ pub fn eased(at: Instant, delay_ms: f32, ms: f32, curve: [f32; 4]) -> f32 {
     bezier(curve, (since(at) - delay_ms) / ms)
 }
 
-/// The style of one cue (`lift`, `picker`, `page`, `theme`): the chosen style, unless
-/// `ROOMIA_MOTION_CUES` (`page=Orbit,theme=Calm`) overrides it. Off and Calm override the cues.
+/// The style of one cue (`lift`, `picker`, `page`, `theme`, `activity`): the chosen style,
+/// unless `ROOMIA_MOTION_CUES` (`page=Orbit,theme=Calm`) overrides it. With no style chosen,
+/// `activity` is Spectrum (the Prism particles). Off and Calm override the cues.
 pub(super) fn cue(name: &str) -> Effect {
     let style = effect();
+    static CUES: OnceLock<String> = OnceLock::new();
+    let cues = CUES.get_or_init(|| std::env::var("ROOMIA_MOTION_CUES").unwrap_or_default());
+    static CHOSEN: OnceLock<bool> = OnceLock::new();
+    let chosen = *CHOSEN.get_or_init(|| {
+        let value = std::env::var("ROOMIA_MOTION_STYLE").ok();
+        value.as_deref().and_then(parse_style).is_some()
+    });
+    resolve_cue(style, chosen, cues, name)
+}
+
+/// `cue` for the global `style`; `chosen` is whether the user named that style.
+fn resolve_cue(style: Effect, chosen: bool, cues: &str, name: &str) -> Effect {
     if matches!(style, Effect::Off | Effect::Calm) {
         return style;
     }
-    static CUES: OnceLock<String> = OnceLock::new();
-    let cues = CUES.get_or_init(|| std::env::var("ROOMIA_MOTION_CUES").unwrap_or_default());
-    cue_override(cues, name).unwrap_or(style)
+    let fallback = if name == "activity" && !chosen {
+        Effect::Prism
+    } else {
+        style
+    };
+    cue_override(cues, name).unwrap_or(fallback)
 }
 
 fn cue_override(cues: &str, name: &str) -> Option<Effect> {
@@ -90,7 +106,11 @@ fn cue_override(cues: &str, name: &str) -> Option<Effect> {
         .split(',')
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| key.trim() == name)?;
-    match value.trim() {
+    parse_style(value.trim())
+}
+
+fn parse_style(value: &str) -> Option<Effect> {
+    match value {
         "Off" => Some(Effect::Off),
         "Calm" => Some(Effect::Calm),
         "Kinetic" => Some(Effect::Kinetic),
@@ -147,7 +167,7 @@ fn paint_outside(window: &mut Window, area: Bounds<Pixels>, hole: &[Point<Pixels
         path.add_polygon(hole, true);
     }
     if let Ok(path) = path.build() {
-        window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+        window.with_content_mask(Some(ContentMask::new(area)), |window| {
             window.paint_path(path, hsla(color));
         });
     }
@@ -607,6 +627,26 @@ mod tests {
         assert_eq!(parse_speed(Some("fast")), 1.0);
         assert!(cue_override("page=Orbit, theme=Calm", "theme") == Some(Effect::Calm));
         assert!(cue_override("page=Orbit", "lift").is_none());
+    }
+
+    #[test]
+    fn activity_is_spectrum_until_the_user_chooses() {
+        let kinetic = Effect::Kinetic;
+        assert!(resolve_cue(kinetic, false, "", "activity") == Effect::Prism);
+        for name in ["lift", "picker", "page", "theme", "queue", "message"] {
+            assert!(resolve_cue(kinetic, false, "", name) == kinetic);
+        }
+        assert!(resolve_cue(kinetic, false, "page=Orbit", "activity") == Effect::Prism);
+        assert!(resolve_cue(kinetic, false, "activity=fast", "activity") == Effect::Prism);
+        assert!(resolve_cue(kinetic, false, "activity=Kinetic", "activity") == kinetic);
+        assert!(resolve_cue(kinetic, false, "activity=Off", "activity") == Effect::Off);
+        assert!(resolve_cue(kinetic, true, "", "activity") == kinetic);
+        assert!(resolve_cue(Effect::Orbit, true, "", "activity") == Effect::Orbit);
+        // Reduced motion and speed 0 reach `cue` as Off.
+        for style in [Effect::Off, Effect::Calm] {
+            assert!(resolve_cue(style, false, "activity=Prism", "activity") == style);
+            assert!(resolve_cue(style, false, "", "activity") == style);
+        }
     }
 
     #[test]

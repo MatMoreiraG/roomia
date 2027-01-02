@@ -12,6 +12,7 @@ pub(super) fn start_job(
     background: bool,
     warnings: Vec<String>,
     displayed_warnings: &[String],
+    edit: Option<(&str, &str)>,
 ) -> Result<Value> {
     let CallContext {
         room,
@@ -89,7 +90,7 @@ pub(super) fn start_job(
             && std::env::var_os("ROOMIA_ROLE").is_none(),
         meeting_guest: options.meeting_guest,
     };
-    let result = if background || detached {
+    let result = if background || detached || edit.is_some() {
         // A sync call through the door is submit + wait: the job outlives a caller that dies
         // and stays unread until the wait delivers it.
         submit(
@@ -101,6 +102,7 @@ pub(super) fn start_job(
             strict,
             auto,
             submission,
+            edit,
         )
         .and_then(|started| {
             if background {
@@ -165,6 +167,7 @@ fn submit(
     strict: bool,
     auto: bool,
     submission: Submission,
+    edit: Option<(&str, &str)>,
 ) -> Result<Value> {
     let first = attempts.first().context("no agent to call")?;
     let plan = json!({
@@ -173,6 +176,17 @@ fn submit(
         "strict": strict,
         "auto": auto,
     });
+    if let Some((meeting, request)) = edit {
+        return jobs.start_meeting_edit(
+            room,
+            meeting,
+            request,
+            first.agent.name(),
+            &first.config,
+            plan,
+            submission,
+        );
+    }
     jobs.start_with(
         room,
         first.agent.name(),
@@ -215,7 +229,9 @@ pub fn worker_call(
 fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Value> {
     let id = started["id"].as_str().context("submitted job has no ID")?;
     let selector = format!("id {id}");
-    let finished = jobs.wait_finish(&selector, None)?;
+    // A worker timeout returns before any result read or acknowledgement. The detached
+    // runner keeps its job and the backlog can move on to the next task.
+    let finished = jobs.wait_finish(&selector, roomia_core::worker::job_wait_timeout())?;
     if matches!(
         finished["status"].as_str(),
         Some("done" | "blocked" | "review")

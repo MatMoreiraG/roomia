@@ -32,6 +32,7 @@ pub(super) fn state_name(state: TestState) -> &'static str {
         TestState::PassedOnRetry => "passed_on_retry",
         TestState::Failed => "failed",
         TestState::TimedOut => "timed_out",
+        TestState::Skipped => "skipped",
         TestState::Unverified => "unverified",
     }
 }
@@ -114,9 +115,14 @@ pub(super) struct MergeLog {
 
 impl MergeLog {
     pub(super) fn new(room: &Room, id: &str) -> Self {
+        Self::at(room.path(), id)
+    }
+
+    /// [`MergeLog::new`] for a room folder that cannot be opened as a room.
+    pub(super) fn at(room: &Path, id: &str) -> Self {
         let name = if valid_id(id) { id } else { "invalid-id" };
         Self {
-            path: room.path().join("jobs").join(format!("{name}.merge.log")),
+            path: room.join("jobs").join(format!("{name}.merge.log")),
         }
     }
 

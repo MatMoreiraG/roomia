@@ -15,8 +15,8 @@ use super::{
     super::{
         RoomiaApp, hsla,
         widgets::{
-            Icon, button, icon, modal_backdrop, modal_buttons, modal_card, modal_title, pressable,
-            toggle, wrapped_tip,
+            Icon, button, checkbox, focus_ring, icon, modal_backdrop, modal_buttons, modal_card,
+            modal_title, pressable, wrapped_tip,
         },
     },
     setup::{Glyph, glyph},
@@ -101,11 +101,14 @@ impl InstructionsEditor {
         }
     }
 
-    fn next_field(&mut self, backwards: bool) {
+    /// Tab passes over the switch while it is disabled.
+    fn next_field(&mut self, backwards: bool, switch_open: bool) {
         self.field = match (self.field, backwards) {
             (Field::Role, false) | (Field::CanEdit, true) => Field::Brief,
-            (Field::Brief, false) | (Field::Role, true) => Field::CanEdit,
-            (Field::CanEdit, false) | (Field::Brief, true) => Field::Role,
+            (Field::Brief, false) if switch_open => Field::CanEdit,
+            (Field::Role, true) if switch_open => Field::CanEdit,
+            (Field::Role, true) => Field::Brief,
+            (Field::Brief | Field::CanEdit, false) | (Field::Brief, true) => Field::Role,
         };
     }
 
@@ -145,8 +148,8 @@ impl RoomiaApp {
             .gap(px(4.0))
             .px(px(9.0))
             .py(px(3.0))
-            .rounded(px(6.5))
-            .map(|el| pressable(el, theme, 6.5))
+            .rounded(px(theme.radii.button))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(wrapped_tip(
                 format!("{} · {}", words::instructions(), guest.role).into(),
                 theme.clone(),
@@ -194,6 +197,7 @@ impl RoomiaApp {
                 let ui = this.meetings.ensure_setup_ui(&room_open, cx);
                 ui.open_menu = None;
                 ui.topic_focused = false;
+                ui.reload_edit_room();
                 ui.instructions = Some(InstructionsEditor::new(&slot_open, &guest, focus));
                 cx.notify();
             }))
@@ -270,53 +274,59 @@ impl RoomiaApp {
         .track_scroll(&editor.brief_scroll)
         .on_mouse_down(MouseButton::Left, self.pick_field(room, Field::Brief, cx));
 
+        // While it cannot work the box is empty and dead, with the reason beside it. The saved
+        // choice stays in the editor, for when editing becomes possible again.
+        let blocked = self.setup_edit_block(room, guest);
+        let open = blocked.is_none();
         let room_switch = room.to_owned();
         let can_edit_row = div()
+            .id("planning-instructions-can-edit")
             .flex()
             .items_center()
             .gap(px(s.pad_small))
-            .child(
-                toggle(theme, "planning-instructions-can-edit", editor.can_edit)
-                    .when(editor.field == Field::CanEdit, |el| {
-                        el.border_color(hsla(c.accent_2))
-                    })
+            .when(open, |el| {
+                el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = this.instructions_editor(&room_switch) {
                             editor.can_edit = !editor.can_edit;
                             editor.field = Field::CanEdit;
                             cx.notify();
                         }
-                    })),
+                    }))
+            })
+            .child(
+                checkbox(
+                    theme,
+                    "planning-instructions-can-edit-box",
+                    open && editor.can_edit,
+                    open,
+                )
+                .when(open && editor.field == Field::CanEdit, |el| {
+                    el.shadow(vec![focus_ring(theme)])
+                }),
             )
-            .child(div().text_color(hsla(c.text)).child(words::can_edit()))
             .child(
                 div()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
-                    .child(words::read_only_hint()),
-            );
-
-        let room_cancel = room.to_owned();
-        let room_save = room.to_owned();
-        let buttons = modal_buttons(theme)
-            .child(
-                button(
-                    theme,
-                    "planning-instructions-cancel",
-                    words::cancel(),
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_instructions(&room_cancel, false, cx);
-                })),
+                    .flex_none()
+                    .text_color(hsla(if open { c.text } else { c.faint }))
+                    .child(words::can_edit()),
             )
             .child(
-                button(theme, "planning-instructions-save", words::save(), true).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.close_instructions(&room_save, true, cx);
-                    }),
-                ),
+                div()
+                    .min_w_0()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(blocked.unwrap_or_else(|| words::read_only_hint().to_owned())),
             );
+
+        let room_save = room.to_owned();
+        let buttons = modal_buttons(theme).child(
+            button(theme, "planning-instructions-save", words::save(), true).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.close_instructions(&room_save, true, cx);
+                },
+            )),
+        );
 
         let room_key = room.to_owned();
         let focus_click = editor.focus.clone();
@@ -366,6 +376,22 @@ impl RoomiaApp {
                 cx.notify();
             }
         })
+    }
+
+    /// Whether the guest of the open dialog may be given the edit permission now.
+    fn instructions_switch_open(&self, room: &Path) -> bool {
+        let Some(editor) = self
+            .meetings
+            .setup_ui(room)
+            .and_then(|ui| ui.instructions.as_ref())
+        else {
+            return false;
+        };
+        self.meetings
+            .tab(room)
+            .and_then(|tab| tab.draft(&editor.slot))
+            .and_then(|draft| draft.guest(editor.seat))
+            .is_some_and(|guest| self.setup_edit_block(room, guest).is_none())
     }
 
     fn instructions_editor(&mut self, room: &Path) -> Option<&mut InstructionsEditor> {
@@ -426,20 +452,21 @@ impl RoomiaApp {
             self.close_instructions(room, true, cx);
             return;
         }
+        let switch_open = self.instructions_switch_open(room);
         let Some(editor) = self.instructions_editor(room) else {
             return;
         };
         match key {
-            "tab" => editor.next_field(mods.shift),
+            "tab" => editor.next_field(mods.shift, switch_open),
             // `ComposerState` sends on Enter, so it never sees the key here.
             "enter" => match editor.field {
                 Field::Role => editor.field = Field::Brief,
                 Field::Brief => {
                     editor.brief.insert_newline();
                 }
-                Field::CanEdit => editor.can_edit = !editor.can_edit,
+                Field::CanEdit => editor.can_edit ^= switch_open,
             },
-            "space" if editor.field == Field::CanEdit => editor.can_edit = !editor.can_edit,
+            "space" if editor.field == Field::CanEdit => editor.can_edit ^= switch_open,
             _ => {
                 let action = editor
                     .text_field()
@@ -447,13 +474,22 @@ impl RoomiaApp {
                 match action {
                     ComposerAction::Changed => {}
                     ComposerAction::Copy(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                     }
                     ComposerAction::Cut(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                     }
                     ComposerAction::PasteRequested => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        if let Some(text) = cx
+                            .read_clipboard(gpui::ClipboardKind::Standard)
+                            .and_then(|item| item.text())
+                        {
                             editor.insert(&text);
                         }
                     }
@@ -521,9 +557,9 @@ fn input_box(
         .flex()
         .flex_none()
         .px(px(s.pad_small))
-        .rounded(px(theme.radii.button))
-        .border_1()
-        .border_color(hsla(if focused { c.accent } else { c.line }))
+        .rounded(px(theme.radii.input))
+        .border(px(if focused { 2.0 } else { 1.0 }))
+        .border_color(hsla(if focused { c.accent_2 } else { c.line }))
         .bg(hsla(c.raised))
         .cursor_text()
         .text_size(px(s.text))
@@ -546,9 +582,6 @@ mod words {
     }
     pub fn can_edit() -> &'static str {
         t("meeting.instructions_can_edit", "Can edit files")
-    }
-    pub fn cancel() -> &'static str {
-        t("meeting.instructions_cancel", "Cancel")
     }
     pub fn instructions() -> &'static str {
         t("meeting.instructions_open", "Instructions")

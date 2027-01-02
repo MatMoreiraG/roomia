@@ -45,6 +45,30 @@ pub fn dir(room: &Path) -> PathBuf {
     room.join("leader_input")
 }
 
+/// The verified way to hand a running leader a message. It says nothing about reading that
+/// leader's conversation or choosing its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Typed into the leader's own terminal by the program that hosts it.
+    Terminal,
+    /// [`codex::deliver`].
+    CodexQueue,
+    /// [`opencode::deliver`].
+    OpenCodeQueue,
+}
+
+impl Delivery {
+    /// `None` when `program` has no verified way.
+    pub fn of(program: &str) -> Option<Self> {
+        match program {
+            "claude" => Some(Self::Terminal),
+            "codex" => Some(Self::CodexQueue),
+            "opencode" => Some(Self::OpenCodeQueue),
+            _ => None,
+        }
+    }
+}
+
 /// The exact leader session a request is for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
@@ -89,6 +113,21 @@ pub enum Outcome {
     Ambiguous(String),
 }
 
+/// Where a request stands for the leader session that runs now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Definitely not sent, to this session or another.
+    Unsent,
+    /// An attempt on this session is in flight.
+    Busy,
+    /// This session confirmed it.
+    Acknowledged,
+    /// This session may have it, so it is never sent again.
+    Ambiguous,
+    /// Another session has it or may have it.
+    Replaced,
+}
+
 /// One persisted message request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -104,6 +143,17 @@ pub struct Request {
 }
 
 impl Request {
+    /// Ignores [`Request::dismissed`], which callers check themselves.
+    pub fn reach(&self, live: &Target) -> Reach {
+        match self.state {
+            State::Queued | State::Unavailable { .. } => Reach::Unsent,
+            _ if !self.target.same_session(live) => Reach::Replaced,
+            State::Sending => Reach::Busy,
+            State::Acknowledged => Reach::Acknowledged,
+            State::Ambiguous { .. } => Reach::Ambiguous,
+        }
+    }
+
     fn closed(&self) -> bool {
         self.dismissed || self.state == State::Acknowledged
     }
@@ -461,6 +511,33 @@ mod tests {
             Submitted::New(request) => Ok(request),
             Submitted::Duplicate(request) => anyhow::bail!("duplicate of {}", request.id),
         }
+    }
+
+    #[test]
+    fn only_programs_with_a_transport_can_be_sent_to() {
+        assert_eq!(Delivery::of("claude"), Some(Delivery::Terminal));
+        assert_eq!(Delivery::of("codex"), Some(Delivery::CodexQueue));
+        assert_eq!(Delivery::of("opencode"), Some(Delivery::OpenCodeQueue));
+        assert_eq!(Delivery::of("gemini"), None);
+    }
+
+    #[test]
+    fn reach_separates_unsent_busy_ambiguous_and_replaced() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let store = Store::new(room.path());
+        let (live, other) = (target("s", 1), target("t", 2));
+        let request = queued(&store, "a", "hello")?;
+        assert_eq!(request.reach(&other), Reach::Unsent);
+
+        let sending = store.begin("a", &live, at(1))?;
+        assert_eq!(sending.reach(&live), Reach::Busy);
+        assert_eq!(sending.reach(&other), Reach::Replaced);
+        let ambiguous = store.finish("a", Outcome::Ambiguous("timeout".into()), at(2))?;
+        assert_eq!(ambiguous.reach(&target("s", 2)), Reach::Ambiguous);
+        assert_eq!(ambiguous.reach(&other), Reach::Replaced);
+        let done = store.finish("a", Outcome::Acknowledged, at(3))?;
+        assert_eq!(done.reach(&live), Reach::Acknowledged);
+        Ok(())
     }
 
     #[test]

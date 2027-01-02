@@ -433,6 +433,29 @@ mod tests {
                 ..Split::default()
             },
             Split {
+                case: "room and account names are not subcommands",
+                processes: app_alone(),
+                details: vec![
+                    job_process(500, &["roomia", "--room", "mcp", "lead", "work"], None),
+                    job_process(501, &["roomia", "--room=/r", "lead", "job-run"], None),
+                    job_process(502, &["roomia", "--room", "lead", "status"], None),
+                    job_process(503, &["roomia", "--room=/r", "mcp"], None),
+                ],
+                leftovers: vec![
+                    leftover(500, "roomia (deleted)"),
+                    leftover(501, "roomia"),
+                    leftover(502, "roomia (deleted)"),
+                    leftover(503, "roomia"),
+                ],
+                remaining: Some(vec![
+                    leftover(500, "roomia (deleted)"),
+                    leftover(501, "roomia"),
+                ]),
+                jobs: Some(Vec::new()),
+                replaced: Some(vec![leftover(502, "roomia (deleted)")]),
+                ..Split::default()
+            },
+            Split {
                 case: "a build tool alone is ready",
                 processes: app_alone(),
                 leftovers: vec![leftover(501, "cargo")],
@@ -650,14 +673,20 @@ mod tests {
         reaper.join().unwrap().unwrap();
         assert_eq!(ended, Resume::Ready);
 
+        assert_resumes_here(dir.path(), &records, &other);
+    }
+
+    fn assert_resumes_here(dir: &Path, records: &Path, other: &ExistingLeader) {
+        let room = &other.record.room;
+        let workspace = &other.record.workspace;
         let launch = Launch {
-            roomia: fake_roomia(dir.path()),
-            room: room.clone(),
-            workspace: other.folder(&workspace),
+            roomia: fake_roomia(dir),
+            room: room.to_owned(),
+            workspace: other.folder(workspace),
             account: other.record.account.clone(),
             args: lead_args(&other.resume, false).unwrap(),
         };
-        let (mut session, _updates, _status) = launch.spawn(Answers::default(), &records).unwrap();
+        let (mut session, _updates, _status) = launch.spawn(Answers::default(), records).unwrap();
         let expected = format!(
             "fake leader: --room {} lead work --resume 0b0e5c6a-1111-4222-8333-444455556666",
             room.display()
@@ -689,6 +718,15 @@ mod tests {
             &dir.path().join("ready"),
         );
         let rec = record(dir.path(), dir.path(), child.id(), &run, "claude");
+        let records = dir.path().join("leaders");
+        leaders::write(&records, &rec).unwrap();
+        let other = read(
+            &records,
+            dir.path(),
+            &BTreeSet::new(),
+            &RoomPaths::default(),
+        )
+        .remove(0);
         let reaper = thread::spawn(move || child.wait());
         let grace = Grace {
             hangup: Duration::from_secs(2),
@@ -709,6 +747,8 @@ mod tests {
             check_leftovers(&rec, Duration::ZERO),
             Resume::AskAbout(leftovers)
         );
+        // Continue anyway takes the same launch path while the old child is still listed.
+        assert_resumes_here(dir.path(), &records, &other);
         assert_eq!(check_leftovers(&rec, Duration::from_secs(5)), Resume::Ready);
     }
 

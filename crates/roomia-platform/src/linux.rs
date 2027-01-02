@@ -22,7 +22,10 @@ use nix::{
     sys::stat::{major, minor},
 };
 
-use crate::process::{Check, ProcInfo, Stop};
+use crate::{
+    process::{Check, ProcInfo, Stop},
+    realtime::Limit,
+};
 
 /// Set this process's soft `RLIMIT_AS` to `bytes` or the inherited hard limit,
 /// whichever is smaller, raising an inherited lower soft limit. The hard limit
@@ -79,6 +82,38 @@ pub fn limit_open_files(soft: u64) -> io::Result<()> {
         if libc::setrlimit(libc::RLIMIT_NOFILE, &new) != 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+/// This process's `RLIMIT_RTTIME`, in microseconds.
+pub fn realtime_limit() -> io::Result<Limit> {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes this process's limit into `current`, a valid
+    // `rlimit` that outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut current) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Limit {
+        soft: current.rlim_cur,
+        hard: current.rlim_max,
+    })
+}
+
+/// Set this process's `RLIMIT_RTTIME`. Without privileges the hard limit can only
+/// go down, and the soft limit cannot pass it.
+pub fn set_realtime_limit(limit: Limit) -> io::Result<()> {
+    let new = libc::rlimit {
+        rlim_cur: limit.soft,
+        rlim_max: limit.hard,
+    };
+    // SAFETY: setrlimit only reads `new`, a valid `rlimit` that outlives the call,
+    // and changes only this process's own limit.
+    if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &new) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -287,6 +322,72 @@ pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
                 Err(io::Error::last_os_error())
             }
         });
+    }
+}
+
+/// The Linux half of [`crate::process::detach_background`]: raise `oom_score_adj` to 500,
+/// never lowering it, and take the lowest best-effort IO priority, unless the class is already
+/// idle. Failures are ignored. Async-signal-safe.
+pub(crate) fn lower_oom_and_io_priority() {
+    const OOM_FIRST: u32 = 500;
+    const WHO_PROCESS: libc::c_long = 1;
+    const CLASS_SHIFT: libc::c_long = 13;
+    const CLASS_BEST_EFFORT: libc::c_long = 2;
+    const CLASS_IDLE: libc::c_long = 3;
+    let path = c"/proc/self/oom_score_adj";
+    let mut text = [0u8; 16];
+    // SAFETY: the path is NUL-terminated and every buffer outlives the call that uses it.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let read = libc::read(fd, text.as_mut_ptr().cast(), text.len());
+            libc::close(fd);
+            // A negative value starts with `-`, so it reads as 0: below the target.
+            let value = text
+                .iter()
+                .take(usize::try_from(read).unwrap_or(0))
+                .take_while(|byte| byte.is_ascii_digit())
+                .fold(0, |sum, byte| sum * 10 + u32::from(byte - b'0'));
+            if read > 0 && value < OOM_FIRST {
+                write_proc(path, b"500");
+            }
+        }
+        if libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0 as libc::c_long) >> CLASS_SHIFT
+            != CLASS_IDLE
+        {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                WHO_PROCESS,
+                0 as libc::c_long,
+                (CLASS_BEST_EFFORT << CLASS_SHIFT) | 7,
+            );
+        }
+    }
+}
+
+/// A new session gets an autogroup of its own at nice 0, and the scheduler then shares the CPU
+/// between autogroups, whatever the nice values inside them. So give the autogroup of a low
+/// priority process its nice value too. Call it only after `setsid`, or it changes the
+/// parent's group. Failures are ignored. Async-signal-safe.
+pub(crate) fn carry_nice_to_autogroup() {
+    // SAFETY: plain system call on the calling process.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    if let Ok(nice @ 1..=19) = u8::try_from(nice) {
+        let text = [b'0' + nice / 10, b'0' + nice % 10];
+        // The kernel reads a leading zero as octal, so one digit is written alone.
+        write_proc(c"/proc/self/autogroup", &text[usize::from(nice < 10)..]);
+    }
+}
+
+/// Write `value` to a `/proc` file, ignoring failures. Async-signal-safe.
+fn write_proc(path: &std::ffi::CStr, value: &[u8]) {
+    // SAFETY: the path is NUL-terminated and `value` outlives the write.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::write(fd, value.as_ptr().cast(), value.len());
+            libc::close(fd);
+        }
     }
 }
 

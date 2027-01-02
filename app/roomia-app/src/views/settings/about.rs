@@ -65,22 +65,11 @@ impl SettingsWindow {
         };
         div()
             .id("settings-about")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
             .px(px(FILE_PAGE_INSET))
-            .pt(px(20.0))
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .text_size(px(s.h2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.ink))
-                    .child(settings_view::text::about()),
-            )
+            .pt(px(8.0))
             .child(
                 div()
                     .flex()
@@ -113,6 +102,22 @@ impl SettingsWindow {
                     .font(self.fonts.mono.clone())
                     .text_color(hsla(c.text))
                     .child(updates::BUILD.line()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(settings_view::text::about_version_meaning(
+                        updates::BUILD.version,
+                    ))
+                    .when(updates::BUILD.tag != updates::UNKNOWN, |el| {
+                        el.child(settings_view::text::about_build_release_tag(
+                            updates::BUILD.tag,
+                        ))
+                    })
+                    .child(settings_view::text::about_release_tag_meaning()),
             )
             .child(
                 div()

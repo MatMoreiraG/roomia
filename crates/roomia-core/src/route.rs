@@ -956,6 +956,31 @@ pub(crate) fn rebase_config_dirs(
     Ok(desired)
 }
 
+/// Before a first setting is written for an account with no routing.toml table of its own, adds
+/// the `adapter` and `config_dir` that `roomia account link` writes: the file would not load
+/// with the setting alone. Built-in agents, unknown names and room-scoped accounts are left as
+/// they are.
+pub fn link_unlisted_account(document: &mut toml_edit::DocumentMut, name: &str) -> Result<()> {
+    if document.contains_key(name) || Settings::default().adapter(name).is_some() {
+        return Ok(());
+    }
+    let Some(account) = crate::accounts::all()
+        .into_iter()
+        .find(|account| account.name == name && !account.scoped)
+    else {
+        return Ok(());
+    };
+    let dir = account
+        .dir
+        .to_str()
+        .context("account directory is not UTF-8")?;
+    let mut table = toml_edit::Table::new();
+    table.insert("adapter", toml_edit::value(account.service));
+    table.insert("config_dir", toml_edit::value(dir));
+    document.insert(name, toml_edit::Item::Table(table));
+    Ok(())
+}
+
 pub fn register_instance(
     room: &Room,
     name: &str,

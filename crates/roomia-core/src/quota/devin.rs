@@ -22,7 +22,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -39,7 +39,7 @@ use nix::{
     fcntl::{OFlag, openat, renameat},
     sys::stat::{Mode, mkdirat},
 };
-use roomia_platform::process::{Identity, Stop, stop_group};
+use roomia_platform::process::{GroupChild, Stop, pid_is_running};
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::process::CommandExt, path::Component};
 
@@ -220,7 +220,7 @@ fn read_screen(
         .with_context(|| format!("could not start {program}"))?;
     // The parent's copies of the slave go with `cmd`, so the master sees the end of the child.
     drop(cmd);
-    let session = Session(child);
+    let session = Session(GroupChild::new(child));
     let mut writer = pty.master;
     let mut reader = writer.try_clone()?;
     let (sender, chunks) = mpsc::channel();
@@ -311,26 +311,21 @@ fn answer_queries(chunk: &[u8], writer: &mut File) {
 }
 
 /// The child in its own session and process group; dropping it kills the group.
-struct Session(Child);
+struct Session(GroupChild);
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let group = Identity {
-            pid: self.0.id(),
-            birth: None,
-        };
-        let _ = stop_group(group, Stop::Terminate);
+        let pid = self.0.child().id();
+        let _ = self.0.stop(Stop::Terminate);
         let grace = Instant::now();
-        while grace.elapsed() < Duration::from_secs(1) {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
-                // The leader is gone; anything it left behind in the group goes too.
-                let _ = stop_group(group, Stop::Kill);
-                return;
-            }
+        // Leave the leader waitable until the last group signal.
+        while grace.elapsed() < Duration::from_secs(1) && pid_is_running(pid) {
             thread::sleep(Duration::from_millis(25));
         }
-        let _ = stop_group(group, Stop::Kill);
-        let _ = self.0.wait();
+        if self.0.stop(Stop::Kill).is_err() {
+            let _ = self.0.child().kill();
+        }
+        let _ = self.0.child().wait();
     }
 }
 

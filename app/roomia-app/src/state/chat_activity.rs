@@ -339,7 +339,10 @@ impl BlockBuilder {
     }
 }
 
-fn observed_elapsed(first: Option<DateTime<Utc>>, last: Option<DateTime<Utc>>) -> Option<Duration> {
+pub(super) fn observed_elapsed(
+    first: Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
+) -> Option<Duration> {
     let (first, last) = (first?, last?);
     if last <= first {
         return None;

@@ -4,7 +4,8 @@
 //! `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until head, tests the candidate merge commit in the
 //! integration checkout, and fast-forwards the room branch only when tests passed and the branch has not moved since
 //! the candidate was built. With `[merge] batch`, up to four jobs (head and joinable followers) are tested once and
-//! landed as one merge commit ([`run_batch`], #350); a failed batch is reduced until the breaking job tests alone.
+//! landed as one merge commit ([`run_batch`], #350). If a failure names one job, that job can go
+//! directly to repair (#339). The remaining jobs are tested together again.
 //!
 //! Layout: `seq` (last number, under `queue.lock`); `queue.lock` (brief append/remove); `turn.lock` (held by the one
 //! process on the head entry or recovering a dead holder; records its PID, polled so waits cancel; the Git branch move
@@ -61,8 +62,6 @@ const POLL: Duration = Duration::from_millis(50);
 const PARENT_POLL: Duration = Duration::from_secs(1);
 /// How long a gate held for low memory sleeps before it looks again (issue 245).
 const MEM_HOLD_SLEEP: Duration = Duration::from_secs(5);
-/// The longest a gate is held for low memory in total; after that it starts anyway.
-const MEM_HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 /// A dead holder's entry is run again this many times before it is blocked.
 const MAX_RECOVERIES: u32 = 1;
 
@@ -121,3 +120,7 @@ use queue::*;
 use run_entry::*;
 use step::*;
 use turn::*;
+
+pub(crate) fn note_repair_recovery(room: &Room, id: &str, message: &str) {
+    MergeLog::new(room, id).line(message);
+}

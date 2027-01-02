@@ -89,74 +89,78 @@ impl SettingsWindow {
             missing.then(|| words::no_file_yet().to_owned())
         });
         let open_path = path.clone();
-        let titled = matches!(
-            page,
-            Page::General | Page::Models | Page::Appearance | Page::Performance
-        );
-        let header_pad_y = s.pad_small + s.tiny;
+        let expanded = self.disclosure == shell::Disclosure::File;
         div()
-            .flex_none()
             .flex()
             .flex_col()
             .gap(px(s.small))
-            .px(px(if titled {
-                FILE_PAGE_INSET
-            } else {
-                s.pad + s.small
-            }))
-            // Under a page title the path sits close, as the mockup's h2 does over its rows.
-            .pt(px(if titled { 0.0 } else { header_pad_y }))
-            .pb(px(if titled { 8.0 } else { header_pad_y }))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font(self.fonts.mono.clone())
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .child(shown),
-                    )
-                    .when(
-                        exists && !(page == Page::Misc && self.misc_tab == MiscTab::Trust),
-                        |el| {
-                            el.child(
-                                button(
-                                    &theme,
-                                    "settings-open-file",
-                                    words::open_in_editor(),
-                                    false,
+            .px(px(FILE_PAGE_INSET))
+            .when(expanded, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(s.pad_small))
+                        .child(
+                            div()
+                                .id("settings-file-path")
+                                .tooltip(wrapped_tip(
+                                    shown.clone(),
+                                    theme.clone(),
+                                    self.fonts.mono.clone(),
+                                    480.,
+                                ))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font(self.fonts.mono.clone())
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(shown),
+                        )
+                        .when(
+                            exists && !(page == Page::Misc && self.misc_tab == MiscTab::Trust),
+                            |el| {
+                                el.child(
+                                    button(
+                                        &theme,
+                                        "settings-open-file",
+                                        words::open_in_editor(),
+                                        false,
+                                    )
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .text_size(px(13.))
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            if let Some(path) = &open_path {
+                                                cx.open_with_system(path);
+                                            }
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        if let Some(path) = &open_path {
-                                            cx.open_with_system(path);
-                                        }
-                                    },
-                                )),
-                            )
-                        },
-                    )
-                    .child(
-                        button(&theme, "settings-reload", words::reload(), false).on_click(
-                            cx.listener(move |this, _, _, cx| this.reload_page(page, cx)),
+                            },
+                        )
+                        .child(
+                            button(&theme, "settings-reload", words::reload(), false)
+                                .focusable()
+                                .tab_stop(true)
+                                .text_size(px(13.))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.reload_page(page, cx)),
+                                ),
                         ),
-                    ),
-            )
+                )
+            })
             .when_some(status, |el, status| {
                 el.child(
                     div()
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap(px(s.pad_small))
                         .text_size(px(s.text_small))
                         .text_color(hsla(color))
@@ -164,12 +168,18 @@ impl SettingsWindow {
                         .when(conflict, |el| {
                             el.child(
                                 button(&theme, "settings-conflict-reload", words::reload(), false)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .text_size(px(13.))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.reload_page(page, cx)
                                     })),
                             )
                             .child(
                                 button(&theme, "settings-conflict-keep", words::keep_mine(), true)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .text_size(px(13.))
                                     .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
                             )
                         }),
@@ -207,8 +217,9 @@ impl SettingsWindow {
                 .as_ref()
                 .map(|problem| words::not_applied(problem)),
             Page::Appearance => self.theme_note.problem().map(Problem::notice),
-            Page::Performance => (!self.hardware.warnings.is_empty())
-                .then(|| format!("hardware.toml: {}", self.hardware.warnings.join("; "))),
+            Page::Performance => {
+                (!self.hardware.warnings.is_empty()).then(|| self.hardware.warnings.join("; "))
+            }
             Page::Room => match &self.room_page {
                 Some(Err(problem)) => Some(problem.clone()),
                 _ => None,

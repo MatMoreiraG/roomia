@@ -57,6 +57,7 @@ pub(super) struct ShapeKept {
     pub(super) scene: Rc<Scene>,
     points: ShapePoints,
     projected_notes: usize,
+    links: Rc<flight::FlightLinks>,
     routes: Rc<flight::FlightRoutes>,
     projection: CameraProjection,
     callouts: Rc<Callouts>,
@@ -82,11 +83,13 @@ fn weight(buffer: &ShapeBuffer, node: usize) -> f32 {
 }
 
 /// The drawn radius of a note's dot, in pixels.
-fn note_radius(buffer: &ShapeBuffer, node: usize, projection: &CameraProjection, zoom: f32) -> f32 {
-    let perspective = buffer
-        .note(node)
-        .map_or(1.0, |note| projection.project(note.position).perspective);
-    ((1.6 + 1.8 * weight(buffer, node)) * perspective * zoom.sqrt()).clamp(1.6, 14.0)
+fn note_radius(shape: GraphShape, k: f32, perspective: f32, zoom: f32, hot: bool) -> f32 {
+    let base = match shape {
+        GraphShape::Brain => 0.95 + 0.87 * k,
+        GraphShape::World => 0.76 + 0.65 * k,
+        GraphShape::Galaxy => 0.65 + 1.08 * k.powi(3),
+    };
+    base * perspective.powf(1.6) * zoom.sqrt() * if hot { 1.55 } else { 1. }
 }
 
 fn dot(at: Vec2, radius: f32, fill: Color) -> NodeDraw {
@@ -133,18 +136,30 @@ impl SceneCache {
             return Some(kept.scene.clone());
         }
         let projection = key.camera.projection(buffer.shape, key.viewport);
-        let prior = self.shape.take().filter(|old| {
-            Arc::ptr_eq(&old.buffer, buffer)
-                && old.key.build == key.build
-                && old.key.filter_rev == key.filter_rev
-        });
+        let last = self
+            .shape
+            .take()
+            .filter(|old| old.key.build == key.build && old.key.filter_rev == key.filter_rev);
+        // The frames of a morph are new buffers sharing their target's placement: the notes
+        // move, the order of the links does not.
+        let links = last
+            .as_ref()
+            .filter(|old| Arc::ptr_eq(&old.buffer.placement, &buffer.placement))
+            .map(|old| old.links.clone())
+            .unwrap_or_else(|| {
+                Rc::new(flight::FlightLinks::sort(
+                    buffer,
+                    &graph.edges,
+                    &graph.visible_mask,
+                ))
+            });
+        let prior = last.filter(|old| Arc::ptr_eq(&old.buffer, buffer));
         let routes = prior
             .as_ref()
             .filter(|old| old.key.budget.edge_limit == budget.edge_limit)
             .map(|old| old.routes.clone())
             .unwrap_or_else(|| {
-                let mut routes =
-                    flight::FlightRoutes::select(buffer, &graph.edges, &graph.visible_mask);
+                let mut routes = flight::FlightRoutes::between(buffer, &links);
                 routes.limit(budget.edge_limit);
                 Rc::new(routes)
             });
@@ -187,6 +202,7 @@ impl SceneCache {
             scene: scene.clone(),
             points,
             projected_notes,
+            links,
             routes,
             projection,
             callouts,
@@ -207,7 +223,14 @@ impl SceneCache {
             None => {}
         }
         pick_note(&kept.points, at, |node| {
-            note_radius(&kept.buffer, node, &kept.projection, kept.key.camera.zoom)
+            let note = &kept.buffer.notes[node];
+            note_radius(
+                kept.buffer.shape,
+                weight(&kept.buffer, node),
+                kept.projection.project(note.position).perspective,
+                kept.key.camera.zoom,
+                kept.key.hover_region == Some(note.region),
+            )
         })
     }
 
@@ -379,43 +402,94 @@ fn build_shape_scene(
     let same_focus = prior.filter(|old| {
         old.key.hover.or(old.key.selected) == focus && old.key.agent_colors == key.agent_colors
     });
-    if let Some(old) = same_focus.filter(|old| old.key.budget.shadow_limit == budget.shadow_limit) {
+    if let Some(old) = same_focus.filter(|old| {
+        old.key.hover_region == key.hover_region
+            && old.key.links == key.links
+            && old.key.budget.shadow_limit == budget.shadow_limit
+    }) {
         scene.nodes.clone_from(&old.scene.nodes);
+        scene.halos.clone_from(&old.scene.halos);
     } else {
         let nodes = &mut scene.nodes;
         nodes.reserve(points.notes.len());
         let linked: &[usize] = focus
             .and_then(|node| graph.neighbours.get(node))
             .map_or(&[], Vec::as_slice);
-        let mut glows = budget.shadow_limit;
+        // Reserve the limited glows for the focus and its visible neighbours first.
+        let strong_count = if focus.is_some() {
+            points
+                .notes
+                .iter()
+                .filter(|n| Some(n.node) == focus || linked.binary_search(&n.node).is_ok())
+                .count()
+        } else {
+            0
+        };
+        let mut ordinary_glows = budget.shadow_limit.saturating_sub(strong_count);
+        let mut neighbour_glows = budget.shadow_limit.saturating_sub(1);
         let mut top = None;
-        // Least important first, so the important notes end on top; the focus after them all.
-        for note in points.notes.iter().rev() {
+        // Give the most important notes first choice of the remaining glows.
+        for note in &points.notes {
             let node = note.node;
             let focused = focus == Some(node);
             let strong = focused || linked.binary_search(&node).is_ok();
             let color = note_color(node);
-            let mut alpha = (0.78 + 0.35 * note.point.depth).clamp(0.35, 1.0);
+            let meta = &buffer.notes[node];
+            let hot = key.hover_region == Some(meta.region);
+            let dim = if key.hover_region.is_some() && !hot {
+                0.16
+            } else {
+                1.
+            };
+            let galaxy = buffer.shape == GraphShape::Galaxy;
+            // Two stable samples per note for the mockup's brightness and white stars.
+            let u = (meta.identity_hash & 0xffff) as f32 / 65536.;
+            let w = ((meta.identity_hash >> 16) & 0xffff) as f32 / 65536.;
+            let white = galaxy && w < 0.12;
+            let depth = if galaxy { 0.26 } else { 0.43 };
+            let mut alpha = (0.74 + depth * note.point.depth + u * 0.19).clamp(0.24, 1.) * dim;
             if graph.info.get(node).is_some_and(|info| info.faded) && !strong {
                 alpha *= 0.45;
             }
-            let mut radius = note_radius(buffer, node, projection, zoom);
-            if strong {
-                radius = radius.max(3.0);
+            let k = weight(buffer, node);
+            let size = note_radius(buffer.shape, k, note.point.perspective, zoom, hot);
+            let glow = if focused {
+                budget.shadow_limit > 0
+            } else if strong && neighbour_glows > 0 {
+                neighbour_glows -= 1;
+                true
+            } else if !strong && k > GLOW_WEIGHT && ordinary_glows > 0 {
+                ordinary_glows -= 1;
+                true
+            } else {
+                false
+            };
+            if glow {
+                scene.halos.push(Halo {
+                    at: note.point.screen(),
+                    radius: size * 4.,
+                    color: color.alpha(dim * if strong { 0.85 } else { 0.31 }),
+                });
             }
-            let mut draw = dot(note.point.screen(), radius, color.alpha(alpha));
-            if (strong || weight(buffer, node) > GLOW_WEIGHT) && glows > 0 {
-                glows -= 1;
-                draw.glow = Some(color.alpha(if strong { 0.7 } else { 0.3 }));
-            }
+            let radius = if strong {
+                size.max(if focused || !key.links { 3. } else { 3.1 })
+            } else {
+                size
+            };
+            let fill = if strong && !focused && key.links {
+                color
+            } else {
+                (if white { c.text } else { color }).alpha(alpha)
+            };
+            let draw = dot(note.point.screen(), radius, fill);
             if focused {
-                draw.ring = c.text;
-                draw.ring_width = 1.5;
                 top = Some(draw);
             } else {
                 nodes.push(draw);
             }
         }
+        // Paint the most important notes last, with the focus on top.
+        nodes.reverse();
         nodes.extend(top);
     }
     if let Some(old) = same_focus
@@ -434,7 +508,7 @@ fn build_shape_scene(
             for arc in flights.arcs.iter().rev() {
                 remaining -= 1;
                 flown.insert([arc.from.min(arc.to), arc.from.max(arc.to)]);
-                let color = note_color(arc.from).alpha(0.65);
+                let color = note_color(arc.from).alpha(0.42);
                 for run in &arc.runs {
                     for pair in run.windows(2) {
                         push_ordered(
@@ -443,8 +517,8 @@ fn build_shape_scene(
                             EdgeShape {
                                 from: pair[0].screen(),
                                 to: pair[1].screen(),
-                                start_width: 1.1,
-                                end_width: 1.1,
+                                start_width: 1.0,
+                                end_width: 1.0,
                                 bow: 0.,
                             },
                         );
@@ -460,13 +534,16 @@ fn build_shape_scene(
         }
         // Streets are the World's alone, and it has no ordinary links.
         let world = buffer.shape == GraphShape::World;
+        let ordinary = shape_edges(buffer, points, &graph.neighbours, focus, zoom, remaining);
         let mut streets = if world {
+            remaining -= ordinary.len();
             streets::streets(buffer, points, &graph.neighbours, zoom, remaining)
         } else {
             Vec::new()
         };
-        streets.retain(|edge| !flown.contains(&edge.nodes));
-        let ordinary = shape_edges(buffer, points, &graph.neighbours, focus, zoom, remaining);
+        streets.retain(|edge| {
+            !flown.contains(&edge.nodes) && !focus.is_some_and(|node| edge.nodes.contains(&node))
+        });
         for edge in streets.into_iter().chain(ordinary) {
             let source = match focus {
                 Some(node) if edge.selected => node,
@@ -618,6 +695,111 @@ fn build_shape_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{
+        graph_density::{Density, budget},
+        memory::{ShapeEffects, ShapeStyle},
+    };
+    use roomia_core::vault::{note::Note, stale::Staleness};
+
+    const DENSE: usize = 6_000;
+
+    /// A dense vault in the entry morph of `shape`, its frame budgeted for `density`.
+    fn morphing(shape: GraphShape, density: Density) -> (GraphState, GraphCamera) {
+        let folders = ["modules", "decisions", "problems", "files"];
+        let notes: Vec<MemoryNote> = (0..DENSE)
+            .map(|i| MemoryNote {
+                path: format!("{}/n{i}.md", folders[i % folders.len()]),
+                note: Note::parse("---\n---\n"),
+                state: Staleness::Fresh,
+            })
+            .collect();
+        let mut graph = GraphState::default();
+        graph.camera.viewport = [1200.0, 800.0];
+        graph.set_density(density);
+        graph.set_notes(&notes, &[]);
+        if let Some(job) = graph.shape_switch_job(shape) {
+            graph.apply_shape_switch(job.run());
+        }
+        (graph, GraphCamera::overview(shape))
+    }
+
+    /// Draws one morph frame: the buffer drawn and the notes a Light budget puts on screen.
+    fn frame(
+        graph: &mut GraphState,
+        pose: &mut GraphCamera,
+        at: Instant,
+    ) -> (Arc<ShapeBuffer>, CameraProjection, ShapePoints) {
+        graph.begin_shape_frame(pose, Some(ShapeStyle::Kinetic), at);
+        let buffer = graph.shape_buffer().expect("a buffer").clone();
+        let projection = shape_camera(graph, *pose).projection(buffer.shape, graph.camera.viewport);
+        let points = project_shape_points(
+            &buffer,
+            &projection,
+            &graph.visible_mask,
+            PointBudget::from_budget(&budget(Density::Light)).fitted(&projection),
+        );
+        let effects: Option<ShapeEffects> = graph.end_shape_frame(*pose);
+        assert!(effects.is_some(), "still morphing");
+        (buffer, projection, points)
+    }
+
+    #[test]
+    fn note_sizes_follow_shape_perspective_zoom_and_region_hover() {
+        for (shape, base) in [
+            (GraphShape::Brain, 1.385),
+            (GraphShape::World, 1.085),
+            (GraphShape::Galaxy, 0.785),
+        ] {
+            assert!((note_radius(shape, 0.5, 1., 1., false) - base).abs() < 1e-5);
+            assert!(
+                (note_radius(shape, 0.5, 0.5, 4., true) - base * 0.5_f32.powf(1.6) * 2. * 1.55)
+                    .abs()
+                    < 1e-5
+            );
+        }
+    }
+
+    #[test]
+    fn a_dense_morph_over_its_frame_budget_picks_the_same_notes() {
+        for (shape, times) in [
+            // The Brain shares its budget by what is on screen: compared once all of it is.
+            (GraphShape::Brain, &[1_400][..]),
+            (GraphShape::World, &[600, 1_400][..]),
+            (GraphShape::Galaxy, &[600, 1_400][..]),
+        ] {
+            let (mut budgeted, mut pose) = morphing(shape, Density::Light);
+            // A budget with room for every note: the frame as if there were none.
+            let (mut whole, mut whole_pose) = morphing(shape, Density::Max);
+            let start = Instant::now();
+            frame(&mut budgeted, &mut pose, start);
+            frame(&mut whole, &mut whole_pose, start);
+            for &ms in times {
+                let at = start + Duration::from_millis(ms);
+                let (buffer, projection, points) = frame(&mut budgeted, &mut pose, at);
+                let (full, full_projection, expected) = frame(&mut whole, &mut whole_pose, at);
+                assert_eq!(projection, full_projection);
+                assert_eq!(points.notes, expected.notes, "{shape:?} at {ms} ms");
+                for note in &expected.notes {
+                    let pick = |points: &ShapePoints, buffer: &ShapeBuffer| {
+                        pick_note(points, note.point.screen(), |node| {
+                            note_radius(
+                                buffer.shape,
+                                weight(buffer, node),
+                                projection.project(buffer.notes[node].position).perspective,
+                                pose.zoom,
+                                false,
+                            )
+                        })
+                    };
+                    assert_eq!(pick(&points, &buffer), pick(&expected, &full));
+                }
+                // The budget did leave notes on the short path.
+                if ms == 1_400 {
+                    assert_ne!(buffer.notes, full.notes, "{shape:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_arm_glows_from_the_core_out_and_a_hovered_one_glows_alone() {

@@ -77,12 +77,117 @@ impl LastRead {
     }
 }
 
+/// Atomic replacement of a record changes its parent directory. Keep the
+/// pre-read stamps so a write during enumeration triggers another read.
+pub struct RegistryRead {
+    at: Instant,
+    stamps: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
+    panes: Vec<PathBuf>,
+    temporary: bool,
+    hiding: bool,
+    live: bool,
+}
+
+impl RegistryRead {
+    pub fn start(panes: &[PathBuf], temporary: bool, hiding: bool) -> Self {
+        let mut read = Self {
+            at: Instant::now(),
+            stamps: Vec::new(),
+            panes: panes.to_vec(),
+            temporary,
+            hiding,
+            live: false,
+        };
+        if let Ok(dir) = roomia_core::registry::directory() {
+            read.watch(dir.join("by-id"));
+            read.watch(dir);
+        }
+        if let Ok(dir) = roomia_core::leaders::directory() {
+            read.watch(dir);
+        }
+        read
+    }
+
+    fn watch(&mut self, path: PathBuf) {
+        let seen = stamp(&path);
+        self.stamps.push((path, seen));
+    }
+
+    pub fn finish(&mut self, entries: &[roomia_core::view::RoomEntry]) {
+        for entry in entries {
+            self.live |= entry.live_jobs > 0 || !entry.leaders.is_empty();
+            self.watch(entry.room.join("room.toml"));
+            self.watch(entry.room.join(".temporary"));
+        }
+    }
+
+    pub fn still_holds(
+        &self,
+        panes: &[PathBuf],
+        temporary: bool,
+        hiding: bool,
+        now: Instant,
+    ) -> bool {
+        let every = if self.live { LIVE_EVERY } else { FULL_EVERY };
+        now.saturating_duration_since(self.at) < every
+            && self.temporary == temporary
+            && self.hiding == hiding
+            && self.panes == panes
+            && self.stamps.iter().all(|(path, seen)| stamp(path) == *seen)
+    }
+}
+
+#[derive(Default)]
+pub struct AnswerSweep(std::collections::HashMap<PathBuf, Instant>);
+
+impl AnswerSweep {
+    pub fn due(&mut self, room: &std::path::Path, now: Instant) -> bool {
+        self.0
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
+        if self.0.contains_key(room) {
+            return false;
+        }
+        self.0.insert(room.to_owned(), now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
     use crate::state::room::{JobLine, JobState, Leader};
+
+    #[test]
+    fn registry_checks_inputs_stamps_and_liveness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut read = RegistryRead::start(&[], false, false);
+        read.stamps.clear();
+        let file = dir.path().join("room.toml");
+        read.watch(file.clone());
+        let now = read.at;
+        assert!(read.still_holds(&[], false, false, now + LIVE_EVERY));
+        assert!(!read.still_holds(&[], false, false, now + FULL_EVERY));
+        assert!(!read.still_holds(&[], true, false, now));
+        assert!(!read.still_holds(&[], false, true, now));
+        assert!(!read.still_holds(&["pane".into()], false, false, now));
+        read.live = true;
+        assert!(!read.still_holds(&[], false, false, now + LIVE_EVERY));
+        fs::write(file, "changed").unwrap();
+        assert!(!read.still_holds(&[], false, false, now));
+    }
+
+    #[test]
+    fn sweep_on_selection_then_every_thirty_seconds() {
+        let mut sweep = AnswerSweep::default();
+        let now = Instant::now();
+        assert!(sweep.due(Path::new("a"), now));
+        assert!(!sweep.due(Path::new("a"), now + Duration::from_secs(29)));
+        assert!(sweep.due(Path::new("a"), now + Duration::from_secs(30)));
+        assert!(sweep.due(Path::new("b"), now + Duration::from_secs(31)));
+        assert!(!sweep.due(Path::new("a"), now + Duration::from_secs(32)));
+    }
 
     fn details() -> RoomDetails {
         RoomDetails::new(

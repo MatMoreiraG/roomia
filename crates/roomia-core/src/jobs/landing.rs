@@ -29,6 +29,14 @@ pub(super) fn start_approved_merge(job: &mut Job, approved_at: DateTime<Utc>) {
     job.merge_started = Some(now);
     job.status = Status::Merging;
     job.phase = Some("queued".into());
+    if let Some(answer) = job
+        .repair
+        .as_mut()
+        .and_then(|repair| repair.answer.as_mut())
+    {
+        // The leader has approved the new head. Any declined edits were already put aside.
+        answer.declined = false;
+    }
     job.stages.record_review_approved(approved_at);
     job.stages.record_entered_merge_queue(now);
 }
@@ -180,6 +188,32 @@ pub(super) fn has_retained_worktree(job: &Job) -> bool {
             .workspace_warning
             .as_deref()
             .is_some_and(|warning| warning.starts_with(RETAINED_PREFIX))
+}
+
+impl Job {
+    fn can_recover_merge(&self) -> bool {
+        !self.closed()
+            && !self.stopping
+            && (matches!(self.status, Status::Merging | Status::Running)
+                || (self.status == Status::Blocked
+                    && self.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR)))
+    }
+}
+
+fn save_batch_answer(job: &mut Job, answer: RepairAnswer, usage: Option<Usage>) -> bool {
+    let Some(repair) = job.repair.as_mut().filter(|repair| repair.answer.is_none()) else {
+        return false;
+    };
+    if let Some((mut rounds, usage)) = repair.rounds.take().zip(usage) {
+        rounds.fix_tokens = rounds
+            .fix_tokens
+            .saturating_add(usage.input_tokens)
+            .saturating_add(usage.output_tokens);
+        job.fix_rounds = Some(rounds);
+        job.fix_head = Some(answer.head.clone());
+    }
+    repair.answer = Some(answer);
+    true
 }
 
 impl Jobs {
@@ -621,6 +655,14 @@ impl Jobs {
     pub fn enter_merge(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        if job.status == Status::Merging
+            && job
+                .repair
+                .as_ref()
+                .is_some_and(|repair| repair.answer.is_some())
+        {
+            return Ok(());
+        }
         ensure!(
             job.status.seated() && !job.stopping,
             "{} is not running, so it cannot enter the merge queue",
@@ -636,6 +678,152 @@ impl Jobs {
         }
         job.yield_chair();
         self.save(&job)
+    }
+
+    /// Saves the repair before the batch removes the original queue entry. Replaying the
+    /// split after a crash keeps a repair that was already saved.
+    pub(crate) fn save_batch_repair(
+        &self,
+        id: &str,
+        approved_at: Option<DateTime<Utc>>,
+        repair: Repair,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut job = match self.read(id) {
+            Ok(job) => job,
+            Err(_) if !self.path(id, "json")?.try_exists()? => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !job.can_recover_merge() || job.review_approved_at() != approved_at {
+            return Ok(false);
+        }
+        if job.repair.is_none() {
+            job.repair = Some(repair);
+            job.merge_alone = true;
+            job.phase = Some("waiting for repair after the batch failed".into());
+            self.save(&job)?;
+        }
+        roomia_platform::fs::sync_dir(&self.0)?;
+        Ok(true)
+    }
+
+    pub(crate) fn batch_repair(&self, id: &str) -> Option<Repair> {
+        self.read(id).ok()?.repair
+    }
+
+    /// The adapter gives its subprocess this locked, empty file as stdin, so a crash of the
+    /// Roomia runner does not let a second repair start while the subprocess is still alive.
+    #[cfg(unix)]
+    pub(crate) fn try_batch_repair_lock(&self, id: &str) -> Result<Option<File>> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = roomia_platform::fs::create_private(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(nix::libc::O_NOFOLLOW),
+        )
+        .open(self.path(id, "repair-lock")?)?;
+        match file.try_lock_file() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn batch_repair_runner_exited(&self, job: &Job, repair: &Repair) -> Result<bool> {
+        if repair.rounds.is_none() || from_earlier_boot(repair.started_boot) {
+            return Ok(true);
+        }
+        // The probe unlocks what it took: closing alone leaves the lock held while a process
+        // forked meanwhile has a copy of the descriptor, and the next probe reads a live repair.
+        #[cfg(unix)]
+        return Ok(self
+            .try_batch_repair_lock(&job.id)?
+            .map(UnlockOnDrop)
+            .is_some());
+        // Windows locks belong to the runner even if a child inherits the handle.
+        #[cfg(not(unix))]
+        {
+            let _ = job;
+            Ok(false)
+        }
+    }
+
+    /// Starts a replacement for a dead repair owner. The caller holds the merge turn, so a
+    /// surviving entry for the solo gate can be left to ordinary queue recovery.
+    pub(crate) fn recover_batch_repairs(
+        &self,
+        room: &Room,
+        queued: impl Fn(&str) -> Result<bool>,
+    ) -> Result<()> {
+        for job in self.records_cached()? {
+            if job.repair.is_none()
+                || !job.can_recover_merge()
+                || runner_alive(&self.0, &job.id, job.pid, job.birth_here())
+            {
+                continue;
+            }
+            let _lock = self.lock()?;
+            let mut job = self.read(&job.id)?;
+            let Some(repair) = &job.repair else { continue };
+            if !job.can_recover_merge()
+                || runner_alive(&self.0, &job.id, job.pid, job.birth_here())
+                || (repair.answer.is_some() && queued(&job.id)?)
+                || !self.batch_repair_runner_exited(&job, repair)?
+            {
+                continue;
+            }
+            let spawned = match self.spawn_review_runner(room, &job.id, None) {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    crate::merge_queue::note_repair_recovery(
+                        room,
+                        &job.id,
+                        &format!("could not restart the repair: {error:#}"),
+                    );
+                    continue;
+                }
+            };
+            let now = Utc::now();
+            if let Some(finished) = job.finished.take() {
+                job.started += (now - finished).max(chrono::Duration::zero());
+            }
+            job.pid = spawned.id();
+            job.stamp_process();
+            job.status = Status::Merging;
+            job.merge_started.get_or_insert(now);
+            job.error = None;
+            job.phase = Some("recovering repair after the batch failed".into());
+            job.stale = false;
+            job.yield_chair();
+            self.save(&job)?;
+            roomia_platform::fs::sync_dir(&self.0)?;
+            crate::merge_queue::note_repair_recovery(
+                room,
+                &job.id,
+                "restarting the interrupted merge after a batch failure",
+            );
+            spawned.release();
+        }
+        Ok(())
+    }
+
+    /// A failed repair may still go to its own gate, unless it was stopped or broke a rule.
+    pub(crate) fn skip_batch_repair(&self, id: &str, head: &str) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.stopping
+            || job.violation.is_some()
+            || !matches!(job.status, Status::Running | Status::Merging)
+            || !save_batch_answer(&mut job, RepairAnswer::from_reply(head.into(), ""), None)
+        {
+            return Ok(false);
+        }
+        self.save(&job)?;
+        roomia_platform::fs::sync_dir(&self.0)?;
+        Ok(true)
     }
 
     /// Counts a failed merge queue test run of the job and decides what follows (#350). Rounds
@@ -676,11 +864,26 @@ impl Jobs {
         Ok((!std::mem::replace(&mut rounds.sent_back, true)).then_some(rounds))
     }
 
+    /// The test runs and fix rounds counted on the job so far.
+    pub(crate) fn rounds(&self, id: &str) -> Result<Option<Rounds>> {
+        let _lock = self.lock()?;
+        Ok(self.read(id)?.fix_rounds)
+    }
+
+    /// Puts back the rounds from before a fix round that no account could run (#339): like one
+    /// that never got a chair, it does not count.
+    pub(crate) fn restore_rounds(&self, id: &str, rounds: Option<Rounds>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fix_rounds = rounds;
+        self.save(&job)
+    }
+
     /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
     /// round (#350). It has already left the queue, so waiting for the chair holds up no other
     /// job, and neither the merge nor that wait counts as runtime.
     pub(crate) fn begin_fix(&self, id: &str, rounds: Rounds) -> Result<()> {
-        self.take_chair(id, Status::Merging, |job| {
+        let batch = self.take_chair(id, Status::Merging, |job| {
             // The attempt is discarded: its outcome leaves the record and the saved result.
             let discarded = MergeOutcome {
                 state: MergeState::Accepted,
@@ -708,7 +911,12 @@ impl Jobs {
             job.provisional = None;
             job.error = None;
             job.seen_at = None;
-            job.fix_rounds = Some(rounds);
+            if let Some(repair) = job.repair.as_mut().filter(|repair| repair.answer.is_none()) {
+                repair.rounds = Some(rounds);
+                repair.started_boot = current_boot();
+            } else {
+                job.fix_rounds = Some(rounds);
+            }
             if current_id().as_deref() != Some(id) {
                 // As for a review revision: a cancel would signal this process, which does more
                 // than run the job.
@@ -716,8 +924,15 @@ impl Jobs {
             }
             job.pid = process::id();
             job.stamp_process();
-            Ok(())
-        })
+            Ok(job
+                .repair
+                .as_ref()
+                .is_some_and(|repair| repair.answer.is_none()))
+        })?;
+        if batch {
+            roomia_platform::fs::sync_dir(&self.0)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn add_fix_tokens(&self, id: &str, usage: Usage) -> Result<()> {
@@ -744,21 +959,36 @@ impl Jobs {
 
     /// Saves the result of a fix round over the one before it, with the tokens and the time of
     /// both.
-    pub(crate) fn save_fix_result(&self, id: &str, mut round: Value) -> Result<()> {
-        let mut result = {
-            let _lock = self.lock()?;
-            self.read(id)?.result.unwrap_or_else(|| json!({}))
+    pub(crate) fn save_fix_result(&self, id: &str, head: String, mut round: Value) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        ensure!(job.status.seated() && !job.stopping, "job cancelled");
+        let answer = RepairAnswer::from_reply(head, round["text"].as_str().unwrap_or_default());
+        let usage = Usage {
+            input_tokens: round["input_tokens"].as_u64().unwrap_or_default(),
+            output_tokens: round["output_tokens"].as_u64().unwrap_or_default(),
+            ..Usage::default()
         };
+        let batch = save_batch_answer(&mut job, answer, Some(usage));
+        let mut result = job.result.take().unwrap_or_else(|| json!({}));
         for name in ["input_tokens", "cached_tokens", "output_tokens"] {
             let tokens = |value: &Value| value[name].as_u64().unwrap_or_default();
             round[name] = tokens(&result).saturating_add(tokens(&round)).into();
         }
         let seconds = |value: &Value| value["seconds"].as_f64().unwrap_or_default();
         round["seconds"] = (seconds(&result) + seconds(&round)).into();
-        if let (Some(result), Value::Object(round)) = (result.as_object_mut(), round) {
-            result.extend(round);
+        let object = result.as_object_mut().context("missing job result")?;
+        if let Value::Object(round) = round {
+            object.extend(round);
         }
-        self.save_merge_result(id, result)
+        object.remove("text");
+        object.insert("id".into(), id.into());
+        job.result = Some(result);
+        self.save(&job)?;
+        if batch {
+            roomia_platform::fs::sync_dir(&self.0)?;
+        }
+        Ok(())
     }
 
     /// Ends a job whose fix round failed in a process that is not its own runner.
@@ -785,7 +1015,7 @@ impl Jobs {
             return run();
         }
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
-        with_output(id, log, false, run)
+        with_output(Some(self), id, log, false, run)
     }
 
     /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.
@@ -973,11 +1203,18 @@ impl Jobs {
         let _lock = self.lock()?;
         let id = self.resolve_id(id)?;
         let mut job = self.read(&id)?;
-        if job.status == Status::Merging || job.in_revision() {
+        if job.status == Status::Merging || job.in_revision() || job.repair.is_some() {
             // Nothing may have noticed yet that the process merging or revising the job died.
             self.refresh(&mut job)?;
         }
         check(&job)?;
+        if let Some(repair) = &job.repair {
+            ensure!(
+                self.batch_repair_runner_exited(&job, repair)?,
+                "the repair for job {} may still be running; the checkout is kept",
+                job.id
+            );
+        }
         let pending = PendingMerge::load(room, &id)
             .with_context(|| format!("{} has no kept checkout to merge", job.label()))?;
         prepare(&mut job)?;
@@ -1058,6 +1295,15 @@ impl Jobs {
         let mut finished_here = false;
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
+            if landed
+                || outcome.state == MergeState::Cancelled
+                || job
+                    .repair
+                    .as_ref()
+                    .is_some_and(|repair| repair.answer.is_some())
+            {
+                job.repair = None;
+            }
             apply_merge_result(&mut job, &outcome, &merge)?;
             if let Some((policy, run)) = run {
                 let unresumed = (!landed).then_some("roomia did not resume it");
@@ -1077,8 +1323,16 @@ impl Jobs {
             // outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
+            // A failed batch split can leave a blocked job with a recoverable entry.
+            // Acceptance alone can also mean nothing moved. Only a recorded landing
+            // supersedes a block for a reason other than an interrupted merge.
+            let recovered_landing = job.status == Status::Blocked
+                && outcome.recovered
+                && landed
+                && landing_commit(&merge).is_some();
             let merging = job.status == Status::Merging;
             if ((merging || interrupted) && (landed || outcome.recovered))
+                || recovered_landing
                 || (outcome.outside.is_some() && (merging || job.status == Status::Blocked))
                 || cancelled_after_landing
             {
@@ -1124,10 +1378,23 @@ impl Jobs {
         self.note_overrun(job);
     }
 
+    /// The merge outcome or the saved reply of `job` says that its work is not finished.
+    fn left_unfinished(&self, job: &Job) -> bool {
+        job.merge
+            .as_ref()
+            .and_then(|merge| merge["reason"].as_str())
+            .is_some_and(|reason| reason.starts_with("unfinished: "))
+            || self
+                .path(&job.id, "md")
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .is_some_and(|reply| crate::vault::declared_unfinished(&reply).is_some())
+    }
+
     /// `roomia merge close` and the no-changes dismissal: closes a parked or blocked job as
     /// accepted with `reason` recorded in its merge outcome. Nothing landed, so the kept checkout
-    /// stays. With `only_unchanged` a job whose branch adds something is left alone (`Ok(None)`);
-    /// otherwise it is an error when the job is not parked or blocked.
+    /// stays. With `only_unchanged` a job that is unfinished or whose branch adds something is
+    /// left alone (`Ok(None)`); otherwise it is an error when the job is not parked or blocked.
     pub fn close_merge(
         &self,
         room: &Room,
@@ -1148,6 +1415,10 @@ impl Jobs {
             return Ok(None);
         }
         ensure!(open, "job {} has no parked or blocked merge", job.id);
+        // Work that is missing is not "no changes": an unfinished job stays blocked (#412).
+        if only_unchanged && self.left_unfinished(&job) {
+            return Ok(None);
+        }
         if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
             return Ok(None);
         }

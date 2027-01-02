@@ -669,6 +669,25 @@ fn shape_graph(count: usize) -> GraphState {
 }
 
 #[test]
+fn motion_off_settles_at_once() {
+    let mut graph = shape_graph(30);
+    let mut pose = GraphCamera::overview(GraphShape::Brain);
+    let now = Instant::now();
+    shape_frame(&mut graph, &mut pose, now).expect("entry journey");
+
+    // Turned off in the middle of the entry: no morph, no effects, no further frames.
+    graph.motion_speed = Some(0.0);
+    assert!(shape_frame(&mut graph, &mut pose, now).is_none());
+    assert!(!graph.advance_shape(now));
+
+    // A flight asked for with motion off is there in the same frame.
+    graph.camera.glide_to([300.0, -120.0], 0.4);
+    assert!(!graph.advance_shape(now));
+    assert_eq!(graph.camera.center, [300.0, -120.0]);
+    assert_eq!(graph.camera.zoom, 0.4);
+}
+
+#[test]
 fn a_note_that_missed_a_frame_leaves_no_trail_back_to_its_old_place() {
     let mut graph = shape_graph(30);
     let mut pose = GraphCamera::overview(GraphShape::Brain);

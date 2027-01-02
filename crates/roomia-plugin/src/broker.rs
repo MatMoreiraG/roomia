@@ -137,6 +137,17 @@ pub fn check_not_revoked(paths: &Paths, manifest: &Manifest) -> Result<()> {
     refuse_revoked(revocations.as_ref(), manifest)
 }
 
+/// Refuse a plugin the user disabled. Every start checks this. Call it earlier to refuse before
+/// asking the user anything.
+pub fn check_enabled(paths: &Paths, manifest: &Manifest) -> Result<()> {
+    ensure!(
+        !install::is_disabled(&paths.plugins, &manifest.id),
+        "plugin {id} is disabled. Run `roomia plugin enable {id}` to use it",
+        id = manifest.id
+    );
+    Ok(())
+}
+
 fn refuse_revoked(revocations: Option<&Revocations>, manifest: &Manifest) -> Result<()> {
     if let Some(list) = revocations
         && let Err(revoked) = list.check(manifest)
@@ -212,10 +223,11 @@ fn host_failure(error: HostError) -> anyhow::Error {
     }
 }
 
-/// Why a capability is denied before the grants are consulted. `Revoked` denies every
-/// capability, the others only the dangerous ones.
+/// Why a capability is denied before the grants are consulted. `Disabled` and `Revoked` deny
+/// every capability, the others only the dangerous ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
+    Disabled,
     Revoked,
     LeaseExpired,
     ClockBack,
@@ -224,6 +236,7 @@ enum Block {
 impl Block {
     fn message(self) -> &'static str {
         match self {
+            Self::Disabled => "denied: plugin is disabled",
             Self::Revoked => "denied: plugin is revoked by the marketplace",
             Self::LeaseExpired => "denied: lease expired, consent is needed again",
             Self::ClockBack => "denied: clock moved back, consent is needed again",
@@ -417,12 +430,15 @@ impl CommonCapabilities {
         latest_seen
     }
 
-    /// A revoked plugin is blocked from everything. An expired lease or a clock that went back
-    /// blocks the dangerous permissions only, and the common ones keep working. A runtime
-    /// request cannot ask the user, so it fails closed.
+    /// A disabled or revoked plugin is blocked from everything. An expired lease or a clock
+    /// that went back blocks the dangerous permissions only, and the common ones keep working.
+    /// A runtime request cannot ask the user, so it fails closed.
     fn block(&self, permission: &str) -> Option<Block> {
         let now = Utc::now();
         let latest_seen = self.observe(now);
+        if self.disabled() {
+            return Some(Block::Disabled);
+        }
         if self
             .revocations
             .as_ref()
@@ -458,6 +474,11 @@ impl CommonCapabilities {
     /// granted the old one again.
     fn may_call(&self, permission: &str) -> bool {
         self.has_grant(permission) && !self.origin_replaced()
+    }
+
+    /// Read from disk every time: another process disables a running plugin.
+    fn disabled(&self) -> bool {
+        install::is_disabled(&self.paths.plugins, &self.manifest.id)
     }
 
     fn origin_replaced(&self) -> bool {
@@ -844,6 +865,7 @@ impl Broker {
                 let live = || {
                     Grants::read(grants)
                         .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
+                        && !self.common.disabled()
                         && !self.common.origin_replaced()
                 };
                 // Written and flushed before the request leaves, so a crash or kill during it
@@ -1038,6 +1060,8 @@ impl Broker {
         self.call_guest(input, output, Call::Init)?;
         loop {
             self.log.tick()?;
+            // An error, not a shutdown call: a disabled plugin gets no more time to run.
+            check_enabled(&self.common.paths, &self.common.manifest)?;
             let current = self.effective()?;
             if let Some(revoked) = effective.difference(&current).next().copied() {
                 effective.remove(&revoked);
@@ -1277,6 +1301,7 @@ fn spawn_runtime(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    check_enabled(&common.paths, &common.manifest)?;
     common.revocations = revocations_before_launch(
         &common.paths,
         &common.manifest,
@@ -1368,6 +1393,7 @@ fn check_launch(
     load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
 ) -> Result<Checked> {
     let manifest = &common.manifest;
+    check_enabled(&common.paths, manifest)?;
     common.revocations =
         revocations_before_launch(&common.paths, manifest, common.revocations.take(), load)?;
     roomia_plugin_log::check_id(&manifest.id)?;
@@ -1564,6 +1590,26 @@ mod tests {
             consents: BTreeSet::new(),
             answered: false,
         }
+    }
+
+    #[test]
+    fn a_disabled_plugin_does_not_launch_and_gets_nothing_but_keeps_its_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        assert!(broker.common.has_grant("timer"));
+        let plugin = broker.common.paths.plugins.join("hello");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join(".disabled"), "").unwrap();
+
+        assert!(!broker.common.has_grant("timer"));
+        assert_eq!(broker.common.block("timer"), Some(Block::Disabled));
+        let error = check_launch(&mut broker.common, &plugin, |_| Ok(None))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("is disabled"), "{error}");
+
+        fs::remove_file(plugin.join(".disabled")).unwrap();
+        assert!(broker.common.has_grant("timer"));
     }
 
     /// Supervise a shell script in place of the runtime. Returns how often it was started.

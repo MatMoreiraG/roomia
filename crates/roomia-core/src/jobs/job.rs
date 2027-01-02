@@ -95,6 +95,7 @@ impl Job {
             yielded_chair: None,
             wants_chair_since: None,
             uncapped: false,
+            memory_ceiling: BTreeMap::new(),
             stopping: false,
             stale: false,
             agent: config.agent(agent).into(),
@@ -138,6 +139,7 @@ impl Job {
             outside_ack: None,
             model_reason: None,
             above_default_reasons: BTreeMap::new(),
+            role_approval: None,
             parent_session: None,
             paths: Vec::new(),
             access: None,
@@ -157,11 +159,12 @@ impl Job {
             merge_started: None,
             merge_seconds: None,
             fix_rounds: None,
+            repair: None,
             stages: StageTimes::called(now),
             provisional: None,
             merge_retried: false,
             merge_alone: false,
-            meeting_guest: false,
+            meeting_guest: config.meeting_guest,
             stop: None,
             work: None,
             from_saved: None,
@@ -177,6 +180,7 @@ impl Job {
             fix_head: None,
             review_reason: None,
             auto_review: None,
+            leader_asked: None,
             conversation: None,
             conversation_end: None,
             worker: used_worker(config),
@@ -293,6 +297,17 @@ impl Job {
     /// and neither does one that waits for a job it started from.
     pub(super) fn unfinished(&self) -> bool {
         self.status.seated() || (self.status == Status::Merging && self.parent_wait.is_none())
+    }
+
+    /// An agent runs, or is about to, for this job, so its memory stays reserved: a seated job, or
+    /// a merging one that took a chair for a helper. A job that keeps its chair for the leader
+    /// runs nothing.
+    pub(super) fn uses_memory(&self) -> bool {
+        self.status.seated()
+            || self.stopping
+            || (self.status == Status::Merging
+                && self.chair.is_some()
+                && self.wants_chair_since.is_none())
     }
 
     /// Whether queued jobs on the declared files of this one wait for it (#227), when either of

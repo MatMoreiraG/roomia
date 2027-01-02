@@ -74,6 +74,10 @@ const AGENT_VARS: &[&str] = &[
     "CODEX_THREAD_ID=",
 ];
 
+/// User configuration to protect even on a writable root. Only the selected account
+/// gets a writable bind, with its own inputs protected by `cli_input_mounts`.
+pub(crate) const CLI_CONFIG: [&str; 4] = [".claude", ".claude.json", ".codex", ".agents"];
+
 /// Paths below the home that a sandbox hides. Each agent's own state is here too: a call keeps
 /// the folders its adapter declares writable and sees no other agent's. A new adapter adds its
 /// state folders here, and to [`MOVED_STATE`] when its CLI follows the XDG variables.
@@ -326,6 +330,21 @@ pub fn process_tree_rss_mb(pid: u32) -> Option<u64> {
     }
 }
 
+/// Resident memory in MB of the process tree of each of `pids`; a process below several of them
+/// counts only for the nearest. A pid whose tree cannot be read is not in the map. Used to learn
+/// how much of its reservation a running job already uses (`admission`).
+pub fn separate_trees_rss_mb(pids: &[u32]) -> std::collections::BTreeMap<u32, u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::separate_trees_rss_mb(pids)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        std::collections::BTreeMap::new()
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mem_available(meminfo: &str) -> Option<u64> {
     let line = meminfo
@@ -531,7 +550,7 @@ fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
 }
 
 /// The files and folders of configuration `cli` obeys in its account folder.
-fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
+pub(crate) fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
     match cli {
         Some("claude") => (
             &[
@@ -1122,7 +1141,8 @@ mod program_folders {
     }
 }
 
-/// A role that is not a plain workspace editor with network always gets the required sandbox.
+/// A role that is not a plain workspace editor with network and room writes always gets the
+/// required sandbox.
 pub(crate) fn effective_sandbox_mode(
     role: Option<&crate::roles::Resolved>,
     mode: SandboxMode,
@@ -1130,6 +1150,7 @@ pub(crate) fn effective_sandbox_mode(
     if role.is_some_and(|role| {
         role.capabilities.scope() != crate::roles::EditScope::Workspace
             || !role.capabilities.network
+            || !role.capabilities.room_writes
     }) {
         SandboxMode::Required
     } else {
@@ -1880,6 +1901,137 @@ mod tests {
             }
         }
         assert_rule(&tests, &home.join("project"), "rw", "a test command");
+        Ok(())
+    }
+
+    /// #292: written out, not read from [`SECRET_PATHS`], so dropping an entry there fails here.
+    #[test]
+    fn every_secret_path_is_hidden_from_calls_and_test_commands() -> Result<()> {
+        const EXPECTED: &[&str] = &[
+            ".ssh",
+            ".gnupg",
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".cache/claude-tmp",
+            ".gemini",
+            ".config/gh",
+            ".copilot",
+            ".cursor",
+            ".config/cursor",
+            ".config/Cursor",
+            ".grok",
+            ".local/share/devin",
+            ".config/devin",
+            ".local/share/opencode",
+            ".local/state/opencode",
+            ".config/opencode",
+            ".cache/opencode",
+            ".config/roomia/accounts",
+            ".config/roomia/worker-logins",
+            ".aws",
+            ".azure",
+            ".config/gcloud",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+            ".config/git/credentials",
+            ".git-credential-cache",
+            ".cache/git/credential",
+            ".password-store",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".npmrc",
+            ".yarnrc.yml",
+            ".pypirc",
+            ".gem/credentials",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties",
+            ".config/pip/pip.conf",
+            ".terraform.d/credentials.tfrc.json",
+            ".config/hub",
+            ".config/github-copilot",
+            ".vault-token",
+            ".pgpass",
+        ];
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = roomia_platform::fs::canonicalize(fixture.path())?;
+        // All made as folders: the mask of a folder reads as `hidden` in every plan.
+        for dir in ["room", "project"].iter().chain(EXPECTED) {
+            std::fs::create_dir_all(home.join(dir))?;
+        }
+        let none: &[PathBuf] = &[];
+        for (who, writable) in [("a call", Some(none)), ("a test command", None)] {
+            let plans = plans(&home, &[], writable)?;
+            for secret in EXPECTED {
+                let dir = roomia_platform::fs::canonicalize(home.join(secret))?;
+                assert_rule(&plans, &dir, "hidden", who);
+            }
+        }
+        Ok(())
+    }
+
+    /// #292: secrets moved by the environment. It runs in a child process with its own.
+    #[test]
+    fn secrets_moved_by_variables_are_hidden() -> Result<()> {
+        const CHILD: &str = "ROOMIA_MOVED_SECRETS_TEST_CHILD";
+        const NAME: &str = "platform::tests::secrets_moved_by_variables_are_hidden";
+        /// (variable, folder it names, secret in that folder)
+        const MOVED: &[(&str, &str, &str)] = &[
+            ("CARGO_HOME", "cargo", "credentials.toml"),
+            ("CARGO_HOME", "cargo", "credentials"),
+            ("XDG_CACHE_HOME", "cache", "git/credential"),
+            ("XDG_CONFIG_HOME", "config", "roomia/worker-logins"),
+            ("XDG_CONFIG_HOME", "config", "Cursor"),
+            ("CLAUDE_CONFIG_DIR", "claude-session", ""),
+            ("ROOMIA_PRIMARY_CODEX_DIR", "codex-main", ""),
+        ];
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = crate::sandbox_fixture_dir()?;
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path().join("home"));
+            for (var, dir, _) in MOVED {
+                child.env(var, root.path().join(dir));
+            }
+            let output = child.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The child must have run this test, not matched nothing and passed.
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        };
+
+        let root = roomia_platform::fs::canonicalize(PathBuf::from(root))?;
+        let home = root.join("home");
+        let secrets: Vec<PathBuf> = MOVED
+            .iter()
+            .map(|(_, dir, secret)| {
+                secret
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .fold(root.join(dir), |path, part| path.join(part))
+            })
+            .collect();
+        for dir in [home.join("room"), home.join("project")]
+            .iter()
+            .chain(&secrets)
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+        let none: &[PathBuf] = &[];
+        for (who, writable) in [("a call", Some(none)), ("a test command", None)] {
+            let plans = plans(&home, &[], writable)?;
+            for secret in &secrets {
+                assert_rule(&plans, secret, "hidden", who);
+            }
+        }
         Ok(())
     }
 

@@ -198,7 +198,8 @@ pub struct Theme {
     pub debug: DebugTheme,
     pub terminal: TerminalTheme,
     /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
-    /// Programs not listed use `neutral`.
+    /// `claude`, `codex`, `agy`, `gemini` and `opencode` follow their role colour in `colors`
+    /// unless the file sets them. Programs not listed use `neutral`.
     pub tints: BTreeMap<String, Color>,
     pub layout: Layout,
     /// Overrides for the app icon's colours.
@@ -274,7 +275,7 @@ impl Default for Layout {
             top_cards: names(&TOP_CARD_NAMES),
             quota_card: true,
             jobs_panel: Side::Right,
-            memory_list_open: true,
+            memory_list_open: false,
             project_blame: false,
         }
     }
@@ -353,7 +354,8 @@ pub struct Colors {
 }
 
 /// The default colour of each known vault folder: fixed, distinct, readable on the dark graph.
-pub const FOLDER_COLORS: [(&str, u32); 16] = [
+/// `wiki`, which holds the wiki's pages, shares the purple of `programs`.
+pub const FOLDER_COLORS: [(&str, u32); 17] = [
     ("modules", 0x7aa2f7),
     ("files", 0xa9b1d6),
     ("commands", 0x73daca),
@@ -370,6 +372,7 @@ pub const FOLDER_COLORS: [(&str, u32); 16] = [
     ("open", 0xe6cc9c),
     ("log", 0x8590b7),
     ("user", 0xe8eaf6),
+    ("wiki", 0xbb9af7),
 ];
 
 impl Colors {
@@ -639,6 +642,8 @@ mod icon_contrast {
 pub struct Fonts {
     /// Interface font families, the first installed one wins.
     pub ui: Vec<String>,
+    /// Families for long reading text: chat prose and notes.
+    pub read: Vec<String>,
     /// Monospace families for ids, counts and times.
     pub mono: Vec<String>,
 }
@@ -822,7 +827,7 @@ pub struct Opacity {
     /// Background of strong pills (working, merging) and of soft ones (waiting).
     pub pill: f32,
     pub pill_soft: f32,
-    /// Glow around status and tint dots.
+    /// Unused since the dots went flat; kept so theme files that set it still load.
     pub dot_glow: f32,
     /// Disabled buttons, and disabled menu rows.
     pub disabled: f32,
@@ -939,16 +944,6 @@ impl ChatTheme {
 }
 
 impl Theme {
-    /// Fill of the leader's bubble: `accent_2` over `card_base`.
-    pub fn leader_bubble(&self) -> Color {
-        let fill = self
-            .colors
-            .accent_2
-            .alpha(self.chat.leader_fill_alpha)
-            .over(self.colors.card_base);
-        Color::rgb(fill)
-    }
-
     /// Text colour inside both bubbles.
     pub fn bubble_text(&self) -> Color {
         self.colors.text
@@ -1172,12 +1167,31 @@ impl Color {
     }
 }
 
+/// The built-in hue of each known agent program; the providers take their role colour.
+fn default_tints(c: &Colors) -> [(&'static str, Color); 9] {
+    [
+        ("claude", c.coral),
+        ("codex", c.teal),
+        ("opencode", c.purple),
+        ("copilot", Color::rgb(0xb8708c)),
+        ("local", Color::rgb(0x8c8e94)),
+        ("agy", c.blue),
+        ("gemini", c.blue),
+        ("cursor", Color::rgb(0xb09668)),
+        ("devin", Color::rgb(0x8496a0)),
+    ]
+}
+
 impl Default for Theme {
     fn default() -> Self {
-        let tint = |r: u8, g: u8, b: u8| Color { r, g, b, a: 1.0 };
+        let colors = Colors::default();
+        let tints = default_tints(&colors)
+            .into_iter()
+            .map(|(name, color)| (name.to_owned(), color))
+            .collect();
         Self {
             name: "Tokyo Night Storm".into(),
-            colors: Colors::default(),
+            colors,
             fonts: Fonts::default(),
             sizes: Sizes::default(),
             radii: Radii::default(),
@@ -1190,20 +1204,7 @@ impl Default for Theme {
             finder: FinderTheme::default(),
             debug: DebugTheme::default(),
             terminal: TerminalTheme::default(),
-            tints: [
-                ("claude", tint(108, 152, 112)),
-                ("codex", tint(92, 158, 150)),
-                ("opencode", tint(150, 130, 184)),
-                ("copilot", tint(184, 112, 140)),
-                ("local", tint(140, 142, 148)),
-                ("agy", tint(120, 150, 190)),
-                ("gemini", tint(120, 150, 190)),
-                ("cursor", tint(176, 150, 104)),
-                ("devin", tint(132, 150, 160)),
-            ]
-            .into_iter()
-            .map(|(name, color)| (name.to_owned(), color))
-            .collect(),
+            tints,
             layout: Layout::default(),
             icon: IconTheme::default(),
             icons: BTreeMap::new(),
@@ -1273,17 +1274,23 @@ impl Default for Fonts {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
         Self {
             ui: names(&[
-                "Inter Tight",
                 "Inter",
+                // Bundled with the app (see `main::add_fonts`).
+                "Inter Tight",
+                "Segoe UI",
+                "system-ui",
                 "Noto Sans",
                 "Liberation Sans",
                 "DejaVu Sans",
             ]),
+            read: names(&["system-ui", "Noto Sans", "Liberation Sans", "DejaVu Sans"]),
             mono: names(&[
-                "JetBrains Mono",
-                "Cascadia Mono",
-                "Noto Sans Mono",
+                "JetBrainsMono Nerd Font Mono",
+                "SFMono-Regular",
+                "Consolas",
                 "Liberation Mono",
+                "JetBrains Mono",
+                "Noto Sans Mono",
                 "DejaVu Sans Mono",
             ]),
         }
@@ -1313,19 +1320,19 @@ impl Default for Sizes {
             top_bar_height: 51.0,
             sidebar_logo: 25.0,
             sidebar_title: 19.0,
-            row_height: 28.0,
+            row_height: 30.0,
             project_row_height: 36.0,
             project_list_width: 440.0,
             project_list_text: 14.0,
             zone_height: 128.0,
             card_border_width: 1.0,
             card_head_height: 28.0,
-            pane_head_height: 30.0,
+            pane_head_height: 48.0,
             leader_context_bar_width: 72.0,
             leader_context_bar_height: 5.0,
             leader_status_gap: 14.0,
             button: 24.0,
-            icon: 14.0,
+            icon: 16.0,
             icon_small: 12.0,
             status_dot: 6.0,
             tint_dot: 7.0,
@@ -1397,12 +1404,6 @@ impl Sizes {
         self.card_head_height + 2.0 * self.card_border_width
     }
 
-    /// Distance between the bottom cards (chairs strip in the center, vault card in the
-    /// sidebar) and the window's bottom edge. Both use it so their lower lines meet.
-    pub fn bottom_edge(&self) -> f32 {
-        self.gap + self.tiny
-    }
-
     /// The closed Merge queue card: one line and its border.
     pub fn top_strip_height(&self) -> f32 {
         self.top_card_height + 2.0 * self.card_border_width
@@ -1441,18 +1442,19 @@ impl Sizes {
 impl Default for Radii {
     fn default() -> Self {
         Self {
-            // The mockup's `--r` is 9: buttons are 0.72 of it, inputs 0.78.
-            card: 9.0,
-            pane: 9.0,
-            region: 14.0,
-            row: 7.0,
-            button: 6.48,
-            pill: 9.0,
-            chair: 9.0,
+            // The mockup's Orbit `--r` is 17: buttons and rows are 0.72 of it, inputs 0.78, the
+            // composer 4 more and dialogs 3 more.
+            card: 17.0,
+            pane: 17.0,
+            region: 17.0,
+            row: 12.24,
+            button: 12.24,
+            pill: 17.0,
+            chair: 22.0,
             logo: 5.0,
-            input: 7.02,
-            composer: 13.0,
-            dialog: 12.0,
+            input: 13.26,
+            composer: 21.0,
+            dialog: 20.0,
         }
     }
 }
@@ -1552,9 +1554,13 @@ impl Theme {
             &theme.colors,
             file.get("terminal").and_then(toml::Value::as_table),
         );
-        // A [tints] table adds to or changes the default hues; it does not drop the others.
-        for (program, color) in Self::default().tints {
-            theme.tints.entry(program).or_insert(color);
+        // A [tints] table adds to or changes the default hues; it does not drop the others. A hue
+        // it leaves out follows the file's [colors].
+        let set = file.get("tints").and_then(toml::Value::as_table);
+        for (program, color) in default_tints(&theme.colors) {
+            if !set.is_some_and(|table| table.contains_key(program)) {
+                theme.tints.insert(program.to_owned(), color);
+            }
         }
         // Names are matched without case, so keep them in one case.
         theme.icons = std::mem::take(&mut theme.icons)
@@ -1723,8 +1729,9 @@ impl Theme {
         if !(speed.is_finite() && speed > 0.0) {
             return Err("motion.chair_marquee_pixels_per_sec must be a positive number".into());
         }
-        if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
-            return Err("fonts.ui and fonts.mono need at least one family".into());
+        let fonts = &self.fonts;
+        if fonts.ui.is_empty() || fonts.read.is_empty() || fonts.mono.is_empty() {
+            return Err("fonts.ui, fonts.read and fonts.mono need at least one family".into());
         }
         let layout = &self.layout;
         names_from(&layout.tabs, &TAB_NAMES, "layout.tabs")?;
@@ -2329,6 +2336,38 @@ mod tests {
     }
 
     #[test]
+    fn defaults_follow_the_approved_mockup_and_saved_values_win() {
+        let theme = Theme::default();
+        assert_eq!((theme.radii.card, theme.radii.button), (17.0, 12.24));
+        assert_eq!((theme.radii.input, theme.radii.chair), (13.26, 22.0));
+        assert_eq!((theme.radii.composer, theme.radii.dialog), (21.0, 20.0));
+        assert_eq!(theme.fonts.ui[..2], ["Inter", "Inter Tight"]);
+        assert_eq!(theme.fonts.read[0], "system-ui");
+        assert_eq!(theme.fonts.mono[0], "JetBrainsMono Nerd Font Mono");
+        assert!(!theme.layout.memory_list_open);
+        for (program, color) in [
+            ("claude", theme.colors.coral),
+            ("codex", theme.colors.teal),
+            ("gemini", theme.colors.blue),
+            ("opencode", theme.colors.purple),
+        ] {
+            assert_eq!(theme.tint(program), color, "{program}");
+        }
+
+        let saved = Theme::parse(
+            "[radii]\ncard = 3\n[fonts]\nread = [\"Serif\"]\n[layout]\nmemory_list_open = true\n\
+             [colors]\ncoral = \"#010203\"\nteal = \"#040506\"\n[tints]\ncodex = \"#070809\"\n",
+        )
+        .unwrap();
+        assert_eq!(saved.radii.card, 3.0);
+        assert_eq!(saved.fonts.read, ["Serif"]);
+        assert!(saved.layout.memory_list_open);
+        assert_eq!(saved.tint("claude"), Color::rgb(0x010203));
+        assert_eq!(saved.tint("codex"), Color::rgb(0x070809));
+        assert!(Theme::parse("[fonts]\nread = []\n").is_err());
+    }
+
+    #[test]
     fn derived_colours_follow_the_palette_unless_the_file_sets_them() {
         let colors = Colors::default();
         assert_eq!(colors.line, Color::rgba(0xc0caf5, 0.12));
@@ -2652,7 +2691,9 @@ mod tests {
         use crate::state::memory::FOLDERS;
         let colors = Colors::default();
         let mut seen = std::collections::HashSet::new();
-        assert_eq!(colors.folders.len(), FOLDERS.len());
+        // The wiki's own folder is the one extra.
+        assert_eq!(colors.folders.len(), FOLDERS.len() + 1);
+        assert_eq!(colors.folder_color("wiki"), Color::rgb(0xbb9af7));
         for folder in FOLDERS {
             let color = colors.folders[folder];
             assert!(seen.insert(color.rgb_u32()), "{folder} repeats a colour");

@@ -3,7 +3,7 @@ use super::*;
 #[cfg(unix)]
 pub(super) use nix::{
     sys::{
-        signal::{Signal, kill, killpg},
+        signal::{Signal, kill},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::{ForkResult, Pid, fork},
@@ -137,6 +137,8 @@ impl Fixture {
             alone: false,
             part: None,
             blamed: None,
+            must_test: false,
+            probe: None,
         }
     }
 }
@@ -349,6 +351,15 @@ pub(super) fn settle(
     resume: &dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
 ) -> Result<Settled> {
     let why = |_: &Room, _: &str| cannot_resume.map(str::to_owned);
+    let resume = |room: &Room, id: &str, prompt: &str| {
+        let turn = resume(room, id, prompt)?;
+        let jobs = Jobs::new(room);
+        if jobs.batch_repair(id).is_some() {
+            let pending = PendingMerge::load(room, id)?;
+            jobs.save_fix_result(id, pending.head, turn.result("codex", &Config::default()))?;
+        }
+        Ok(turn)
+    };
     process_and_fix_with(
         &fx.room,
         &Jobs::new(&fx.room),
@@ -357,7 +368,7 @@ pub(super) fn settle(
         &adapter::resolve_merge_conflict,
         &Fixer {
             cannot_resume: &why,
-            resume,
+            resume: &resume,
         },
     )
 }

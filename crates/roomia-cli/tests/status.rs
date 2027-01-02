@@ -30,6 +30,58 @@ fn cli_version_has_prototype_label_and_short_hash_when_available() -> Result<()>
 }
 
 #[test]
+fn a_new_user_is_told_where_to_start() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let bare = roomia_in(root.path(), &[])?;
+    let text = String::from_utf8(bare.stderr)?;
+    assert!(!bare.status.success());
+    assert!(text.contains("Start here:"), "{text}");
+    assert!(text.contains("roomia init"), "{text}");
+
+    for args in [&["status"][..], &["room", "get"]] {
+        let output = roomia_in(root.path(), args)?;
+        let text = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(
+            text.contains("there is no room here: run `roomia init`"),
+            "{args:?}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn room_get_without_a_key_lists_the_keys() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
+    Room::init(root.path().join(".roomia"))?;
+    let listed = succeed(root.path(), &["room", "get"])?;
+    assert!(listed.contains("room.chairs = "), "{listed}");
+    Ok(())
+}
+
+#[test]
+fn a_called_job_cannot_trust_a_folder() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
+    // `ROOMIA_JOB` marks an agent session even when the test itself runs in a user's terminal.
+    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .arg("trust")
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", root.path().join("home"))
+        .env("XDG_STATE_HOME", &state)
+        .env("ROOMIA_JOB", "fixture")
+        .output()?;
+    let text = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(text.contains("only the user can run this"), "{text}");
+    assert!(roomia_core::trust::entries()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let project = root.path().join("project");

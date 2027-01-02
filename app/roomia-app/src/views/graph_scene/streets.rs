@@ -16,8 +16,8 @@ use super::{
 use crate::state::graph_prepare::ShapeBuffer;
 
 const STREET: LinkStyle = LinkStyle {
-    width: 0.9,
-    alpha: 0.40,
+    width: 0.85,
+    alpha: 0.55,
 };
 
 /// The streets of one frame, the weakest first so that painting in order leaves the strongest
@@ -77,7 +77,7 @@ fn street(a: &LitNote, b: &LitNote) -> ShapeEdge {
         from: start.screen(),
         to: end.screen(),
         depth: (start.depth + end.depth) * 0.5,
-        width: STREET.width * (start.perspective + end.perspective) * 0.5,
+        width: STREET.width,
         alpha: STREET.alpha,
         selected: false,
     }
@@ -151,6 +151,8 @@ mod tests {
     #[test]
     fn only_links_inside_regions_the_strongest_painted_last() {
         let (buffer, points) = frame(GraphShape::World, &FIVE);
+        let edge = streets(&buffer, &points, &complete(5), ZOOM_MAX, 1)[0];
+        assert_eq!((edge.width, edge.alpha), (0.85, 0.55));
         let draw = |limit| pairs(&streets(&buffer, &points, &complete(5), ZOOM_MAX, limit));
         assert_eq!(draw(usize::MAX), [[3, 4], [1, 2], [0, 2], [0, 1]]);
         assert_eq!(draw(2), [[0, 2], [0, 1]]);

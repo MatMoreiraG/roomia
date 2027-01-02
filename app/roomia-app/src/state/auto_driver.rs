@@ -13,10 +13,11 @@ use super::sysload::SysSample;
 /// Seconds between two statistics lines.
 pub const STATS_EVERY_S: f64 = 1.0;
 
-/// Frames seen since the last statistics line.
-/// An interval between two renders above this many milliseconds is a slow frame (30 fps).
-pub const SLOW_INTERVAL_MS: f32 = 33.3;
+/// An interval between two renders above this many milliseconds is a slow frame: one period at
+/// 30 fps plus 1 ms of timer jitter, so a 30 Hz display keeping up is not late.
+pub const SLOW_INTERVAL_MS: f32 = 1000.0 / 30.0 + 1.0;
 
+/// Frames seen since the last statistics line.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Window {
     frames: u32,
@@ -185,8 +186,8 @@ impl AutoDriver {
     /// drag (`dragging`), or neither. With either, time since the previous render counts as an
     /// interval; with neither the app went idle and the gap is not a slow frame. Auto only judges
     /// a requested frame's interval (a still pointer mid-drag renders nothing), and not while the
-    /// window is `throttled` (GPUI caps an inactive or low-power window at 30 fps, just past
-    /// [`SLOW_INTERVAL_MS`]).
+    /// window is `throttled` (GPUI caps an inactive or low-power window at 30 fps, too close to
+    /// [`SLOW_INTERVAL_MS`] to tell from a slow one).
     pub fn note_continuing(&mut self, requested: bool, dragging: bool, throttled: bool) {
         self.continuing = requested || dragging;
         self.paced = requested && !throttled;
@@ -684,6 +685,21 @@ mod tests {
     }
 
     #[test]
+    fn frames_on_a_30_hz_display_are_not_late() {
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(&config, None, || None, true);
+        let mut line = None;
+        for i in 0..=SLOW_STREAK_FRAMES {
+            driver.note_continuing(true, false, false);
+            line = driver.finish_render(2.0, f64::from(i) / 30.0, &config);
+        }
+        assert_eq!(driver.controller().preset(Dial::Graph), Preset::High);
+        // The last frame lands on the 1 s mark, so it returns the line.
+        let line = line.unwrap();
+        assert!(line.contains(" 0 over 34.3 ms of 30"), "{line}");
+    }
+
+    #[test]
     fn intervals_count_only_after_a_frame_that_asked_for_another() {
         let config = HardwareConfig::default();
         let mut driver = AutoDriver::new(&config, None, || None, true);
@@ -697,7 +713,7 @@ mod tests {
         // that 5 s gap is not an interval.
         let line = driver.finish_render(2.0, 5.2, &config).unwrap();
         assert!(
-            line.contains("interval p95 50.0 ms, worst 50.0 ms, 1 over 33.3 ms of 3"),
+            line.contains("interval p95 50.0 ms, worst 50.0 ms, 1 over 34.3 ms of 3"),
             "{line}"
         );
         assert!(line.contains("worst 2.0 ms"), "{line}");

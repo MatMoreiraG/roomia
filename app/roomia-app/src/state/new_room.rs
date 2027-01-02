@@ -321,12 +321,12 @@ fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
         .map_err(|error| initialization_error(folder, error.into()))
 }
 
-/// The test command the files of `folder` make obvious: `cargo test` for a `Cargo.toml`, or
-/// `npm test` for a `package.json` with a test script. The script `npm init` writes only fails,
-/// so it does not count.
+/// The test command the files of `folder` make obvious: `cargo check && cargo test` for a
+/// `Cargo.toml`, or `npm test` for a `package.json` with a test script. The script `npm init`
+/// writes only fails, so it does not count.
 pub fn suggested_test_command(folder: &Path) -> Option<&'static str> {
     if folder.join("Cargo.toml").is_file() {
-        return Some("cargo test");
+        return Some("cargo check && cargo test");
     }
     let text = fs::read_to_string(folder.join("package.json")).ok()?;
     let package: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -619,7 +619,10 @@ mod tests {
         fs::write(&package, r#"{"scripts":{"test":"vitest"}}"#).unwrap();
         assert_eq!(suggested_test_command(folder.path()), Some("npm test"));
         fs::write(folder.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        assert_eq!(suggested_test_command(folder.path()), Some("cargo test"));
+        assert_eq!(
+            suggested_test_command(folder.path()),
+            Some("cargo check && cargo test")
+        );
     }
 
     #[test]

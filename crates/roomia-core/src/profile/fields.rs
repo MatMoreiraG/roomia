@@ -3,7 +3,7 @@
 //! Each entry in [`ROOM_FIELDS`] describes one `room.toml` setting (key, label, control kind,
 //! default, whether changes apply live, and short help text). [`for_profile`] pre-fills the form
 //! from a profile; [`for_room`] overlays an existing room's values and marks differences against
-//! its profile (`custom` or `leader`).
+//! its profile (`custom`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 
 use super::{
-    AccountDir, Profile, custom,
+    AccountDir, Profile, RETIRED_LEADER_MARKS, custom,
     leader::{RoomFile, read_file},
 };
 use crate::settings::Applies;
@@ -466,13 +466,22 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Test up to four queued jobs that fit together in one run and land them as one merge commit. Off, every job merges alone.",
     },
     RoomField {
+        key: "merge.keep_awake",
+        section: "merge",
+        label: "Keep awake while merging",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(true),
+        help: "Hold off idle sleep while the merge queue tests or lands a job (Linux and macOS). A suspend you ask for, the lid, low battery and shutdown still work.",
+    },
+    RoomField {
         key: "tests.command",
         section: "tests",
         label: "Test command",
         kind: FieldKind::Text,
         applies: Applies::Live,
         default: DefaultValue::Text(""),
-        help: "Root verification command; empty means no test gate.",
+        help: "Verification command for the workspace root.",
     },
     RoomField {
         key: "tests.always",
@@ -482,6 +491,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::StringList(&[]),
         help: "Relative folders whose tests run on every change.",
+    },
+    RoomField {
+        key: "tests.quick_timeout",
+        section: "tests",
+        label: "Quick check timeout",
+        kind: FieldKind::Duration,
+        applies: Applies::Live,
+        default: DefaultValue::Text("120s"),
+        help: "Time limit per quick check on the job checkout and merge candidate.",
     },
     RoomField {
         key: "check.enabled",
@@ -545,15 +563,6 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Integer(30),
         help: "A call to an agent is refused when the leader last read its card more than this many minutes ago; 0 turns the check off.",
-    },
-    RoomField {
-        key: "leader.require_model_reason",
-        section: "leader",
-        label: "Require model override reason",
-        kind: FieldKind::Bool,
-        applies: Applies::Live,
-        default: DefaultValue::Bool(true),
-        help: "Require a reason when calling an agent with a model not marked direct.",
     },
     RoomField {
         key: "leader.view",
@@ -670,7 +679,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(true),
-        help: "Make test and check commands wait for free memory and CPU.",
+        help: "Make test and check commands wait for free memory and CPU, and agent jobs for free memory.",
     },
     RoomField {
         key: "admission.reserve_desktop_mb",
@@ -856,10 +865,8 @@ pub fn room_field(key: &str) -> Option<&'static RoomField> {
 pub enum FieldOrigin {
     /// Matches the profile (or roomia's default when unset in the profile).
     Profile,
-    /// Differs from the profile in a fixed setting: shows `(custom)`.
+    /// Differs from the profile: shows `(custom)`.
     Custom,
-    /// Differs from the profile in a setting marked `leader_may_change`: shows `(leader)`.
-    Leader,
 }
 
 /// One profile field with its effective value, profile default, and custom state.
@@ -871,7 +878,6 @@ pub struct RoomFieldValue {
     pub profile_default: Option<toml::Value>,
     pub custom: bool,
     pub origin: FieldOrigin,
-    pub leader_may_change: bool,
 }
 
 fn flatten_room_table(table: &toml::Table) -> BTreeMap<String, toml::Value> {
@@ -900,7 +906,9 @@ fn flatten_room_table(table: &toml::Table) -> BTreeMap<String, toml::Value> {
     if let Some(switch) = out.remove("roles.senior.enabled") {
         out.insert(crate::roles::SENIOR_SWITCH.into(), switch);
     }
-    out.retain(|key, _| key != "profile" && !key.starts_with("profile."));
+    out.retain(|key, _| {
+        key != "profile" && !key.starts_with("profile.") && key != RETIRED_LEADER_MARKS
+    });
     out
 }
 
@@ -919,11 +927,9 @@ pub fn for_profile(profile: &Profile) -> Vec<RoomFieldValue> {
             profile_default: value,
             custom: false,
             origin: FieldOrigin::Profile,
-            leader_may_change: profile.leader_may_change(spec.key),
         });
     }
     for (key, value) in profile_values {
-        let leader_may_change = profile.leader_may_change(&key);
         rows.push(RoomFieldValue {
             key,
             field: None,
@@ -931,14 +937,13 @@ pub fn for_profile(profile: &Profile) -> Vec<RoomFieldValue> {
             profile_default: Some(value),
             custom: false,
             origin: FieldOrigin::Profile,
-            leader_may_change,
         });
     }
     rows
 }
 
 /// Lists every room field for an existing room, with its current value, profile default and
-/// custom/leader marker.
+/// custom marker.
 pub fn for_room(
     room: &Path,
     profile: Option<&Profile>,
@@ -955,31 +960,19 @@ pub fn for_room(
         .map(|profile| flatten_room_table(profile.room_table()))
         .unwrap_or_default();
 
-    let (custom_keys, leader_keys) = match profile {
-        Some(profile) => {
-            let difference = custom::compare(room, profile, account)?;
-            let custom_keys: BTreeSet<String> = difference
-                .custom
-                .iter()
-                .filter(|setting| setting.path.first().map(String::as_str) != Some("routing"))
-                .map(custom::Setting::name)
-                .collect();
-            let leader_keys: BTreeSet<String> = difference
-                .leader
-                .iter()
-                .filter(|setting| setting.path.first().map(String::as_str) != Some("routing"))
-                .map(custom::Setting::name)
-                .collect();
-            (custom_keys, leader_keys)
-        }
-        None => (BTreeSet::new(), BTreeSet::new()),
+    let custom_keys: BTreeSet<String> = match profile {
+        Some(profile) => custom::compare(room, profile, account)?
+            .custom
+            .iter()
+            .filter(|setting| setting.path.first().map(String::as_str) != Some("routing"))
+            .map(custom::Setting::name)
+            .collect(),
+        None => BTreeSet::new(),
     };
 
     let origin_for = |key: &str| {
         if custom_keys.contains(key) {
             FieldOrigin::Custom
-        } else if leader_keys.contains(key) {
-            FieldOrigin::Leader
         } else {
             FieldOrigin::Profile
         }
@@ -998,7 +991,6 @@ pub fn for_room(
             profile_default,
             custom: origin == FieldOrigin::Custom,
             origin,
-            leader_may_change: profile.is_some_and(|profile| profile.leader_may_change(spec.key)),
         });
     }
 
@@ -1009,13 +1001,11 @@ pub fn for_room(
         .collect();
     for key in extra_keys {
         let origin = origin_for(&key);
-        let leader_may_change = profile.is_some_and(|profile| profile.leader_may_change(&key));
         rows.push(RoomFieldValue {
             value: actual.remove(&key),
             profile_default: profile_values.remove(&key),
             custom: origin == FieldOrigin::Custom,
             origin,
-            leader_may_change,
             key,
             field: None,
         });
@@ -1032,6 +1022,21 @@ mod tests {
 
     fn no_accounts(_: &str) -> Result<Option<AccountDir>> {
         Ok(None)
+    }
+
+    #[test]
+    fn room_settings_show_quick_checks_as_configured() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = "[tests]\nquick = ['style', {command = 'platform', folder = 'app'}]\nquick_timeout = '5s'";
+        fs::write(dir.path().join("room.toml"), config)?;
+        let table: toml::Table = toml::from_str(config)?;
+        let rows = for_room(dir.path(), None, no_accounts)?;
+        for name in ["quick", "quick_timeout"] {
+            let key = format!("tests.{name}");
+            let row = rows.iter().find(|row| row.key == key).unwrap();
+            assert_eq!(row.value.as_ref(), table["tests"].get(name));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1066,7 +1071,6 @@ mod tests {
             "mine",
             Source::Builtin,
             r#"
-leader_may_change = ["room.chairs"]
 [room]
 chairs = 6
 [check]
@@ -1079,7 +1083,6 @@ weekly_cap = 70
         let rows = for_profile(&profile);
         let find = |key: &str| rows.iter().find(|row| row.key == key).unwrap();
         assert_eq!(find("room.chairs").value, Some(toml::Value::Integer(6)));
-        assert!(find("room.chairs").leader_may_change);
         assert!(!find("room.chairs").custom);
         assert_eq!(
             find("check.enabled").value,
@@ -1101,7 +1104,7 @@ weekly_cap = 70
     }
 
     #[test]
-    fn for_room_marks_custom_leader_and_matching_legacy_workspace() -> Result<()> {
+    fn for_room_marks_custom_and_matching_legacy_workspace() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("project");
         let room_dir = project.join(".roomia");
@@ -1109,14 +1112,14 @@ weekly_cap = 70
         let profile = Profile::parse(
             "mine",
             Source::Builtin,
-            "leader_may_change = [\"room.chairs\"]\n[room]\nchairs = 2\n[calls]\nreport_after_minutes = 10\n",
+            "[room]\nchairs = 2\n[calls]\nreport_after_minutes = 10\n",
         )?;
         let rendered = profile.render(&room_dir, no_accounts)?;
         let project_abs = roomia_platform::fs::canonicalize(&project)?;
         fs::write(
             room_dir.join("room.toml"),
             format!(
-                "workspace = {:?}\n{}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n",
+                "leader_may_change = [\"room.chairs\"]\nworkspace = {:?}\n{}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n",
                 project_abs,
                 rendered
                     .room
@@ -1135,13 +1138,12 @@ weekly_cap = 70
         assert_eq!(ws.origin, FieldOrigin::Profile);
         assert_eq!(ws.profile_default, Some(toml::Value::String(".".into())));
 
-        // Marked setting changed by the leader shows FieldOrigin::Leader, not custom.
+        // The retired key is no setting and gets no row.
+        assert!(rows.iter().all(|row| row.key != "leader_may_change"));
         let chairs = find("room.chairs");
         assert_eq!(chairs.value, Some(toml::Value::Integer(5)));
         assert_eq!(chairs.profile_default, Some(toml::Value::Integer(2)));
-        assert!(!chairs.custom);
-        assert_eq!(chairs.origin, FieldOrigin::Leader);
-        assert!(chairs.leader_may_change);
+        assert_eq!(chairs.origin, FieldOrigin::Custom);
 
         let report_after = find("calls.report_after_minutes");
         assert_eq!(report_after.value, Some(toml::Value::Integer(5)));

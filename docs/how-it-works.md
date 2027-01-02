@@ -119,7 +119,7 @@ Before the queue, a job waits for leader review only when it left what it declar
 
 You can also mark a job reviewed, before or after it lands: `roomia merge review ID` shows the diff and a receipt, and `roomia merge mark-reviewed ID --receipt RECEIPT` records the mark. The Jobs tab of the desktop app does the same, and can approve, send back or reject a job that waits for review. A mark approves and lands nothing, and the leader has its own. `approver = "user"` under `[merge]` lets only you approve.
 
-A landed job can be reverted with `roomia merge revert ID` or "Revert" in the Jobs tab: a new commit takes back that job's own changes through the same merge queue, and is refused if later changes overlap them. `unanswered_review` under `[merge]` says what happens when nobody answers a review: `wait` (the default), `land` (the job is tagged not reviewed) or `park`, optionally after `unanswered_after`.
+A landed job can be reverted with `roomia merge revert ID` or "Revert" in the Jobs tab: a new commit takes back that job's own changes through the same merge queue, and is refused if later changes overlap them. You can also take back only some of its changes: pick them on the job's diff in the Jobs tab, or list them with `roomia merge review ID` and pass `roomia merge revert ID --only 2,3` from your own terminal. `unanswered_review` under `[merge]` says what happens when nobody answers a review: `wait` (the default), `land` (the job is tagged not reviewed) or `park`, optionally after `unanswered_after`.
 
 Jobs with their own checkout do not wait for each other when they declare the same files; a conflict at merge time follows `[merge] on_conflict`. A job that writes your checkout instead (worktrees off or unavailable, or a role limited to `deliverables/`) still waits for, and holds back, other jobs on its files.
 
@@ -261,7 +261,7 @@ The `plan` field is no longer needed. A `--reason` is optional: any single line 
 
 - One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia statusline` shows running jobs in Claude Code's status line.
 - Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
-- Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile can mark settings the leader may change, and each change is logged.
+- Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile cannot let the leader change a setting; you change settings in the app or your own terminal, and each change made through roomia is logged.
 - A background worker that feeds approved backlog tasks to the local model while your control command allows it.
 
 ## Try it

@@ -363,6 +363,19 @@ pub(crate) fn detach(cmd: &mut Command) {
     cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP | win32::CREATE_NO_WINDOW);
 }
 
+/// [`detach`] below normal priority. What the child starts inherits that class unless it asks
+/// for another. Windows has no creation flag for IO priority, so that stays as it is.
+pub(crate) fn detach_background(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    detach(cmd);
+    // This replaces the flags `detach` set, so they are given again.
+    cmd.creation_flags(
+        win32::CREATE_NEW_PROCESS_GROUP
+            | win32::CREATE_NO_WINDOW
+            | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
+    );
+}
+
 /// Stop this process's own standard handles from leaking into every child it starts.
 ///
 /// `CreateProcess` hands a child every inheritable handle of its parent, not only the stdio it
@@ -1081,6 +1094,24 @@ pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod boot_tests {
+    #[test]
+    fn detach_background_starts_the_child_below_normal() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+        };
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/c", "ping -n 30 127.0.0.1"])
+            .stdout(std::process::Stdio::null());
+        super::detach_background(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        // SAFETY: the child's handle stays open while `child` lives.
+        let class = unsafe { GetPriorityClass(child.as_raw_handle()) };
+        super::terminate(child.id());
+        child.wait().unwrap();
+        assert_eq!(class, BELOW_NORMAL_PRIORITY_CLASS);
+    }
+
     #[test]
     fn available_space_reads_an_existing_folder_only() {
         let temp = tempfile::tempdir().unwrap();

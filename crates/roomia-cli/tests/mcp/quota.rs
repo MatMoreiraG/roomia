@@ -979,6 +979,11 @@ fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
     trust_fixture(&room, home)?;
     let xdg = home.join("custom-config");
     fs::create_dir_all(xdg.join("roomia"))?;
+    // The CLI reads the fixture's model marks from the selected config home.
+    fs::copy(
+        home.join(".config/roomia/settings.json"),
+        xdg.join("roomia/settings.json"),
+    )?;
     let row = "codex 50 70 50 70\n";
     for dir in [home.join(".config/roomia"), xdg.join("roomia")] {
         fs::write(dir.join("budgets"), row)?;

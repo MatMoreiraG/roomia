@@ -86,11 +86,8 @@ impl SettingsWindow {
     ) -> AnyElement {
         let theme = self.theme.clone();
         let page = div()
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
-            .bg(hsla(theme.backdrop(theme.colors.base)))
             .child(self.file_header(Page::Room, cx));
         let page = match &self.room_page {
             Some(Ok(room)) if sub == SubTab::ProfileFile => page
@@ -132,7 +129,7 @@ impl SettingsWindow {
                         .px(px(s.pad))
                         .py(px(s.tiny))
                         .rounded(px(theme.radii.row))
-                        .text_size(px(s.text_label))
+                        .text_size(px(13.))
                         .cursor_pointer()
                         .text_color(hsla(c.text))
                         .hover(|style| style.bg(hsla(c.hover)))
@@ -144,12 +141,10 @@ impl SettingsWindow {
             }
         }
         div()
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
             .items_center()
-            .px(px(s.pad + s.small))
+            .px(px(FILE_PAGE_INSET))
             .py(px(s.pad))
             .child(
                 div()
@@ -165,7 +160,7 @@ impl SettingsWindow {
                     .bg(hsla(c.raised))
                     .child(
                         div()
-                            .text_size(px(s.text_label))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(c.text))
                             .child(words::room_pick_title()),
@@ -265,15 +260,15 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.pad_small))
-            .px(px(s.pad + s.small))
-            .py(px(s.pad_small))
+            .px(px(FILE_PAGE_INSET))
+            .py(px(11.))
             .border_b_1()
             .border_color(hsla(c.line_soft))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(s.text_label))
+                    .text_size(px(13.))
                     .text_color(hsla(c.muted))
                     .child(page.label.clone()),
             )
@@ -346,7 +341,7 @@ impl SettingsWindow {
                 .border_1()
                 .border_color(hsla(c.accent))
                 .bg(hsla(c.raised))
-                .child(div().text_size(px(s.text_label)).child(question))
+                .child(div().text_size(px(13.)).child(question))
                 .child(
                     div()
                         .text_size(px(s.text_small))
@@ -377,7 +372,11 @@ impl SettingsWindow {
         let on_click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
             this.run_room_action(action.clone(), false, cx)
         });
-        button(&self.theme, id, label, primary).on_click(on_click)
+        button(&self.theme, id, label, primary)
+            .focusable()
+            .tab_stop(true)
+            .text_size(px(13.))
+            .on_click(on_click)
     }
 
     /// One row per setting of core's field list, then the room's other settings
@@ -401,11 +400,7 @@ impl SettingsWindow {
                 .collect();
             return div()
                 .id("settings-rows-Room")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(s.pad + s.small))
-                .pb(px(s.pad))
+                .px(px(FILE_PAGE_INSET))
                 .children(rows)
                 .into_any_element();
         }
@@ -425,13 +420,13 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.tiny))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .border_1()
-            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .border_color(hsla(if focused { c.accent_2 } else { c.line }))
             .cursor_text()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(s.text_label))
+            .text_size(px(13.))
             .track_focus(&self.room_filter_focus)
             .on_mouse_down(
                 MouseButton::Left,
@@ -512,8 +507,8 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.small))
-            .px(px(s.pad + s.small))
-            .py(px(s.pad_small))
+            .px(px(FILE_PAGE_INSET))
+            .py(px(11.))
             .border_b_1()
             .border_color(hsla(c.line_soft))
             .child(filter_box)
@@ -552,10 +547,7 @@ impl SettingsWindow {
 
         let mut list = div()
             .id("settings-rows-Room")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(s.pad + s.small))
+            .px(px(FILE_PAGE_INSET))
             .py(px(s.pad_small))
             .flex()
             .flex_col()
@@ -564,7 +556,7 @@ impl SettingsWindow {
         if sections.is_empty() && filtering {
             list = list.child(
                 div()
-                    .text_size(px(s.text_label))
+                    .text_size(px(13.))
                     .text_color(hsla(c.muted))
                     .child(words::filter_no_match()),
             );
@@ -578,6 +570,9 @@ impl SettingsWindow {
                     "room-adv-section".into(),
                     sec_index as u64,
                 ))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.bg(hsla(c.wash)))
                 .flex()
                 .items_center()
                 .gap(px(s.icon_gap))
@@ -594,7 +589,7 @@ impl SettingsWindow {
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(s.text_label))
+                        .text_size(px(13.))
                         .text_color(hsla(c.text))
                         .child(format!("{} ({})", section.label, section.rows.len())),
                 )
@@ -614,7 +609,7 @@ impl SettingsWindow {
                 .rounded(px(theme.radii.card))
                 .border_1()
                 .border_color(hsla(c.line_soft))
-                .bg(hsla(c.raised.alpha(0.35)))
+                .bg(hsla(c.raised))
                 .child(header);
             if expanded {
                 let mut body = div()
@@ -633,8 +628,6 @@ impl SettingsWindow {
         }
 
         div()
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
             .child(toolbar)
@@ -702,7 +695,7 @@ impl SettingsWindow {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .font(self.fonts.mono.clone())
-                .text_size(px(s.text_label))
+                .text_size(px(13.))
                 .text_color(hsla(c.muted))
                 .child(shown)
                 .into_any_element(),

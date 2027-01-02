@@ -261,7 +261,7 @@ struct SessionMeta {
 /// Whether a `session_meta` payload is marked as a session a person opened. `codex exec`, which
 /// runs roomia's jobs, marks its rollouts with the source `exec` and the originator `codex_exec`;
 /// a subagent's source is an object. A payload with neither field proves nothing.
-fn is_interactive(payload: &Value) -> bool {
+pub(crate) fn is_interactive(payload: &Value) -> bool {
     let source = &payload["source"];
     let originator = payload["originator"].as_str();
     if source.is_object()

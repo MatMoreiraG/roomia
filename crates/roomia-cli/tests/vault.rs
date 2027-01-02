@@ -172,6 +172,15 @@ impl Project {
         Ok(String::from_utf8(out.stdout)?)
     }
 
+    /// Trusts the room's workspace. `roomia trust` needs the user's own terminal, which a test
+    /// does not have.
+    fn trust(&self) -> Result<()> {
+        let _state = TestStateHome::set(self.dir.path().join("home/state"));
+        let room = Room::open(self.path().join(".roomia"))?;
+        roomia_core::trust::set(&room.workspace(), true)?;
+        Ok(())
+    }
+
     fn note(&self, name: &str, kind: &str, summary: &str, paths: &str) -> Result<()> {
         fs::write(
             self.path().join(".roomia/vault/knowledge").join(name),
@@ -187,6 +196,18 @@ impl Project {
     fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
         let home = self.dir.path().join("home");
         fs::create_dir_all(home.join("vault-chair"))?;
+        let config = home.join("config/roomia");
+        fs::create_dir_all(&config)?;
+        let path = config.join("settings.json");
+        let mut settings: Value = if path.exists() {
+            serde_json::from_slice(&fs::read(&path)?)?
+        } else {
+            serde_json::json!({})
+        };
+        settings["model_permissions"]["accounts"]["vault-chair"] = serde_json::json!({
+            "models": {"fixture-model": "direct"}, "efforts": {"high": "direct"}
+        });
+        fs::write(path, settings.to_string())?;
         // Keep agents an earlier fixture wrote (the garden tests add `gardener`).
         let routing = self.path().join(".roomia/routing.toml");
         let mut text = fs::read_to_string(&routing).unwrap_or_default();
@@ -254,7 +275,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
             .replace("$TEST_ROOMIA", env!("CARGO_BIN_EXE_roomia")),
         )?;
         roomia_core::make_test_program(&fake)?;
-        self.stdout(".", &["trust"])?;
+        self.trust()?;
         // `--shell-free` keeps the senior call senior (#247).
         let mut args = vec![
             "call",
@@ -1023,7 +1044,7 @@ fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     let room = project.path().join(".roomia");
     let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
-    project.stdout(".", &["trust"])?;
+    project.trust()?;
     project.stdout(".", &["vault", "init"])?;
     project.stdout(".", &["vault", "inventory"])?;
     project.stdout(".", &["vault", "scaffold", "--apply"])?;
@@ -1132,7 +1153,7 @@ fn garden_auto_fixture(
     let room = project.path().join(".roomia");
     let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
-    project.stdout(".", &["trust"])?;
+    project.trust()?;
     project.stdout(".", &["vault", "init"])?;
     project.stdout(".", &["vault", "inventory"])?;
     project.stdout(".", &["vault", "scaffold", "--apply"])?;
@@ -1904,7 +1925,7 @@ fn vault_explain_calls_the_chosen_agent_and_writes_pages() -> Result<()> {
     let room = project.path().join(".roomia");
     let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
-    project.stdout(".", &["trust"])?;
+    project.trust()?;
     project.stdout(".", &["vault", "init"])?;
     let room_toml = format!(
         "workspace = {:?}\n[calls]\nhard_timeout = '10s'\nreply_lines = 5\n\
@@ -2030,7 +2051,7 @@ fn vault_explain_stops_and_resumes_without_paying_twice() -> Result<()> {
     let room = project.path().join(".roomia");
     let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
-    project.stdout(".", &["trust"])?;
+    project.trust()?;
     project.stdout(".", &["vault", "init"])?;
     fs::write(
         room.join("room.toml"),

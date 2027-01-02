@@ -152,6 +152,16 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             .get("level")
             .map(|value| serde_json::from_value(value.clone()).context("level must be 1, 2 or 3"))
             .transpose()?,
+        score: args
+            .get("score")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|score| *score <= 10)
+                    .map(|score| score as u8)
+                    .context("score must be an integer from 0 to 10")
+            })
+            .transpose()?,
         menu: args
             .get("menu")
             .map(|_| cx.string("menu").map(str::to_owned))
