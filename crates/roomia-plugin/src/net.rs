@@ -796,6 +796,23 @@ fn network_error(error: io::Error) -> HostError {
     }
 }
 
+/// The parser of what a server sends, for the fuzz target `response`.
+#[cfg(fuzzing)]
+pub fn fuzz_response(mut bytes: &[u8]) {
+    const CAP: usize = 4096;
+    let Ok(mut response) = read_response_head(&mut bytes) else {
+        return;
+    };
+    let framing = match Framing::new("GET", &response) {
+        // `fetch` refuses a longer one before it reads.
+        Ok(Framing::Length(length)) if length > CAP as u64 => return,
+        Ok(framing) => framing,
+        Err(_) => return,
+    };
+    let _ = read_body(&mut bytes, framing, CAP, &mut response.body);
+    assert!(response.body.len() <= CAP);
+}
+
 struct Quota {
     _lock: File,
     path: PathBuf,

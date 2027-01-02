@@ -11,6 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 roomia-plugin = { path = "../crates/roomia-plugin" }
 roomia-plugin-host = { path = "../crates/roomia-plugin-host", default-features = false }
+roomia-plugin-log = { path = "../crates/roomia-plugin-log" }
+serde_json = "1"
 tempfile = "3"
 
 [[bin]]
@@ -30,6 +32,20 @@ bench = false
 [[bin]]
 name = "archive"
 path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
 test = false
 doc = false
 bench = false
