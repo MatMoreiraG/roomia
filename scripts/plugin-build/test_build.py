@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -87,6 +88,20 @@ class Build(unittest.TestCase):
         with self.assertRaisesRegex(build.Failed, "ended with code 101"):
             self.build("", Cargo__lock=None)
 
+    def test_a_dependency_cannot_lead_into_the_network_of_the_machine(self):
+        with socket.create_server(("0.0.0.0", 0)) as inside:
+            port = inside.getsockname()[1]
+            own = subprocess.getoutput("hostname -I").split()[0]
+            for address in ("127.0.0.1", "172.17.0.1", own):
+                for scheme in ("http", "https", "git", "ssh"):
+                    where = f'{scheme}://{address}:{port}/x'
+                    toml = CRATE["Cargo.toml"] + f'[dependencies]\ny = {{ git = "{where}" }}\n'
+                    with self.assertRaisesRegex(build.Failed, "ended with code 101"):
+                        self.build("", Cargo__toml=toml)
+            inside.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                inside.accept()
+
     def test_a_failed_command_is_no_module(self):
         self.refused("ended with code 3", "touch out/plugin.wasm\nexit 3")
         self.refused("ended with code 1$", "exit 125")
@@ -119,6 +134,51 @@ class Build(unittest.TestCase):
                 build.build(source, "0" * 40)
         with self.assertRaisesRegex(build.Refused, "40 hexadecimal"):
             build.build("https://example.org/x", "main")
+
+
+class Proxy(unittest.TestCase):
+    """What Git and Cargo can reach."""
+
+    def ask(self, request):
+        with (
+            build.serving(build.TcpProxy(("127.0.0.1", 0), build.Proxy)) as proxy,
+            socket.create_connection(proxy.server_address, timeout=10) as client,
+        ):
+            client.sendall(request)
+            return client.recv(100)
+
+    def test_only_https_to_public_addresses(self):
+        for address in (
+            *("127.0.0.1", "10.0.0.1", "172.17.0.1", "192.168.0.1", "169.254.169.254"),
+            *("100.64.0.1", "224.0.0.1", "0.0.0.0", "localhost", "2130706433", "127.1"),
+        ):
+            with mock.patch("socket.create_connection", wraps=socket.create_connection) as made:
+                answer = self.ask(f"CONNECT {address}:443 HTTP/1.1\r\n\r\n".encode())
+            self.assertTrue(answer.startswith(b"HTTP/1.1 403"), address)
+            self.assertEqual(made.call_count, 1, address)
+        for request in (
+            b"CONNECT example.org:22 HTTP/1.1\r\n\r\n",
+            b"CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
+            b"GET http://example.org/ HTTP/1.1\r\n\r\n",
+        ):
+            self.assertTrue(self.ask(request).startswith(b"HTTP/1.1 403"), request)
+
+    def test_the_bytes_of_an_allowed_host_pass_both_ways(self):
+        ours, theirs = socket.socketpair()
+        with theirs, mock.patch.object(build, "public_connection", return_value=ours) as made:
+            with (
+                build.serving(build.TcpProxy(("127.0.0.1", 0), build.Proxy)) as proxy,
+                socket.create_connection(proxy.server_address, timeout=10) as client,
+            ):
+                client.sendall(b"CONNECT example.org:443 HTTP/1.1\r\nHost: x\r\n\r\n")
+                self.assertEqual(client.recv(100), b"HTTP/1.1 200 OK\r\n\r\n")
+                client.sendall(b"question")
+                self.assertEqual(theirs.recv(100), b"question")
+                theirs.sendall(b"answer")
+                self.assertEqual(client.recv(100), b"answer")
+                theirs.close()
+                self.assertEqual(client.recv(100), b"")
+        made.assert_called_once_with("example.org")
 
 
 class Command(unittest.TestCase):

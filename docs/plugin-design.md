@@ -829,7 +829,9 @@ Verification of one plugin version:
 1. The author opens a request with the source URL and commit.
 2. The build service (`scripts/plugin-build/build.py`) fetches `commit`, fetches the dependencies
    that `Cargo.lock` names, and runs `build.command` in a container whose image, Rust version and
-   `wasm-tools` are pinned by SHA-256. The command has no network and no privileges. The source is
+   `wasm-tools` are pinned by SHA-256. The command has no network and no privileges. The downloads
+   before it go through a proxy of the script, which connects to port 443 of public addresses only,
+   because the source chooses where they come from. The source is
    always at `/src` and Cargo's folder at `/cargo`, because paths end up in the module.
 3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection. When the service
    itself failed, for example in a download, it says so and nobody is rejected.

@@ -13,24 +13,35 @@ The source is not trusted. The plugin's own command runs in a container without 
 privileges, and gets no file of this machine but a copy of the source. It can still use up the
 disk, so the service runs this on a machine that is thrown away afterwards.
 
+The source also chooses where Git and Cargo download from. They reach public addresses only, so that
+it cannot look at the network behind this machine. A public address of the machine itself counts as
+public: nothing private may listen on its port 443.
+
 The hash proves that this command on this commit gives this module. It does not prove that the
 module holds nothing but the source beside it: a command can copy a file that was built elsewhere.
 
-Needs x86-64 Linux with Python 3.11, Git, and Docker that is not rootless.
+Needs x86-64 Linux with Python 3.11, Git, Docker that is not rootless, and a direct way to the
+internet.
 """
 
 import argparse
+import contextlib
 import functools
 import hashlib
+import ipaddress
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
+import socket
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from pathlib import Path, PurePosixPath
 
@@ -44,6 +55,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 MAX_LOG_BYTES = 1024 * 1024
 GIT_SECONDS = 300
 BUILD_SECONDS = 1800
+CONNECT_SECONDS = 30
 
 
 class Refused(Exception):
@@ -89,9 +101,67 @@ def run(command, seconds, fault=Refused, **options):
         raise fault(f"the command above ended with code {running.returncode}")
 
 
-def git(folder, transport, *args):
+def public_connection(host):
+    """A connection to port 443 of a host on the internet, or None."""
+    # Checked and used in one go, so that the name cannot point elsewhere in between.
+    for *_, (address, port) in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(address)
+        if ip.is_global and not ip.is_multicast:
+            with contextlib.suppress(OSError):
+                return socket.create_connection((address, port), timeout=CONNECT_SECONDS)
+    return None
+
+
+class Proxy(socketserver.BaseRequestHandler):
+    """An HTTPS proxy that leads to public addresses only."""
+
+    def handle(self):
+        with contextlib.suppress(OSError, UnicodeError):
+            self.request.settimeout(GIT_SECONDS)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += (data := self.request.recv(4096))
+                if not data or len(head) > 16384:
+                    return
+            asked = re.match(rb"CONNECT ([A-Za-z0-9.-]{1,253}):443 HTTP/1\.[01]\r\n", head)
+            server = public_connection(asked[1].decode()) if asked else None
+            if server is None:
+                self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            with server:
+                server.settimeout(GIT_SECONDS)
+                self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                other = {self.request: server, server: self.request}
+                while ready := select.select(list(other), [], [], GIT_SECONDS)[0]:
+                    for end in ready:
+                        if not (data := end.recv(65536)):
+                            return
+                        other[end].sendall(data)
+
+
+class TcpProxy(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+
+class UnixProxy(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+@contextlib.contextmanager
+def serving(server):
+    with server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+
+
+def git(folder, transport, proxy, *args):
     """Run Git without this machine's setup, questions, or any transport but one."""
     environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # These would lead past the proxy.
+    environment = {k: v for k, v in environment.items() if not k.lower().endswith("_proxy")}
     environment |= {
         "GIT_ALLOW_PROTOCOL": transport,
         "GIT_ASKPASS": "false",
@@ -100,6 +170,7 @@ def git(folder, transport, *args):
         "GIT_TERMINAL_PROMPT": "0",
     }
     options = ("-c", f"core.hooksPath={os.devnull}", "-c", "fetch.fsckObjects=true")
+    options += ("-c", "http.proxy=http://{}:{}".format(*proxy))
     run(["git", *options, *args], GIT_SECONDS, Failed, cwd=folder, env=environment)
 
 
@@ -149,30 +220,34 @@ def image():
     raise Failed("the container image did not build")
 
 
-def docker(work, *args, network, folder="/"):
+def docker(work, *args, online=False, folder="/"):
     name = f"roomia-plugin-build-{secrets.token_hex(8)}"
+    parts = ("src", "cargo", "proxy") if online else ("src", "cargo")
     environment = {
         "CARGO_HOME": "/cargo",
-        "CARGO_NET_OFFLINE": str(network == "none").lower(),
+        "CARGO_NET_OFFLINE": str(not online).lower(),
         "CARGO_TERM_COLOR": "never",
         "HOME": "/tmp",
         # The source must not choose another toolchain.
         "RUSTUP_TOOLCHAIN": TOOLCHAIN,
         "WASM_TOOLS": "/usr/local/bin/wasm-tools",
     }
+    if online:
+        # Where `relay` listens.
+        environment["CARGO_HTTP_PROXY"] = "http://127.0.0.1:3128"
     command = [
-        *("docker", "run", "--rm", "--init", f"--name={name}", f"--network={network}", PLATFORM),
+        *("docker", "run", "--rm", "--init", f"--name={name}", "--network=none", PLATFORM),
         *("--read-only", "--tmpfs=/tmp:exec,size=1g", "--cap-drop=ALL", "--log-driver=none"),
         *("--security-opt=no-new-privileges", "--pids-limit=1024"),
         *("--memory=4g", "--memory-swap=4g", f"--user={os.getuid()}:{os.getgid()}"),
         # The same paths everywhere: they end up in the module.
-        *(f"--mount=type=bind,src={work / part},dst=/{part}" for part in ("src", "cargo")),
+        *(f"--mount=type=bind,src={work / part},dst=/{part}" for part in parts),
         *(f"--env={key}={value}" for key, value in environment.items()),
         *(f"--workdir={folder}", image(), *args),
     ]
     try:
         # A download can fail for reasons of its own.
-        run(command, BUILD_SECONDS, Refused if network == "none" else Failed)
+        run(command, BUILD_SECONDS, Failed if online else Refused)
     finally:
         # Ending the client does not always end the container.
         subprocess.run(["docker", "kill", name], capture_output=True)
@@ -188,20 +263,24 @@ def build(source, commit, folder=".", transport="https"):
         root = work / "src"
         root.mkdir()
         (work / "cargo").mkdir()
-        git(root, transport, "init", "--quiet")
-        git(root, transport, "fetch", "--quiet", "--depth=1", "--no-tags", source, commit)
-        git(root, transport, "checkout", "--quiet", "--detach", commit)
+        (work / "proxy").mkdir()
+        with serving(TcpProxy(("127.0.0.1", 0), Proxy)) as proxy:
+            own = functools.partial(git, root, transport, proxy.server_address)
+            own("init", "--quiet")
+            own("fetch", "--quiet", "--depth=1", "--no-tags", source, commit)
+            own("checkout", "--quiet", "--detach", commit)
         # It names the URL, which can differ between two builds.
         shutil.rmtree(root / ".git")
         manifest = read_file(root, f"{folder}/manifest.toml", MAX_MANIFEST_BYTES)
         command, output = build_settings(manifest)
         inside = f"/src/{folder}"
         # From another folder, so that no Cargo setup of the source counts while there is network.
-        fetch = ("cargo", "fetch", "--locked", f"--target={TARGET}")
-        docker(work, *fetch, f"--manifest-path={inside}/Cargo.toml", network="bridge")
+        fetch = ("relay", "cargo", "fetch", "--locked", f"--target={TARGET}")
+        with serving(UnixProxy(str(work / "proxy/socket"), Proxy)):
+            docker(work, *fetch, f"--manifest-path={inside}/Cargo.toml", online=True)
         # 125 is Docker's own code for a container that did not start.
         script = 'sh -c "$0"; code=$?; [ $code != 125 ] || code=1; exit $code'
-        docker(work, "sh", "-c", script, command, network="none", folder=inside)
+        docker(work, "sh", "-c", script, command, folder=inside)
         return read_file(root, f"{folder}/{output}", MAX_MODULE_BYTES)
     finally:
         # Python 3.11 cannot delete folders as deep as a source can make them.
