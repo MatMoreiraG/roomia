@@ -1,10 +1,9 @@
 //! Account quotas in the sidebar.
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, time::Instant};
 
 use gpui::{
-    Context, Div, FontFeatures, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px,
-    relative, size,
+    Context, Div, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::{
@@ -23,6 +22,9 @@ use crate::{
     },
     theme::{Color, Theme},
 };
+
+/// The space at each side of a provider flag.
+const FLAG_PX: f32 = 6.0;
 
 /// Vertical spacing and layout for the quota list, following the mockup's height breakpoints.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +116,11 @@ impl Detail {
     }
 }
 
+/// The Quota head's clock tooltip: how old the newest reading is.
+fn freshness_tip(age: i64) -> String {
+    format!("{} · {}", text::updated(&clock(age)), text::age_tooltip())
+}
+
 fn window_detail(window: &QuotaWindow) -> String {
     let mut lines = vec![if window.used_percent.is_some() {
         text::used(&window.label)
@@ -198,7 +205,6 @@ impl RoomiaApp {
     fn quota_head(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
         let running = self.quota_refresh.is_running();
         let enabled = !running && self.shell.selected().is_some();
         let tooltip = if running {
@@ -210,11 +216,11 @@ impl RoomiaApp {
             .id("refresh-quota")
             .flex_none()
             .p(px(4.))
-            .rounded(px(6.5))
+            .rounded(px(theme.radii.button))
             .tooltip(tip(tooltip.into(), theme.clone(), self.fonts.ui.clone()))
             .when(!enabled, |el| disabled(el, theme, false))
             .when(enabled, |el| {
-                pressable(el, theme, 6.5)
+                pressable(el, theme, theme.radii.button)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
             })
             .child(glyph(Glyph::Refresh, 16., 1.7, c.muted));
@@ -222,10 +228,10 @@ impl RoomiaApp {
             .id("open-model-test")
             .flex_none()
             .p(px(4.))
-            .rounded(px(6.5))
+            .rounded(px(theme.radii.button))
             .text_size(px(12.))
             .text_color(hsla(c.muted))
-            .map(|el| pressable(el, theme, 6.5))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(tip(
                 text::test_model_tooltip().into(),
                 theme.clone(),
@@ -276,18 +282,14 @@ impl RoomiaApp {
                 el.child(
                     div()
                         .id("quota-age")
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(s.quota_text.min(11.5)))
-                        .text_color(hsla(c.faint))
+                        .flex_none()
+                        .p(px(4.))
                         .tooltip(tip(
-                            text::age_tooltip().into(),
+                            freshness_tip(age).into(),
                             theme.clone(),
                             self.fonts.ui.clone(),
                         ))
-                        .child(text::updated(&clock(age))),
+                        .child(glyph(Glyph::Clock, 13., 1.7, c.faint)),
                 )
             })
             .child(test)
@@ -330,7 +332,8 @@ impl RoomiaApp {
     /// The UI font with figures of one width.
     fn tabular(&self) -> gpui::Font {
         let mut font = self.fonts.ui.clone();
-        font.features = FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+        font.features =
+            gpui::FontFeatures::new(vec![(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]);
         font
     }
 
@@ -467,7 +470,7 @@ impl RoomiaApp {
                 }
             };
         let title = capitalize(&block.title);
-        let header = div()
+        let identity = div()
             .flex_1()
             .min_w_0()
             .flex()
@@ -494,6 +497,7 @@ impl RoomiaApp {
                     div()
                         .max_w_full()
                         .min_w_0()
+                        .text_size(px(11.5))
                         .text_color(hsla(c.faint))
                         .child(format!("· {plan}")),
                 )
@@ -503,16 +507,21 @@ impl RoomiaApp {
                     div()
                         .max_w_full()
                         .min_w_0()
+                        .text_size(px(11.5))
                         .text_color(hsla(c.muted))
                         .child(credits.clone()),
                 )
-            })
+            });
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(self.quota_mark(&block.account, provider))
+            .child(identity)
             .when_some(reset, |el, reset| {
                 el.child(
                     div()
-                        .ml_auto()
-                        .max_w_full()
-                        .min_w_0()
+                        .flex_none()
                         .font(self.tabular())
                         .text_size(px(11.5))
                         .text_color(hsla(c.faint))
@@ -521,7 +530,8 @@ impl RoomiaApp {
             });
         let detail = Detail::new(self.shell.selected().map(PathBuf::from), block);
         let expanded = self.quota_detail.as_ref() == Some(&detail);
-        pressable(div().id(("quota-account", index)), theme, 5.)
+        pressable(div().id(("quota-account", index)), theme, theme.radii.row)
+            .rounded(px(theme.radii.row))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)),
             )
@@ -531,14 +541,7 @@ impl RoomiaApp {
             .px(px(7.))
             .py(px(density.row_py))
             .line_height(relative(density.row_line_height))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(self.quota_mark(&block.account, provider))
-                    .child(header),
-            )
+            .child(header)
             .child(body)
             .when(expanded, |el| {
                 el.child(self.quota_details(block))
@@ -652,13 +655,14 @@ impl RoomiaApp {
             let line = div().flex().gap(px(density.flags_gap)).child(first);
             lines.push(match flags.next() {
                 Some(second) => line.child(second),
-                None => line.child(div().flex_1()),
+                // The empty half keeps a flag's padding, so a lone flag stays half as wide.
+                None => line.child(div().flex_1().px(px(FLAG_PX))),
             });
         }
         pressable(
             div().id(format!("quota-opencode-{}", detail.account_id)),
             theme,
-            5.,
+            theme.radii.row,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)))
         .flex()
@@ -674,6 +678,7 @@ impl RoomiaApp {
                 .child(self.quota_mark(&program.name, &program.name))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(c.ink))
@@ -681,9 +686,7 @@ impl RoomiaApp {
                 )
                 .child(
                     div()
-                        .ml_auto()
-                        .min_w_0()
-                        .text_right()
+                        .flex_none()
                         .text_size(px(11.))
                         .text_color(hsla(c.muted))
                         .child(text::available_of(available, program.blocks.len())),
@@ -758,7 +761,7 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .px(px(6.))
+            .px(px(FLAG_PX))
             .py(px(density.flag_py))
             .rounded(px(5.))
             .bg(hsla(status.alpha(0.09)))
@@ -775,7 +778,7 @@ impl RoomiaApp {
     }
 }
 
-fn window_name(reading: &QuotaWindow) -> String {
+pub(super) fn window_name(reading: &QuotaWindow) -> String {
     match reading.name.as_str() {
         "5 h" => text::five_hours().to_owned(),
         "Weekly" => text::week().to_owned(),
@@ -793,11 +796,12 @@ fn is_available(status: &QuotaStatus) -> bool {
 
 /// The mockup's colour for a provider's role; a program it does not show keeps the theme's tint.
 fn role_color(theme: &Theme, program: &str) -> Color {
+    let c = &theme.colors;
     match program {
-        "claude" => Color::rgb(0xff9e64),
-        "codex" => Color::rgb(0x73daca),
-        "agy" | "gemini" => Color::rgb(0x7aa2f7),
-        "opencode" => Color::rgb(0xbb9af7),
+        "claude" => c.coral,
+        "codex" => c.teal,
+        "agy" | "gemini" => c.blue,
+        "opencode" => c.purple,
         _ => theme.tint(program),
     }
 }
@@ -996,6 +1000,13 @@ mod tests {
         assert!(detail.contains("Resets "));
         assert!(detail.contains(":12:13"));
         assert!(detail.contains("Read 2m ago · Stale reading"));
+    }
+
+    #[test]
+    fn the_freshness_tooltip_keeps_the_age_and_says_what_it_measures() {
+        let tip = freshness_tip(120);
+        assert!(tip.starts_with(&text::updated(&clock(120))));
+        assert!(tip.ends_with(text::age_tooltip()));
     }
 
     #[test]

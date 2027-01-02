@@ -1,5 +1,7 @@
 use roomia_i18n::t;
 
+use crate::state::memory::thousands;
+
 pub fn title() -> &'static str {
     t("memory.title", "Memory")
 }
@@ -90,11 +92,62 @@ pub fn day_pages() -> &'static str {
 pub fn agent_pages() -> &'static str {
     t("memory.agent_pages", "Agent pages")
 }
+pub fn page_count(count: usize) -> String {
+    match count {
+        1 => t("memory.page_count_one", "1 page").to_owned(),
+        _ => t("memory.page_count", "{count} pages").replace("{count}", &thousands(count as u64)),
+    }
+}
 pub fn empty_notes() -> &'static str {
     t("memory.empty_notes", "Empty notes")
 }
-pub fn outdated_notes() -> &'static str {
-    t("memory.outdated_notes", "Written notes to update")
+pub fn code_changed_notes() -> &'static str {
+    t("memory.code_changed_notes", "Notes whose code changed")
+}
+pub fn note_count(count: usize) -> String {
+    match count {
+        1 => t("memory.note_count_one", "1 note").to_owned(),
+        _ => t("memory.note_count", "{count} notes").replace("{count}", &thousands(count as u64)),
+    }
+}
+pub fn how_many() -> &'static str {
+    t("memory.how_many", "How many")
+}
+pub fn count_all(count: usize) -> String {
+    t("memory.count_all", "All {count}").replace("{count}", &thousands(count as u64))
+}
+pub fn count_oldest(count: usize) -> String {
+    t("memory.count_oldest", "The {count} oldest").replace("{count}", &thousands(count as u64))
+}
+pub fn count_none() -> &'static str {
+    t("memory.count_none", "None")
+}
+pub fn written_by() -> &'static str {
+    t("memory.written_by", "Written by")
+}
+pub fn checked_by() -> &'static str {
+    t("memory.checked_by", "Checked by")
+}
+pub fn choose_checker() -> &'static str {
+    t("memory.choose_checker", "Choose who checks")
+}
+pub fn about_tokens(tokens: &str) -> String {
+    t("memory.about_tokens", "About {tokens} tokens").replace("{tokens}", tokens)
+}
+pub fn about_tokens_over_budget(tokens: &str, left: &str) -> String {
+    t(
+        "memory.about_tokens_over_budget",
+        "About {tokens} tokens, over today's budget ({left} left)",
+    )
+    .replace("{tokens}", tokens)
+    .replace("{left}", left)
+}
+pub fn no_budget_for_a_note(left: &str) -> String {
+    t(
+        "memory.no_budget_for_a_note",
+        "Today's token budget has no room for a note ({left} left).",
+    )
+    .replace("{left}", left)
 }
 pub fn never_checked() -> &'static str {
     t("memory.never_checked", "Never checked")
@@ -110,6 +163,12 @@ pub fn free() -> &'static str {
 }
 pub fn start_rebuild() -> &'static str {
     t("memory.start_rebuild", "Rebuild")
+}
+pub fn rebuilding_summaries() -> &'static str {
+    t("memory.rebuilding_summaries", "Rebuilding summary pages…")
+}
+pub fn nothing_to_rebuild() -> &'static str {
+    t("memory.nothing_to_rebuild", "Nothing to rebuild")
 }
 pub fn start_writing() -> &'static str {
     t("memory.start_writing", "Start writing")
@@ -149,42 +208,11 @@ pub fn nothing_to_refresh() -> &'static str {
 pub fn cancel() -> &'static str {
     t("memory.cancel", "Cancel")
 }
-pub fn refresh_estimate(tokens: &str, calls: &str) -> String {
-    t(
-        "memory.refresh_estimate",
-        "Estimated: {tokens} tokens in {calls} calls",
-    )
-    .replace("{tokens}", tokens)
-    .replace("{calls}", calls)
-}
-pub fn refresh_estimate_over_budget(tokens: &str, calls: &str) -> String {
-    t(
-        "memory.refresh_estimate_over_budget",
-        "Estimated: {tokens} tokens in {calls} calls, over today's budget",
-    )
-    .replace("{tokens}", tokens)
-    .replace("{calls}", calls)
-}
 pub fn no_vault_route_agent() -> &'static str {
     t(
         "memory.no_vault_route_agent",
         "No agent lists routes = [\"vault\"] in routing.toml",
     )
-}
-pub fn how_many_refresh() -> &'static str {
-    t(
-        "memory.how_many_refresh",
-        "How many (changed code first, then the oldest):",
-    )
-}
-pub fn today_budget(spent: &str, limit: &str, left: &str) -> String {
-    t(
-        "memory.today_budget",
-        "Today: {spent} of {limit} tokens used, {left} left after this",
-    )
-    .replace("{spent}", spent)
-    .replace("{limit}", limit)
-    .replace("{left}", left)
 }
 pub fn all() -> &'static str {
     t("memory.all", "All")
@@ -227,38 +255,8 @@ pub fn agent_leader_suffix() -> &'static str {
 pub fn model_cli_default() -> &'static str {
     t("memory.model_cli_default", "CLI default")
 }
-pub fn writer() -> &'static str {
-    t("memory.writer", "Written by:")
-}
 pub fn writer_routed() -> &'static str {
     t("memory.writer_routed", "Automatic")
-}
-pub fn model_needs_writer() -> &'static str {
-    t(
-        "memory.model_needs_writer",
-        "Model: CLI default. Pick a writer to choose one.",
-    )
-}
-pub fn review_estimate(notes: &str, calls: &str, tokens: &str) -> String {
-    t(
-        "memory.review_estimate",
-        "Estimated: {notes} notes in {calls} calls, {tokens} tokens",
-    )
-    .replace("{notes}", notes)
-    .replace("{calls}", calls)
-    .replace("{tokens}", tokens)
-}
-pub fn review_estimate_over_budget(notes: &str, calls: &str, tokens: &str) -> String {
-    t(
-        "memory.review_estimate_over_budget",
-        "Estimated: {notes} notes in {calls} calls, {tokens} tokens, over today's budget",
-    )
-    .replace("{notes}", notes)
-    .replace("{calls}", calls)
-    .replace("{tokens}", tokens)
-}
-pub fn reviewer() -> &'static str {
-    t("memory.reviewer", "Checked by:")
 }
 pub fn no_reviewer_agent() -> &'static str {
     t(

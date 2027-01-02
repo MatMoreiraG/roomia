@@ -64,11 +64,11 @@ pub mod text {
             ),
             ModelPermission::Ask => t(
                 "settings.models.mark_help.ask",
-                "Requires a written reason from the leader before starting; no approval prompt.",
+                "Asks for your approval before starting. No answer stops the call.",
             ),
             ModelPermission::Direct => t(
                 "settings.models.mark_help.direct",
-                "Runs right away without a written reason.",
+                "Allows the call without a model approval prompt.",
             ),
         }
     }

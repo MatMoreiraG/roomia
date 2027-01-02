@@ -686,6 +686,11 @@ impl MemoryTab {
             .insert(&request.path, result.map(Arc::new), capacity);
     }
 
+    pub fn release_bodies(&mut self) {
+        // Preserve in-flight loads so the next render cannot duplicate them.
+        self.bodies.get_mut().retain(|_, _| false);
+    }
+
     /// Bodies held now, and their bytes (tests, reports and the memory log).
     pub fn body_cache_stats(&self) -> (usize, usize) {
         let bodies = self.bodies.borrow();

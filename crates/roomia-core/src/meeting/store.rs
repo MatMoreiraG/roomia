@@ -2,19 +2,22 @@
 //! damaged file.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use roomia_i18n::t;
 use roomia_platform::fs::FileLock as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::{Meeting, Setup, Status};
 use crate::{
-    room::{atomic_write, warn_corrupt},
+    jobs::Jobs,
+    room::{Room, atomic_write, warn_corrupt},
     state::{UnlockOnDrop, digest},
 };
 
@@ -81,7 +84,7 @@ impl Meeting {
         now: DateTime<Utc>,
         change: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<(Self, R)> {
-        let _lock = lock(room)?;
+        let meeting_lock = lock(room)?;
         let (mut meeting, original) = read(room, id)?;
         let previous = meeting.status;
         let result = change(&mut meeting)?;
@@ -95,7 +98,39 @@ impl Meeting {
             atomic_write(&path.with_file_name(copy), &original)?;
         }
         atomic_write(&path, &serde_json::to_vec_pretty(&meeting)?)?;
+        // Guest edit submission locks jobs before meetings. Release this lock before
+        // touching jobs, and only close conversations after the conclusion is durable.
+        drop(meeting_lock);
+        if previous == Status::Running
+            && meeting.status != Status::Running
+            && let Err(error) = meeting.release_guests(room)
+        {
+            eprintln!(
+                "roomia: {}: {error:#}",
+                t(
+                    "meeting.guest_release_failed",
+                    "Could not end all guest conversations for meeting {id}"
+                )
+                .replace("{id}", id)
+            );
+        }
         Ok((meeting, result))
+    }
+
+    fn release_guests(&self, room: &Path) -> Result<()> {
+        let ids: BTreeSet<_> = self.guest_jobs().map(|(_, id)| id).collect();
+        if ids.is_empty() || !room.join("jobs").try_exists()? {
+            return Ok(());
+        }
+        let jobs = Jobs::new(&Room::open(room)?);
+        let mut failures = Vec::new();
+        for id in ids {
+            if let Err(error) = jobs.end_guest_conversation(id) {
+                failures.push(format!("{id}: {error:#}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join(", "));
+        Ok(())
     }
 
     /// Every meeting of the room. A room without meetings lists none.
@@ -154,6 +189,7 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     meeting.leader = field(&mut object, "leader", &mut damage).unwrap_or_default();
     meeting.setup = setup(&mut object, &mut damage);
     meeting.round = field(&mut object, "round", &mut damage).unwrap_or_default();
+    meeting.replies = field(&mut object, "replies", &mut damage).unwrap_or_default();
     meeting.incomplete = field(&mut object, "incomplete", &mut damage).unwrap_or_default();
     meeting.running_since = field(&mut object, "running_since", &mut damage).unwrap_or_default();
     meeting.ran_seconds = field(&mut object, "ran_seconds", &mut damage).unwrap_or_default();
@@ -162,6 +198,7 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     meeting.event_sequence = field(&mut object, "event_sequence", &mut damage).unwrap_or_default();
     meeting.recover_events(&mut damage);
     meeting.turns = items(&mut object, "turns", &mut damage);
+    meeting.edits = items(&mut object, "edits", &mut damage);
     meeting.minutes = field(&mut object, "minutes", &mut damage).unwrap_or_default();
     meeting.plan = field(&mut object, "plan", &mut damage).unwrap_or_default();
     let version = field(&mut object, "plan_version", &mut damage).unwrap_or_default();
@@ -185,6 +222,19 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
             }
         }
     };
+    // A missing field is compatible with older records. An unreadable
+    // budget must never turn a running meeting into an unlimited one.
+    if meeting.status == Status::Running
+        && damage.iter().any(|note| {
+            ["limits:", "setup:", "replies:"]
+                .iter()
+                .any(|budget| note.starts_with(budget))
+        })
+    {
+        meeting.status = Status::Concluded;
+        meeting.incomplete = true;
+        meeting.running_since = None;
+    }
     meeting.damage = damage;
     Ok(meeting)
 }
@@ -230,4 +280,25 @@ fn setup(object: &mut Map<String, Value>, damage: &mut Vec<String>) -> Setup {
         guests: items(&mut object, "guests", damage),
         limits: field(&mut object, "limits", damage).unwrap_or_default(),
     }
+}
+
+#[test]
+fn unreadable_limits_stop_a_running_meeting() -> Result<()> {
+    let mut saved =
+        serde_json::json!({"status":"running", "round":1, "running_since":Utc::now(), "setup":{}});
+    assert_eq!(
+        parse("m", &serde_json::to_vec(&saved)?)?.status,
+        Status::Running
+    );
+    saved["setup"]["limits"] = serde_json::json!({"minutes":"bad"});
+    let meeting = parse("m", &serde_json::to_vec(&saved)?)?;
+    assert_eq!(meeting.status, Status::Concluded);
+    assert!(meeting.incomplete && meeting.running_since.is_none());
+    assert!(
+        meeting
+            .damage
+            .iter()
+            .any(|note| note.starts_with("limits:"))
+    );
+    Ok(())
 }

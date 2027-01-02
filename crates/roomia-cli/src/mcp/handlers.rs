@@ -210,30 +210,6 @@ pub(super) fn tool_quota(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Val
     Ok(reply)
 }
 
-pub(super) fn tool_profile_change(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
-    let (room, args, connection) = (cx.room, cx.args, cx.connection);
-    ensure!(
-        env::var_os("ROOMIA_ROLE").is_none(),
-        "only the room's leader may change a room setting"
-    );
-    let by = connection.client().map_or_else(
-        || "leader".to_owned(),
-        |client| format!("leader ({client})"),
-    );
-    let value = args.get("value").context("value is required")?;
-    let change = roomia_core::profile::leader::change(
-        room.path(),
-        cx.string("setting")?,
-        roomia_core::profile::leader::value_from_json(value)?,
-        cx.string("reason")?,
-        &by,
-    )?;
-    Ok(json!({
-        "changed": change,
-        "log": room.path().join(roomia_core::profile::leader::LOG),
-    }))
-}
-
 pub(super) fn tool_session_note(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
     let (room, args) = (cx.room, cx.args);
     ensure!(

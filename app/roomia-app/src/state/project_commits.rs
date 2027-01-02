@@ -354,6 +354,9 @@ pub struct ProjectCommitsState {
     unpublished_shas: Option<HashSet<String>>,
 
     selected_sha: Option<String>,
+    /// The user activated the selected commit, so its detail is on screen. Never set without a
+    /// selection.
+    detail_open: bool,
     selected_file: Option<PathBuf>,
     detail: DetailState,
     detail_gen: u64,
@@ -379,6 +382,7 @@ impl ProjectCommitsState {
             list_gen: 0,
             unpublished_shas: None,
             selected_sha: None,
+            detail_open: false,
             selected_file: None,
             detail: DetailState::Idle,
             detail_gen: 0,
@@ -450,6 +454,11 @@ impl ProjectCommitsState {
         self.selected_index().and_then(|idx| self.commits.get(idx))
     }
 
+    /// True once the selected commit was activated and until the selection is cleared.
+    pub fn detail_open(&self) -> bool {
+        self.detail_open
+    }
+
     pub fn selected_file(&self) -> Option<&PathBuf> {
         self.selected_file.as_ref()
     }
@@ -491,6 +500,7 @@ impl ProjectCommitsState {
         self.list_gen = self.list_gen.wrapping_add(1);
         self.unpublished_shas = None;
         self.selected_sha = None;
+        self.detail_open = false;
         self.selected_file = None;
         self.detail = DetailState::Idle;
         self.detail_gen = self.detail_gen.wrapping_add(1);
@@ -651,12 +661,6 @@ impl ProjectCommitsState {
                 });
             }
             self.recompute_publish_markers();
-            if self.selected_sha.is_none()
-                && let Some(first) = self.commits.first()
-            {
-                let sha = first.sha().to_owned();
-                self.set_selected_sha_inner(Some(sha));
-            }
         }
         true
     }
@@ -781,6 +785,23 @@ impl ProjectCommitsState {
         self.select_index(prev)
     }
 
+    /// Selects the commit at `index` and opens its detail. Returns whether anything changed.
+    pub fn activate_index(&mut self, index: usize) -> bool {
+        if index >= self.commits.len() {
+            return false;
+        }
+        let selected = self.select_index(index);
+        let opened = !self.detail_open;
+        self.detail_open = true;
+        selected || opened
+    }
+
+    /// Opens the detail of the selected commit, if there is one.
+    pub fn activate_selected(&mut self) -> bool {
+        self.selected_index()
+            .is_some_and(|index| self.activate_index(index))
+    }
+
     pub fn clear_selection(&mut self) -> bool {
         self.set_selected_sha_inner(None)
     }
@@ -790,6 +811,7 @@ impl ProjectCommitsState {
             return false;
         }
         self.selected_sha = sha;
+        self.detail_open &= self.selected_sha.is_some();
         self.selected_file = None;
         self.detail = DetailState::Idle;
         self.detail_gen = self.detail_gen.wrapping_add(1);
@@ -802,8 +824,7 @@ impl ProjectCommitsState {
         {
             return;
         }
-        let fallback = self.commits.first().map(|row| row.sha().to_owned());
-        self.set_selected_sha_inner(fallback);
+        self.set_selected_sha_inner(None);
     }
 
     // ---- selected commit detail ----
@@ -983,7 +1004,7 @@ mod tests {
         assert!(state.apply_page(req1.generation, Ok(page(vec![c1, c2.clone()], 0, 2, true))));
         assert_eq!(state.commits().len(), 2);
         assert!(state.has_more());
-        assert_eq!(state.selected_sha(), Some("1111111aaa"));
+        assert_eq!(state.selected_sha(), None);
 
         let req2 = state.begin_load_more().expect("next page request");
         assert_eq!(req2.generation, req1.generation);
@@ -1013,7 +1034,7 @@ mod tests {
             ))
         ));
         assert_eq!(state.commits().len(), 1);
-        assert_eq!(state.selected_sha(), Some("4444444ddd"));
+        assert_eq!(state.selected_sha(), None);
     }
 
     #[test]
@@ -1054,7 +1075,12 @@ mod tests {
             summary("d444444", "Four", vec![]),
         ];
         state.apply_page(req.generation, Ok(page(commits, 0, 10, false)));
-        assert_eq!(state.selected_index(), Some(0));
+        assert_eq!(state.selected_index(), None);
+
+        // The first move selects the top row; moving alone never opens the detail.
+        assert!(state.select_next());
+        assert_eq!(state.selected_sha(), Some("a111111"));
+        assert!(!state.detail_open());
 
         assert!(state.select_next());
         assert_eq!(state.selected_sha(), Some("b222222"));
@@ -1087,7 +1113,9 @@ mod tests {
         assert_eq!(state.selected_sha(), Some("c333333"));
         assert_eq!(state.selected_index(), Some(1));
 
-        // Refresh where the selected commit disappears falls back to index 0.
+        // Refresh where the selected commit disappears clears the selection and closes the detail.
+        assert!(state.activate_selected());
+        assert!(state.detail_open());
         let req = state.begin_refresh();
         state.apply_page(
             req.generation,
@@ -1098,7 +1126,37 @@ mod tests {
                 false,
             )),
         );
-        assert_eq!(state.selected_sha(), Some("f666666"));
+        assert_eq!(state.selected_sha(), None);
+        assert!(!state.detail_open());
+    }
+
+    #[test]
+    fn detail_opens_only_on_activation_and_closes_with_the_selection() {
+        let mut state = ProjectCommitsState::new(10);
+        assert!(!state.activate_selected());
+        let req = state.begin_refresh();
+        let commits = vec![
+            summary("a111111", "One", vec![]),
+            summary("b222222", "Two", vec![]),
+        ];
+        state.apply_page(req.generation, Ok(page(commits, 0, 10, false)));
+        assert!(!state.detail_open());
+        assert!(!state.activate_selected());
+        assert!(!state.activate_index(2));
+
+        assert!(state.activate_index(1));
+        assert!(state.detail_open());
+        assert_eq!(state.selected_sha(), Some("b222222"));
+        assert!(!state.activate_index(1));
+
+        // An open detail follows the selection.
+        assert!(state.select_prev());
+        assert!(state.detail_open());
+
+        assert!(state.clear_selection());
+        assert!(!state.detail_open());
+        assert!(state.select_first());
+        assert!(!state.detail_open());
     }
 
     #[test]
@@ -1111,6 +1169,8 @@ mod tests {
             req.generation,
             Ok(page(vec![c1.clone(), c2.clone()], 0, 10, false)),
         );
+        assert!(state.begin_load_detail().is_none());
+        assert!(state.activate_index(0));
 
         let d1 = state.begin_load_detail().unwrap();
         assert_eq!(d1.sha, "a111111");

@@ -234,6 +234,13 @@ impl Package {
             }
             return Err(error);
         }
+        // The new version is installed, so a failure here is only a warning.
+        if let Err(error) = prune_versions(paths, &id_dir) {
+            eprintln!(
+                "could not delete old versions of {}: {error:#}",
+                self.manifest.id
+            );
+        }
         self.remember(paths);
         Ok(destination)
     }

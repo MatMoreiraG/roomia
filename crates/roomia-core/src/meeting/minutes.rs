@@ -232,7 +232,7 @@ impl Meeting {
             EventKind::Decision { speaker, text } => {
                 item(&format!("Decision by {}", self.name(*speaker)), text)
             }
-            EventKind::Usage { .. } => return None,
+            EventKind::Pass { .. } | EventKind::Usage { .. } => return None,
         })
     }
 

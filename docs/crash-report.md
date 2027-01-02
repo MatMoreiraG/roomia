@@ -19,6 +19,8 @@ prints one (the newest without a name).
 | `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, free disk space of the crash folder's volume (`disk_free_kib`), load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
+Library warnings and errors (the `log` crate, GPU ones included) go to stderr too: at most 20 a minute, each cut at 2 KiB.
+
 For the four stop signals (SIGTERM, SIGHUP, SIGINT and SIGQUIT) the handler restores the
 default action and raises the signal again, so the exit status is what the sender expects.
 
@@ -37,6 +39,12 @@ default action and raises the signal again, so the exit status is what the sende
 processes show. The parent only copies stderr through and waits; it records the end even after
 SIGKILL, then exits with the child's code (128 + the signal for a signal). It passes SIGHUP and
 SIGTERM on to the child and ignores SIGINT and SIGQUIT, which a terminal sends to both.
+
+When the child panics or dies with SIGABRT, SIGBUS, SIGKILL or SIGSEGV, and the kernel logged an
+NVIDIA out-of-memory (`NVRM` with `NV_ERR_NO_MEMORY` or `Out of memory`) during its last 60 s,
+the parent starts it once more with `render.gpu` taken as `integrated` for that run only. The
+settings file is not changed, and `app.log` names the kernel line. There is no restart when
+`journalctl -k` cannot be read.
 
 It records nothing when it dies with the child (a session or cgroup teardown that kills both, a
 power loss); the `-stale.md` report still covers that. Killing only the parent with SIGKILL
@@ -86,6 +94,7 @@ The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
 - Load average: <1, 5, 15 min>
 - RSS: <KiB>
 - Memory available: <KiB>
+- Realtime CPU limit: <RLIMIT_RTTIME soft and hard, and the inherited soft when roomia raised it>
 
 ## Backtrace
 <forced backtrace>
@@ -99,6 +108,10 @@ The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
 The `-stale.md` file has:
 
 - When found, and the old run's pid, start time and version.
+- The old run's realtime CPU limit (`RLIMIT_RTTIME`). On Linux a soft limit of 0 gets a process
+  killed as soon as one of its threads runs with realtime scheduling; the app and the `roomia`
+  commands raise a limit under 10 ms when the hard limit allows, and warn to install rtkit when
+  it does not. `roomia doctor` shows it too.
 - The last heartbeat, and whether the machine booted again since that run.
 - The old run's exit report path when it exists.
 - How it ended and the end report path, when the waiting parent wrote one.

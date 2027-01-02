@@ -12,7 +12,11 @@ pub(super) enum MenuStep {
 
 /// Whether the call gets a menu, picks from one, or runs. Only a leader's call that names no
 /// model gets one; a call that names a job to continue or start from keeps that job's model.
-pub(super) fn menu_step(cx: &CallContext, name: &str, options: &Options<'_>) -> Result<MenuStep> {
+pub(super) fn menu_step(
+    cx: &CallContext,
+    name: &str,
+    options: &mut Options<'_>,
+) -> Result<MenuStep> {
     let Some(ask) = &options.leader else {
         return Ok(MenuStep::Run);
     };
@@ -39,7 +43,14 @@ pub(super) fn menu_step(cx: &CallContext, name: &str, options: &Options<'_>) -> 
     let scope = menu_scope(cx, options);
     let step = menu::with_menus(|menus| menu::step(ask, &scope, name, menus, Utc::now()))?;
     let why = match step {
-        menu::Step::Start { kind, row } => return Ok(MenuStep::Start(kind, row)),
+        menu::Step::Start {
+            kind,
+            row,
+            estimate,
+        } => {
+            options.estimate = estimate;
+            return Ok(MenuStep::Start(kind, row));
+        }
         menu::Step::Page { id, menu } => {
             let page = ask.page.unwrap_or(1);
             return Ok(MenuStep::Reply(menu.reply(&id, page, None, options.mcp)));
@@ -63,11 +74,26 @@ fn menu_scope(cx: &CallContext, options: &Options<'_>) -> menu::Scope {
         task: cx.task.trim().to_owned(),
         role: options.role.clone(),
         access: options.access.clone(),
+        estimate: options.estimate,
+    }
+}
+
+/// Refresh stale account readings once per login. Provider-specific meters are
+/// read separately by quota_for_call when the model is known.
+pub(super) fn refresh_call_quotas(room: &Room, settings: &Settings, instances: &[Instance]) {
+    let workspace = room.workspace();
+    if let Err(error) = refresh_quotas(room.path(), &workspace, settings, instances) {
+        eprintln!("warning: quota refresh failed: {error:#}");
+    }
+    for line in refresh_accounts(room.path(), &workspace, settings, instances, false, false) {
+        if line.contains("not refreshed:") {
+            eprintln!("warning: {line}");
+        }
     }
 }
 
 /// Build the menu for the named agent, or for every one that could take an auto call. `None`
-/// when only agents that take no model are left, so there is nothing to choose.
+/// only for an explicit call to an agent that takes no model.
 pub(super) fn new_menu(
     cx: &CallContext,
     name: &str,
@@ -101,9 +127,15 @@ pub(super) fn new_menu(
         vec![instance]
     };
     let (instances, fixed): (Vec<_>, Vec<_>) = instances.into_iter().partition(takes_model);
-    if instances.is_empty() {
+    if instances.is_empty() && !cx.auto {
         return Ok(None);
     }
+    let mode = if options.dry_run {
+        roomia_core::view::Mode::ReadOnly
+    } else {
+        refresh_call_quotas(room, settings, &instances);
+        roomia_core::view::Mode::Refresh
+    };
     let accounts: Vec<(Instance, Effort)> = instances
         .into_iter()
         .map(|instance| {
@@ -125,6 +157,9 @@ pub(super) fn new_menu(
             .map_or(&fallback, |file| file.settings()),
         file: cx.settings_file.as_ref(),
         allow_unknown_model: options.allow_unknown_model,
+        mode,
+        strict: cx.strict,
+        estimate: options.estimate,
     };
     let no_model = fixed
         .iter()

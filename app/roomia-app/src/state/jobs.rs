@@ -12,7 +12,8 @@ use std::{
 
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
-    jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
+    admission::MEMORY_WAIT,
+    jobs::{BulkReview, Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
     vault::explain_reply::display_report,
     vault::garden::{BATCH_REASON_PREFIX, PENDING_REVIEW_REASON_PREFIX, REVIEW_REASON_PREFIX},
@@ -90,6 +91,9 @@ mod words {
     }
     pub fn status_queued() -> &'static str {
         t("room_state.queued", "queued")
+    }
+    pub fn waiting_for_memory() -> &'static str {
+        t("jobs_state.waiting_for_memory", "waiting for memory")
     }
     pub fn status_handoff() -> &'static str {
         t("room_state.handoff", "handoff")
@@ -330,8 +334,11 @@ pub struct DiffDoc {
     lines: Vec<(Range<usize>, LineKind)>,
     /// The longest line's position, which sets the width the list scrolls sideways.
     pub longest: usize,
-    /// The changes of a waiting job that can be kept or dropped (#170); none for another job.
+    /// The changes that can be picked one by one (#170): those an approval of a waiting job can
+    /// leave out, or with `landed` those a revert can take back.
     pub units: Vec<Unit>,
+    /// `units` are changes of a landed job.
+    pub landed: bool,
 }
 
 impl DiffDoc {
@@ -339,6 +346,12 @@ impl DiffDoc {
     pub fn with_units(mut self, units: Vec<Unit>) -> Self {
         self.units = units;
         self
+    }
+
+    /// This diff of a landed job with the changes of it that can be reverted.
+    pub fn with_landed_units(mut self, units: Vec<Unit>) -> Self {
+        self.landed = true;
+        self.with_units(units)
     }
 
     /// The change line `ix` belongs to.
@@ -360,8 +373,12 @@ impl DiffDoc {
             .map_or("", |(range, _)| &self.text[range.clone()])
     }
 
-    /// The file and line a note on line `ix` names, without the note's text.
+    /// The file and line a note on line `ix` names, without the note's text. A landed job takes
+    /// no notes: nothing is sent back.
     pub fn place(&self, ix: usize) -> Option<LineNote> {
+        if self.landed {
+            return None;
+        }
         let anchor = line_anchor(|line| self.raw(line), ix)?;
         let span = self
             .unit_at(ix)?
@@ -410,6 +427,7 @@ impl DiffDoc {
             lines,
             longest,
             units: Vec::new(),
+            landed: false,
         }
     }
 
@@ -436,11 +454,14 @@ impl DiffDoc {
     }
 }
 
-/// What the user picked on one commit of one job's diff: the changes to drop and the notes on
-/// its lines. It outlives the diff view, so closing it loses nothing.
+/// What the user picked on one commit of one job's diff: the changes to drop, or of a landed
+/// job to revert, and the notes on its lines. It outlives the diff view, so closing it loses
+/// nothing.
 #[derive(Debug, Default)]
 pub struct Marks {
     commit: String,
+    /// Picked on the diff of the landed job.
+    landed: bool,
     dropped: BTreeSet<usize>,
     /// How many changes the diff has.
     units: usize,
@@ -455,6 +476,7 @@ impl Marks {
     fn of(doc: &DiffDoc) -> Self {
         Self {
             commit: doc.commit.clone(),
+            landed: doc.landed,
             units: doc.units.len(),
             ..Self::default()
         }
@@ -467,6 +489,16 @@ impl Marks {
 
     pub fn is_dropped(&self, unit: usize) -> bool {
         self.dropped.contains(&unit)
+    }
+
+    /// The ids of the changes to revert. What was dropped while the job waited for review is
+    /// not a choice to revert it.
+    pub fn to_revert(&self) -> Vec<usize> {
+        if self.landed {
+            self.dropped()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Nothing would land, so only a rejection makes sense.
@@ -684,8 +716,17 @@ impl JobRow {
     }
 
     /// What the row shows as the job's state: `provisional`, with the phase text of a merging
-    /// job; `landed`; else the phase text of a merging job or the status's word.
+    /// job; `landed`; else the phase text of a merging job or the status's word. A queued job
+    /// that waits for memory says so.
     pub fn state_text(&self) -> Cow<'_, str> {
+        let waits_for_memory = self.status == Status::Queued
+            && self
+                .phase
+                .as_deref()
+                .is_some_and(|phase| phase.starts_with(MEMORY_WAIT));
+        if waits_for_memory {
+            return words::waiting_for_memory().into();
+        }
         let merge_phase = self
             .phase
             .as_deref()
@@ -1112,7 +1153,7 @@ impl Cost {
 }
 
 /// `950`, `12.3k`, `1.2M`.
-fn tokens(count: u64) -> String {
+pub fn tokens(count: u64) -> String {
     match count {
         0..1_000 => count.to_string(),
         1_000..1_000_000 => format!("{:.1}k", count as f64 / 1e3),
@@ -1435,6 +1476,122 @@ pub enum Loaded {
     Failed(String),
 }
 
+/// The `jobs.review_overdue_minutes` setting as a duration.
+pub fn overdue_after(minutes: u64) -> chrono::Duration {
+    // A year, which is past any value the settings page takes.
+    chrono::Duration::minutes(minutes.min(525_600) as i64)
+}
+
+/// How a "Review all with AI" run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkOutcome {
+    pub reviewed: usize,
+    pub failed: usize,
+    /// Why the first failed job got no verdict.
+    pub why: Option<String>,
+}
+
+/// "Review all with AI" (#255): the reviewer picked and what it would read, shown before
+/// anything runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BulkRun {
+    #[default]
+    Idle,
+    Choosing {
+        agents: Vec<String>,
+        /// `None`: the automatic reviewer's choice.
+        agent: Option<String>,
+        /// `None` while the jobs are counted.
+        plan: Option<Result<BulkReview, String>>,
+    },
+    Running {
+        count: usize,
+    },
+}
+
+impl BulkRun {
+    /// A click on the button. Returns whether the jobs need counting.
+    pub fn open(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::Choosing {
+            agents: Vec::new(),
+            agent: None,
+            plan: None,
+        };
+        true
+    }
+
+    /// Picks the reviewer. Returns whether the jobs need counting again: which of them it may
+    /// read depends on who it is.
+    pub fn pick(&mut self, picked: Option<String>) -> bool {
+        match self {
+            Self::Choosing { agent, plan, .. } if *agent != picked => {
+                *agent = picked;
+                *plan = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The count for the reviewer `picked`; one for a reviewer no longer picked is dropped.
+    pub fn planned(
+        &mut self,
+        picked: Option<&str>,
+        result: Result<(Vec<String>, BulkReview), String>,
+    ) -> bool {
+        let Self::Choosing {
+            agents,
+            agent,
+            plan,
+        } = self
+        else {
+            return false;
+        };
+        if agent.as_deref() != picked {
+            return false;
+        }
+        *plan = Some(result.map(|(offered, counted)| {
+            *agents = offered;
+            counted
+        }));
+        true
+    }
+
+    /// A click on Start: the reviewer and the counted jobs, or `None` with nothing to read.
+    pub fn start(&mut self) -> Option<(Option<String>, Vec<String>)> {
+        let Self::Choosing {
+            agent,
+            plan: Some(Ok(plan)),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if plan.jobs.is_empty() {
+            return None;
+        }
+        let run = (agent.take(), std::mem::take(&mut plan.jobs));
+        *self = Self::Running { count: run.1.len() };
+        Some(run)
+    }
+
+    /// Closes the choice. A run goes on.
+    pub fn close(&mut self) {
+        if matches!(self, Self::Choosing { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if matches!(self, Self::Running { .. }) {
+            *self = Self::Idle;
+        }
+    }
+}
+
 /// History rows of the selected room, the open panel and every detail loaded so far.
 #[derive(Debug, Default)]
 pub struct JobsTab {
@@ -1445,6 +1602,9 @@ pub struct JobsTab {
     /// A cancel (Jobs panel or chair X), a chair dismiss or a review command in progress, by
     /// job id.
     pub running: Option<String>,
+    pub bulk: BulkRun,
+    /// The overdue jobs are being sent to the leader.
+    pub asking_overdue: bool,
     command_error: Option<(String, String, Instant)>,
     /// The job whose diff covers the list, with what was read of it.
     diff: Option<(String, DiffLoad)>,
@@ -1464,14 +1624,30 @@ pub struct JobsTab {
 }
 
 impl JobsTab {
-    /// Forgets everything when another room is shown.
+    /// Forgets everything when another room is shown, but not a bulk review in progress, which
+    /// keeps another one from starting.
     pub fn show_room(&mut self, room: &Path) {
         if self.room.as_deref() != Some(room) {
+            let mut bulk = std::mem::take(&mut self.bulk);
+            bulk.close();
             *self = Self {
                 room: Some(room.to_owned()),
+                bulk,
                 ..Self::default()
             };
         }
+    }
+
+    /// How many jobs have gone unreviewed for `after` and were not sent to the leader.
+    pub fn overdue(&self, after: chrono::Duration, now: DateTime<Utc>) -> usize {
+        self.row_list()
+            .iter()
+            .filter(|row| {
+                row.review
+                    .as_ref()
+                    .is_some_and(|review| review.overdue(after, now))
+            })
+            .count()
     }
 
     /// Loaded job details kept, for the memory log.
@@ -1642,7 +1818,11 @@ impl JobsTab {
                 self.shown.insert(id.to_owned(), shown);
                 // What was picked names lines and changes of one commit only.
                 let marks = self.marks.entry(id.to_owned()).or_default();
-                if marks.commit != doc.commit || marks.units != doc.units.len() {
+                // A job can land the very commit it waited with: the picks mean something else.
+                if marks.commit != doc.commit
+                    || marks.landed != doc.landed
+                    || marks.units != doc.units.len()
+                {
                     *marks = Marks::of(&doc);
                 }
                 DiffLoad::Ready(Arc::new(doc))
@@ -1773,6 +1953,11 @@ impl JobsTab {
         self.command_error = None;
         self.running = Some(id.to_owned());
         Some(id.to_owned())
+    }
+
+    /// Whether a command on another job keeps one on `id` from starting.
+    pub fn busy_elsewhere(&self, id: &str) -> bool {
+        self.running.as_deref().is_some_and(|running| running != id)
     }
 
     /// A failure stays visible for `visible_for` (`jobs.cancel_error_visible_s`).
@@ -2069,6 +2254,11 @@ mod tests {
         job.phase = None;
         let row = JobRow::from_view(&job);
         assert_eq!(row.state_text(), "merging");
+
+        let mut job = view("a2", Status::Queued, None);
+        assert_eq!(JobRow::from_view(&job).state_text(), "queued");
+        job.phase = Some("waiting for memory: needs 1536 MB".into());
+        assert_eq!(JobRow::from_view(&job).state_text(), "waiting for memory");
     }
 
     #[test]
@@ -2210,11 +2400,86 @@ mod tests {
             auto: None,
             no_diff: None,
             asked_leader: false,
+            unreviewed_since: None,
             rejected_by: None,
             next_step: None,
             revertible: false,
         });
         row
+    }
+
+    #[test]
+    fn only_jobs_unreviewed_past_the_setting_and_not_yet_sent_are_overdue() {
+        let room = Path::new("/room");
+        let now = Utc::now();
+        let row = |id: &str, minutes: Option<i64>, asked: bool| {
+            let mut row = filter_row(id, Status::Done, "codex", "Task", ReviewTags::default());
+            let review = row.review.as_mut().expect("a review state");
+            review.unreviewed_since = minutes.map(|minutes| now - TimeDelta::minutes(minutes));
+            review.asked_leader = asked;
+            row
+        };
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![
+                row("old", Some(61), false),
+                row("edge", Some(60), false),
+                row("new", Some(59), false),
+                row("sent", Some(600), true),
+                row("seen", None, false),
+            ]),
+        );
+        assert_eq!(tab.overdue(overdue_after(60), now), 2);
+        assert_eq!(tab.overdue(overdue_after(5), now), 3);
+        assert_eq!(tab.overdue(overdue_after(u64::MAX), now), 0);
+    }
+
+    #[test]
+    fn a_bulk_review_shows_its_count_before_it_starts() {
+        let counted = |jobs: &[&str]| {
+            Ok((
+                vec!["claude".to_owned()],
+                BulkReview {
+                    jobs: jobs.iter().map(|job| (*job).to_owned()).collect(),
+                    tokens: 900,
+                    skipped: 1,
+                },
+            ))
+        };
+        let mut run = BulkRun::default();
+        assert!(run.open());
+        assert!(!run.open());
+        // Nothing starts before the count is on screen.
+        assert_eq!(run.start(), None);
+        assert!(run.pick(Some("claude".into())));
+        assert!(!run.pick(Some("claude".into())));
+        // The count of the reviewer picked before arrives late.
+        assert!(!run.planned(None, counted(&["a1"])));
+        assert_eq!(run.start(), None);
+        assert!(run.planned(Some("claude"), counted(&[])));
+        assert_eq!(run.start(), None, "nothing to read");
+        assert!(run.planned(Some("claude"), counted(&["a1", "b2"])));
+        assert_eq!(
+            run.start(),
+            Some((Some("claude".into()), vec!["a1".into(), "b2".into()]))
+        );
+        assert_eq!(run, BulkRun::Running { count: 2 });
+
+        // Another room keeps the run, so a second one cannot start.
+        let mut tab = JobsTab {
+            bulk: run,
+            ..JobsTab::default()
+        };
+        tab.show_room(Path::new("/b"));
+        assert!(!tab.bulk.open());
+        tab.bulk.close();
+        assert_eq!(tab.bulk, BulkRun::Running { count: 2 });
+        tab.bulk.finish();
+        assert!(tab.bulk.open());
+        tab.show_room(Path::new("/c"));
+        assert_eq!(tab.bulk, BulkRun::Idle);
     }
 
     fn filter_rows() -> Vec<JobRow> {
@@ -2581,14 +2846,56 @@ mod tests {
     }
 
     #[test]
+    fn only_changes_picked_on_the_landed_diff_are_reverted() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![JobRow::from_view(&view("a1", Status::Done, None))]),
+        );
+        tab.toggle("a1");
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+        let doc = || DiffDoc::new("c1".into(), "r1".into(), text.into());
+        let units = || {
+            vec![Unit {
+                id: 1,
+                header: Some("@@ -1 +1 @@".into()),
+                whole: None,
+                spans: vec![Span {
+                    path: "x".into(),
+                    start: 3,
+                    end: 6,
+                }],
+            }]
+        };
+        tab.open_diff();
+        // Dropped while the job waited: the same commit, once landed, starts clean.
+        assert!(tab.set_diff(room, "a1", Ok(doc().with_units(units()))));
+        let (_, marks) = tab.marked_diff().unwrap();
+        marks.toggle_drop(1);
+        assert!(marks.to_revert().is_empty());
+
+        assert!(tab.set_diff(room, "a1", Ok(doc().with_landed_units(units()))));
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert!(marks.to_revert().is_empty());
+        marks.toggle_drop(1);
+        assert_eq!(marks.to_revert(), [1]);
+        // A landed job takes no line notes.
+        assert!(!marks.edit(&diff, 5));
+    }
+
+    #[test]
     fn one_cancel_at_a_time_and_its_error_expires() {
         const CANCEL_ERROR_FOR: std::time::Duration = std::time::Duration::from_secs(8);
         let now = Instant::now();
         let mut tab = JobsTab::default();
         assert_eq!(tab.start_command("a1").as_deref(), Some("a1"));
         assert_eq!(tab.start_command("a2"), None);
+        assert!(tab.busy_elsewhere("a2") && !tab.busy_elsewhere("a1"));
         tab.finish_command("a1", Err("no longer running".into()), now, CANCEL_ERROR_FOR);
         assert_eq!(tab.running, None);
+        assert!(!tab.busy_elsewhere("a2"));
         assert_eq!(tab.command_error("a1", now), Some("no longer running"));
         assert_eq!(tab.command_error("a2", now), None);
         assert_eq!(tab.command_error("a1", now + CANCEL_ERROR_FOR), None);

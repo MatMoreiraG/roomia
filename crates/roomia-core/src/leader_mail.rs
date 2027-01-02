@@ -4,6 +4,9 @@
 //! delivered at once with no batching window. `delivered` keeps the last event `seq` delivered and its message, so a
 //! restart never delivers an event twice and an event the log holds but the mailbox missed is delivered next append.
 //! [`listen`] backs `roomia mail await` and MCP `awaitmail`.
+//!
+//! [`post_meeting`] puts a meeting question into the same mailbox, so that nothing is typed into
+//! the leader's terminal. The leader answers it with MCP `meeting_answer`.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -13,13 +16,20 @@ use std::{
 };
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     events::{Event, Kind},
+    instances,
+    leader_input::{self, Outcome, Request, Store, Target},
     mailbox::{Envelope, Mailbox},
+    names::Names,
+    quota::{Budgets, Quota, Reading},
     room::atomic_write,
+    route::Settings,
     state::UnlockOnDrop,
+    view::Mode,
 };
 
 pub use crate::mailbox::Watermark;
@@ -52,6 +62,83 @@ fn delivered(mailbox: &Mailbox) -> Option<Delivered> {
 
 fn count(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The account the ended job of `event` ran on, from its record; else the event's agent.
+fn job_account(room: &Path, event: &Event) -> Option<String> {
+    let id = event.job.as_deref()?;
+    let record: Option<serde_json::Value> = fs::read(room.join("jobs").join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    record
+        .as_ref()
+        .and_then(|job| job["account"].as_str().or_else(|| job["agent"].as_str()))
+        .map(str::to_owned)
+        .or_else(|| event.agent.clone())
+}
+
+/// One line per account that the ended jobs among `events` used. Only cached readings: nothing
+/// here starts a CLI or goes to the network.
+fn quota_lines(room: &Path, events: &[&Event]) -> Vec<String> {
+    let mut accounts: Vec<String> = Vec::new();
+    for event in events.iter().filter(|event| event.finished.is_some()) {
+        if let Some(account) = job_account(room, event)
+            && !accounts.contains(&account)
+        {
+            accounts.push(account);
+        }
+    }
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let settings = Settings::load(room).ok();
+    let known = settings.as_ref().map_or_else(Vec::new, |settings| {
+        instances::quota_instances_or_skip(room, settings, &mut Vec::new())
+    });
+    let budgets = Budgets::load(Some(room));
+    let names = Names::load();
+    let now = Utc::now();
+    accounts
+        .iter()
+        .map(|account| {
+            let reading = settings.as_ref().and_then(|settings| {
+                let instance = known
+                    .iter()
+                    .find(|instance| instance.account_name() == account)?;
+                let quota = instance.quota_in(room, settings, &budgets, Mode::ReadOnly);
+                Some((instance.adapter().name(), quota))
+            });
+            let name = names.show(account);
+            match reading {
+                Some((adapter, quota)) => quota_line(name, adapter, &quota, now),
+                None => format!("{name}: quota unknown"),
+            }
+        })
+        .collect()
+}
+
+/// `name: 5 h 42% (3m ago), Weekly unknown`. A window with no reading, or one read before its
+/// reset, is unknown.
+fn quota_line(name: &str, adapter: &str, quota: &Quota, now: DateTime<Utc>) -> String {
+    let windows: Vec<String> = quota
+        .windows
+        .iter()
+        .map(|window| {
+            let reset = window.used != Reading::Limited
+                && window.resets_at.is_some_and(|reset| reset <= now);
+            if window.used == Reading::Unknown || reset {
+                return format!("{} unknown", window.name);
+            }
+            let age = window
+                .short_age(now)
+                .map_or_else(String::new, |age| format!(" ({age})"));
+            format!("{} {}{age}", window.name, window.label(adapter, now))
+        })
+        .collect();
+    if windows.is_empty() {
+        return format!("{name}: quota unknown");
+    }
+    format!("{name}: {}", windows.join(", "))
 }
 
 /// Puts the events of `log` after the last delivered `seq` into one message. When nothing was
@@ -97,6 +184,7 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
     };
     let mut envelope = Envelope::new(summary);
     envelope.jobs = jobs;
+    envelope.quotas = quota_lines(room, &events);
     envelope.notices = notices;
     envelope.provisional = provisional;
     let mail = mailbox.deliver(envelope)?;
@@ -114,6 +202,59 @@ pub fn mail_for(room: &Path, seq: u64) -> Option<u64> {
     let mailbox = Mailbox::open(dir(room)).ok()?;
     let state = delivered(&mailbox)?;
     (state.seq >= seq && state.mail > mailbox.mark().ok()?).then_some(state.mail)
+}
+
+/// Hands the stored [`leader_input`] request `id` of a meeting to the leader session `target` by
+/// mail, for a leader whose mail channel notifies it. The request counts as acknowledged once it
+/// is in the mailbox: the leader reads it at its next turn, and no other attempt sends it again.
+/// A mailbox that cannot be written leaves it unavailable.
+pub fn post_meeting(
+    room: &Path,
+    id: &str,
+    target: &Target,
+) -> Result<Request, leader_input::Error> {
+    let store = Store::new(room);
+    let request = store.begin(id, target, Utc::now())?;
+    let mut envelope = Envelope::new("1 meeting question");
+    envelope.meeting = vec![meeting_text(id, &request.text)];
+    let outcome = match open(room).and_then(|mailbox| mailbox.deliver(envelope)) {
+        Ok(_) => Outcome::Acknowledged,
+        Err(error) => Outcome::Unavailable(format!("{error:#}")),
+    };
+    store.finish(id, outcome, Utc::now())
+}
+
+/// The request as the mail gives it: the same words, answered with the MCP tool `meeting_answer`
+/// instead of the shell command they end with.
+fn meeting_text(id: &str, text: &str) -> String {
+    let parts = text
+        .rsplit_once("Answer with this command")
+        .and_then(|(question, command)| {
+            let (_, example) = command.split_once("<<'JSON'\n")?;
+            Some((question.trim_end(), example.strip_suffix("\nJSON")?))
+        });
+    let (question, example) = match parts {
+        Some((question, example)) => (question, Some(example)),
+        None => (text, None),
+    };
+    let mut body = format!(
+        "{question}\n\nAnswer with the MCP tool meeting_answer, not with a shell command: set \
+         \"request\" to \"{id}\" and \"answer\" to one JSON object. Do not repeat this question \
+         or your answer in the chat."
+    );
+    if let Some(example) = example {
+        body.push_str("\nPut your answer in place of this example:\n");
+        body.push_str(example);
+    }
+    body
+}
+
+/// The number of the newest unread message with a meeting question, for the channel notice.
+pub fn meeting_mail(room: &Path) -> Option<u64> {
+    if !has_unread(room) {
+        return None;
+    }
+    open(room).ok()?.newest_meeting().ok()?
 }
 
 /// Returns the leader mailbox's highest unread sequence number (if any) and the highest
@@ -252,6 +393,56 @@ mod tests {
     }
 
     #[test]
+    fn the_mail_gives_the_cached_quota_of_the_accounts_of_ended_jobs() -> Result<()> {
+        let room = room()?;
+        fs::create_dir_all(room.path().join("jobs"))?;
+        for id in ["a", "b"] {
+            fs::write(
+                room.path().join("jobs").join(format!("{id}.json")),
+                r#"{"agent": "claude", "account": "no-such-account"}"#,
+            )?;
+        }
+        let ended = |id: &str| Event {
+            finished: Some(Utc::now()),
+            ..event(id, Kind::Finished, "job finished")
+        };
+        events::append(room.path(), [ended("a"), ended("b")])?;
+        let text = read_text(room.path())?;
+        assert_eq!(
+            text.matches("quotas:\n- no-such-account: quota unknown")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("no-such-account").count(), 1, "{text}");
+
+        let now = Utc::now();
+        let window = |name: &str, used, resets_at| crate::quota::Window {
+            name: name.into(),
+            used,
+            resets_at,
+            read_at: Some(now - chrono::TimeDelta::minutes(3)),
+            credits: None,
+        };
+        let quota = Quota {
+            agent: "work".into(),
+            windows: vec![
+                window("5 h", Reading::Exact(42.0), None),
+                window("Weekly", Reading::Unknown, None),
+                window("Old", Reading::Exact(90.0), Some(now)),
+            ],
+            limits: Default::default(),
+            plan: None,
+            error: None,
+        };
+        assert_eq!(
+            quota_line("work", "claude", &quota, now),
+            "work: 5 h 42% (3m ago), Weekly unknown, Old unknown"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn two_events_in_quick_succession_become_two_messages() -> Result<()> {
         let room = room()?;
         events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
@@ -375,6 +566,38 @@ mod tests {
         assert_eq!(mail_for(room.path(), seq + 1), None);
         read_text(room.path())?;
         assert_eq!(mail_for(room.path(), seq), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_meeting_question_goes_to_the_mail_once_and_names_the_tool() -> Result<()> {
+        let room = room()?;
+        let target = Target {
+            program: "claude".into(),
+            session_id: "s".into(),
+            generation: 1,
+        };
+        let id = "conduct.m.1.1";
+        let text = "You lead meeting m.\n\nAnswer with this command:\n\nroomia --room /r meeting \
+                    decide m conduct.m.1.1 <<'JSON'\n{\"message\": \"Go.\"}\nJSON";
+        Store::new(room.path()).submit(id, target.clone(), text, Utc::now())?;
+        assert_eq!(meeting_mail(room.path()), None);
+
+        let sent = post_meeting(room.path(), id, &target)?;
+        assert_eq!(sent.state, leader_input::State::Acknowledged);
+        assert_eq!(meeting_mail(room.path()), Some(1));
+        assert!(gates_calls(room.path()));
+        assert!(post_meeting(room.path(), id, &target).is_err());
+        events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
+        assert_eq!(meeting_mail(room.path()), Some(1));
+
+        let mail = read_text(room.path())?;
+        assert!(mail.contains("You lead meeting m."), "{mail}");
+        assert!(mail.contains("meeting_answer"), "{mail}");
+        assert!(mail.contains(&format!("\"{id}\"")), "{mail}");
+        assert!(mail.contains("{\"message\": \"Go.\"}"), "{mail}");
+        assert!(!mail.contains("roomia --room"), "{mail}");
+        assert_eq!(meeting_mail(room.path()), None);
         Ok(())
     }
 

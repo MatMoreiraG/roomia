@@ -47,7 +47,7 @@ use crate::{
 };
 
 /// Minimum height of the multiline commit message box.
-const INPUT_MIN_HEIGHT: f32 = 64.0;
+const INPUT_MIN_HEIGHT: f32 = 85.0;
 /// Maximum height of the multiline commit message box before scrolling.
 const INPUT_MAX_HEIGHT: f32 = 120.0;
 /// Height of the error or warning list before it scrolls.
@@ -448,13 +448,22 @@ impl CommitForm {
             _ => match self.message.handle_key(key, mods) {
                 ComposerAction::Changed => {}
                 ComposerAction::Copy(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(text),
+                    );
                 }
                 ComposerAction::Cut(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(text),
+                    );
                 }
                 ComposerAction::PasteRequested => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if let Some(text) = cx
+                        .read_clipboard(gpui::ClipboardKind::Standard)
+                        .and_then(|item| item.text())
+                    {
                         self.message.paste(&text);
                     }
                 }
@@ -493,10 +502,6 @@ impl CommitForm {
             return Some(
                 div()
                     .flex_none()
-                    .px(px(s.pad))
-                    .py(px(s.pad_small))
-                    .border_t_1()
-                    .border_color(hsla(c.line_soft))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.good))
                     .child(notice),
@@ -576,11 +581,7 @@ impl CommitForm {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(s.pad_small))
-                .px(px(s.pad))
-                .py(px(s.pad_small))
-                .border_t_1()
-                .border_color(hsla(c.line_soft))
+                .gap(px(s.gap))
                 .when(conflicts, |el| {
                     el.child(
                         div()
@@ -602,10 +603,10 @@ impl CommitForm {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_between()
                         .gap(px(s.pad_small))
                         .child(ask_btn)
-                        .child(commit_btn),
+                        .child(div().ml_auto().child(commit_btn)),
                 ),
         )
     }
@@ -650,14 +651,27 @@ impl CommitForm {
                 modal_buttons(theme).child(dismiss(labels::cancel(), cx))
             }
             Phase::Ready(prepared) => {
+                // Only the preview scrolls, so a short window never clips the confirm button.
+                // The inner column keeps its natural height inside the scrolling block.
+                let preview = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.pad_small))
+                    .child(message_preview(theme, &prepared.message))
+                    .child(paths_preview(theme, prepared.plan.paths()))
+                    .child(diff_preview(theme, code, prepared, cx));
                 card = card
                     .child(modal_title(
                         theme,
                         labels::files_title(prepared.plan.paths().len()),
                     ))
-                    .child(message_preview(theme, &prepared.message))
-                    .child(paths_preview(theme, prepared.plan.paths()))
-                    .child(diff_preview(theme, code, prepared, cx));
+                    .child(
+                        div()
+                            .id("changes-commit-preview")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(preview),
+                    );
                 modal_buttons(theme)
                     .child(dismiss(labels::cancel(), cx))
                     .child(
@@ -792,9 +806,9 @@ fn commit_input_box(theme: &Theme, text: &ComposerState, focused: bool) -> State
         .min_h(px(INPUT_MIN_HEIGHT))
         .max_h(px(INPUT_MAX_HEIGHT))
         .overflow_y_scroll()
-        .px(px(s.pad_small))
-        .py(px(s.pad_small))
-        .rounded(px(theme.radii.button))
+        .px(px(10.))
+        .py(px(s.pad))
+        .rounded(px(theme.radii.input))
         .border_1()
         .border_color(hsla(if focused { c.accent } else { c.line }))
         .bg(hsla(c.raised))

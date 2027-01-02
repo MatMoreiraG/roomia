@@ -76,6 +76,99 @@ fn report_failure_still_records_session_and_cost() -> Result<()> {
     Ok(())
 }
 
+fn guest_config(temp: &tempfile::TempDir, worktree: Option<bool>) -> Config {
+    Config {
+        home: temp.path().to_path_buf(),
+        role: Some("junior".into()),
+        meeting_guest: true,
+        worktree,
+        ..Config::default()
+    }
+}
+
+/// Asserts the call is refused for want of an isolated checkout, before its agent runs.
+fn assert_needs_checkout(room: &Room, config: &Config) {
+    let mut ran = false;
+    let result = call("codex", room, config, "Edit", |_, _, _, _, _| {
+        ran = true;
+        turn(Some("sess-refused"), Some("done"), Usage::default())
+    });
+    assert!(!ran, "the agent ran: {config:?}");
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("a meeting guest needs an isolated checkout"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_a_guests_edit_is_refused_without_an_isolated_checkout() -> Result<()> {
+    // Worktrees are unavailable: the workspace is not a Git checkout.
+    let temp = tempfile::tempdir()?;
+    let room = Room::init(temp.path())?;
+    for worktree in [None, Some(true), Some(false)] {
+        assert_needs_checkout(&room, &guest_config(&temp, worktree));
+    }
+    // Worktrees are available and turned off for the call.
+    let (git_temp, git_room, _) = git_room()?;
+    assert_needs_checkout(&git_room, &guest_config(&git_temp, Some(false)));
+
+    // A guest that only speaks and a call that is no guest's keep the shared checkout.
+    for (meeting_guest, read_only) in [(true, true), (false, false)] {
+        let config = Config {
+            meeting_guest,
+            read_only,
+            ..guest_config(&temp, None)
+        };
+        let mut workspace = None;
+        call("codex", &room, &config, "Work", |run_room, _, _, _, _| {
+            workspace = Some(run_room.workspace());
+            turn(Some("sess-shared"), Some("done"), Usage::default())
+        })?;
+        assert_eq!(workspace, Some(room.workspace()));
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_checkout_unavailable_gives_the_reason_only_without_one() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let room = Room::init(temp.path())?;
+    assert_eq!(
+        isolated_checkout_unavailable(&room)?,
+        Some("workspace is not a Git checkout root")
+    );
+
+    let (_git_temp, git_room, _) = git_room()?;
+    assert_eq!(isolated_checkout_unavailable(&git_room)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_guests_edit_is_refused_on_retry_and_resume_once_worktrees_are_unavailable() -> Result<()> {
+    let (temp, room, project) = git_room()?;
+    let first = guest_config(&temp, None);
+    let mut workspace = None;
+    call("codex", &room, &first, "Edit", |run_room, _, _, _, _| {
+        workspace = Some(run_room.workspace());
+        turn(Some("sess-guest"), Some("done"), Usage::default())
+    })?;
+    assert_ne!(workspace.context("the guest ran")?, room.workspace());
+    let id = only_job(&room)?["id"].as_str().context("id")?.to_owned();
+
+    git_out(&project, &["checkout", "-q", "--detach"])?;
+    assert_needs_checkout(&room, &first);
+    for meeting_guest in [true, false] {
+        let mut resumed = Config {
+            meeting_guest,
+            ..first.clone()
+        };
+        resumed.sessions.continuation = Continue::Job(id.clone());
+        assert_needs_checkout(&room, &resumed);
+    }
+    Ok(())
+}
+
 /// Asserts the job ended `stopped_at_limit` with `kind`, its work saved on its branch and in
 /// its patch, and returns the record.
 fn assert_stopped(room: &Room, project: &Path, kind: &str, files: &[&str]) -> Result<Value> {

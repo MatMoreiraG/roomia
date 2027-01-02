@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use roomia_core::{
     adapter::SecretEnv,
     instances::LEADER_VAR,
-    leaders, quota,
+    leader_usage, leaders, quota,
     registry::RoomPaths,
     room::Room,
     statusline,
@@ -609,6 +609,8 @@ pub fn run(
         "agy" => Some(providers::agy::lead::session_store(&home)),
         _ => None,
     };
+    // Before the launch, so a crashed leader's session is counted too.
+    count_ended_sessions(room);
     let code = run_recorded(
         cmd,
         &lead,
@@ -620,6 +622,7 @@ pub fn run(
         store,
         &run,
     )?;
+    count_ended_sessions(room);
     // `exit` below runs no destructors, so the server is stopped here.
     drop(opencode_server);
     // Devin's launch ran with a scratch XDG config home; hand back what the session changed
@@ -644,6 +647,14 @@ pub fn run(
         drop(context);
     }
     std::process::exit(code)
+}
+
+/// Add the leader sessions that ended to the room's token total. Only warns on failure, since
+/// the total is no reason to stop a leader.
+fn count_ended_sessions(room: &Room) {
+    if let Err(error) = leader_usage::catch_up(room) {
+        eprintln!("roomia: could not count the ended leader sessions: {error:#}");
+    }
 }
 
 /// The folder a leader of `room` starts in (`leaders::resolve_leader_cwd`): a resumed session's

@@ -17,6 +17,7 @@ pkgbase = roomia
 	makedepends = vulkan-icd-loader
 	makedepends = wayland
 	optdepends = agy: Antigravity CLI (agy) for the agy agent
+	optdepends = cargo-nextest: run the merge gate tests of Rust projects side by side
 	optdepends = claude-code: Claude Code CLI (claude) for the claude agent
 	optdepends = codex: Codex CLI (codex) for the codex agent
 	optdepends = copilot: GitHub Copilot CLI (copilot) for the copilot agent

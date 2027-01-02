@@ -88,3 +88,5 @@ Bug reports and ideas are welcome in the [issues](https://github.com/MatMoreiraG
 ## License
 
 [GPL-3.0](LICENSE)
+
+The desktop app embeds the Inter Tight font, under the [SIL Open Font License](app/roomia-app/assets/fonts/inter-tight/OFL.txt).

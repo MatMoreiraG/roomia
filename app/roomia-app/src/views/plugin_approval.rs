@@ -36,7 +36,7 @@ impl ApprovalDialog {
         theme: Arc<Theme>,
         fonts: Fonts,
         cx: &mut App,
-    ) -> anyhow::Result<WindowHandle<Self>> {
+    ) -> gpui::Task<anyhow::Result<WindowHandle<Self>>> {
         let s = &theme.sizes;
         let bounds = Bounds::centered(None, size(px(s.dialog_width), px(s.dialog_height)), cx);
         cx.open_window(

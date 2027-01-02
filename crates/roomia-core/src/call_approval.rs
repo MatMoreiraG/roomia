@@ -7,7 +7,7 @@
 //! One JSON file per request. State moves once, pending to approved, denied or expired, under the folder lock, so
 //! answer and expiry cannot both win. A pending request past its deadline reads as expired even unwritten, so one
 //! left by a crashed call is harmless: no one waits, the app hides it and a late answer does not land.
-//! `kind` says what is asked: quota ask level, a role above the agent's highest (#98), a timeout above the role's
+//! `kind` says what is asked: model or effort, quota ask level, a role above the agent's highest (#98), a timeout above the role's
 //! default time limit (#218), or a follow-up turn past a conversation's round-trip limit (#249). All share files,
 //! dialog and wait. An unknown kind reads as [`Kind::Other`], so it is still shown and answered.
 
@@ -45,6 +45,8 @@ const TASK_CHARS: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
+    /// The selected model or effort is marked ask.
+    Model,
     /// The call takes an account past its quota ask level.
     QuotaAsk,
     /// The call asks for a role above the agent's highest role.
@@ -61,6 +63,7 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Model => "model",
             Self::QuotaAsk => "quota-ask",
             Self::Role => "role",
             Self::Caps => "caps",
@@ -212,6 +215,7 @@ impl Request {
         let account = names.show(&self.account);
         let role = self.role.as_deref().unwrap_or("unknown");
         let why = match (self.kind, self.percent) {
+            (Kind::Model, _) => format!("The model or effort needs your approval for {account}."),
             (Kind::QuotaAsk, Some(percent)) => {
                 format!("This uses account {account} at {percent:.0}%, past its quota ask level.")
             }
@@ -266,10 +270,12 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 /// The refusal for a request that ended in `state`, or `None` when it was approved.
 /// The call path passes `Deny` for pending and expired requests.
-/// pending) request counts as approved; with `Deny` it is refused like an explicit denial.
+/// Model approvals always need an explicit yes, including with legacy timeout settings.
 pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Option<Refused> {
     if state == State::Approved
-        || (timeout == ApprovalTimeout::Allow && matches!(state, State::Expired | State::Pending))
+        || (request.kind != Kind::Model
+            && timeout == ApprovalTimeout::Allow
+            && matches!(state, State::Expired | State::Pending))
     {
         return None;
     }
@@ -283,6 +289,7 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
         ),
     };
     let (why, instead) = match request.kind {
+        Kind::Model => (request.detail.clone(), "Pick another row from the menu."),
         Kind::QuotaAsk => (
             format!(
                 "it would use account {} past its quota ask level ({})",
@@ -593,6 +600,30 @@ mod tests {
         ] {
             let text = question(request);
             assert!(text.contains(part), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_model_request_returns_the_choice_to_the_leader() {
+        let request = Request::new(
+            New {
+                kind: Kind::Model,
+                detail: "model sonnet, effort high requires user approval".into(),
+                percent: None,
+                reason: Some("More context."),
+                ..new()
+            },
+            Utc::now(),
+            WAIT,
+        );
+        for timeout in [ApprovalTimeout::Allow, ApprovalTimeout::Deny] {
+            let refusal = refusal(&request, State::Expired, timeout)
+                .unwrap()
+                .to_string();
+            assert!(
+                refusal.contains("NOBODY ANSWERED") && refusal.contains("Pick another row"),
+                "{refusal}"
+            );
         }
     }
 

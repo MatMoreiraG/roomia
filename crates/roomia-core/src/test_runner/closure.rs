@@ -12,7 +12,7 @@ pub(super) struct CargoTest {
 /// Shell operators and expansions that change what a step runs beyond a single plain command.
 const SHELL_OPERATORS: &[char] = &['\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`', '$'];
 
-fn has_shell_operator(step: &str) -> bool {
+pub(super) fn has_shell_operator(step: &str) -> bool {
     step.contains(SHELL_OPERATORS) || step.split_whitespace().any(|word| word.starts_with('#'))
 }
 

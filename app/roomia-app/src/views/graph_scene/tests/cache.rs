@@ -134,26 +134,26 @@ fn a_camera_change_reuses_the_base_and_builds_a_scene_equal_to_a_direct_one() {
 }
 
 #[test]
-fn a_filter_theme_selection_budget_or_layout_change_rebuilds_the_base() {
+fn only_a_theme_or_layout_change_rebuilds_the_base() {
     let (mut graph, mut cache, theme, high) = warm_cache();
     let mut mask = vec![true; graph.len()];
     mask[0] = false;
     graph.set_visible_mask(mask);
     let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && cache.base_builds == 2, "a filter");
+    assert!(!kept && cache.base_builds == 1, "a filter");
     let other = Arc::new(crate::theme::Theme::default());
     let (_, kept) = cached(&mut cache, &graph, None, &other, &high);
-    assert!(!kept && cache.base_builds == 3, "a theme");
+    assert!(!kept && cache.base_builds == 2, "a theme");
     let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &high);
-    assert!(!kept && cache.base_builds == 4, "the selection");
+    assert!(!kept && cache.base_builds == 2, "the selection");
     let light = budget(Density::Light);
     let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
-    assert!(!kept && cache.base_builds == 5, "the budget");
+    assert!(!kept && cache.base_builds == 2, "the budget");
     graph.set_notes(&synthetic_notes(120, 5), &[]);
     let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
-    assert!(!kept && cache.base_builds == 6, "a new layout");
+    assert!(!kept && cache.base_builds == 3, "a new layout");
     let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
-    assert!(kept && cache.base_builds == 6, "nothing changed");
+    assert!(kept && cache.base_builds == 3, "nothing changed");
 }
 
 /// A graph at the Map level with its lands, and a cache that has seen it once.
@@ -237,7 +237,34 @@ fn a_hovered_land_keeps_its_paths_and_a_moved_one_makes_them_again() {
 }
 
 #[test]
-fn cache_key_reuses_across_pan_same_tier_zoom_and_hover_and_rebuilds_on_geometry_changes() {
+fn land_rings_are_projected_again_only_when_the_view_moves() {
+    let (mut graph, mut cache, theme, _) = map_cache();
+    let high = budget(Density::High);
+    let (calm, _) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!calm.lands.is_empty());
+    let shared = |a: &Scene, b: &Scene| {
+        a.lands.len() == b.lands.len()
+            && (a.lands.iter().zip(&b.lands)).all(|(a, b)| Rc::ptr_eq(&a.contours, &b.contours))
+    };
+    graph.hover_region = Some(0);
+    let (lit, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!kept && shared(&calm, &lit), "a region hover");
+    let mut mask = vec![true; graph.len()];
+    mask[0] = false;
+    graph.set_visible_mask(mask);
+    let (filtered, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!kept && shared(&lit, &filtered), "the nodes changed");
+    graph.camera.pan_by([30.0, 10.0]);
+    settle_camera(&mut graph);
+    let (panned, _) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!shared(&filtered, &panned), "a pan");
+    graph.lens = Lens { d: 0.3 };
+    let (lensed, _) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!shared(&panned, &lensed), "the lens");
+}
+
+#[test]
+fn the_base_outlives_moving_nodes_filters_and_level_tiers() {
     let (mut graph, mut cache, theme, _) = map_cache();
     let high = budget(Density::High);
     assert_eq!(cache.base_builds, 1);
@@ -262,35 +289,35 @@ fn cache_key_reuses_across_pan_same_tier_zoom_and_hover_and_rebuilds_on_geometry
     cached(&mut cache, &graph, None, &theme, &high);
     assert_eq!(cache.base_builds, 1, "unhover within Map tier");
 
-    // Crossing the zoom level tier forces a base rebuild.
+    // Crossing the zoom level tier keeps the base: the lands and the Map level are the same.
     graph
         .camera
         .zoom_at([600.0, 400.0], 1.5 / graph.camera.zoom);
     settle_camera(&mut graph);
     assert_eq!(graph.level(), Level::Region);
     cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 2, "changed level tier to Region");
+    assert_eq!(cache.base_builds, 1, "changed level tier to Region");
 
-    // Pan, same-tier zoom, and hover at the Region tier keep the base at 2.
+    // Pan, same-tier zoom, and hover at the Region tier keep the base too.
     graph.camera.pan_by([-20.0, 10.0]);
     settle_camera(&mut graph);
     cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 2, "pan within Region tier");
+    assert_eq!(cache.base_builds, 1, "pan within Region tier");
 
     graph.camera.zoom_at([600.0, 400.0], 1.2);
     settle_camera(&mut graph);
     assert_eq!(graph.level(), Level::Region);
     cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 2, "zoom within Region tier");
+    assert_eq!(cache.base_builds, 1, "zoom within Region tier");
 
     graph.hover = Some(0);
     cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 2, "hover within Region tier");
+    assert_eq!(cache.base_builds, 1, "hover within Region tier");
     graph.hover = None;
     cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 2, "unhover within Region tier");
+    assert_eq!(cache.base_builds, 1, "unhover within Region tier");
 
-    // A moved node forces a rebuild.
+    // A moved node makes a new scene on the same base.
     let before = graph.positions()[0];
     graph.pin(0, [before[0] + 60.0, before[1] + 60.0]);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -300,29 +327,29 @@ fn cache_key_reuses_across_pan_same_tier_zoom_and_hover_and_rebuilds_on_geometry
     }
     graph.release();
     assert_ne!(graph.positions()[0], before, "pinned node moved");
-    cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 3, "a moved node");
+    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!kept && cache.base_builds == 1, "a moved node");
 
-    // A changed filter forces a rebuild.
+    // So does a changed filter.
     let mut mask = vec![true; graph.len()];
     mask[0] = false;
     graph.set_visible_mask(mask);
-    cached(&mut cache, &graph, None, &theme, &high);
-    assert_eq!(cache.base_builds, 4, "a changed filter");
+    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(!kept && cache.base_builds == 1, "a changed filter");
 
     // A changed theme forces a rebuild.
     let other = Arc::new(crate::theme::Theme::default());
     cached(&mut cache, &graph, None, &other, &high);
-    assert_eq!(cache.base_builds, 5, "a changed theme");
+    assert_eq!(cache.base_builds, 2, "a changed theme");
 
-    // Crossing back to the Map level tier forces a rebuild.
+    // Crossing back to the Map level tier keeps it.
     graph
         .camera
         .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
     settle_camera(&mut graph);
     assert_eq!(graph.level(), Level::Map);
     cached(&mut cache, &graph, None, &other, &high);
-    assert_eq!(cache.base_builds, 6, "changed level tier back to Map");
+    assert_eq!(cache.base_builds, 2, "changed level tier back to Map");
 }
 
 #[test]

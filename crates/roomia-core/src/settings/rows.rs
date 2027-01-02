@@ -431,10 +431,34 @@ impl BuildScratch {
         }
     }
 
-    /// The setting in the roomia config folder of `home`.
+    /// The setting in the roomia config folder of `home`. A file that cannot be used is named
+    /// on stderr.
     pub fn load(home: &Path) -> Self {
-        std::fs::read_to_string(config_dir_for(home).join(HARDWARE_FILE))
-            .map_or(Self::Disk, |text| Self::parse(&text))
+        let (scratch, warning) = Self::load_file(&config_dir_for(home).join(HARDWARE_FILE));
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        scratch
+    }
+
+    /// The setting in the file at `path`, and why the file was ignored, if it was. A missing
+    /// file is not a problem.
+    fn load_file(path: &Path) -> (Self, Option<String>) {
+        let problem = match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<toml::Table>(&text) {
+                Ok(_) => return (Self::parse(&text), None),
+                Err(error) => error.to_string(),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::Disk, None);
+            }
+            Err(error) => error.to_string(),
+        };
+        let warning = format!(
+            "{}: file ignored, build output stays on disk: {problem}",
+            path.display()
+        );
+        (Self::Disk, Some(warning))
     }
 }
 
@@ -862,6 +886,18 @@ pub fn listing(all: bool) -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_hardware_file_keeps_build_output_on_disk_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HARDWARE_FILE);
+        assert_eq!(BuildScratch::load_file(&path), (BuildScratch::Disk, None));
+        std::fs::write(&path, "[custom.build\nscratch = \"ram\"\n").unwrap();
+        let (scratch, warning) = BuildScratch::load_file(&path);
+        assert_eq!(scratch, BuildScratch::Disk);
+        let warning = warning.unwrap();
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+    }
 
     #[test]
     fn build_scratch_defaults_to_disk_and_reads_the_ram_cap() {

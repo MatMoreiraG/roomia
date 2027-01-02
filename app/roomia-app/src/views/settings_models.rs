@@ -218,9 +218,6 @@ impl SettingsWindow {
 
         let mut list = div()
             .id("settings-rows-Models")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .px(px(FILE_PAGE_INSET))
             .py(px(s.pad_small))
             .flex()
@@ -269,7 +266,7 @@ impl SettingsWindow {
             None => {
                 list = list.child(
                     div()
-                        .text_size(px(s.text_label))
+                        .text_size(px(13.))
                         .text_color(hsla(c.faint))
                         .child(text::loading()),
                 );
@@ -323,7 +320,7 @@ impl SettingsWindow {
             }
         }
 
-        self.file_frame(Page::Models, text::page_title(), list, cx)
+        self.file_frame(Page::Models, list, cx)
     }
 
     /// One collapsible account block using `settings_controls::group_header`.
@@ -457,7 +454,7 @@ impl SettingsWindow {
             .rounded(px(theme.radii.card))
             .border_1()
             .border_color(hsla(c.line_soft))
-            .bg(hsla(c.raised.alpha(0.35)))
+            .bg(hsla(c.raised))
             .child(header)
             .child(status_el)
             .children(pin_mark)
@@ -584,7 +581,7 @@ impl SettingsWindow {
             .gap(px(s.small))
             .child(
                 div()
-                    .text_size(px(s.text_label))
+                    .text_size(px(13.))
                     .text_color(hsla(if row.unavailable { c.muted } else { c.text }))
                     .child(row.label.clone()),
             )
@@ -592,7 +589,7 @@ impl SettingsWindow {
                 el.child(
                     div()
                         .px(px(s.tiny))
-                        .rounded(px(theme.radii.button))
+                        .rounded(px(theme.radii.input))
                         .border_1()
                         .border_color(hsla(c.warn.alpha(0.5)))
                         .text_size(px(s.text_small))
@@ -628,7 +625,7 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.small))
-            .py(px(4.0))
+            .py(px(11.0))
             .border_t_1()
             .border_color(hsla(c.line_soft))
             .child(name_col)
@@ -652,7 +649,7 @@ impl SettingsWindow {
             .flex_none()
             .flex()
             .items_center()
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .border_1()
             .border_color(hsla(c.line))
             .overflow_hidden();
@@ -685,6 +682,9 @@ impl SettingsWindow {
                     row.id,
                     mark.as_str()
                 )))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.bg(hsla(c.hover)))
                 .px(px(s.pad_small))
                 .py(px(s.tiny))
                 .cursor_pointer()

@@ -23,6 +23,10 @@ use super::vault_index::hash64;
 /// `memory.body_cache` (`hardware.default.toml`).
 pub const DEFAULT_CAPACITY: usize = 300;
 
+/// Body text the cache holds at most, at every hardware level. The parsed blocks roughly double
+/// it in memory.
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Notes a body-search step reads before it hands its hits to the UI thread.
 pub const SEARCH_CHUNK: usize = 128;
 
@@ -77,7 +81,8 @@ impl LoadedBody {
 }
 
 /// Least recently used bodies by vault path, at most `capacity` of them (the hardware level's
-/// `memory.body_cache`). Also remembers which loads are running, so a render asks only once.
+/// `memory.body_cache`) and about [`MAX_BYTES`] of body text. Also remembers which loads are
+/// running, so a render asks only once.
 #[derive(Debug, Default)]
 pub struct BodyCache {
     entries: HashMap<String, Cached>,
@@ -89,6 +94,13 @@ pub struct BodyCache {
 struct Cached {
     used: u64,
     body: BodyResult,
+}
+
+impl Cached {
+    /// The body's text length; a failed load holds none.
+    fn bytes(&self) -> usize {
+        self.body.as_ref().map_or(0, |body| body.note.body.len())
+    }
 }
 
 impl BodyCache {
@@ -111,8 +123,17 @@ impl BodyCache {
     }
 
     /// Keeps a finished load and evicts the least recently used bodies beyond `capacity`
-    /// (at least one: the body just loaded always stays).
+    /// (at least one: the body just loaded always stays) or beyond [`MAX_BYTES`].
     pub fn insert(&mut self, path: &str, body: BodyResult, capacity: usize) {
+        self.insert_within(path, body, capacity, MAX_BYTES);
+    }
+
+    /// [`Self::insert`] with the byte ceiling given, so tests need no huge notes.
+    ///
+    /// The ceiling never evicts the two most recently used bodies: the note view and the
+    /// sidebar card can show two notes at once, and if one of them evicted the other they
+    /// would read each other's file again on every render.
+    fn insert_within(&mut self, path: &str, body: BodyResult, capacity: usize, max_bytes: usize) {
         self.loading.remove(path);
         self.tick += 1;
         self.entries.insert(
@@ -122,7 +143,9 @@ impl BodyCache {
                 body,
             },
         );
-        while self.entries.len() > capacity.max(1) {
+        let mut bytes = self.resident_bytes();
+        while self.entries.len() > capacity.max(1) || (self.entries.len() > 2 && bytes > max_bytes)
+        {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -131,7 +154,9 @@ impl BodyCache {
             else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                bytes -= evicted.bytes();
+            }
         }
     }
 
@@ -168,11 +193,7 @@ impl BodyCache {
 
     /// Body bytes held, for the RAM evidence in the tests, reports and memory log.
     pub fn resident_bytes(&self) -> usize {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.body.as_ref().ok())
-            .map(|body| body.note.body.len())
-            .sum()
+        self.entries.values().map(Cached::bytes).sum()
     }
 }
 

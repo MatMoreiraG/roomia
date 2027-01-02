@@ -1262,11 +1262,27 @@ pub fn explain(
 
 /// The app's language setting, which the pages follow.
 fn app_language() -> String {
-    roomia_core::settings::SettingsFile::load_default()
-        .ok()
-        .map(|file| file.settings().language.clone())
-        .filter(|language| !language.is_empty())
-        .unwrap_or_else(|| "en".to_owned())
+    let (language, warning) = language_of(roomia_core::settings::SettingsFile::load_default());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    language
+}
+
+/// The language of a settings read, English by default, and why the file was ignored.
+fn language_of(read: Result<roomia_core::settings::SettingsFile>) -> (String, Option<String>) {
+    let (language, warning) = match read {
+        Ok(file) => (file.settings().language.clone(), None),
+        Err(error) => (
+            String::new(),
+            Some(format!("settings ignored, using English: {error:#}")),
+        ),
+    };
+    if language.is_empty() {
+        ("en".to_owned(), warning)
+    } else {
+        (language, warning)
+    }
 }
 
 fn stop_on_input(stop: Arc<AtomicBool>) {
@@ -2311,6 +2327,18 @@ fn clean(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_settings_file_reads_as_english_and_is_named() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"language\": ")?;
+        let (language, warning) = language_of(roomia_core::settings::SettingsFile::load(&path));
+        assert_eq!(language, "en");
+        let warning = warning.context("no warning")?;
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+        Ok(())
+    }
 
     #[test]
     fn paths_resolve_against_the_workspace() -> Result<()> {

@@ -1,4 +1,4 @@
-use gpui::{Bounds, linear_color_stop, linear_gradient};
+use gpui::{Bounds, linear_color_stop, linear_gradient, multi_stop_linear_gradient};
 
 use super::*;
 use crate::state::chair_dock::{self, DockKey, Seat};
@@ -130,6 +130,10 @@ pub(super) struct DockMotion {
     dock: f32,
     /// Where each rail entry was painted, by job.
     rail: HashMap<String, Bounds<Pixels>>,
+    /// The width of the chair tiles' grid and the window's height in the last frame; zero
+    /// before the first one.
+    pub(super) chairs_width: f32,
+    pub(super) chairs_window_height: f32,
 }
 
 impl DockMotion {
@@ -300,25 +304,28 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
         );
     }
     let (purple, cyan) = (motion::purple(c), motion::cyan(c));
-    let stops = [
-        purple.fade(0.0),
-        purple,
-        cyan,
-        c.accent_3,
-        c.accent_2,
-        c.accent_2.fade(0.0),
-    ];
-    let segment = width * stretch / (stops.len() - 1) as f32;
-    for (index, pair) in stops.windows(2).enumerate() {
-        window.paint_quad(fill(
-            rect(left + segment * index as f32, y, segment, 2.0),
-            linear_gradient(
-                90.0,
-                linear_color_stop(hsla(pair[0].fade(fade)), 0.0),
-                linear_color_stop(hsla(pair[1].fade(fade)), 1.0),
-            ),
-        ));
-    }
+    let stop = |color: crate::theme::Color, at| linear_color_stop(hsla(color.fade(fade)), at);
+    let rainbow = multi_stop_linear_gradient(
+        90.0,
+        Bounds {
+            origin: point(0.0, 0.0),
+            size: size(1.0, 1.0),
+        },
+        [stop(purple.fade(0.0), 0.0), stop(purple, 0.2)],
+        [
+            stop(cyan, 0.4),
+            stop(c.accent_3, 0.6),
+            stop(c.accent_2, 0.8),
+            stop(c.accent_2.fade(0.0), 1.0),
+        ],
+    );
+    window.paint_multi_stop_gradient(
+        fill(
+            rect(left, y, width * stretch, 2.0),
+            gpui::Background::default(),
+        ),
+        &rainbow,
+    );
     // The rays go down as the dock rises and up as it lowers.
     let direction = if lift.opening { 1.0 } else { -1.0 };
     let rays = if lift.style == Effect::Prism { 38 } else { 19 };
@@ -380,6 +387,17 @@ fn measure(
 
 /// Share of the dock's width the rail takes.
 const RAIL_SHARE: f32 = 0.2;
+const RAIL_GAP: f32 = 8.0;
+const CHAIRS_HEAD: f32 = 43.0;
+
+fn conversation_width(center: f32, inset: f32) -> f32 {
+    ((center - 2.0 * inset) * (1.0 - RAIL_SHARE) - RAIL_GAP).max(0.0)
+}
+
+fn raised_height(area: f32, header: f32, share: Option<f32>) -> f32 {
+    let available = (area - header).max(0.0);
+    share.map_or(available, |share| (area * share).min(available))
+}
 
 /// Dragging the grip on the dock's top edge.
 #[derive(Clone)]
@@ -451,6 +469,10 @@ impl RoomiaApp {
         if raised.is_some() && key == "escape" {
             self.chat_key(event, cx);
             return true;
+        }
+        // Letters and arrows typed in the reply composer are its own.
+        if self.chair_composer_focused(window, cx) {
+            return false;
         }
         let action = chair_dock::dock_key(key, raised.is_some())
             .filter(|_| plain && !self.chat_modal_open());
@@ -553,7 +575,7 @@ impl RoomiaApp {
             }))
     }
 
-    /// The lowered chairs card, with the grip and the raise button once a chair is occupied.
+    /// The lowered chairs card, with the raise button once a chair is occupied.
     pub(super) fn lowered_chairs(&self, room: Option<&Path>, cx: &mut Context<Self>) -> Div {
         let room_to_raise = room.filter(|room| !self.seats(room).is_empty());
         let toggle = room_to_raise.map(|room| self.dock_toggle(room, false, cx).into_any_element());
@@ -563,53 +585,6 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .child(self.chairs_strip(room, toggle, cx))
-    }
-
-    /// The leader while a chair is raised: its head only. The terminal or chat under it is not
-    /// drawn, and keeps its size and state. A click lowers the chairs.
-    fn leader_strip(&self, room: &Path, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let c = &theme.colors;
-        let s = &theme.sizes;
-        let details = self.pane_details(room);
-        let tint = self.pane_tint(Some(room), details);
-        let account = self
-            .leaders
-            .get(room)
-            .map(|pane| (pane.launch.account.clone(), pane.live()));
-        let running = account.as_ref().is_some_and(|(_, live)| *live);
-        div()
-            .id("leader-strip")
-            .h(px(s.pane_head_height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.icon_gap))
-            .px(px(s.pad))
-            .rounded(px(theme.radii.pane))
-            .border_1()
-            .border_color(hsla(tint.alpha(theme.card.pane_border)))
-            .bg(hsla(c.base))
-            .text_size(px(s.text_small))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.close_chat(cx)))
-            .child(tint_dot(theme, tint, running))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(s.text_label))
-                    .child(self.room_name(room)),
-            )
-            .when_some(account, |el, (account, _)| {
-                el.child(div().text_color(hsla(c.muted)).child(account))
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_color(hsla(c.faint))
-                    .child(words::expand_leader()),
-            )
     }
 
     /// One chair of the rail.
@@ -623,40 +598,53 @@ impl RoomiaApp {
     ) -> gpui::Stateful<Div> {
         let theme = &self.theme;
         let c = &theme.colors;
-        let s = &theme.sizes;
         div()
             .id(SharedString::from(id))
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(s.tiny))
-            .p(px(s.pad_small))
+            .gap(px(3.0))
+            .p(px(11.0))
             .rounded(px(theme.radii.chair))
             .border_1()
-            .border_color(hsla(if current { c.accent_2 } else { c.line_soft }))
-            .bg(hsla(if current { c.hover } else { c.raised }))
+            .border_color(hsla(if current {
+                c.accent_2
+            } else {
+                c.line_soft.alpha(0.0)
+            }))
+            // The mockup's `.raised button.current`: a wash behind the chair and ink for its name.
+            .bg(hsla(if current { c.wash } else { c.quiet }))
             .cursor_pointer()
-            .hover(|style| style.border_color(hsla(c.accent_2)))
+            // One call: GPUI refuses a second hover style on the same element.
+            .hover(|style| {
+                let style = style.border_color(hsla(c.accent_2));
+                if current {
+                    style
+                } else {
+                    style.bg(hsla(c.hover))
+                }
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(s.icon_gap))
+                    .gap(px(9.0))
                     .min_w_0()
-                    .child(chair_glyph(theme, glyph.0, s.icon_small, glyph.1))
+                    .child(chair_glyph(theme, glyph.0, 18.0, glyph.1))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(s.text_label))
+                            .text_size(px(theme.sizes.text_label))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .when(current, |el| el.text_color(hsla(self.ink())))
                             .child(name),
                     ),
             )
             .child(
                 div()
                     .truncate()
-                    .text_size(px(s.text_small))
+                    .text_size(px(12.0))
                     .text_color(hsla(c.muted))
                     .child(title),
             )
@@ -665,7 +653,6 @@ impl RoomiaApp {
     /// The chairs as a list; chairs of other rooms that are busy follow, named by their room.
     fn rail(&self, room: &Path, job_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let s = &theme.sizes;
         let chairs = match self.pane_details(room) {
             Some(Details::Ready(details)) => details.chairs.as_slice(),
             _ => &[],
@@ -775,8 +762,8 @@ impl RoomiaApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(s.icon_gap))
-            .p(px(s.pad_small))
+            .gap(px(6.0))
+            .pr(px(10.0))
             .border_r_1()
             .border_color(hsla(theme.colors.line_soft))
             .children(entries)
@@ -860,7 +847,7 @@ impl RoomiaApp {
         let lift = lift.filter(|lift| !lift.calm());
         let height = lift.map(|lift| {
             let area = self.center.motion.borrow().area;
-            let to = share.map_or(area - s.pane_head_height - s.gap, |share| area * share);
+            let to = raised_height(area, s.pane_head_height, share);
             let t = motion::eased(lift.at, 0.0, lift.ms(), lift.curve());
             lift.from + (to - lift.from) * t
         });
@@ -876,7 +863,7 @@ impl RoomiaApp {
         let leader = div()
             .flex()
             .flex_col()
-            .min_h_0()
+            .min_h(px(s.pane_head_height))
             .map(|el| match (height, share) {
                 (None, None) => el.flex_none(),
                 _ => el.flex_1(),
@@ -889,36 +876,29 @@ impl RoomiaApp {
                     .w(relative(scale))
                     .flex_none()
                     .opacity(arrival)
-                    .child(self.leader_strip(room, cx))
+                    .id("leader-strip")
+                    .child(self.pane(Some(room), pane::PaneMode::Strip, cx))
                     .when(arriving, |el| el.child(motion::frames())),
             );
         let head = div()
             .relative()
             .flex_none()
-            .h(px(s.card_head_height))
+            .h(px(CHAIRS_HEAD))
             .flex()
             .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
+            .gap(px(9.0))
             .child(
                 div()
-                    .id("chair-dock-title")
-                    .flex()
-                    .gap(px(s.pad_small))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.close_chat(cx)))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(words::fact_chairs()),
-                    )
-                    .child(
-                        div()
-                            .text_color(hsla(c.faint))
-                            .child(words::rail_working(busy)),
-                    ),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(14.))
+                    .text_color(hsla(self.ink()))
+                    .child(words::fact_chairs()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(hsla(c.muted))
+                    .child(words::rail_working(busy)),
             )
             .child(div().flex_1())
             .child(self.dock_toggle(room, true, cx));
@@ -931,11 +911,9 @@ impl RoomiaApp {
                 (None, _) => el.flex_1(),
             })
             .relative()
-            .rounded(px(theme.radii.region))
             .overflow_hidden()
-            .border_1()
-            .border_color(hsla(c.line_soft))
-            .bg(hsla(c.base))
+            .border_t_1()
+            .border_color(hsla(c.line))
             .child(head)
             .child(
                 div()
@@ -943,6 +921,7 @@ impl RoomiaApp {
                     .min_h_0()
                     .relative()
                     .flex()
+                    .gap(px(RAIL_GAP))
                     .child(self.rail(room, job_id, cx))
                     .child(conversation)
                     .child(self.rail_cursor(job_id)),
@@ -962,7 +941,7 @@ impl RoomiaApp {
                 _ => el.flex_none(),
             })
             .when_some(share.filter(|_| height.is_none()), |el, share| {
-                el.h(relative(share))
+                el.h(relative(share)).flex_shrink_1()
             })
             .child(dock)
             .child(self.dock_grip(room, true, cx));
@@ -1032,19 +1011,11 @@ impl RoomiaApp {
         panes
     }
 
-    /// The leader's panes in their bounded region.
     fn leader_region(&self, layout: Option<&Layout>, cx: &mut Context<Self>) -> Div {
-        let theme = &self.theme;
-        let s = &theme.sizes;
         div()
             .relative()
             .min_h_0()
             .flex()
-            .p(px(s.pad_small + s.tiny))
-            .rounded(px(theme.radii.region))
-            .border_1()
-            .border_color(hsla(theme.colors.line_soft))
-            .bg(hsla(theme.colors.region))
             .child(self.pane_grid(layout, cx))
     }
 
@@ -1202,9 +1173,8 @@ impl RoomiaApp {
                     }
                 },
             ));
-        let grip = focused_room
-            .filter(|room| !self.seats(room).is_empty())
-            .map(|room| self.dock_grip(room, false, cx));
+        // Shown with every chair free too; raising then does nothing.
+        let grip = focused_room.map(|room| self.dock_grip(room, false, cx));
         let chairs = div()
             .flex_none()
             .relative()
@@ -1217,7 +1187,35 @@ impl RoomiaApp {
 
     /// The width the dock's conversation has in a center area `center` wide.
     pub(in crate::views) fn dock_conversation_width(&self, center: f32) -> f32 {
-        let s = &self.theme.sizes;
-        ((center - 2.0 * (s.gap + s.tiny)) * (1.0 - RAIL_SHARE)).max(0.0)
+        conversation_width(center, self.theme.sizes.page_pad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raised_dock_reserves_the_session_and_chairs_headers() {
+        let s = crate::theme::Sizes::default();
+        let queue_bottom = s.top_bar_height + 44.0;
+        let area = 900.0 - queue_bottom - s.gap;
+        let height = raised_height(area, s.pane_head_height, None);
+        let divider = queue_bottom + area - height;
+        assert_eq!(divider, 143.0);
+        assert_eq!(divider + 1.0 + CHAIRS_HEAD, 187.0);
+        assert_eq!(raised_height(area, 48.0, Some(0.5)), area * 0.5);
+        assert_eq!(raised_height(200.0, 48.0, Some(0.88)), 152.0);
+        assert_eq!(raised_height(30.0, 48.0, None), 0.0);
+    }
+
+    #[test]
+    fn rail_and_gap_are_outside_the_conversation() {
+        let s = crate::theme::Sizes::default();
+        let sidebar = s.sidebar_width_at(1400.0).round();
+        assert_eq!(sidebar + s.page_pad, 281.0);
+        let width = conversation_width(1400.0 - sidebar, s.page_pad);
+        assert!((width - 870.4).abs() < 0.01);
+        assert_eq!(conversation_width(40.0, 21.0), 0.0);
     }
 }

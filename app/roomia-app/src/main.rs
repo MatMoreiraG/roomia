@@ -9,6 +9,7 @@
 //! Refresh, Cancel and the model test.
 
 mod crash;
+mod logger;
 mod memory_log;
 mod state;
 mod theme;
@@ -16,6 +17,7 @@ mod views;
 mod watch;
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -143,6 +145,23 @@ fn check_theme(path: &Path) -> u8 {
     }
 }
 
+/// Registers the bundled Inter Tight. They are static faces because GPUI draws a variable font
+/// at weight 400 only.
+fn add_fonts(cx: &gpui::App) {
+    let fonts: [&'static [u8]; 4] = [
+        include_bytes!("../assets/fonts/inter-tight/InterTight-400.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-500.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-600.ttf"),
+        include_bytes!("../assets/fonts/inter-tight/InterTight-700.ttf"),
+    ];
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
+    {
+        eprintln!("fonts: could not load the bundled Inter Tight: {error:#}");
+    }
+}
+
 /// The empty content of the probe window.
 struct ProbeView;
 
@@ -167,6 +186,7 @@ fn gpu_probe() -> ExitCode {
     let opened = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = opened.clone();
     gpui_platform::application().run(move |cx| {
+        add_fonts(cx);
         let window = cx.open_window(
             WindowOptions {
                 show: false,
@@ -182,8 +202,11 @@ fn gpu_probe() -> ExitCode {
                 std::process::exit(0)
             },
         );
-        flag.set(window.is_ok());
-        cx.quit();
+        cx.spawn(async move |cx| {
+            flag.set(window.await.is_ok());
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
     if opened.get() {
         ExitCode::SUCCESS
@@ -219,7 +242,7 @@ fn main() -> ExitCode {
     }
     // Only the window runs under a waiting parent. In the parent this never returns; keep it
     // ahead of everything that starts a thread or prints.
-    crash::supervise();
+    let gpu_oom = crash::supervise();
 
     // The first hardware read happens here too; parsing is lenient, so warnings ride along
     // for the Performance page instead of refusing the file.
@@ -241,6 +264,10 @@ fn main() -> ExitCode {
         .as_ref()
         .map_or("", |file| file.settings().language.as_str());
     roomia_i18n::select(language);
+    // Before any thread starts: leaders and agents inherit the limit (issue 430).
+    if let Some(warning) = roomia_core::realtime::protect() {
+        eprintln!("{warning}");
+    }
     // Read the theme before opening a window. Later changes come from the file watcher.
     let choice = settings
         .as_ref()
@@ -254,13 +281,24 @@ fn main() -> ExitCode {
     if let Some(problem) = &problem {
         eprintln!("theme: {}", problem.notice());
     }
-    let preference = settings
+    let mut preference = settings
         .as_ref()
         .map(|file| file.settings().render.gpu.clone())
         .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
+    // Restarted after the GPU ran out of memory: this run stays off the discrete card.
+    if gpu_oom.is_some() {
+        preference = "integrated".into();
+    }
     let gpu_choice = gpu::prepare(&preference, Some(&gpu::run_probe));
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
+    // Before GPUI starts, so its GPU errors reach `app.log`.
+    logger::init();
+    // After `crash::init`, so the line reaches `app.log`.
+    if let Some(line) = &gpu_oom {
+        eprintln!("gpu: restarted on the integrated card after: {line}");
+        crash::event("restarted after GPU out of memory");
+    }
     let options = views::Options {
         room: args.room,
         exit_after: args.exit_after,
@@ -271,6 +309,7 @@ fn main() -> ExitCode {
     };
 
     gpui_platform::application().run(move |cx| {
+        add_fonts(cx);
         // The app ends with its main window; the Settings window may still be open then.
         let main_window = std::rc::Rc::new(std::cell::Cell::new(None));
         let closed_main = main_window.clone();
@@ -324,15 +363,21 @@ fn main() -> ExitCode {
                 app
             },
         );
-        match window {
-            Ok(handle) => main_window.set(Some(handle.window_id())),
-            Err(error) => {
-                eprintln!("could not open the window: {error:#}");
-                cx.quit();
-                return;
-            }
-        }
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let window = window.await;
+            cx.update(|cx| {
+                match window {
+                    Ok(handle) => main_window.set(Some(handle.window_id())),
+                    Err(error) => {
+                        eprintln!("could not open the window: {error:#}");
+                        cx.quit();
+                        return;
+                    }
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
     crash::finish();
     ExitCode::SUCCESS

@@ -161,6 +161,98 @@ pub fn login_dir(account: &str) -> Result<PathBuf> {
     Ok(config_root()?.join(LOGINS).join(account))
 }
 
+/// A private sibling of the worker logins, hidden by the sandbox even when a separate
+/// account directory is writable. A leading dot keeps it out of the account namespace.
+pub fn stage_login() -> Result<tempfile::TempDir> {
+    let root = config_root()?.join(LOGINS);
+    roomia_platform::fs::create_private_dir(&root)?;
+    ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "unsafe worker login directory"
+    );
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".login-");
+    if let Some(private) = roomia_platform::fs::private_dir_permissions() {
+        builder.permissions(private);
+    }
+    Ok(builder.tempdir_in(roomia_platform::fs::canonicalize(&root)?)?)
+}
+
+/// Claude on macOS keys its Keychain entry by the config path. Park the inputs the
+/// sandbox protects while both login and status use that path. Send the newly written
+/// inputs through the same installation checks as a file login, including its identity.
+pub fn with_claude_keychain(
+    dir: &Path,
+    fresh: &Path,
+    run: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let destination = roomia_platform::fs::path_key(dir, false)?;
+    // A Keychain change cannot be rolled back by restoring files. Refuse a linked
+    // identity before sign-in, since install_login cannot replace it afterwards.
+    match fs::symlink_metadata(dir.join(".claude.json")) {
+        Ok(meta) => ensure!(meta.is_file(), "unsafe Claude login destination"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut saved = stage_login()?;
+    // Never let temporary-directory cleanup remove originals if restoration fails.
+    saved.disable_cleanup(true);
+    let check_directory = || -> Result<()> {
+        ensure!(
+            roomia_platform::fs::path_key(dir, false)? == destination,
+            "the account directory changed during login"
+        );
+        Ok(())
+    };
+    let (files, folders) = crate::platform::cli_inputs(Some("claude"));
+    let mut parked = Vec::new();
+    let result = (|| {
+        for &name in files.iter().chain(folders).chain(&["local", "backups"]) {
+            let existed = match fs::rename(dir.join(name), saved.path().join(name)) {
+                Ok(()) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            parked.push((name, existed));
+        }
+        check_directory()?;
+        run()
+    })();
+
+    // Also restore after partial setup, cancellation or a failed status check. Try every
+    // name even when one cannot be restored, and report where the originals remain.
+    let restore = || -> Result<()> {
+        check_directory()?;
+        let mut failure = None;
+        for (name, existed) in parked {
+            let path = dir.join(name);
+            match fs::rename(&path, fresh.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            }
+            if existed && let Err(error) = fs::rename(saved.path().join(name), path) {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        Ok(())
+    };
+    restore().with_context(|| {
+        format!(
+            "could not restore Claude configuration after login; recover the originals in {}",
+            saved.path().display()
+        )
+    })?;
+    saved.disable_cleanup(false);
+    result
+}
+
 /// The account whose worker login a call from the config folder `dir` uses (`None` is the
 /// primary one): the registered account, else the built-in agent's name for the primary folder.
 /// A folder that belongs to no account has none.

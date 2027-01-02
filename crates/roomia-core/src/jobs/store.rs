@@ -21,6 +21,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 impl Jobs {
+    /// Release snapshots from all rooms. Drop the records outside the lock.
+    pub fn clear_record_cache() {
+        let mut parsed = PARSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let records = std::mem::take(&mut *parsed);
+        drop(parsed);
+        drop(records);
+    }
+
     pub fn new(room: &Room) -> Self {
         Self(room.path().join("jobs"), room.fence())
     }
@@ -100,6 +108,7 @@ impl Jobs {
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
         )?;
+        self.sync_reservation(job);
         if let Some(room) = self.0.parent() {
             // Best effort: the status lines of other rooms read this registry.
             let _ = registry::record(room, &[job.registry_event()], Utc::now());
@@ -113,6 +122,7 @@ impl Jobs {
 
     // The caller holds the jobs lock and passes the ID it just reserved.
     pub(super) fn discard_start(&self, id: &str, mut error: anyhow::Error) -> anyhow::Error {
+        self.release_memory(id);
         for extension in ["json", "run"] {
             if let Err(cleanup) = fs::remove_file(self.0.join(format!("{id}.{extension}")))
                 && cleanup.kind() != io::ErrorKind::NotFound
