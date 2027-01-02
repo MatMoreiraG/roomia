@@ -5,8 +5,10 @@
 //! - `ID.N.jsonl`: rotated segments, `N` from 1, oldest first;
 //! - `ID.head`: `{seq, hash}` of the last flushed record, replaced atomically;
 //! - `ID.open`: present while a writer has the log open; left behind by a crash;
+//! - `ID.clock`: present after a clock jump until the user has seen it;
 //! - `anchors.jsonl`: the anchor chain shared by every plugin.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -91,8 +93,8 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> LogError + '_ {
 /// `$XDG_STATE_HOME/roomia/plugins/log`, falling back to `~/.local/state/roomia/plugins/log`.
 pub fn default_dir() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
@@ -131,6 +133,27 @@ pub fn head_path(dir: &Path, id: &str) -> PathBuf {
 
 pub(crate) fn open_marker_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.open"))
+}
+
+pub(crate) fn clock_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.clock"))
+}
+
+/// Whether the log holds a clock jump that [`accept_times`] did not cover yet.
+pub fn untrusted_time(dir: &Path, id: &str) -> bool {
+    check_id(id).is_ok() && clock_path(dir, id).exists()
+}
+
+/// Takes note that the user knows of the clock jumps so far. The log keeps its records of them.
+/// `false` when there was none to accept.
+pub fn accept_times(dir: &Path, id: &str) -> Result<bool, LogError> {
+    check_id(id)?;
+    let path = clock_path(dir, id);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(&path)(e)),
+    }
 }
 
 pub fn anchors_path(dir: &Path) -> PathBuf {
@@ -180,12 +203,42 @@ pub fn segments(dir: &Path, id: &str) -> Result<Vec<PathBuf>, LogError> {
     Ok(paths)
 }
 
-/// Plugin ids that have a segment or a head in `dir`, sorted.
-pub fn plugin_ids(dir: &Path) -> Result<Vec<String>, LogError> {
-    let mut ids = std::collections::BTreeSet::new();
+/// One segment's path and bytes.
+pub(crate) type Segment = (PathBuf, Vec<u8>);
+
+/// Every segment in chain order. A running plugin may rotate its log during the read, which would
+/// skip a segment, so the read starts again when the list changed meanwhile, up to ten times.
+pub(crate) fn read_segments(dir: &Path, id: &str) -> Result<Vec<Segment>, LogError> {
+    let mut paths = segments(dir, id)?;
+    let mut tries = 0;
+    loop {
+        let read = paths
+            .iter()
+            .map(|path| Ok((path.clone(), read_file(path).map_err(io_err(path))?)))
+            .collect();
+        let now = segments(dir, id)?;
+        tries += 1;
+        if now == paths || tries == 10 {
+            return read;
+        }
+        paths = now;
+    }
+}
+
+/// Reading a pipe or a device could wait or go on forever.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    fs::read(path)
+}
+
+/// Plugin ids that have a segment or a head in `dir`.
+pub(crate) fn plugin_ids(dir: &Path) -> Result<BTreeSet<String>, LogError> {
+    let mut ids = BTreeSet::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
         Err(e) => return Err(io_err(dir)(e)),
     };
     for entry in entries {
@@ -202,7 +255,7 @@ pub fn plugin_ids(dir: &Path) -> Result<Vec<String>, LogError> {
             ids.insert(id.to_string());
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
 }
 
 /// Complete lines (without `\n`) and the bytes after the last newline, if any.
@@ -259,7 +312,7 @@ pub enum HeadState {
 
 pub fn read_head(dir: &Path, id: &str) -> Result<HeadState, LogError> {
     let path = head_path(dir, id);
-    let bytes = match fs::read(&path) {
+    let bytes = match read_file(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HeadState::Missing),
         Err(e) => return Err(io_err(&path)(e)),

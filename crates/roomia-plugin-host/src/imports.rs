@@ -58,6 +58,7 @@ impl Host {
         Activity {
             logs: std::mem::take(&mut self.logs),
             denied: std::mem::take(&mut self.denied),
+            fuel: 0,
         }
     }
 

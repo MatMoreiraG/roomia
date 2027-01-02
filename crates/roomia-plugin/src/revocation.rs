@@ -100,7 +100,7 @@ pub(crate) fn validate(records: &mut [Record]) -> Result<(Targets, Targets), Err
                 )
             }
         };
-        if reason.trim().is_empty() || reason.chars().any(char::is_control) {
+        if reason.trim().is_empty() || reason.chars().any(crate::manifest::redraws) {
             return Err(Error::Reason);
         }
         if map.insert(target, reason.clone()).is_some() {

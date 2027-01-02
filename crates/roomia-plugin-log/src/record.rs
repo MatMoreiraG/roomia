@@ -187,6 +187,7 @@ impl Entry {
         self
     }
 
+    /// When it happened, if that is not the moment of the append.
     pub fn at(mut self, at: DateTime<Utc>) -> Self {
         self.at = Some(at);
         self

@@ -249,7 +249,7 @@ pub fn ensure_user(present: impl Fn(&str) -> bool) -> Result<()> {
     for key in [LEADER_VAR, RUN_VAR, "ROOMIA_ROLE", "ROOMIA_JOB"] {
         anyhow::ensure!(
             !present(key),
-            "Only the user can answer an approval request. {key} is set, so this command runs \
+            "Only the user can do this. {key} is set, so this command runs \
              inside a called job or a leader session."
         );
     }

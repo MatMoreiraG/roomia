@@ -150,7 +150,7 @@ not checked against what roomia uses there today):
 | `$XDG_CONFIG_HOME/roomia/plugins/grants.toml` | grants, written only by the app or a terminal |
 | `$XDG_CONFIG_HOME/roomia/plugins/market/` | fetched marketplace indexes and revocation list |
 | `$XDG_STATE_HOME/roomia/plugins/log/ID.jsonl` | activity log, plus `ID.head` |
-| `$XDG_STATE_HOME/roomia/plugins/anchors.jsonl` | chain anchors for all plugins |
+| `$XDG_STATE_HOME/roomia/plugins/log/anchors.jsonl` | chain anchors for all plugins |
 
 There is no list of enabled plugins and no quarantine folder. An installed plugin runs when the
 user starts it, and quarantine revokes its grants and stops its runtime.
@@ -262,9 +262,12 @@ no `secrets` permission, `[secrets]` table, `secrets` interface or `roomia plugi
   deleted. The user can delete them with the OS keyring tool.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
-(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
-`roomia languages approve`, every command that grants refuses to run with `ROOMIA_ROLE` set or
-without a terminal.
+(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Every command
+that installs, grants or revokes, and each question in the terminal, needs a person: it is refused in
+a called job, in a leader's session and in a terminal that an agent or a script opened, as
+`roomia approvals` is. `plugin remove --yes` needs no terminal, but is refused in a job and in a
+leader's session. This stops mistakes and prompt injection, not a program that hides where it comes
+from; the sandbox is there for that.
 
 ## 4. Host API
 
@@ -580,11 +583,11 @@ The file may be at most 64 KiB.
 |---|---|---|
 | `schema` | yes | manifest format version, `1` |
 | `id` | yes | lowercase letters, digits, `-`; starts with a letter; at most 40 chars; unique in the index |
-| `name` | yes | display name |
+| `name` | yes | display name, at most 64 characters, no control or text direction characters |
 | `version` | yes | SemVer |
 | `kind` | yes | `plugin` or `connector` |
-| `description` | yes | one line, at most 160 chars |
-| `authors` | no | list of names |
+| `description` | yes | one line, at most 160 chars, no text direction characters |
+| `authors` | no | list of names, with the limits of `name` |
 | `code_license` | yes | SPDX expression of the plugin's code |
 | `homepage` | no | URL |
 | `source` | yes for marketplace | https git URL of the source |
@@ -683,6 +686,23 @@ min_height = 240
 Every host call, every export call the host makes, every grant, revoke, limit hit and load or
 refusal is one record. The broker writes it; the runtime process cannot.
 
+- The functions of `host` give no power and run inside the runtime, so they have no records.
+- Grants change in the app and the CLI, also while the plugin does not run, but only the broker
+  writes the log. It records the grants in effect when the plugin starts, and each one that starts
+  or ends while it runs. A grant given and taken away between two runs leaves no record.
+- `fuel` and the plugin's answers come from the runtime, which is not trusted. The words of a
+  failed export stand after `error:`.
+- A storage call keeps the size and digest of its key and value, not the key itself.
+- A plugin must not be able to fill the disk quickly. Calls and exports have a record each, up to
+  600 at once and one more every 10 seconds. Over that rate, one `log.merged` record a second
+  counts them by function, with the failed ones in `result` (`session_log.rs`). Grants, loads,
+  failed exports and every `net.fetch` that reaches the network are never merged. A session keeps
+  256 refusals, then one that says the rest was dropped. A plugin that never stops calling still
+  writes about 45 MB a day, and 100 MB more with `net.fetch` at its limit of 60 a minute. Old
+  segments are never deleted.
+- A refusal that comes before the broker opens the log leaves no record: an ID, manifest or
+  revocation that the CLI or the app already refuses.
+
 File: `$XDG_STATE_HOME/roomia/plugins/log/ID.jsonl`, one JSON object per line, rotated at 16 MiB
 to `ID.N.jsonl`. A new segment continues the chain from the last record of the previous one.
 
@@ -696,14 +716,14 @@ Record fields, in this order (the order is part of the hash input):
 | `version` | plugin version |
 | `module` | module SHA-256 |
 | `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
-| `call` | `interface.function`, such as `net.fetch` |
+| `call` | `interface.function`, such as `net.fetch` or `guest.init`; the permission for `grant` and `revoke` |
 | `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `asked-session`, `unavailable` |
-| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes |
+| `args` | short summary: for `net.fetch` method, host and request bytes, without the path, which can hold a secret; for `files.write` path and bytes |
 | `args_sha256` | SHA-256 of the full argument bytes |
-| `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
+| `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` goes to the network, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
 | `micros` | time spent in the host |
-| `fuel` | fuel the guest used since the previous record |
+| `fuel` | fuel the guest used, on records of exports that did not fail |
 | `installed` | install time, on the first record of each chain only |
 | `prev` | `hash` of the previous record |
 | `hash` | hex SHA-256 |
@@ -716,12 +736,43 @@ time is written in the first record. Hash crate: `sha2`, the same SHA-256 the va
 Truncation: a chain alone cannot show a cut tail. Two guards:
 
 - `ID.head` holds `{seq, hash}` of the last record, replaced atomically after each batch.
-- Every 1,000 records and every hour, the broker appends `{plugin, seq, hash}` to
-  `anchors.jsonl`, which is itself a hash chain over all plugins.
+- Every 1,000 records, every hour and at the end of a session, the broker appends
+  `{plugin, seq, hash}` to `anchors.jsonl`, which is itself a hash chain over all plugins. When
+  that file cannot be used, the plugin goes on, the broker tries again after 10 minutes, and
+  `verify` reports the file.
 
 Writes are buffered and flushed with `fsync` at most once per second. A crash can lose up to one
 second of records. At the next start the broker notices the unclean exit and writes a `load`
 record saying so; `verify` then reports a short tail as "lost in crash", not as tampering.
+
+Time: the broker does not take the PC's clock for granted. It writes a `load` record `log.clock`
+with result `untrusted-time`, the time it expected and the time it found, when
+
+- a record would be more than 2 seconds older than the newest one before it, also from an earlier
+  session, or
+- during a session, the clock and the time since the PC booted, sleep included, went apart by more
+  than a minute plus 43 seconds a day (`clock.rs`).
+
+The limits leave room for a clock that is read to the second when the PC wakes and for one that runs
+at a slightly wrong speed. A larger correction by network time does leave a record, and harms nothing.
+One jump gives one record: the next check starts from the new time. The record is part of the chain,
+and logs without one verify as before.
+
+A plugin with a jump is flagged by the file `ID.clock`. `plugin list` and `plugin run` then warn that
+some times may be wrong and name harmless causes, such as a corrected clock or a flat clock battery.
+The flag blocks nothing. `log accept-time ID`, from a person at a terminal, takes the flag away and
+leaves the records, which `verify` lists as a note. The app does not show the flag yet.
+
+What the time check does not see:
+
+- a clock that was wrong before the first record and stays consistent;
+- a clock set while the plugin does not run, unless the next record is older than the last one;
+- a clock that was set and put back between two records;
+- steps below the limits, which can add up over many sessions;
+- on WSL, whatever only the time since boot would show: it stops there while Windows sleeps, so only
+  the first check runs. Another virtual machine that was paused can show a jump that nobody made.
+
+The file `ID.clock` is only a reminder: who deletes it silences the warning, not the records.
 
 Frames: step 2 renders up to 60 frames a second. One record per frame would be 216,000 records an
 hour. The plan is one `export` record per surface per second with the frame count and a SHA-256
@@ -733,16 +784,21 @@ Commands:
 roomia plugin log show ID [--since TIME] [--call net.fetch] [--json]
 roomia plugin log verify [ID | --all]
 roomia plugin log export ID FILE
+roomia plugin log accept-time ID
 ```
 
 `verify` walks every segment, recomputes every hash, checks `seq` has no gaps, checks the last
 record matches `ID.head`, and checks each anchor in `anchors.jsonl` appears in the plugin's chain.
 It exits 0 when the chain holds, 1 when it is broken (printing the first bad `seq` and why), 2
 when a file cannot be read. Quarantining a plugin whose chain is broken is `not built yet`.
+`--all` checks every plugin that has a log or an anchor, installed or not, goes on after a broken
+one and exits 1 when any is broken. `export` writes the log into a new file, broken or not, and
+then prints and exits as `verify` does.
 
 What it does not stop: a program running as the user can rewrite the whole log, the head and the
-anchors together. That matches the README's own limit for the role sandbox. Signing heads with a
-key held in the keyring would raise the bar a little; it is left out of step 0.
+anchors together, and the marks of clock jumps go with it. That matches the README's own limit for the
+role sandbox. Signing heads with a key held in the keyring would raise the bar a little; it is left
+out of step 0.
 
 ## 8. Marketplace
 
@@ -1045,7 +1101,14 @@ The security review gate, before each next step opens:
   CPU hours per target, with no open crash.
 - A source review of the step's code by someone who did not write it (a different agent account
   at minimum, a person for steps that add a dangerous capability).
-- `roomia plugin log verify --all` clean after a week of real use by the owner.
+- `roomia plugin log verify --all` clean after a week of real use by the owner. For step 0 a
+  simulated week stands in for it (`crates/roomia-plugin-log/src/week.rs`): a real process writes
+  a plugin's log at the times of seven days of jobs and restarts, is killed in the middle of
+  writes, comes back and changes version. The log must verify, and one changed record must be
+  named. The repository holds an invented week, which describes the format. The owner runs it on
+  the times of the real room, in a file that stays on the owner's machine and is named by its full
+  path. A test that is interrupted leaves those times in the system's temporary folder.
+  `ROOMIA_PLUGIN_TIMELINE=FILE cargo test -p roomia-plugin-log --lib week -- --nocapture`.
 - Every finding fixed or accepted by the owner in writing.
 - The record goes in `docs/plugins/reviews/step-N.md`. There is no step switch in the code yet. It
   arrives with the first held capability (`notes`, `jobs` or `files`), which the runtime does not

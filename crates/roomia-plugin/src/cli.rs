@@ -4,13 +4,14 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    io::{self, BufRead, IsTerminal, Write},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use chrono::Utc;
 use clap::Subcommand;
+use roomia_core::{call_approval, platform};
 
 use crate::{
     approval::{Approver, Decision},
@@ -67,7 +68,7 @@ pub fn execute(action: Action) -> Result<()> {
 fn execute_in(action: Action, paths: &Paths) -> Result<()> {
     match action {
         Action::Install { source } => {
-            require_terminal()?;
+            require_person()?;
             let package = Package::open(&source)?;
             if let Some(dir) = install_interactive(
                 package,
@@ -79,7 +80,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             }
         }
         Action::Restore { file } => {
-            require_terminal()?;
+            require_person()?;
             restore_interactive(
                 paths,
                 &file.unwrap_or_else(|| list_file::path(paths)),
@@ -87,19 +88,28 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 &mut io::stderr().lock(),
             )?;
         }
-        Action::List => write_list(
-            &install::list(paths)?,
-            &paths.plugins,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        )?,
+        Action::List => {
+            let listing = install::list(paths)?;
+            write_list(
+                &listing,
+                &paths.plugins,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )?;
+            if let Some(log_dir) = roomia_plugin_log::default_dir() {
+                for plugin in &listing.plugins {
+                    warn_untrusted_time(&log_dir, &plugin.id);
+                }
+            }
+        }
         Action::Remove { id, yes } => {
             // `--yes` replaces the terminal and the question, never the rule that a Roomia
             // call cannot delete a plugin's data.
-            require_person(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                yes || io::stdin().is_terminal(),
-            )?;
+            if yes {
+                outside_calls()?;
+            } else {
+                require_person()?;
+            }
             if remove_interactive(
                 paths,
                 &id,
@@ -111,7 +121,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             }
         }
         Action::Disable { id } => {
-            require_terminal()?;
+            require_person()?;
             if install::set_disabled(paths, &id, true)? {
                 println!("Disabled plugin {id}.");
             } else {
@@ -119,7 +129,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             }
         }
         Action::Enable { id } => {
-            require_terminal()?;
+            require_person()?;
             if install::set_disabled(paths, &id, false)? {
                 println!("Enabled plugin {id}.");
             } else {
@@ -127,7 +137,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             }
         }
         Action::Revert { id } => {
-            require_terminal()?;
+            require_person()?;
             if let Some(dir) = revert_interactive(
                 paths,
                 &id,
@@ -152,6 +162,22 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Say so when the clock jumped while the plugin's log was written. It names causes and accuses
+/// nobody: the clock alone does not show who or what set it. `false` when there is nothing to say.
+pub fn warn_untrusted_time(log_dir: &Path, id: &str) -> bool {
+    let untrusted = roomia_plugin_log::untrusted_time(log_dir, id);
+    if untrusted {
+        let _ = writeln!(
+            io::stderr(),
+            "plugin {id}: the computer's clock jumped, so some times in its activity log may be \
+             wrong. A corrected clock or a flat clock battery can cause this.\n  \
+             See when: roomia plugin log show {id} --call log.clock\n  \
+             Stop this warning: roomia plugin log accept-time {id}"
+        );
+    }
+    untrusted
 }
 
 /// One line per readable plugin on `output`. The broken ones go to `errors` with their reason,
@@ -292,19 +318,16 @@ fn entry_line(channel: Channel, entry: &Entry) -> String {
     )
 }
 
-fn require_terminal() -> Result<()> {
-    require_person(
-        env::var_os("ROOMIA_ROLE").is_some(),
-        io::stdin().is_terminal(),
-    )
+/// Refuse a called agent, a leader and a script: only a person changes what plugins may do.
+pub fn require_person() -> Result<()> {
+    outside_calls()?;
+    platform::user_terminal()
+        .map(drop)
+        .context("this needs a person at their own terminal")
 }
 
-fn require_person(role_set: bool, terminal: bool) -> Result<()> {
-    ensure!(
-        !role_set && terminal,
-        "changing plugin grants needs a person at a terminal outside a Roomia call"
-    );
-    Ok(())
+fn outside_calls() -> Result<()> {
+    call_approval::ensure_user(|key| env::var_os(key).is_some())
 }
 
 /// Terminal prompts run under the broker's approval deadline.
@@ -313,7 +336,7 @@ pub struct TerminalApprover;
 
 impl Approver for TerminalApprover {
     fn approve(&self, plugin_id: &str, permission: &str, summary: &str) -> Result<Decision> {
-        if env::var_os("ROOMIA_ROLE").is_some() || !io::stdin().is_terminal() {
+        if require_person().is_err() {
             return Ok(Decision::Deny);
         }
         terminal_approval(
@@ -846,14 +869,6 @@ mod tests {
         },
         #[command(flatten)]
         Management(Action),
-    }
-
-    #[test]
-    fn grant_changes_are_refused_inside_a_roomia_call() {
-        assert!(require_person(false, true).is_ok());
-        assert!(require_person(true, true).is_err());
-        assert!(require_person(true, false).is_err());
-        assert!(require_person(false, false).is_err());
     }
 
     #[test]

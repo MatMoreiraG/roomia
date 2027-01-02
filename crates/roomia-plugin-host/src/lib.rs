@@ -241,10 +241,10 @@ impl Runtime {
 
     pub fn call(&mut self, call: Call) -> CallReply {
         let result = self.invoke(call);
-        CallReply {
-            result,
-            activity: self.store.data_mut().take_activity(),
-        }
+        let mut activity = self.store.data_mut().take_activity();
+        let left = self.store.get_fuel().unwrap_or(0);
+        activity.fuel = self.limits.fuel().saturating_sub(left);
+        CallReply { result, activity }
     }
 
     fn invoke(&mut self, call: Call) -> Result<(), HostError> {
