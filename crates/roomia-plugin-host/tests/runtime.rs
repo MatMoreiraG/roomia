@@ -853,6 +853,8 @@ fn hello_component() {
 }
 
 fn build_hello(example: &Path, output: &Path) -> bool {
+    // Where WASM_TOOLS is set, as in CI, the test must not be skipped.
+    let required = std::env::var_os("WASM_TOOLS").is_some();
     let wasm_tools = std::env::var_os("WASM_TOOLS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -867,7 +869,7 @@ fn build_hello(example: &Path, output: &Path) -> bool {
         .status()
     {
         Ok(status) => status,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !required => {
             eprintln!("Skipping hello_component: wasm-tools is missing.");
             return false;
         }
@@ -898,6 +900,7 @@ fn build_hello(example: &Path, output: &Path) -> bool {
         Err(err) => panic!("reading the Rust target libraries: {err}"),
     };
     if !has_core {
+        assert!(!required, "the Rust target {target} is missing");
         eprintln!("Skipping hello_component: the Rust target {target} is missing.");
         return false;
     }

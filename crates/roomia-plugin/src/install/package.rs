@@ -96,6 +96,10 @@ impl Package {
         let pin = read_pin_inner(stage.path(), &manifest, false)?;
         manifest.origin = origin;
         let revision = manifest.build.as_ref().map(|build| build.rev.as_str());
+        ensure!(
+            revision.is_none_or(|rev| rev.bytes().any(|digit| digit != b'0')),
+            "build.rev is still all zeros; set it to the commit the module was built from"
+        );
         let commit = revision
             .map(str::to_ascii_lowercase)
             .or_else(|| pin.map(|pin| pin.commit))

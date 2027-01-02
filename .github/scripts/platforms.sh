@@ -18,6 +18,7 @@ skips_both() {
     site/* | docs/* | bench/* | spikes/* | fuzz/*) return 0 ;;
     README.md | INSTALL.md | REFERENCES.md | LICENSE | crates/NOTES.md) return 0 ;;
     packaging/aur/* | packaging/roomia-app.desktop) return 0 ;;
+    scripts/plugin-build/* | .github/workflows/plugin-build.yml) return 0 ;;
     # Compiled only under cfg(target_os = "linux").
     crates/roomia-platform/src/linux.rs | crates/roomia-core/src/platform/linux.rs) return 0 ;;
   esac

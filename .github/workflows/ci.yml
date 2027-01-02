@@ -108,6 +108,18 @@ jobs:
         if: matrix.name == 'ubuntu'
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      # The plugin host's test of examples/plugins/hello builds it with this.
+      - name: Install wasm-tools (Ubuntu)
+        if: matrix.name == 'ubuntu'
+        run: |
+          name=wasm-tools-1.264.0-x86_64-linux
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/wasm-tools.tar.gz" \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$name.tar.gz"
+          echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  $RUNNER_TEMP/wasm-tools.tar.gz" |
+            sha256sum --check
+          tar xzf "$RUNNER_TEMP/wasm-tools.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASM_TOOLS=$RUNNER_TEMP/$name/wasm-tools" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}

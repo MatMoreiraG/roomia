@@ -599,7 +599,7 @@ The file may be at most 64 KiB.
 | `build.toolchain` | yes | exact Rust toolchain, such as `"1.93.0"` (or the language's tool and version) |
 | `build.target` | yes | `wasm32-unknown-unknown`, the only target; `wasm32-wasip2` is refused (section 9, WASI) |
 | `build.command` | yes | one line, run in the build container |
-| `build.output` | yes | path of the built module relative to the source root |
+| `build.output` | yes | path of the built module relative to the manifest's folder; a member of a Cargo workspace needs `--target-dir target` in its command |
 | `[permissions]` | no | `common` and `dangerous`, lists of permission names |
 | `[permissions.net]` | with `net` | `hosts`, `requests_per_minute`, `megabytes_per_day` |
 | `[permissions.notes]` | with `notes` | `folders` |
@@ -834,19 +834,31 @@ with an error that names the other form, and a refused input does not use a gene
 Verification of one plugin version:
 
 1. The author opens a request with the source URL and commit.
-2. The build service clones at `commit`, checks `Cargo.lock` (or the language's lock file), and
-   builds with `build.command` in a container image pinned by digest, with
-   `RUSTFLAGS="--remap-path-prefix=$PWD=/src"`, no network after dependencies are fetched.
-3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection.
+2. The build service (`scripts/plugin-build/build.py`) fetches `commit`, fetches the dependencies
+   that `Cargo.lock` names, and runs `build.command` in a container whose image, Rust version and
+   `wasm-tools` are pinned by SHA-256. The command has no network and no privileges. The downloads
+   before it go through a proxy of the script, which connects to port 443 of public addresses only,
+   because the source chooses where they come from. The source is
+   always at `/src` and Cargo's folder at `/cargo`, because paths end up in the module.
+3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection. When the service
+   itself failed, for example in a download, it says so and nobody is rejected.
 4. Automated checks: manifest valid, imports match the manifest, no never permission, size under
    8 MiB, every data file decodes within limits.
 5. A person reviews the source, with extra care for dangerous permissions. Findings are written in
-   the review record.
+   the review record. The review also checks what step 3 cannot show: that `commit` is on a branch or
+   tag of `source` (GitHub serves the commits of forks and pull requests from the same URL), and that
+   the module comes from the source, not from a built file, a `vendor/` folder with changed code or a
+   `.cargo/` setup in the repository.
 6. The entry is signed into `verified.toml`.
 
-I am not sure Rust `wasm32` builds are byte-for-byte reproducible across machines with the same
-toolchain and lock file. They usually are with the path remap, but this must be tested in
-milestone 10 before the verified index promises it.
+The workflow `plugin-build.yml` builds `hello` on two machines and compares the SHA-256, so the
+service is tested for equal modules on x86-64 Linux. A build command can still make them differ on
+purpose, for example by the number of CPUs. An author runs the same script to learn the
+`module_sha256` to publish; a build outside the container gives another module. The service knows
+one Rust version, the one in its `Dockerfile`, and refuses a manifest that names another. It reads
+`[build]` from the manifest in the source, but not `build.rev`: a source cannot name its own commit,
+so the published package does. It handles steps 2 and 3. Step 4 as one command is `not built yet`:
+the install checks the manifest and the size, and the runtime checks the imports.
 
 Install from a URL (porting a plugin from outside):
 
@@ -880,7 +892,8 @@ Unpacking on install refuses absolute paths, `..`, links, device files, more tha
 and more than 64 MiB unpacked.
 
 Community marketplace: after step 0 ships. Entries are added by pull request to a public index
-repository. The build service runs steps 2 to 4 above; there is no human review. Community plugins
+repository. The build service runs steps 2 and 3 above, a robot step 4; there is no human review, so a match
+says only that this commit gives this module. Community plugins
 show "community, unverified" and start in ask-each-time mode.
 
 Revocation: `revoked.toml` lists module hashes and, for a full ban, plugin ids, each with a

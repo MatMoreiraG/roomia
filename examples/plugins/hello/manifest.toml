@@ -17,3 +17,11 @@ common = ["settings", "timer"]
 
 [settings]
 greeting = "Hello, room!"
+
+[build]
+# The commit the module was built from. A source cannot name its own: set it when packaging.
+rev = "0000000000000000000000000000000000000000"
+toolchain = "1.93.0"
+target = "wasm32-unknown-unknown"
+command = "sh build.sh"
+output = "target/wasm32-unknown-unknown/release/plugin.wasm"

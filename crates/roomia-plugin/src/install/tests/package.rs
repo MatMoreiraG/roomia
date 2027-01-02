@@ -314,3 +314,15 @@ fn plain_tar_archives_are_installable() -> Result<()> {
     assert_eq!(Package::open(tar.path().as_os_str())?.commit(), COMMIT);
     Ok(())
 }
+
+#[test]
+fn a_commit_left_as_zeros_is_not_pinned() -> Result<()> {
+    let source = folder_with("0.1.0", MODULE, &"0".repeat(40), None)?;
+    let error = Package::open(source.path().as_os_str()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .starts_with("build.rev is still all zeros")
+    );
+    Ok(())
+}
