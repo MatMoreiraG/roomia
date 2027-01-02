@@ -6,7 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use roomia_plugin_log::{
     Anchors, Decision, Entry, Filter, Kind, Note, Options, Plugin, Reason, Status, Writer,
-    current_path, export, head_path, segments, show, verify, verify_all, verify_export,
+    anchors_path, current_path, export, head_path, segments, show, untrusted_time, verify,
+    verify_all, verify_export,
 };
 
 const ID: &str = "hello";
@@ -513,8 +514,45 @@ fn show_filters_by_time_and_call() {
     assert_eq!(show(dir, ID, &exact).unwrap().records.len(), 6);
     let line = roomia_plugin_log::format_record(&all.records[0]);
     assert!(line.contains("call net.fetch allowed ok"), "{line}");
+}
 
-    assert_eq!(verify_all(dir).unwrap().len(), 1);
+#[test]
+fn verify_all_reports_every_plugin_and_one_whose_files_are_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for id in ["edited", "erased", "fine"] {
+        let plugin = Plugin {
+            id: id.into(),
+            ..plugin()
+        };
+        let mut writer = Writer::open(dir, plugin, t0(), Options::default()).unwrap();
+        for i in 1..=3 {
+            writer.append(entry(i)).unwrap();
+        }
+        let mut anchors = Anchors::open(dir).unwrap();
+        writer.anchor(&mut anchors, t0()).unwrap();
+        writer.close().unwrap();
+    }
+    let path = current_path(dir, "edited");
+    let mut all = lines(&path);
+    all[1] = all[1].replace("ok", "no");
+    write_lines(&path, &all);
+    fs::remove_file(current_path(dir, "erased")).unwrap();
+    fs::remove_file(head_path(dir, "erased")).unwrap();
+
+    let bad: Vec<_> = verify_all(dir)
+        .unwrap()
+        .into_iter()
+        .map(|(id, report)| (id, report.unwrap().first_bad_seq()))
+        .collect();
+    assert_eq!(
+        bad,
+        [
+            ("edited".to_string(), Some(2)),
+            ("erased".to_string(), Some(1)),
+            ("fine".to_string(), None),
+        ]
+    );
 }
 
 #[test]
@@ -554,4 +592,136 @@ fn anchor_is_due_after_the_count() {
     assert_eq!(anchor.n, 3);
     writer.close().unwrap();
     assert_eq!(assert_intact(dir).anchors, 3);
+}
+
+#[test]
+fn a_log_that_rotates_while_it_is_read_verifies_and_exports_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("log");
+    let options = Options {
+        max_segment_bytes: 1_500,
+        flush_interval: std::time::Duration::ZERO,
+        ..Options::default()
+    };
+    let mut writer = open(&dir, options);
+    writer.append(entry(1)).unwrap();
+    let running = std::thread::spawn(move || {
+        for i in 2..=150 {
+            writer.append(entry(i)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        writer.close().unwrap();
+    });
+    let mut n = 0;
+    while !running.is_finished() {
+        n += 1;
+        assert_intact(&dir);
+        let dest = tmp.path().join(format!("{n}.jsonl"));
+        let exported = export(&dir, ID, &dest).unwrap();
+        assert_eq!(exported.lines, exported.report.records);
+        assert!(verify_export(&dest, ID).unwrap().is_intact());
+    }
+    running.join().unwrap();
+    assert_eq!(assert_intact(&dir).records, 150);
+}
+
+#[test]
+fn an_export_leaves_out_what_a_power_cut_damaged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("log");
+    let mut writer = open(&dir, Options::default());
+    writer.append(entry(1)).unwrap();
+    writer.flush().unwrap();
+    let head = fs::read(head_path(&dir, ID)).unwrap();
+    writer.append(entry(2)).unwrap();
+    writer.close().unwrap();
+    // The head is written last. The line after the one it names is whole but not what was written.
+    fs::write(head_path(&dir, ID), head).unwrap();
+    let path = current_path(&dir, ID);
+    let mut log = fs::read(&path).unwrap();
+    let whole = log.len();
+    log[whole - 40..whole - 20].fill(0);
+    for torn in [&b""[..], b"{\"seq\":3"] {
+        fs::write(&path, [&log[..], torn].concat()).unwrap();
+        let dest = tmp.path().join(format!("{}.jsonl", torn.len()));
+        let exported = export(&dir, ID, &dest).unwrap();
+        assert!(exported.report.is_intact());
+        assert_eq!((exported.lines, exported.report.records), (1, 1));
+        assert!(verify_export(&dest, ID).unwrap().is_intact());
+    }
+}
+
+#[test]
+fn verify_all_reports_broken_anchors_that_name_no_plugin() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(verify_all(tmp.path()).unwrap().is_empty());
+    fs::write(anchors_path(tmp.path()), "garbage\n").unwrap();
+    let checked = verify_all(tmp.path()).unwrap();
+    assert_eq!(checked[0].0, "anchors");
+    assert_eq!(checked[0].1.as_ref().unwrap().exit_code(), 1);
+}
+
+#[test]
+fn a_rewritten_chain_shows_against_the_old_head_and_the_old_anchors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |name: &str, first: u64| {
+        let dir = tmp.path().join(name);
+        let mut writer = open(&dir, Options::default());
+        for i in [first, 2, 3] {
+            writer.append(entry(i)).unwrap();
+        }
+        let mut anchors = Anchors::open(&dir).unwrap();
+        writer.anchor(&mut anchors, t0()).unwrap();
+        writer.close().unwrap();
+        dir
+    };
+    let dir = write("log", 1);
+    // The same number of records, each with a correct hash, but another first one.
+    let forged = write("forged", 9);
+    assert_intact(&forged);
+    fs::copy(current_path(&forged, ID), current_path(&dir, ID)).unwrap();
+    // The anchor stands before the head, and names the first seq that does not fit.
+    assert_eq!(broken_at(&dir), (3, Reason::AnchorMismatch { n: 1 }));
+    fs::remove_file(anchors_path(&dir)).unwrap();
+    assert_eq!(broken_at(&dir), (4, Reason::HeadMismatch));
+    fs::copy(head_path(&forged, ID), head_path(&dir, ID)).unwrap();
+    assert_intact(&dir);
+}
+
+#[test]
+fn a_writer_that_never_closed_is_reported_even_with_nothing_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut writer = open(tmp.path(), Options::default());
+    writer.append(entry(1)).unwrap();
+    writer.flush().unwrap();
+    std::mem::forget(writer);
+    let writer = open(tmp.path(), Options::default());
+    let recovery = writer.recovery().cloned().expect("unclean exit seen");
+    assert_eq!((recovery.torn_bytes, recovery.last_seq), (0, 1));
+}
+
+#[test]
+fn a_clock_jump_is_logged_also_when_its_flag_cannot_be_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut writer = open(dir, Options::default());
+    let tomorrow = Utc::now() + Duration::days(1);
+    writer.append(entry(1).at(tomorrow)).unwrap();
+    writer.close().unwrap();
+    let flag = dir.join(format!("{ID}.clock"));
+    fs::create_dir(&flag).unwrap();
+    let mut writer = open(dir, Options::default());
+    writer.append(Entry::new(Kind::Call, "net.fetch")).unwrap();
+    writer.flush().unwrap();
+    fs::remove_dir(&flag).unwrap();
+    assert!(!untrusted_time(dir, ID));
+    writer.flush().unwrap();
+    assert!(untrusted_time(dir, ID));
+    writer.close().unwrap();
+    let report = verify(dir, ID).unwrap();
+    assert!(report.is_intact());
+    assert!(matches!(
+        report.notes[..],
+        [Note::UntrustedTime { seq: 2, .. }]
+    ));
 }
