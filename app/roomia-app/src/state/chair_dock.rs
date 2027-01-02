@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::chat::ChatState;
+
 /// Conversations whose view is remembered after they close; the oldest goes first.
 const VIEWS_KEPT: usize = 16;
 
@@ -21,6 +23,40 @@ pub struct KeptView {
     pub new_messages: bool,
     /// The newest row then, to tell whether something arrived since.
     pub last_row: Option<String>,
+}
+
+impl KeptView {
+    /// How a conversation is left. `earlier` is the window of earlier pages shown over `live`,
+    /// which takes the fold toggles while it is up. `scroll` counts pixels from the top.
+    pub fn leave(live: &ChatState, earlier: Option<&ChatState>, scroll: f32) -> Self {
+        Self {
+            expanded: earlier.unwrap_or(live).expanded().clone(),
+            scroll,
+            // Earlier pages are not kept, so their scroll position means nothing later.
+            follow: live.follow_tail || earlier.is_some(),
+            new_messages: live.new_messages,
+            last_row: live.last_row(),
+        }
+    }
+
+    /// Puts the folds and the follow state on the new state of the same conversation.
+    pub fn open(&self, state: &mut ChatState) {
+        state.set_expanded(self.expanded.clone());
+        state.follow_tail = self.follow;
+    }
+
+    /// Once the rows are there: the scroll position to go back to, `None` to follow the end.
+    /// Rows drawn before the log was read may all fit, which looks like the end; that does not
+    /// make the conversation follow it.
+    pub fn place(&self, state: &mut ChatState) -> Option<f32> {
+        if self.follow {
+            return None;
+        }
+        state.follow_tail = false;
+        state.scroll = self.scroll;
+        state.new_messages = self.new_messages || state.last_row() != self.last_row;
+        Some(self.scroll)
+    }
 }
 
 /// The smallest share of the area below the top cards a resized dock may have.
@@ -139,6 +175,7 @@ pub fn dock_key(key: &str, raised: bool) -> Option<DockKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::leader_chat::Earlier;
 
     fn seats(ids: &[&str]) -> Vec<Seat> {
         ids.iter()
@@ -174,6 +211,58 @@ mod tests {
         assert_eq!(dock.pick(&all[..1]), Some(&all[0]));
         // The same job id in another room is another conversation.
         dock.remember(Path::new("/other"), "b");
+        assert_eq!(dock.pick(&all), Some(&all[0]));
+    }
+
+    fn state(job_id: &str) -> ChatState {
+        ChatState::new("/room", job_id, "chairs")
+    }
+
+    #[test]
+    fn a_conversation_comes_back_as_it_was_left() {
+        let mut dock = ChairDock::default();
+        let room = Path::new("/room");
+        let mut live = state("a");
+        live.toggle("fold");
+        live.set_scroll(120.0, false);
+        dock.keep(room, "a", KeptView::leave(&live, None, 120.0));
+        dock.keep(room, "b", KeptView::leave(&state("b"), None, 0.0));
+
+        let view = dock.kept(room, "a").unwrap().clone();
+        let mut back = state("a");
+        view.open(&mut back);
+        assert!(back.is_expanded("fold") && !back.follow_tail);
+        // Rows that all fit before the log was read must not lose the place.
+        back.set_scroll(0.0, true);
+        assert_eq!(view.place(&mut back), Some(120.0));
+        assert!(!back.follow_tail && !back.new_messages);
+        assert_eq!(back.scroll, 120.0);
+    }
+
+    #[test]
+    fn folds_toggled_among_earlier_pages_are_kept() {
+        let mut live = state("a");
+        live.set_scroll(40.0, false);
+        let mut earlier = live.prepend(Earlier {
+            items: Vec::new(),
+            before: 0,
+        });
+        earlier.toggle("old");
+        let view = KeptView::leave(&live, Some(&earlier), 40.0);
+        assert!(view.expanded.contains("old") && view.follow);
+        assert_eq!(view.place(&mut state("a")), None);
+    }
+
+    #[test]
+    fn a_replacement_job_inherits_nothing() {
+        let mut dock = ChairDock::default();
+        let room = Path::new("/room");
+        let mut live = state("former");
+        live.toggle("fold");
+        dock.keep(room, "former", KeptView::leave(&live, None, 9.0));
+        dock.remember(room, "former");
+        assert_eq!(dock.kept(room, "replacement"), None);
+        let all = seats(&["other", "replacement"]);
         assert_eq!(dock.pick(&all), Some(&all[0]));
     }
 

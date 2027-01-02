@@ -198,7 +198,10 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     fs::create_dir_all(dir.path().join(".config/roomia"))?;
     fs::write(
         dir.path().join(".config/roomia/settings.json"),
-        json!({"plan_labels": {"opencode": "Zen"}}).to_string(),
+        json!({"plan_labels": {"opencode": "Zen"}, "model_permissions": {"accounts": {
+            "opencode": {"models": {"example/paid": "direct"}}
+        }}})
+        .to_string(),
     )?;
     let overridden_reply = transcript(
         &room,

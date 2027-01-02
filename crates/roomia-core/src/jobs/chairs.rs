@@ -150,7 +150,8 @@ impl Jobs {
     /// wait that fails loses nothing. The wait has no time limit (#349): it ends when the job
     /// leaves `status` (cancelled, dismissed), this process is told to stop or only the leader,
     /// who waits for this job, could free a chair (#359). The `wants_chair_since` of a waiter
-    /// that died holds no chair back.
+    /// that died holds no chair back. With a chair free it also waits until its memory fits
+    /// (#431), which running jobs give back by themselves.
     pub(super) fn take_chair<T>(
         &self,
         id: &str,
@@ -169,26 +170,52 @@ impl Jobs {
                 // The place in line of an earlier wait, whose process died, is not this one's.
                 job.wants_chair_since = None;
             }
-            let Some(chair) = self.free_chair_for(&job)? else {
+            let free = self.free_chair_for(&job)?;
+            if free.is_none() {
                 self.ensure_chair_can_free(&job)?;
+            }
+            let fits = match free {
+                Some(_) => self.memory_fits(
+                    self.memory_gate()?.as_ref(),
+                    &job,
+                    process::id(),
+                    self.others_run(id)?,
+                ),
+                None => false,
+            };
+            let Some(chair) = free.filter(|_| fits) else {
+                // A job in review keeps the phase that says so.
+                let phase = (status == Status::Merging).then(|| match free {
+                    Some(_) => self.memory_phase(&job),
+                    None => "waiting for a chair".to_owned(),
+                });
+                let changed = phase.is_some() && job.phase != phase;
+                if changed {
+                    job.phase = phase;
+                }
                 if !waits {
-                    waits = true;
                     job.wants_chair_since = Some(Utc::now());
                     job.pid = process::id();
                     job.stamp_process();
-                    if status == Status::Merging {
-                        job.phase = Some("waiting for a chair".into());
-                    }
+                }
+                if changed || !waits {
                     self.save(&job)?;
                 }
+                waits = true;
                 return Ok(None);
             };
             job.chair = Some(chair);
             job.yielded_chair = None;
             job.wants_chair_since = None;
-            let value = seated.take().context("job was already seated")?(&mut job)?;
-            self.save(&job)?;
-            Ok(Some(value))
+            let saved: Result<T> = (|| {
+                let value = seated.take().context("job was already seated")?(&mut job)?;
+                self.save(&job)?;
+                Ok(value)
+            })();
+            if saved.is_err() {
+                self.release_memory(id);
+            }
+            saved.map(Some)
         };
         let error = loop {
             match attempt() {
@@ -361,6 +388,56 @@ mod tests {
         jobs.enter_merge("alone")?;
         jobs.finish_merge("alone", true, None)?;
         assert_eq!(jobs.read("alone")?.chair, Some(1));
+        Ok(())
+    }
+
+    /// #431: a free chair is not enough, and the wait names memory until another job ends.
+    #[test]
+    fn a_merging_job_waits_for_memory_before_it_takes_a_free_chair() -> Result<()> {
+        use crate::{admission, state::test_state::StateHome};
+
+        let temp = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let _home = StateHome::set(state.path().to_owned());
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        seated(&jobs, "merger", 1)?;
+        jobs.enter_merge("merger")?;
+        // A job of another room holds more than the machine has.
+        let gate = RoomPolicy::default().admission.job_gate();
+        let cost = admission::Cost {
+            peak_mb: 1 << 41,
+            learned_runs: 0,
+        };
+        let gate = gate.context("admission is on by default")?;
+        admission::reserve_job(&gate, "job-other", process::id(), &cost)?;
+
+        let waiter = Jobs::new(&room);
+        thread::scope(|scope| -> Result<()> {
+            let wait = scope.spawn(|| {
+                let _home = StateHome::set(state.path().to_owned());
+                waiter.take_chair("merger", Status::Merging, |_| Ok(()))
+            });
+            let waits = format!(
+                "waiting for memory: needs 1536 MB; largest reservation {} MB, job other (pid {})",
+                cost.peak_mb,
+                process::id()
+            );
+            while jobs.read("merger")?.phase() != Some(waits.as_str()) {
+                assert!(!wait.is_finished(), "the job did not wait for memory");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(jobs.read("merger")?.chair, None);
+            admission::release_job("job-other");
+            wait.join().expect("waiter panicked")
+        })?;
+        assert_eq!(jobs.read("merger")?.chair, Some(1));
+        let entry = admission::job_entry(room.path(), "merger");
+        assert!(admission::holds_job(&entry, process::id()));
+        // Without an agent to run it gives the memory back.
+        jobs.unseat_resolver("merger")?;
+        assert!(!admission::holds_job(&entry, process::id()));
         Ok(())
     }
 

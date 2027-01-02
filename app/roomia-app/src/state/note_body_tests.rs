@@ -33,6 +33,31 @@ fn the_cache_evicts_the_least_recently_used_body_beyond_its_capacity() {
 }
 
 #[test]
+fn the_cache_evicts_the_least_recently_used_bodies_beyond_its_byte_ceiling() {
+    let mut cache = BodyCache::default();
+    cache.insert_within("a.md", body("aaaa"), 10, 12);
+    cache.insert_within("b.md", body("bbbb"), 10, 12);
+    cache.insert_within("c.md", body("cccc"), 10, 12);
+    assert_eq!(cache.len(), 3, "at the ceiling nothing goes");
+    assert!(cache.get("a.md").is_some());
+    cache.insert_within("d.md", body("dddd"), 10, 12);
+    assert!(!cache.contains("b.md"), "the oldest goes first");
+    assert_eq!(cache.resident_bytes(), 12);
+    // A note over the ceiling on its own stays, with the body used just before it.
+    let huge = "h".repeat(100);
+    cache.insert_within("huge.md", body(&huge), 10, 12);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains("huge.md") && cache.contains("d.md"));
+    // Another note on screen beside it does not evict it.
+    cache.insert_within("e.md", body("eeee"), 10, 12);
+    assert!(cache.contains("huge.md") && cache.contains("e.md"));
+    // Once two newer bodies are in use it goes like any other.
+    cache.insert_within("f.md", body("ffff"), 10, 12);
+    assert!(!cache.contains("huge.md"));
+    assert_eq!(cache.resident_bytes(), 8);
+}
+
+#[test]
 fn a_load_is_asked_once_until_it_lands_and_retain_drops_edited_bodies() {
     let mut cache = BodyCache::default();
     assert!(cache.begin_load("a.md"));

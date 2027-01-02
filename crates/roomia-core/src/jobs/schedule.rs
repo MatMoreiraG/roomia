@@ -1,18 +1,74 @@
 use super::*;
+use crate::{
+    admission::{self, Cost, Decision, Gate, MEMORY_WAIT, Snapshot},
+    admission_costs,
+};
 
 // Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
 /// What the memory admission sees when seating queued jobs: `[room] min_free_mem` and the
 /// memory available now (`None` where it cannot be read, which never blocks a seat).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Memory {
     pub(crate) min_free: Option<u64>,
     pub(crate) available: Option<u64>,
+    /// `None` when `[admission] enabled = false` and where the readings do not exist.
+    pub(super) gate: Option<JobGate>,
 }
 
 impl Memory {
-    fn short(self) -> bool {
+    fn short(&self) -> bool {
         matches!((self.min_free, self.available), (Some(need), Some(free)) if free < need)
     }
+}
+
+/// The memory check of the test gates (`admission`), as agent jobs pass it before they take a
+/// chair (#431).
+#[derive(Debug)]
+pub(super) struct JobGate {
+    pub(super) gate: Gate,
+    pub(super) snapshot: io::Result<Snapshot>,
+    /// Reads the MB in use by the process tree of each pid that holds a reservation.
+    pub(super) used: fn(&[u32]) -> BTreeMap<u32, u64>,
+}
+
+impl JobGate {
+    pub(super) fn read(policy: &RoomPolicy) -> Option<Self> {
+        let gate = policy.admission.job_gate()?;
+        let snapshot = job_snapshot();
+        let unsupported =
+            matches!(&snapshot, Err(error) if error.kind() == io::ErrorKind::Unsupported);
+        (!unsupported).then_some(Self {
+            gate,
+            snapshot,
+            used: job_memory,
+        })
+    }
+}
+
+#[cfg(not(test))]
+fn job_memory(pids: &[u32]) -> BTreeMap<u32, u64> {
+    crate::platform::separate_trees_rss_mb(pids)
+}
+
+// Nor on what the test process uses.
+#[cfg(test)]
+fn job_memory(_: &[u32]) -> BTreeMap<u32, u64> {
+    BTreeMap::new()
+}
+
+#[cfg(not(test))]
+fn job_snapshot() -> io::Result<Snapshot> {
+    Snapshot::read()
+}
+
+// Unit tests must not depend on the free memory of the machine; those of the wait inject it.
+#[cfg(test)]
+fn job_snapshot() -> io::Result<Snapshot> {
+    Ok(Snapshot {
+        mem_available_mb: 1 << 40,
+        cpu_pressure_avg10: 0.0,
+        mem_pressure_avg10: 0.0,
+    })
 }
 
 /// A queued job that did not start keeps its turn on the files it declared (#227).
@@ -82,16 +138,113 @@ impl Jobs {
     }
 
     pub(super) fn schedule(&self, capacity: usize, settings: &Settings) -> Result<()> {
-        let min_free = self
-            .0
-            .parent()
-            .and_then(|room| RoomPolicy::load(room).ok())
-            .and_then(|policy| policy.min_free_mem);
+        let room = self.0.parent();
+        let policy = room.and_then(|room| RoomPolicy::load(room).ok());
+        let min_free = policy.as_ref().and_then(|policy| policy.min_free_mem);
         let memory = Memory {
             min_free,
             available: min_free.and_then(|_| crate::platform::available_memory()),
+            gate: policy.as_ref().and_then(JobGate::read),
         };
         self.schedule_with(capacity, settings, &user_caps(), memory)
+    }
+
+    /// The memory check of this room's jobs now, for a job that is seated outside the queue.
+    pub(super) fn memory_gate(&self) -> Result<Option<JobGate>> {
+        let room = self.0.parent().context("missing room")?;
+        Ok(JobGate::read(&RoomPolicy::load(room)?))
+    }
+
+    fn job_cost(&self, job: &Job) -> Cost {
+        self.0.parent().map_or_else(
+            || admission::default_cost("agent"),
+            |room| admission_costs::agent_cost(room, &job.agent),
+        )
+    }
+
+    fn ledger_entry(&self, id: &str) -> Option<String> {
+        Some(admission::job_entry(self.0.parent()?, id))
+    }
+
+    /// Whether the memory of `job` fits now. If so it is reserved in the name of process `pid`,
+    /// and [`Jobs::save`] gives it back once the job runs no agent. When the ledger cannot be
+    /// used the job waits only while `others_run` in this room, so an error never stops all work.
+    pub(super) fn memory_fits(
+        &self,
+        gate: Option<&JobGate>,
+        job: &Job,
+        pid: u32,
+        others_run: bool,
+    ) -> bool {
+        let (Some(check), Some(entry)) = (gate, self.ledger_entry(&job.id)) else {
+            return true;
+        };
+        let JobGate {
+            gate,
+            snapshot,
+            used,
+        } = check;
+        match admission::admit_job(gate, snapshot, used, &entry, pid, &self.job_cost(job)) {
+            Ok(decision) => decision == Decision::Admit,
+            Err(_) => !others_run,
+        }
+    }
+
+    /// What a job shows while it waits for memory, with who reserved most of it. It names no
+    /// reading that changes, so a wait does not rewrite the record on every ask.
+    pub(super) fn memory_phase(&self, job: &Job) -> String {
+        let holder = admission::largest_reservation()
+            .map(|holder| format!("; {holder}"))
+            .unwrap_or_default();
+        format!(
+            "{MEMORY_WAIT}: needs {} MB{holder}",
+            self.job_cost(job).peak_mb
+        )
+    }
+
+    /// Whether an agent runs for a job of this room other than `id`.
+    pub(super) fn others_run(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .records_cached()?
+            .iter()
+            .any(|job| job.id != id && job.status.seated()))
+    }
+
+    pub(super) fn release_memory(&self, id: &str) {
+        if let Some(entry) = self.ledger_entry(id) {
+            admission::release_job(&entry);
+        }
+    }
+
+    /// Keeps the ledger in step with a saved record: a job that runs no agent gives its memory
+    /// back, and one that runs without having asked (a borrowed chair, the next turn of a
+    /// conversation, a new runner) has its memory counted. Best effort.
+    pub(super) fn sync_reservation(&self, job: &Job) {
+        if !job.uses_memory() {
+            return self.release_memory(&job.id);
+        }
+        let Some(entry) = self.ledger_entry(&job.id) else {
+            return;
+        };
+        if job.stopping || admission::holds_job(&entry, job.pid) {
+            return;
+        }
+        let policy = self.0.parent().map(RoomPolicy::load);
+        if let Some(gate) = policy
+            .and_then(Result::ok)
+            .and_then(|policy| policy.admission.job_gate())
+        {
+            let _ = admission::reserve_job(&gate, &entry, job.pid, &self.job_cost(job));
+        }
+    }
+
+    /// Shows why a queued job does not start, or nothing.
+    fn set_queue_phase(&self, job: &mut Job, phase: Option<String>) -> Result<()> {
+        if job.phase != phase {
+            job.phase = phase;
+            self.save(job)?;
+        }
+        Ok(())
     }
 
     pub(super) fn schedule_with(
@@ -128,6 +281,7 @@ impl Jobs {
         }
         // Older runners with no assigned chair still count against the room limit.
         let running = active_agents.values().sum::<usize>();
+        let seated = jobs.iter().filter(|job| job.status.seated()).count();
         // Jobs that wait to run an agent again come before the queue (#318, #350): the chair and
         // the agent of each one that could start are kept for it.
         let wanted = self
@@ -153,7 +307,15 @@ impl Jobs {
         // Memory admission (comms C12): below `[room] min_free_mem` no further chair is taken,
         // but a room with nothing running still starts one job, so the queue never stalls on
         // memory something else holds.
-        let mut busy = running;
+        // With the admission check only jobs that run count: one that keeps its chair for the
+        // leader uses no memory, and waiting for it could last for good.
+        let mut busy = if memory.gate.is_some() {
+            seated
+        } else {
+            running
+        };
+        // Once a job waits for memory the later ones do too, so small jobs cannot keep passing it.
+        let mut short_of_memory = false;
         // An agent's later jobs never pass its standing one, so a waiting `continue` call
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
@@ -194,45 +356,54 @@ impl Jobs {
             } else if job.file_wait.take().is_some() {
                 self.save(job)?;
             }
-            // So is the cap, which status shows as the job's phase.
-            let phase = (unfinished >= MAX_UNFINISHED && !job.uncapped).then(|| {
-                format!("at the cap of {MAX_UNFINISHED} unfinished jobs; starts when one ends")
-            });
-            let capped = phase.is_some();
-            if job.phase != phase {
-                job.phase = phase;
-                self.save(job)?;
-            }
-            if capped {
+            // So is the cap, which status shows as the job's phase, like the wait for memory.
+            if unfinished >= MAX_UNFINISHED && !job.uncapped {
+                let phase =
+                    format!("at the cap of {MAX_UNFINISHED} unfinished jobs; starts when one ends");
+                self.set_queue_phase(job, Some(phase))?;
                 // It keeps no turn on its files: only jobs the cap never holds can start now.
                 continue;
             }
             let Some(seat) = chair.filter(|_| remaining > 0) else {
+                self.set_queue_phase(job, None)?;
                 remember_ahead(&mut ahead, job);
                 continue;
             };
-            if busy > 0 && memory.short() {
-                remember_ahead(&mut ahead, job);
-                continue;
-            }
             if held.contains(&job.agent) {
+                self.set_queue_phase(job, None)?;
                 remember_ahead(&mut ahead, job);
                 continue;
             }
             let active = active_agents.entry(job.agent.clone()).or_default();
             if !self.agent_available_with(&job.agent, *active, job.continues, settings, caps)? {
+                self.set_queue_phase(job, None)?;
                 held.insert(job.agent.clone());
                 remember_ahead(&mut ahead, job);
                 continue;
             }
             if wait.is_some() {
+                self.set_queue_phase(job, None)?;
+                remember_ahead(&mut ahead, job);
+                continue;
+            }
+            // Last, because a job whose memory fits has it reserved.
+            short_of_memory = short_of_memory
+                || (busy > 0 && memory.short())
+                || !self.memory_fits(memory.gate.as_ref(), job, job.pid, busy > 0);
+            if short_of_memory {
+                let phase = memory.gate.is_some().then(|| self.memory_phase(job));
+                self.set_queue_phase(job, phase)?;
                 remember_ahead(&mut ahead, job);
                 continue;
             }
             job.chair = Some(seat);
             job.started = Utc::now();
             job.status = Status::Running;
-            self.save(job)?;
+            job.phase = None;
+            if let Err(error) = self.save(job) {
+                self.release_memory(&job.id);
+                return Err(error);
+            }
             remember_ahead(&mut working, job);
             *active += 1;
             remaining -= 1;
@@ -657,6 +828,7 @@ mod tests {
         let short = Memory {
             min_free: Some(4 << 30),
             available: Some(1 << 30),
+            ..Memory::default()
         };
         queue("first", "codex")?;
         queue("second", "claude")?;
@@ -666,15 +838,136 @@ mod tests {
         // Unknown memory never blocks; neither does a room without the setting.
         let unknown = Memory {
             min_free: Some(4 << 30),
-            available: None,
+            ..Memory::default()
         };
         assert!(!unknown.short() && !Memory::default().short());
         let plenty = Memory {
             min_free: Some(4 << 30),
             available: Some(8 << 30),
+            ..Memory::default()
         };
         jobs.schedule_with(4, &settings, &caps, plenty)?;
         assert_eq!(jobs.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    /// The default check with `mem_available_mb`, or unreadable memory for `None`.
+    fn admission_memory(mem_available_mb: Option<u64>) -> Memory {
+        let mut gate = JobGate::read(&RoomPolicy::default()).expect("admission is on by default");
+        gate.snapshot = mem_available_mb
+            .map(|mem_available_mb| Snapshot {
+                mem_available_mb,
+                cpu_pressure_avg10: 100.0,
+                mem_pressure_avg10: 0.0,
+            })
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into());
+        Memory {
+            gate: Some(gate),
+            ..Memory::default()
+        }
+    }
+
+    /// #431: 3072 MB for the desktop and 1536 for each job.
+    #[test]
+    fn a_job_waits_for_memory_held_by_another_room_and_says_so() -> Result<()> {
+        let (first_dir, second_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (first, second) = (
+            Room::init(first_dir.path())?,
+            Room::init(second_dir.path())?,
+        );
+        let (one, two) = (Jobs::new(&first), Jobs::new(&second));
+        drop((one.lock()?, two.lock()?));
+        let config = Config::default();
+        let schedule = |jobs: &Jobs, free: Option<u64>| {
+            let memory = admission_memory(free);
+            jobs.schedule_with(4, &Settings::default(), &BTreeMap::new(), memory)
+        };
+        // Nothing of roomia runs: the first job starts although nothing is free.
+        queue(&one, "first", "codex", &config)?;
+        schedule(&one, Some(0))?;
+        assert_eq!(one.read("first")?.status, Status::Running);
+
+        queue(&two, "second", "codex", &config)?;
+        let waits = format!(
+            "waiting for memory: needs 1536 MB; largest reservation 1536 MB, job first (pid {})",
+            one.read("first")?.pid
+        );
+        for free in [Some(3072 + 2 * 1536 - 1), None] {
+            schedule(&two, free)?;
+            let second = two.read("second")?;
+            assert_eq!((second.status, second.chair), (Status::Queued, None));
+            assert_eq!(second.phase(), Some(waits.as_str()));
+        }
+        // A learned peak replaces the default.
+        for _ in 0..3 {
+            admission_costs::record_agent(second.path(), "codex", 1000)?;
+        }
+        schedule(&two, Some(3072 + 1536 + 1100))?;
+        let second = two.read("second")?;
+        assert_eq!((second.status, second.phase()), (Status::Running, None));
+
+        // An ended job gives its memory back, so the next one is the first again.
+        one.finish("first", Ok(json!({"text": "done"})))?;
+        two.finish("second", Ok(json!({"text": "done"})))?;
+        queue(&two, "third", "claude", &config)?;
+        schedule(&two, Some(0))?;
+        assert_eq!(two.read("third")?.status, Status::Running);
+        Ok(())
+    }
+
+    /// #431: what the first job already uses is missing from the available memory.
+    #[test]
+    fn a_job_starts_when_the_running_one_already_uses_its_reservation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        drop(jobs.lock()?);
+        let config = Config::default();
+        let schedule = |used: fn(&[u32]) -> BTreeMap<u32, u64>| {
+            let mut memory = admission_memory(Some(3072 + 1536 + 536));
+            if let Some(gate) = &mut memory.gate {
+                gate.used = used;
+            }
+            jobs.schedule_with(4, &Settings::default(), &BTreeMap::new(), memory)
+        };
+        queue(&jobs, "first", "codex", &config)?;
+        schedule(|_| BTreeMap::new())?;
+        assert_eq!(jobs.read("first")?.status, Status::Running);
+        queue(&jobs, "second", "codex", &config)?;
+        schedule(|pids| pids.iter().map(|pid| (*pid, 999)).collect())?;
+        assert_eq!(jobs.read("second")?.status, Status::Queued);
+        schedule(|pids| pids.iter().map(|pid| (*pid, 1000)).collect())?;
+        assert_eq!(jobs.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_ledger_lets_one_job_of_the_room_run_at_a_time() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        drop(jobs.lock()?);
+        // A file where the ledger folder should be.
+        let ledger = admission::machine_dir().context("no state folder")?;
+        fs::create_dir_all(ledger.parent().context("no parent")?)?;
+        let _ = fs::remove_dir_all(&ledger);
+        fs::write(&ledger, "")?;
+        let config = Config::default();
+        // A blocked job keeps a chair but runs nothing.
+        blocked(&jobs, "held", 1)?;
+        queue(&jobs, "aaa", "codex", &config)?;
+        queue(&jobs, "bbb", "codex", &config)?;
+        let schedule = || {
+            let memory = admission_memory(Some(1 << 20));
+            jobs.schedule_with(4, &Settings::default(), &BTreeMap::new(), memory)
+        };
+        schedule()?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        jobs.finish("aaa", Ok(json!({"text": "done"})))?;
+        schedule()?;
+        assert_eq!(jobs.read("bbb")?.status, Status::Running);
+        fs::remove_file(&ledger)?;
         Ok(())
     }
 

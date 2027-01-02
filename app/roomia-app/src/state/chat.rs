@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -17,12 +18,13 @@ use std::{
 
 use roomia_core::{
     chat::{ChatItem, ChatKind, CommandStatus, FileOp, PromptProvenance},
-    thread::{Thread, Turn},
+    thread::{Author, Thread, Turn},
     view::{HistoryEntry, PromptPartView},
 };
 
 use super::{
     job_read::{MAX_ITEMS, MAX_TEXT_BYTES, ReadOutcome, text_bytes, trim_items},
+    jobs::plain,
     leader_chat::{Earlier, LEADER_JOB, Progress},
 };
 
@@ -126,7 +128,6 @@ pub struct ChatTurn {
 
 /// A partial failure while reading one exact session: readable jobs, turns and provenance
 /// stay available, and each incomplete part is reported explicitly instead of dropped.
-#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReadError {
     /// One or more saved turns in a durable thread file could not be parsed.
@@ -157,7 +158,6 @@ impl std::error::Error for SessionReadError {}
 /// Everything read for one exact session: every job (oldest first, including later jobs)
 /// with its prompt provenance, every saved durable thread named by those jobs, and any
 /// explicit partial-read errors.
-#[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChatSession {
     pub turns: Vec<ChatTurn>,
@@ -239,6 +239,13 @@ pub enum ChatRow {
 }
 
 impl ChatRow {
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Item { item, .. } => &item.job_id,
+            Self::Summary { items, .. } => &items[0].job_id,
+        }
+    }
+
     /// "3 commands, 2 files" for a summary, `None` for an item.
     #[allow(dead_code)] // The chat view draws summaries as activity folds.
     pub fn label(&self) -> Option<String> {
@@ -292,6 +299,8 @@ pub struct ChatTimeline {
     row_by_id: HashMap<String, usize>,
     /// Index of the newest `ChatKind::Thinking` row while the chat is thinking.
     thinking_row: Option<usize>,
+    elapsed: HashMap<usize, std::time::Duration>,
+    live_tool: Option<usize>,
     /// Snapshot of expanded row/entry/context keys matching `rows` and `entries`.
     expanded: HashSet<String>,
     /// Non-leader job ids appearing in this timeline, for link resolution.
@@ -300,6 +309,8 @@ pub struct ChatTimeline {
     link_files: HashSet<String>,
     /// Non-empty prompt additions per job id.
     additions: HashMap<String, Vec<PromptPartView>>,
+    /// Authors the item kind cannot say, by row id: the saved turns of durable threads.
+    authors: HashMap<String, ChatAuthor>,
 }
 
 impl ChatTimeline {
@@ -310,20 +321,24 @@ impl ChatTimeline {
             entries: Vec::new(),
             row_by_id: HashMap::new(),
             thinking_row: None,
+            elapsed: HashMap::new(),
+            live_tool: None,
             expanded: HashSet::new(),
             link_tasks: HashSet::new(),
             link_files: HashSet::new(),
             additions: HashMap::new(),
+            authors: HashMap::new(),
         }
     }
 
     fn build(
         items: &[ChatItem],
         history: &[ChatTurn],
+        threads: &[Thread],
         expanded: &mut HashSet<String>,
         is_thinking: bool,
     ) -> Self {
-        let authored = collect_authored_unmasked(items, history);
+        let (authored, authors) = collect_authored_unmasked(items, history, threads);
         let mut rows = Vec::new();
         let mut run: Vec<ChatItem> = Vec::new();
         let mut link_tasks = HashSet::new();
@@ -346,6 +361,13 @@ impl ChatTimeline {
                     }
                     if item.job_id != LEADER_JOB {
                         link_tasks.insert(item.job_id.clone());
+                    }
+                    // Usage is metadata. It must not break a tool run or hide its live tail.
+                    if matches!(item.kind, ChatKind::Usage { .. }) {
+                        continue;
+                    }
+                    if run.first().is_some_and(|first| first.job_id != item.job_id) {
+                        flush_run(&mut run, &mut rows, expanded, &mut seen_ids);
                     }
                     if foldable(&item) {
                         run.push(item);
@@ -371,8 +393,12 @@ impl ChatTimeline {
                 else {
                     continue;
                 };
-                let block = format!("activity:{}", row_id(&items[0]));
+                let first = row_id(&items[0]);
+                let block = format!("activity:{first}");
                 for id in items.iter().map(row_id) {
+                    if id != first && expanded.remove(&format!("activity:{id}")) {
+                        expanded.insert(block.clone());
+                    }
                     if expanded.remove(&id) {
                         expanded.insert(entry_key(&id));
                         expanded.insert(block.clone());
@@ -382,13 +408,56 @@ impl ChatTimeline {
             }
         }
 
-        let thinking_row = if is_thinking {
+        let mut thinking_row = if is_thinking {
             rows.iter().rposition(|row| {
                 matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
             })
         } else {
             None
         };
+
+        // The log has no per-tool timestamps. Show the recorded job total once,
+        // on its final activity row, even when messages split it into several runs.
+        let mut last_tool = HashMap::new();
+        for (ix, row) in rows.iter().enumerate() {
+            let item = match row {
+                ChatRow::Summary { items, .. } => &items[0],
+                ChatRow::Item { item, .. }
+                    if matches!(
+                        item.kind,
+                        ChatKind::Command { .. } | ChatKind::FileChange { .. }
+                    ) =>
+                {
+                    item
+                }
+                _ => continue,
+            };
+            last_tool.insert(item.job_id.as_str(), ix);
+        }
+        let mut live_tool = rows
+            .len()
+            .checked_sub(1)
+            .filter(|ix| last_tool.values().any(|n| n == ix));
+        let mut elapsed = HashMap::new();
+        for turn in history {
+            let entry = &turn.entry;
+            if entry.finished.is_some()
+                && thinking_row.is_some_and(|ix| rows[ix].job_id() == entry.job_id)
+            {
+                thinking_row = None;
+            }
+            let Some(&ix) = last_tool.get(entry.job_id.as_str()) else {
+                continue;
+            };
+            if entry.finished.is_some() && live_tool == Some(ix) {
+                live_tool = None;
+            }
+            if let Some(duration) =
+                super::chat_activity::observed_elapsed(Some(entry.started), entry.finished)
+            {
+                elapsed.insert(ix, duration);
+            }
+        }
 
         let mut row_by_id = HashMap::with_capacity(rows.len());
         let mut entries = Vec::with_capacity(rows.len());
@@ -411,7 +480,14 @@ impl ChatTimeline {
                     (id.clone(), first)
                 }
             };
-            let fingerprint = row_fingerprint(row, row_ix, thinking_row, expanded, &additions);
+            let fingerprint = row_fingerprint(
+                row,
+                row_ix,
+                thinking_row,
+                elapsed.get(&row_ix).copied(),
+                expanded,
+                &additions,
+            );
             entries.push(RowEntry {
                 row_id: id,
                 anchor_id,
@@ -425,11 +501,22 @@ impl ChatTimeline {
             entries,
             row_by_id,
             thinking_row,
+            elapsed,
+            live_tool,
             expanded: expanded.clone(),
             link_tasks,
             link_files,
             additions,
+            authors,
         }
+    }
+
+    /// Who wrote a message row.
+    pub fn author_of(&self, item: &ChatItem) -> ChatAuthor {
+        self.authors
+            .get(&row_id(item))
+            .copied()
+            .unwrap_or_else(|| AuthoredItem::Item(item.clone()).author())
     }
 
     pub fn revision(&self) -> u64 {
@@ -484,6 +571,14 @@ impl ChatTimeline {
                 id.strip_prefix("context:")
                     .and_then(|job| self.row_by_id.get(&format!("task-{job}")).copied())
             })
+    }
+
+    pub fn activity_elapsed(&self, ix: usize) -> Option<std::time::Duration> {
+        self.elapsed.get(&ix).copied()
+    }
+
+    pub fn live_tool(&self) -> Option<usize> {
+        self.live_tool
     }
 
     pub fn thinking_row(&self) -> Option<usize> {
@@ -644,6 +739,7 @@ impl ChatState {
         self.timeline = Arc::new(ChatTimeline::build(
             &self.items,
             &self.history,
+            &self.threads,
             &mut self.expanded,
             thinking,
         ));
@@ -675,6 +771,8 @@ impl ChatState {
             }
             if self.job_id == LEADER_JOB {
                 self.before = self.before.max(dropped.unwrap_or_default());
+            } else if dropped.is_some() {
+                self.earlier_history = true;
             }
             changed = true;
             items_changed = true;
@@ -686,6 +784,39 @@ impl ChatState {
             self.rebuild_timeline();
         }
         changed
+    }
+
+    /// Drops what was read from one job's log, when that file was replaced.
+    pub fn forget_job(&mut self, job_id: &str) {
+        let before = self.items.len();
+        self.items.retain(|item| item.job_id != job_id);
+        if before != self.items.len() {
+            rebuild_event_index(&self.items, &mut self.event_index);
+            self.rebuild_timeline();
+        }
+    }
+
+    /// Whether the messages of `job_id` already say its reply file: the newest message of its log
+    /// is a closing answer, or messages in a row say `reply` together. OpenCode marks none as
+    /// closing, and its reply joins every message of the call. A `cut` reply is only the start of
+    /// the file.
+    pub fn shows_reply(&self, job_id: &str, reply: &str, cut: bool) -> bool {
+        let mut closed = false;
+        let mut said = Vec::new();
+        for item in self.items.iter().filter(|item| item.job_id == job_id) {
+            if let ChatKind::AgentMessage { text, final_ } = &item.kind {
+                // An item without a place in the log is the reply file of an earlier turn.
+                if item.offset != u64::MAX {
+                    closed = *final_;
+                }
+                said.push(squash(text));
+            }
+        }
+        let reply = squash(reply);
+        closed
+            || run_saying(&said, &reply, cut).is_some()
+            // The messages before these are on an earlier page.
+            || (self.earlier_history && !said.is_empty() && reply.ends_with(&said.concat()))
     }
 
     /// Build a reading window from a page and the preceding view. The later copy of
@@ -782,6 +913,7 @@ impl ChatState {
     }
 
     /// Sets the jobs and revisions of the session.
+    #[cfg(test)]
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
         self.set_turns(
             entries
@@ -794,6 +926,7 @@ impl ChatState {
         );
     }
 
+    #[cfg(test)]
     pub fn set_turns(&mut self, turns: Vec<ChatTurn>) {
         self.history = turns;
         self.threads.clear();
@@ -802,12 +935,22 @@ impl ChatState {
     }
 
     /// Replaces the session's job history, durable threads and partial-read errors together.
-    #[allow(dead_code)] // Consumed when the chat view wires the exact-session reader.
     pub fn set_session(&mut self, session: ChatSession) {
         self.history = session.turns;
         self.threads = session.threads;
         self.session_errors = session.errors;
         self.rebuild_timeline();
+    }
+
+    /// Takes a newer read of one saved thread of the session. Returns whether it changed.
+    pub fn set_thread(&mut self, thread: Thread) -> bool {
+        match self.threads.iter_mut().find(|old| old.id == thread.id) {
+            Some(old) if *old == thread => return false,
+            Some(old) => *old = thread,
+            None => self.threads.push(thread),
+        }
+        self.rebuild_timeline();
+        true
     }
 
     /// Every job of the exact session, oldest first, including later jobs and provenance.
@@ -823,7 +966,6 @@ impl ChatState {
     }
 
     /// Explicit partial-read errors from the last exact-session read.
-    #[allow(dead_code)]
     pub fn session_errors(&self) -> &[SessionReadError] {
         &self.session_errors
     }
@@ -876,6 +1018,7 @@ impl ChatState {
                 &tl.rows[row_ix],
                 row_ix,
                 tl.thinking_row,
+                tl.elapsed.get(&row_ix).copied(),
                 &tl.expanded,
                 &tl.additions,
             );
@@ -904,7 +1047,7 @@ impl ChatState {
 
     /// The full timeline, including separate Roomia additions for each recorded turn.
     pub fn authored_items(&self) -> Vec<AuthoredItem> {
-        let raw = collect_authored_unmasked(&self.items, &self.history);
+        let (raw, _) = collect_authored_unmasked(&self.items, &self.history, &self.threads);
         if !self.hide_content {
             return raw;
         }
@@ -1045,12 +1188,46 @@ fn merge_indexed(
     }
 }
 
-/// Builds the full unmasked timeline in O(|history| + |items|) by grouping log items by `job_id`
-/// once instead of scanning `items` for every turn in `history`.
-fn collect_authored_unmasked(items: &[ChatItem], history: &[ChatTurn]) -> Vec<AuthoredItem> {
-    if history.is_empty() {
-        return items.iter().cloned().map(AuthoredItem::Item).collect();
+/// `text` without its white space, to compare messages that were trimmed or joined.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The first messages in a row that say `want` together, or a text that starts with it when
+/// `want` is `cut`. All texts are squashed.
+fn run_saying(said: &[String], want: &str, cut: bool) -> Option<Range<usize>> {
+    if want.is_empty() {
+        return None;
     }
+    (0..said.len()).find_map(|first| {
+        let mut text = String::new();
+        for (at, part) in said.iter().enumerate().skip(first) {
+            text.push_str(part);
+            if text == want || (cut && text.starts_with(want)) {
+                return Some(first..at + 1);
+            }
+            if !want.starts_with(&text) {
+                return None;
+            }
+        }
+        None
+    })
+}
+
+/// Builds the full unmasked timeline in O(|history| + |items|) by grouping log items by `job_id`
+/// once instead of scanning `items` for every turn in `history`. The saved turns of `threads`
+/// follow the log of the job that carries them; their authors are returned by row id.
+fn collect_authored_unmasked(
+    items: &[ChatItem],
+    history: &[ChatTurn],
+    threads: &[Thread],
+) -> (Vec<AuthoredItem>, HashMap<String, ChatAuthor>) {
+    let mut authors = HashMap::new();
+    if history.is_empty() {
+        let items = items.iter().cloned().map(AuthoredItem::Item).collect();
+        return (items, authors);
+    }
+    let mut saved = saved_turns(history, threads);
     let mut by_job: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         by_job.entry(item.job_id.as_str()).or_default().push(i);
@@ -1104,13 +1281,102 @@ fn collect_authored_unmasked(items: &[ChatItem], history: &[ChatTurn]) -> Vec<Au
                 rev.at_offset,
             )));
         }
+
+        // A turn that only repeats the task or a reply of the log is not drawn twice.
+        let mut task_open = true;
+        let turns = saved.remove(entry.job_id.as_str()).unwrap_or_default();
+        let mut replies: Vec<String> = Vec::new();
+        if turns
+            .iter()
+            .any(|(_, turn)| turn_author(&turn.author) == ChatAuthor::Agent)
+        {
+            replies.extend(mine.iter().filter_map(|&i| match &items[i].kind {
+                ChatKind::AgentMessage { text, .. } => Some(squash(text)),
+                _ => None,
+            }));
+        }
+        for (thread_id, turn) in turns {
+            let author = turn_author(&turn.author);
+            let text = turn.text.trim();
+            if task_open
+                && matches!(author, ChatAuthor::You | ChatAuthor::Leader)
+                && text == entry.task.trim()
+            {
+                task_open = false;
+                authors.insert(format!("task-{}", entry.job_id), author);
+                continue;
+            }
+            if author == ChatAuthor::Agent
+                && let Some(run) = run_saying(&replies, &squash(text), false)
+            {
+                replies.drain(run);
+                continue;
+            }
+            let id = format!("turn-{thread_id}-{}", turn.id.0);
+            let text = turn.text.clone();
+            let kind = if author == ChatAuthor::Agent {
+                // Not `final_`: the job's reply file is still shown when its log has none.
+                ChatKind::AgentMessage {
+                    text,
+                    final_: false,
+                }
+            } else {
+                ChatKind::LeaderMessage { text }
+            };
+            authors.insert(id.clone(), author);
+            out.push(AuthoredItem::Item(ChatItem {
+                job_id: entry.job_id.clone(),
+                offset: u64::MAX,
+                event_id: Some(id),
+                kind,
+            }));
+        }
     }
     for (i, item) in items.iter().enumerate() {
         if !used[i] {
             out.push(AuthoredItem::Item(item.clone()));
         }
     }
+    (out, authors)
+}
+
+/// The saved turns under the job of the session that carries each one, else under the job
+/// that names the thread, oldest first.
+fn saved_turns<'a>(
+    history: &[ChatTurn],
+    threads: &'a [Thread],
+) -> HashMap<String, Vec<(&'a str, &'a Turn)>> {
+    let jobs: HashSet<&str> = history
+        .iter()
+        .map(|turn| turn.entry.job_id.as_str())
+        .collect();
+    let mut out: HashMap<String, Vec<(&str, &Turn)>> = HashMap::new();
+    for thread in threads {
+        for turn in &thread.turns {
+            let job = turn
+                .job
+                .as_deref()
+                .filter(|job| jobs.contains(job))
+                .unwrap_or(thread.id.as_str());
+            out.entry(job.to_owned())
+                .or_default()
+                .push((thread.id.as_str(), turn));
+        }
+    }
+    for turns in out.values_mut() {
+        turns.sort_by_key(|(_, turn)| (turn.created, turn.id));
+    }
     out
+}
+
+/// A word a later version wrote is shown as Roomia's rather than as a person's or agent's.
+fn turn_author(author: &Author) -> ChatAuthor {
+    match author {
+        Author::Person => ChatAuthor::You,
+        Author::Leader => ChatAuthor::Leader,
+        Author::Agent => ChatAuthor::Agent,
+        Author::Roomia | Author::Other(_) => ChatAuthor::Roomia,
+    }
 }
 
 fn unique_item_id(item: &ChatItem, seen: &mut HashMap<String, usize>) -> String {
@@ -1225,10 +1491,12 @@ fn row_fingerprint(
     row: &ChatRow,
     row_ix: usize,
     thinking_row: Option<usize>,
+    elapsed: Option<std::time::Duration>,
     expanded: &HashSet<String>,
     additions: &HashMap<String, Vec<PromptPartView>>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    elapsed.hash(&mut hasher);
     match row {
         ChatRow::Item { id, item } => {
             0u8.hash(&mut hasher);
@@ -1238,6 +1506,15 @@ fn row_fingerprint(
             item.event_id.hash(&mut hasher);
             hash_chat_kind(&item.kind, &mut hasher);
             expanded.contains(id.as_str()).hash(&mut hasher);
+            if matches!(
+                item.kind,
+                ChatKind::Command { .. } | ChatKind::FileChange { .. }
+            ) {
+                expanded
+                    .contains(&format!("activity:{id}"))
+                    .hash(&mut hasher);
+                expanded.contains(&entry_key(id)).hash(&mut hasher);
+            }
             (Some(row_ix) == thinking_row).hash(&mut hasher);
             if *id == format!("task-{}", item.job_id)
                 && let Some(parts) = additions.get(&item.job_id)
@@ -1372,9 +1649,12 @@ fn first_line(text: &str) -> String {
 }
 
 fn balloon_text(text: &str) -> String {
-    let lines: Vec<&str> = text
+    // Markup goes before the cut, so a cut never leaves half of it. A code fence line is all
+    // markup: its language name is not text.
+    let lines: Vec<String> = text
         .lines()
-        .map(str::trim)
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .map(plain)
         .filter(|l| !l.is_empty())
         .collect();
     let more = lines.len() > BALLOON_LINES;
@@ -1760,6 +2040,33 @@ mod tests {
         assert!(!s.is_expanded("group:c1"));
     }
 
+    #[test]
+    fn only_the_final_activity_gets_the_recorded_job_duration() {
+        let mut s = state();
+        s.apply(read(vec![
+            cmd("c1", "ls", CommandStatus::Completed, false),
+            agent("a1", "progress"),
+            cmd("c2", "pwd", CommandStatus::Completed, false),
+            usage(),
+            cmd("c3", "ls", CommandStatus::Running, false),
+        ]));
+        assert_eq!(s.timeline().live_tool(), Some(2));
+        assert_eq!(s.timeline().activity_elapsed(2), None);
+        s.apply(read(vec![plain(ChatKind::Thinking)]));
+        assert!(s.timeline().thinking_row().is_some());
+        let mut job = history().pop().unwrap();
+        job.revisions.clear();
+        job.finished = Some(job.started + chrono::Duration::seconds(65));
+        s.set_history(vec![job]);
+        assert_eq!(s.timeline().thinking_row(), None);
+        assert_eq!(s.timeline().live_tool(), None);
+        assert_eq!(s.timeline().activity_elapsed(1), None);
+        assert_eq!(
+            s.timeline().activity_elapsed(3),
+            Some(std::time::Duration::from_secs(65))
+        );
+    }
+
     fn history() -> Vec<HistoryEntry> {
         let rev = |offset, reason: &str| Revision {
             at: Utc::now(),
@@ -1980,6 +2287,16 @@ mod tests {
         assert!(s.drop_thinking(false));
         assert!(!s.is_thinking());
         assert_eq!(s.rows().len(), 1);
+    }
+
+    #[test]
+    fn balloon_drops_markup_before_the_cut() {
+        let long = "z".repeat(80);
+        let text = balloon_text(&format!("```rust\n## **{long}**\n- run `it`\n```"));
+        assert_eq!(
+            text,
+            format!("{}\nrun it", ellipsize(&long, BALLOON_LINE_CHARS))
+        );
     }
 
     #[test]
@@ -2418,5 +2735,100 @@ mod tests {
         assert_eq!(entries[1].row_id, "j1:42#1");
         assert_eq!(s.row_index_for_id("j1:42"), Some(0));
         assert_eq!(s.row_index_for_id("j1:42#1"), Some(1));
+    }
+
+    #[test]
+    fn a_reply_the_log_already_says_is_not_shown_again() {
+        let mut s = state();
+        s.apply(read(vec![
+            agent("p1", "Looking."),
+            agent("p2", "All  done"),
+        ]));
+        // OpenCode joins the messages of a call and marks none as closing.
+        assert!(s.shows_reply("j1", "Looking.\nAll done\n", false));
+        assert!(s.shows_reply("j1", "All done", false));
+        assert!(!s.shows_reply("j1", "All", false));
+        assert!(s.shows_reply("j1", "Looking.\nAll d", true));
+        assert!(!s.shows_reply("j1", "Something else", false));
+        assert!(!s.shows_reply("j2", "All done", false));
+        // With older messages left out, the end of the reply is what can be compared.
+        let longer = "Before.\nLooking.\nAll done";
+        assert!(!s.shows_reply("j1", longer, false));
+        s.earlier_history = true;
+        assert!(s.shows_reply("j1", longer, false));
+
+        let mut closing = agent("a", "answer");
+        closing.kind = ChatKind::AgentMessage {
+            text: "answer".into(),
+            final_: true,
+        };
+        s.apply(read(vec![closing]));
+        assert!(s.shows_reply("j1", "Something else", false));
+        // The closing answer of an earlier turn does not stand for the next one.
+        s.apply(read(vec![agent("b", "next turn")]));
+        assert!(!s.shows_reply("j1", "Something else", false));
+    }
+
+    #[test]
+    fn durable_turns_keep_their_authors_and_do_not_repeat_the_log() {
+        let turn = |id: u64, author: &str, text: &str| {
+            format!(
+                r#"{{"id":{id},"operation":"op-{id}","author":"{author}","text":"{text}","state":"completed"}}"#
+            )
+        };
+        let turns = [
+            turn(1, "person", "do it"),
+            turn(2, "agent", "done"),
+            turn(3, "person", "more"),
+            turn(4, "leader", "from the leader"),
+            turn(5, "roomia", "note"),
+            turn(6, "agent", "saved answer"),
+        ]
+        .join(",");
+        let thread: Thread =
+            serde_json::from_str(&format!(r#"{{"id":"j1","turns":[{turns}]}}"#)).unwrap();
+        let mut state = ChatState::new("/room", "j1", "chairs");
+        state.set_session(ChatSession {
+            turns: vec![ChatTurn {
+                entry: HistoryEntry {
+                    job_id: "j1".into(),
+                    task: "do it".into(),
+                    log_path: "/room/j1.log".into(),
+                    started: Default::default(),
+                    finished: None,
+                    usage: Default::default(),
+                    revisions: Vec::new(),
+                },
+                provenance: None,
+            }],
+            threads: vec![thread],
+            errors: Vec::new(),
+        });
+        state.apply(ReadOutcome {
+            items: vec![ChatItem {
+                job_id: "j1".into(),
+                offset: 0,
+                event_id: Some("a".into()),
+                kind: ChatKind::AgentMessage {
+                    text: "done".into(),
+                    final_: true,
+                },
+            }],
+            ..ReadOutcome::default()
+        });
+        let timeline = state.timeline();
+        let authors: Vec<ChatAuthor> = timeline
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                ChatRow::Item { item, .. } => Some(timeline.author_of(item)),
+                ChatRow::Summary { .. } => None,
+            })
+            .collect();
+        use ChatAuthor::{Agent, Leader, Roomia, You};
+        assert_eq!(authors, [You, Agent, You, Leader, Roomia, Agent]);
+
+        state.forget_job("j1");
+        assert!(state.is_empty());
     }
 }

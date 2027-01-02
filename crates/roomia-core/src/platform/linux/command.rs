@@ -138,6 +138,19 @@ pub(crate) fn sandbox_command(
                 .arg(&isolated.objects_info);
         }
     }
+    // The shared checkout has a writable root even without a worker login (#330).
+    // Protect the other CLI and shared skills before masking secrets and binding
+    // the selected account back writable. Its own inputs are locked in last_mounts.
+    if super::prepare::writable_home(policy, home.mode) {
+        for name in crate::platform::CLI_CONFIG {
+            let path = roomia_platform::fs::canonicalize(home.home.join(name))
+                .map_err(|error| super::refused(error.into()))?;
+            if !super::is_device(&path) {
+                valid_mount(&path).map_err(super::refused)?;
+                wrapper.arg("--ro-bind").arg(&path).arg(&path);
+            }
+        }
+    }
     // Finding (#248): `hidden_paths` excludes paths at or under `writable_dirs` on purpose, and
     // a mask on an ancestor of a provider `writable_dir` (such as `~/.gemini` or
     // `~/.config/roomia/accounts`) must run before `--bind` so only that deliberate exception is
@@ -969,8 +982,8 @@ mod tests {
     }
 
     /// #330: the root is writable for a call that edits the shared checkout, so the user's own CLI
-    /// configuration needs mounts of its own, also where it does not exist yet. Of the worker
-    /// login, only Codex's instructions and rules are read-only.
+    /// configuration needs mounts of its own, also where it does not exist yet. The CLI
+    /// still needs to write its login and sessions, with or without a worker login.
     #[test]
     fn a_shared_checkout_call_cannot_write_the_users_cli_config() -> Result<()> {
         use crate::{
@@ -999,86 +1012,161 @@ mod tests {
             let text = format!("[sandbox]\nhome = '{value}'\n");
             fs::write(room.path().join("room.toml"), text)
         };
-        let config = |home: &Path| Config {
-            home: home.to_owned(),
-            worker: Some(WorkerCall::login_only(home.join("login"))),
-            ..Config::default()
-        };
-
+        let routing = room.path().join("routing.toml");
         for (value, mode) in [
             ("hide-secrets", SandboxHome::HideSecrets),
             ("real", SandboxHome::Real),
         ] {
             set_home(value)?;
-            let home = base.join(value);
-            let login = home.join("login");
-            fs::create_dir_all(login.join("rules"))?;
-            for name in ["AGENTS.md", "AGENTS.override.md"] {
-                fs::write(login.join(name), "")?;
-            }
-            let mut role = role.clone();
-            let read_only = worker_read_only("codex", &room, &config(&home), &role)?;
-            role.protection.keep_read_only(read_only);
-            assert_eq!(fs::read_to_string(home.join(".claude.json"))?, "{}\n");
+            for (case, (cli, selected)) in [
+                ("codex-worker", "login"),
+                ("claude", ".claude"),
+                ("codex", ".codex"),
+                ("codex", ".codex/second"),
+                ("agy", ".gemini/antigravity-cli"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let home = base.join(value).join(case.to_string());
+                fs::create_dir_all(&home)?;
+                let login = home.join(selected);
+                let worker = cli == "codex-worker";
+                let adapter = if worker { "codex" } else { cli };
+                let mut role = role.clone();
+                let config = Config {
+                    home: home.clone(),
+                    worker: worker.then(|| WorkerCall::login_only(login.clone())),
+                    ..Config::default()
+                };
+                let read_only = worker_read_only(adapter, &room, &config, &role)?;
+                role.protection.keep_read_only(read_only);
+                let policy = SandboxPolicy {
+                    routing: &routing,
+                    role: Some(&role),
+                    hooks: None,
+                    native: true,
+                    keyring: false,
+                    cli: Some(cli),
+                };
+                assert!(native_workspace(policy));
+                let hide = [PathBuf::from(".agents/skills")];
+                let mounts = HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: if worker { &hide } else { &[] },
+                };
+                reserve_cli_config(policy, &mounts)?;
+                assert_eq!(fs::read_to_string(home.join(".claude.json"))?, "{}\n");
+                fs::create_dir_all(&login)?;
+                let mut writable = vec![login.clone()];
+                if cli == "claude" {
+                    writable.push(home.join(".claude.json"));
+                }
+                let mut state = state_mounts(policy, &Command::new(adapter), &writable)?;
+                let instructions = home.join("shared.md");
+                let other = if cli == "claude" {
+                    ".codex/AGENTS.md"
+                } else {
+                    ".claude/CLAUDE.md"
+                };
+                fs::write(&instructions, "original")?;
+                std::os::unix::fs::symlink(&instructions, home.join(other))?;
+                protect_other_inputs(&home, &writable, &mut state)?;
+                assert!(state.linked.iter().any(|link| link.target == instructions));
+                let mut wrapper =
+                    sandbox_command(room.path(), &workspace, policy, mounts, &writable)?;
+                last_mounts(&mut wrapper, &state, Vec::new())?;
 
-            let routing = room.path().join("routing.toml");
-            let policy = SandboxPolicy {
-                routing: &routing,
-                role: Some(&role),
-                hooks: None,
-                native: true,
-                keyring: false,
-                cli: Some("codex-worker"),
-            };
-            assert!(native_workspace(policy));
-            let mounts = HomeMounts {
-                home: &home,
-                mode,
-                hide: &[".agents/skills".into()],
-            };
-            let writable = [login.clone()];
-            let mut wrapper = sandbox_command(room.path(), &workspace, policy, mounts, &writable)?;
-            let state = state_mounts(policy, &Command::new("codex"), &writable)?;
-            last_mounts(&mut wrapper, &state, Vec::new())?;
+                // The last matching mount wins. None means the writable root.
+                let rules = program_folders::mount_rules(wrapper.get_args());
+                let rule = |path: PathBuf| {
+                    rules
+                        .iter()
+                        .rfind(|(_, target)| path.starts_with(target))
+                        .map(|(rule, _)| *rule)
+                };
+                for name in [
+                    ".claude/settings.json",
+                    ".claude/CLAUDE.md",
+                    ".claude/hooks/new",
+                    ".claude/.mcp.json",
+                    ".claude.json",
+                    ".codex/config.toml",
+                    ".codex/AGENTS.md",
+                    ".codex/hooks.json",
+                    ".agents/skills/new",
+                ] {
+                    let found = rule(home.join(name));
+                    assert!(
+                        matches!(found, Some("ro" | "hidden")),
+                        "{selected}: {name}: {found:?}"
+                    );
+                }
+                for dir in [".claude", ".codex"] {
+                    if home.join(dir) != login {
+                        let found = rule(home.join(dir).join("new"));
+                        assert!(
+                            matches!(found, Some("ro" | "hidden")),
+                            "{selected}: {dir}: {found:?}"
+                        );
+                    }
+                }
+                if adapter == "codex" {
+                    for name in [
+                        ".env",
+                        "AGENTS.md",
+                        "AGENTS.override.md",
+                        "config.toml",
+                        "hooks.json",
+                        "hooks/new",
+                        "rules/new",
+                        "skills/new",
+                    ] {
+                        assert_eq!(rule(login.join(name)), Some("ro"), "{name}");
+                    }
+                }
+                let session_files = if cli == "claude" {
+                    ["projects/new", ".credentials.json"]
+                } else {
+                    ["sessions/new", "auth.json"]
+                };
+                for name in session_files {
+                    assert_eq!(rule(login.join(name)), Some("rw"), "{selected}: {name}");
+                }
 
-            // `None` is the writable root.
-            let rules = program_folders::mount_rules(wrapper.get_args());
-            let rule = |path: PathBuf| {
-                rules
-                    .iter()
-                    .rfind(|(_, target)| path.starts_with(target))
-                    .map(|(rule, _)| *rule)
-            };
-            for name in [".claude/new", ".claude.json", ".codex/new"] {
-                let found = rule(home.join(name));
-                assert!(matches!(found, Some("ro" | "hidden")), "{name}: {found:?}");
-            }
-            assert_eq!(rule(home.join(".agents/skills/x")), Some("ro"));
-            for name in [
-                ".env",
-                "AGENTS.md",
-                "AGENTS.override.md",
-                "config.toml",
-                "hooks.json",
-                "hooks/new",
-                "rules/new",
-                "skills/new",
-            ] {
-                assert_eq!(rule(login.join(name)), Some("ro"), "{name}");
-            }
-            for name in ["sessions/new", "auth.json"] {
-                assert_eq!(rule(login.join(name)), Some("rw"), "{name}");
+                // Never turn the login itself into a read-only link target.
+                if cli == "codex" {
+                    std::os::unix::fs::symlink(&login, home.join(".claude/hooks"))?;
+                    assert!(protect_other_inputs(&home, &writable, &mut state).is_err());
+                }
             }
         }
 
         // Nothing is made in the home of a call that can't write there or doesn't see it.
         let home = base.join("untouched");
         fs::create_dir(&home)?;
-        set_home("private")?;
-        worker_read_only("codex", &room, &config(&home), &role)?;
-        set_home("real")?;
-        role.capabilities.restrict_to_read_only();
-        worker_read_only("codex", &room, &config(&home), &role)?;
+        let reserve = |role, mode| {
+            reserve_cli_config(
+                SandboxPolicy {
+                    routing: &room.path().join("routing.toml"),
+                    role: Some(role),
+                    hooks: None,
+                    native: true,
+                    keyring: false,
+                    cli: Some("codex"),
+                },
+                &HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: &[],
+                },
+            )
+        };
+        reserve(&role, SandboxHome::Private)?;
+        let mut reader = role.clone();
+        reader.capabilities.restrict_to_read_only();
+        reserve(&reader, SandboxHome::Real)?;
         assert_eq!(fs::read_dir(&home)?.count(), 0);
         Ok(())
     }

@@ -5,6 +5,9 @@ use crate::state::memory::PageRebuild;
 use crate::views::room_menu::check_box;
 use crate::views::widgets::{modal_backdrop, modal_buttons, modal_card, modal_title};
 
+/// The width of the "Update summaries" dialog, matching `dialog.wide` (`900px`) in the mockup.
+const VAULT_DIALOG_WIDTH: f32 = 900.;
+
 impl RoomiaApp {
     pub(super) fn vault_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.dropdown.open() == Some(TopCard::VaultActions);
@@ -34,6 +37,12 @@ impl RoomiaApp {
                         this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
                     })),
             )
+            .when(
+                self.memory.page_rebuild.is_running()
+                    && !self.memory.note_refresh.is_running()
+                    && !self.memory.note_review.is_running(),
+                |el| el.child(deferred(self.summaries_progress_card()).with_priority(1)),
+            )
             .when(self.memory.note_refresh.is_running(), |el| {
                 el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
             })
@@ -41,7 +50,7 @@ impl RoomiaApp {
                 el.child(deferred(self.note_review_card(cx)).with_priority(1))
             })
             .when(open, |el| {
-                // A running refresh or review still shows its progress card.
+                // A running vault action still shows its progress card.
                 el.child(deferred(self.vault_actions_menu(cx)).with_priority(1))
             })
     }
@@ -191,39 +200,66 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    /// A vault action's dialog card: its title and what it does, in plain words.
+    /// A vault action's dialog card: its title with a close button, and what it does, in plain
+    /// words.
     pub(super) fn vault_dialog_card(
         &self,
         id: &'static str,
         title: &'static str,
         about: &'static str,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        modal_card(&self.theme, 510.)
-            .max_w(gpui::relative(0.85))
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let close = pressable(
+            div()
+                .id("memory-vault-close")
+                .flex_none()
+                .p(px(theme.sizes.tiny))
+                .rounded(px(theme.radii.button))
+                .child(icon(Icon::Close, theme.sizes.icon, c.muted)),
+            theme,
+            theme.radii.button,
+        )
+        .tooltip(tip(
+            words::close().into(),
+            theme.clone(),
+            self.fonts.ui.clone(),
+        ))
+        .on_click(cx.listener(|this, _, _, cx| this.close_vault_dialog(cx)));
+        modal_card(theme, VAULT_DIALOG_WIDTH)
+            .max_w(gpui::relative(0.92))
             .id(id)
             .max_h(gpui::relative(0.9))
             .overflow_y_scroll()
             .occlude()
             // A click inside the card must not reach the backdrop.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(modal_title(&self.theme, title))
+            .child(modal_title(
+                theme,
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(title))
+                    .child(close),
+            ))
             .child(
                 div()
                     .mt(px(10.))
                     .mb(px(14.))
                     .text_size(px(14.))
                     .line_height(px(22.4))
-                    .text_color(hsla(self.theme.colors.muted))
+                    .text_color(hsla(c.muted))
                     .child(about),
             )
     }
 
-    /// One selectable category row of a dialog: a checkbox, its label, and its count.
+    /// One selectable category row of a dialog: a checkbox, its label, and its formatted count.
     pub(super) fn vault_category(
         &self,
         id: &'static str,
         name: &'static str,
-        count: usize,
+        count: String,
         checked: bool,
     ) -> gpui::Stateful<gpui::Div> {
         let c = &self.theme.colors;
@@ -239,13 +275,13 @@ impl RoomiaApp {
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
             .child(check_box(&self.theme, Some(checked)))
+            .child(div().flex_1().child(name))
             .child(
                 div()
-                    .flex_1()
-                    .text_color(hsla(if checked { c.text } else { c.muted }))
-                    .child(name),
+                    .text_size(px(self.theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(count),
             )
-            .child(thousands(count as u64))
     }
 
     pub(super) fn vault_cost(&self, cost: String) -> gpui::Div {
@@ -269,72 +305,115 @@ impl RoomiaApp {
             .children(start)
     }
 
+    /// The floating progress card shown under "Vault actions" while a rebuild runs.
+    fn summaries_progress_card(&self) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        self.note_card("memory-rebuild-card")
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .child(words::rebuilding_summaries()),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(words::free()),
+            )
+            .into_any_element()
+    }
+
     fn summaries_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let line = |text: String| div().text_size(px(s.text_small)).child(text);
+        let faint = |text: String| line(text).text_color(hsla(c.faint));
         let card = self.vault_dialog_card(
             "memory-summaries-dialog",
             words::update_summaries(),
             words::about_summaries(),
+            cx,
         );
-        let PageRebuild::Planned { selection, .. } = self.memory.page_rebuild else {
+        let PageRebuild::Planned {
+            days,
+            agents,
+            selection,
+        } = self.memory.page_rebuild
+        else {
             return card
-                .child(words::computing_plan())
+                .child(faint(words::computing_plan().into()))
                 .child(self.vault_buttons(None, cx))
                 .into_any_element();
         };
-        let (days, agents) = self.memory.page_rebuild.counts().unwrap_or_default();
-        let can_run = self.memory.page_rebuild.run_selection().is_some();
-        let start = button(
-            &self.theme,
-            "memory-summaries-run",
-            words::start_rebuild(),
-            can_run,
-        );
-        let start = if can_run {
-            start.on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
-        } else {
-            start.text_color(hsla(self.theme.colors.faint))
-        };
-        card.child(
-            self.vault_category(
-                "memory-summaries-days",
-                words::day_pages(),
-                days,
-                selection.days,
+        let card = card
+            .child(
+                self.vault_category(
+                    "memory-summaries-days",
+                    words::day_pages(),
+                    words::page_count(days),
+                    selection.days,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.memory.page_rebuild.select(RebuildSelection {
+                        days: !selection.days,
+                        ..selection
+                    });
+                    cx.notify();
+                })),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.memory.page_rebuild.select(RebuildSelection {
-                    days: !selection.days,
-                    ..selection
-                });
-                cx.notify();
-            })),
-        )
-        .child(
-            self.vault_category(
-                "memory-summaries-agents",
-                words::agent_pages(),
-                agents,
-                selection.agents,
+            .child(
+                self.vault_category(
+                    "memory-summaries-agents",
+                    words::agent_pages(),
+                    words::page_count(agents),
+                    selection.agents,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.memory.page_rebuild.select(RebuildSelection {
+                        agents: !selection.agents,
+                        ..selection
+                    });
+                    cx.notify();
+                })),
+            );
+        let empty_selection = !selection.days && !selection.agents;
+        if empty_selection {
+            let start = button(
+                &theme,
+                "memory-summaries-run",
+                words::start_rebuild(),
+                false,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.memory.page_rebuild.select(RebuildSelection {
-                    agents: !selection.agents,
-                    ..selection
-                });
-                cx.notify();
-            })),
-        )
-        .when(!can_run, |el| {
-            el.child(
-                div()
-                    .text_size(px(self.theme.sizes.text_small))
-                    .text_color(hsla(self.theme.colors.faint))
-                    .child(words::select_category()),
+            .cursor_default()
+            .text_color(hsla(c.faint));
+            return card
+                .child(faint(words::select_category().into()))
+                .child(self.vault_buttons(Some(start), cx))
+                .into_any_element();
+        }
+        let selected_pages =
+            (if selection.days { days } else { 0 }) + (if selection.agents { agents } else { 0 });
+        if selected_pages == 0 {
+            let start = button(
+                &theme,
+                "memory-summaries-run",
+                words::start_rebuild(),
+                false,
             )
-        })
-        .child(self.vault_cost(words::free().to_owned()))
-        .child(self.vault_buttons(Some(start), cx))
-        .into_any_element()
+            .cursor_default()
+            .text_color(hsla(c.faint));
+            return card
+                .child(line(words::nothing_to_rebuild().into()))
+                .child(self.vault_buttons(Some(start), cx))
+                .into_any_element();
+        }
+        let start = button(&theme, "memory-summaries-run", words::start_rebuild(), true)
+            .on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)));
+        card.child(self.vault_cost(words::free().to_owned()))
+            .child(self.vault_buttons(Some(start), cx))
+            .into_any_element()
     }
 
     /// A click on "Update summaries": opens the dialog and counts the pages on a background
@@ -375,6 +454,10 @@ impl RoomiaApp {
         let Some(selection) = self.memory.page_rebuild.run_selection() else {
             return;
         };
+        let (days, agents) = self.memory.page_rebuild.counts().unwrap_or_default();
+        if days + agents == 0 {
+            return;
+        }
         if !self.memory.page_rebuild.start() {
             return;
         }

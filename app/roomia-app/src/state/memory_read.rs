@@ -934,7 +934,7 @@ fn review_command(
 
 /// The counts on `Review done: X reviewed, Y failed, ...`, the last line of `roomia vault
 /// review --apply`.
-fn review_done(stdout: &str) -> Option<(usize, usize)> {
+pub(super) fn review_done(stdout: &str) -> Option<(usize, usize)> {
     let line = stdout
         .lines()
         .rev()
@@ -965,7 +965,7 @@ pub fn run_review(
 }
 
 /// Runs a roomia command to its end: its standard output, or the last error line.
-fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, String> {
+pub(super) fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, String> {
     let output = command
         .output()
         .map_err(|error| words::could_not_run(&error.to_string()))?;

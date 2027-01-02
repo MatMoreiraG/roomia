@@ -2,8 +2,9 @@
 //! It appears once at start after a run that did not exit cleanly, in plain words, with a button
 //! for the report folder and a Dismiss button. A clean start draws nothing.
 //!
-//! It also draws the low disk space warning at the bottom: with a full disk no report can be
-//! written. The reading comes from the heartbeat thread (`crash::low_disk`).
+//! It also draws the warnings at the bottom. Low disk space: with a full disk no report can be
+//! written; the reading comes from the heartbeat thread (`crash::low_disk`). A realtime CPU
+//! limit that could not be raised at start (`roomia_core::realtime`).
 
 use gpui::{AnyElement, Context, FontWeight, ParentElement, Styled, div, prelude::*, px};
 
@@ -30,6 +31,9 @@ mod words {
             .replace("{kind}", kind)
             .replace("{when}", when)
     }
+    pub fn realtime_title() -> &'static str {
+        t("realtime_notice.title", "Realtime limit is too low")
+    }
     pub fn low_disk_title() -> &'static str {
         t("disk_notice.title", "Free disk space is low")
     }
@@ -50,20 +54,76 @@ impl RoomiaApp {
         }
     }
 
+    /// The warnings at the bottom (low disk space, realtime limit), or `None` without any.
+    pub(super) fn bottom_notices_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sizes = &self.theme.sizes;
+        let cards: Vec<AnyElement> = [self.realtime_card(cx), self.low_disk_card(cx)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if cards.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("bottom-notices")
+                .absolute()
+                .bottom(px(sizes.gap))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(sizes.gap))
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
     /// The low disk space warning, or `None` while space is fine or after a dismissal.
-    pub(super) fn low_disk_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn low_disk_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let free = self.low_disk.shown()?;
+        let dismiss = button(&self.theme, "disk-dismiss", words::dismiss(), false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.low_disk.dismiss();
+                cx.notify();
+            }),
+        );
+        Some(self.warning_card(
+            "low-disk",
+            words::low_disk_title(),
+            words::low_disk_text(&free),
+            dismiss,
+        ))
+    }
+
+    /// The warning for a realtime CPU limit that could not be raised at start (issue 430).
+    fn realtime_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.realtime_dismissed {
+            return None;
+        }
+        let text = roomia_core::realtime::status().and_then(roomia_core::realtime::warning)?;
+        let dismiss = button(&self.theme, "realtime-dismiss", words::dismiss(), false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.realtime_dismissed = true;
+                cx.notify();
+            }),
+        );
+        Some(self.warning_card("realtime-limit", words::realtime_title(), text, dismiss))
+    }
+
+    fn warning_card(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        text: String,
+        dismiss: impl IntoElement,
+    ) -> AnyElement {
         let theme = &self.theme;
         let colors = &theme.colors;
         let sizes = &theme.sizes;
-        let dismiss = button(theme, "disk-dismiss", words::dismiss(), false).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.low_disk.dismiss();
-                cx.notify();
-            },
-        ));
-        let card = div()
-            .id("low-disk")
+        div()
+            .id(id)
             .w(px(sizes.crash_notice_width))
             .p(px(sizes.pad + sizes.small))
             .flex()
@@ -80,22 +140,11 @@ impl RoomiaApp {
                     .text_size(px(sizes.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(colors.crash))
-                    .child(words::low_disk_title()),
+                    .child(title),
             )
-            .child(words::low_disk_text(&free))
-            .child(div().flex().justify_end().child(dismiss));
-        Some(
-            div()
-                .id("low-disk-notice")
-                .absolute()
-                .bottom(px(sizes.gap))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element(),
-        )
+            .child(text)
+            .child(div().flex().justify_end().child(dismiss))
+            .into_any_element()
     }
 
     /// The notice over the first screen, or `None` after a clean start or a dismissal.

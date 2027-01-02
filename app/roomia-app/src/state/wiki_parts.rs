@@ -137,6 +137,8 @@ pub struct ExplainDone {
 
 #[derive(Clone, Debug, Default)]
 pub struct WikiParts {
+    /// Show generator controls in place of the section browser.
+    pub managing: bool,
     /// The last read; `None` while one runs.
     read: Option<Result<WikiRead, String>>,
     /// The checked rows, by part name.

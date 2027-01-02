@@ -1,0 +1,12 @@
+# How cargo-nextest runs the tests of the app's workspace. The merge gate uses the profile
+# `roomia-gate`; a plain `cargo nextest run` uses the same rules. See ../../.config/nextest.toml.
+
+[profile.roomia-gate]
+# Roomia runs the failing tests once more itself and records which ones recovered.
+retries = 0
+fail-fast = false
+
+[[profile.default.overrides]]
+# Allows 5 ms of wall time for a step on the UI thread, so nothing else may run beside it.
+filter = 'test(=state::memory::tab_tests::set_snapshot_on_the_ui_thread_is_o1_and_the_graph_is_swapped_in_o1)'
+threads-required = "num-test-threads"

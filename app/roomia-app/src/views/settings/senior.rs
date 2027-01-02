@@ -109,12 +109,13 @@ impl SettingsWindow {
     pub(super) fn watch_senior(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((room, asked, every)) = this.update(cx, |app, _| {
+                let Ok((room, asked, every, presence)) = this.update(cx, |app, _| {
                     let idle = app.view.senior.is_none() && !app.view.busy;
                     (
                         app.room.clone().filter(|_| idle),
                         app.view.senior_asked.clone(),
                         ms(app.settings.poll.files_ms),
+                        app.presence.clone(),
                     )
                 }) else {
                     break;
@@ -150,7 +151,7 @@ impl SettingsWindow {
                         });
                     }
                 }
-                cx.background_executor().timer(every).await;
+                presence.beat(every, cx.background_executor()).await;
             }
         })
     }

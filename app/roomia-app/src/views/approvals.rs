@@ -93,7 +93,8 @@ mod text {
 const READ_EVERY: Duration = Duration::from_secs(1);
 
 impl RoomiaApp {
-    /// Reads the pending requests of every room in the registry, every second.
+    /// Reads the pending requests of every room in the registry, every second, and every ten
+    /// while the window is hidden, which still leaves most of a request's wait to answer it.
     pub(super) fn watch_approvals(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
@@ -115,7 +116,10 @@ impl RoomiaApp {
                 if alive.is_err() {
                     break;
                 }
-                cx.background_executor().timer(READ_EVERY).await;
+                let Ok(presence) = this.read_with(cx, |app, _| app.presence.clone()) else {
+                    break;
+                };
+                presence.beat(READ_EVERY, cx.background_executor()).await;
             }
         })
     }
@@ -178,7 +182,7 @@ impl RoomiaApp {
                     .unwrap_or_else(|| text::unknown_role()),
             ),
             (Kind::ConversationLimit, _) => text::why_conversation_limit().to_owned(),
-            (Kind::Other, _) => text::why_other(&pending.account),
+            (Kind::Model | Kind::Other, _) => text::why_other(&pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);
         let mono = |text: String| {

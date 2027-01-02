@@ -1,6 +1,10 @@
 //! The order of a round: the leader opens it, each guest speaks once in setup order, the guests
 //! with an admitted hand speak again, then the leader opens the next round or concludes. The person speaks at any time, outside the order.
 //!
+//! The leader may set how many replies each guest has in the meeting. A guest without one left
+//! gets no regular turn; an admitted hand or an allowed finish request still gives it the floor.
+//! A guest may pass, which uses up the turn but no reply.
+//!
 //! The position is read from the events of the current round, so a reloaded or resumed meeting
 //! continues where it stopped. Call the methods inside [`Meeting::update`].
 
@@ -59,7 +63,8 @@ impl Meeting {
                     speaker: Speaker::Guest(seat),
                     ..
                 }
-                | EventKind::Skip { seat, .. } => {
+                | EventKind::Skip { seat, .. }
+                | EventKind::Pass { seat } => {
                     spoken.push(seat);
                     if finish == Some(Phase::Guest(seat)) {
                         finish = None;
@@ -82,10 +87,42 @@ impl Meeting {
             self.setup
                 .guests
                 .iter()
-                .find(|guest| !spoken.contains(&guest.seat))
+                .find(|guest| {
+                    !spoken.contains(&guest.seat) && self.replies_left(guest.seat) != Some(0)
+                })
                 .map_or(Phase::Complete, |guest| Phase::Guest(guest.seat))
         };
         Some(finish.unwrap_or_else(next))
+    }
+
+    /// Messages each guest may post in the meeting; `None` is unlimited.
+    pub fn replies(&self) -> Option<u32> {
+        self.replies
+    }
+
+    /// Replies guest `seat` still has; `None` is unlimited. Passes and skipped turns use none.
+    pub fn replies_left(&self, seat: u8) -> Option<u32> {
+        let limit = self.replies?;
+        let used = self
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Speaker { speaker: Speaker::Guest(by), .. } if by == seat
+                )
+            })
+            .count();
+        Some(limit.saturating_sub(u32::try_from(used).unwrap_or(u32::MAX)))
+    }
+
+    /// The leader sets how many replies each guest has, counting those already posted.
+    pub fn set_replies(&mut self, actor: Actor, replies: u32) -> Result<()> {
+        ensure!(actor == Actor::Leader, "only the leader sets the replies");
+        self.expect(&[Status::Running], "set the replies")?;
+        ensure!(replies > 0, "a guest needs at least 1 reply");
+        self.replies = Some(replies);
+        Ok(())
     }
 
     /// The next step of a running meeting; unanswered remarks from the person come first.
@@ -148,6 +185,19 @@ impl Meeting {
         })
     }
 
+    /// The guest with the floor has nothing to add. This uses up the turn, as
+    /// [`Meeting::skip_guest`] does, but it is not shown and uses no reply.
+    pub fn pass_guest(&mut self, id: &str, seat: u8, now: DateTime<Utc>) -> Result<u64> {
+        self.record_once(id, EventKind::Pass { seat }, now, |meeting| {
+            let phase = meeting.phase();
+            ensure!(
+                phase == Some(Phase::Guest(seat)),
+                "guest {seat} does not have the floor: the round is at {phase:?}"
+            );
+            Ok(())
+        })
+    }
+
     /// The guest who spoke last asks to go on. Call it in the same [`Meeting::update`] as their
     /// [`Meeting::speak`], or the next guest may already have been called.
     pub fn request_finish(&mut self, id: &str, seat: u8, now: DateTime<Utc>) -> Result<u64> {
@@ -166,7 +216,9 @@ impl Meeting {
                         speaker: Speaker::Guest(seat),
                         ..
                     } => Some(Some(seat)),
-                    EventKind::Finish { .. } | EventKind::Skip { .. } => Some(None),
+                    EventKind::Finish { .. } | EventKind::Skip { .. } | EventKind::Pass { .. } => {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten();
@@ -242,6 +294,11 @@ impl Meeting {
             self.round
         );
         self.expect_priority_answered()?;
+        ensure!(!self.has_pending_checks(), "a check still awaits a result");
+        ensure!(
+            self.hands_for_review().is_empty(),
+            "hands still await review"
+        );
         self.next_round(now)
     }
 
@@ -252,7 +309,10 @@ impl Meeting {
         if actor == Actor::Leader {
             self.expect_priority_answered()?;
         }
-        let incomplete = self.phase() != Some(Phase::Complete);
+        let incomplete = self.phase() != Some(Phase::Complete)
+            || self.has_pending_priority()
+            || self.has_pending_checks()
+            || !self.hands_for_review().is_empty();
         self.conclude(incomplete, now)?;
         Ok(incomplete)
     }
@@ -414,6 +474,56 @@ mod tests {
         meeting.open_round(Actor::Leader, 2, now())?;
         say(&mut meeting, "l2", Speaker::Leader)?;
         assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pass_uses_the_turn_but_no_reply_and_is_not_in_the_minutes() -> Result<()> {
+        let mut meeting = running(Limits::default())?;
+        say(&mut meeting, "l", Speaker::Leader)?;
+        assert!(meeting.set_replies(Actor::Person, 1).is_err());
+        assert!(meeting.set_replies(Actor::Leader, 0).is_err());
+        meeting.set_replies(Actor::Leader, 1)?;
+        assert!(meeting.pass_guest("p", 1, now()).is_err());
+        meeting.pass_guest("p", 2, now())?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(1)));
+        assert!(meeting.request_finish("r", 2, now()).is_err());
+        assert_eq!(meeting.replies_left(2), Some(1));
+        say(&mut meeting, "a", Speaker::Guest(1))?;
+        assert_eq!(meeting.replies_left(1), Some(0));
+        assert_eq!(meeting.turns().len(), 2);
+
+        // Guest 1 has no reply left, so only guest 2 gets the next round.
+        meeting.open_round(Actor::Leader, 2, now())?;
+        say(&mut meeting, "l2", Speaker::Leader)?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
+        say(&mut meeting, "b", Speaker::Guest(2))?;
+        assert_eq!(meeting.phase(), Some(Phase::Complete));
+        assert!(!meeting.generate_minutes().contains("Pass"));
+
+        meeting.set_replies(Actor::Leader, 2)?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_admitted_hand_gives_a_turn_beyond_the_replies() -> Result<()> {
+        let mut meeting = running(Limits::default())?;
+        say(&mut meeting, "l", Speaker::Leader)?;
+        meeting.set_replies(Actor::Leader, 1)?;
+        say(&mut meeting, "a", Speaker::Guest(2))?;
+        meeting.raise_hand("h", 2, "One more", now())?;
+        say(&mut meeting, "b", Speaker::Guest(1))?;
+        let admit = crate::meeting::hands::HandDecision {
+            seat: 2,
+            action: crate::meeting::events::HandAction::Admit,
+            note: String::new(),
+        };
+        meeting.decide_hands(Actor::Leader, "d", &[admit], now())?;
+        assert_eq!(meeting.phase(), Some(Phase::Guest(2)));
+        meeting.pass_guest("p", 2, now())?;
+        assert_eq!(meeting.phase(), Some(Phase::Complete));
+        assert!(meeting.hands().is_empty());
         Ok(())
     }
 

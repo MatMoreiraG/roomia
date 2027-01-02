@@ -35,6 +35,7 @@ These tools spend quota or change state. Leave them out to be asked each time.
       "mcp__plugin_roomia_room__call_agent",
       "mcp__plugin_roomia_room__job_dismiss",
       "mcp__plugin_roomia_room__job_cancel",
+      "mcp__plugin_roomia_room__meeting_answer",
       "mcp__plugin_roomia_room__plan"
     ]
   }

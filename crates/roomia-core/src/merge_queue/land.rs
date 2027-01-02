@@ -1,4 +1,5 @@
 use super::*;
+use roomia_i18n::t;
 
 /// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
 /// the job (`Jobs::record_merge`). Never fails: every problem is an outcome, and an outcome
@@ -30,9 +31,11 @@ impl Settled {
 
 /// The agent side of a fix round.
 pub(super) struct Fixer<'a> {
-    /// Why the job's session cannot be resumed, or `None` when it can.
+    /// Why no account can run a fix round of the job, or `None` when one can.
     pub(super) cannot_resume: &'a dyn Fn(&Room, &str) -> Option<String>,
-    /// Resumes the session in the job's checkout with a prompt and seals what it leaves.
+    /// Resumes the session, or hands the work to another account when the job's own has no quota
+    /// (#339), seals what it leaves, and records the result on the job. The error is an
+    /// [`adapter::NoAccount`] when no account can take it.
     pub(super) resume: &'a dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
 }
 
@@ -71,7 +74,89 @@ pub(super) fn process_and_fix_with(
     let log = MergeLog::new(room, id);
     let mut turn: Option<adapter::Turn> = None;
     loop {
-        let mut outcome = process_with(room, jobs, id, pending, resolve);
+        if let Some(repair) = jobs.batch_repair(id) {
+            let fixed = repair_batch_failure(room, jobs, id, fixer, &log, &repair)?;
+            // Check the original commit again even when recovery found the skip already saved.
+            let check_original = fixed.is_none()
+                && repair
+                    .answer
+                    .as_ref()
+                    .is_none_or(|answer| !answer.declined && answer.head == repair.head);
+            if let Some(fixed) = fixed {
+                pending = PendingMerge::load(room, id)?;
+                turn = Some(match turn {
+                    Some(first) => first.followed_by(fixed),
+                    None => fixed,
+                });
+            }
+            jobs.enter_merge(id)?;
+            if check_original {
+                // Do not seal a failed turn's partial edits into a new candidate.
+                let unchanged = pending.head == repair.head
+                    && pending
+                        .worktree
+                        .sealed_head()
+                        .is_ok_and(|head| head == repair.head)
+                    && pending.worktree.ensure_no_untracked_files(&[]).is_ok();
+                if !unchanged {
+                    let cancel = Cancel {
+                        room: room.path(),
+                        id,
+                        own: true,
+                    };
+                    let outcome = MergeOutcome::new(
+                        MergeState::Parked,
+                        t(
+                            "merge.batch_repair_changed",
+                            "Roomia could not verify the original commit in the checkout after the batch repair. Nothing landed. Review the checkout before running `roomia merge retry`.",
+                        ),
+                    );
+                    return Ok(Settled {
+                        outcome: finish(jobs, &log, &pending, &cancel, Ok(outcome), false),
+                        turn,
+                        check: None,
+                    });
+                }
+                log.line(t("merge.solo_gate", "Running the gate on this job alone."));
+            }
+            if let Some(answer) = jobs.batch_repair(id).and_then(|repair| repair.answer) {
+                if answer.declined && pending.head != repair.head {
+                    ensure!(
+                        pending.head == answer.head,
+                        "the checkout changed after the agent declined the repair"
+                    );
+                    let (branch, patch) =
+                        pending
+                            .worktree
+                            .save_dropped(room, &answer.head, &repair.head)?;
+                    log.line(format!(
+                        "The agent said no fix was needed. Its edits are saved on {branch} and in {}. Testing the original commit.",
+                        patch.display()
+                    ));
+                    pending.worktree.take_commit(&answer.head, &repair.head)?;
+                    pending.head = repair.head;
+                } else if !answer.declined
+                    && answer.head != repair.head
+                    && let Some(left) = answer.unfinished
+                {
+                    let outcome = park_unfinished(room, jobs, id, &pending, &left);
+                    return Ok(Settled {
+                        outcome,
+                        turn,
+                        check: None,
+                    });
+                }
+            }
+        }
+        let mut outcome = process_pending(room, jobs, id, &mut pending, resolve);
+        if outcome.state == MergeState::TestsFailed
+            && jobs
+                .batch_repair(id)
+                .is_some_and(|repair| repair.answer.is_none())
+        {
+            pending = PendingMerge::load(room, id)?;
+            continue;
+        }
         let failed = matches!(
             outcome.state,
             MergeState::TestsFailed | MergeState::Conflict
@@ -153,6 +238,7 @@ pub(super) fn process_and_fix_with(
                 rounds.resumes
             ),
         });
+        let earlier = jobs.rounds(id)?;
         if let Err(error) = jobs.begin_fix(id, rounds) {
             if jobs::cancelled_record(room.path(), id) {
                 outcome.state = MergeState::Cancelled;
@@ -167,7 +253,23 @@ pub(super) fn process_and_fix_with(
             record_again(jobs, id, &outcome, &log);
             return settled(outcome, turn, None);
         }
-        let next = (fixer.resume)(room, id, &prompt)?;
+        let next = match (fixer.resume)(room, id, &prompt) {
+            Ok(next) => next,
+            // The quota ran out after `cannot_resume` looked: the job stays blocked, with its
+            // work in the checkout, and a retry may start this round again.
+            Err(error) if error.is::<adapter::NoAccount>() => {
+                jobs.restore_rounds(id, earlier)?;
+                jobs.enter_merge(id)?;
+                outcome.reason = Some(format!(
+                    "{}\nNo account could fix it: {error:#}\nThe job checkout is kept: fix it \
+                     there, or wait for the quota, and run `roomia merge retry {id}` to land it.",
+                    outcome.reason.as_deref().unwrap_or("the tests failed")
+                ));
+                record_again(jobs, id, &outcome, &log);
+                return settled(outcome, turn, None);
+            }
+            Err(error) => return Err(error),
+        };
         jobs.add_fix_tokens(id, next.usage)?;
         let unfinished = crate::vault::declared_unfinished(&next.text);
         turn = Some(match turn {
@@ -175,7 +277,9 @@ pub(super) fn process_and_fix_with(
             None => next,
         });
         jobs.enter_merge(id)?;
+        let failed_gate = pending.failed_gate.take();
         pending = PendingMerge::load(room, id)?;
+        pending.failed_gate = failed_gate;
         if let Some(left) = unfinished {
             let outcome = park_unfinished(room, jobs, id, &pending, &left);
             return settled(outcome, turn, None);
@@ -195,6 +299,85 @@ pub(super) fn process_and_fix_with(
             return settled(outcome, turn, None);
         }
     }
+}
+
+fn repair_batch_failure(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    fixer: &Fixer<'_>,
+    log: &MergeLog,
+    repair: &jobs::Repair,
+) -> Result<Option<adapter::Turn>> {
+    if let Some(answer) = &repair.answer {
+        log.line(if answer.declined || answer.head == repair.head {
+            "The repair is over. Running the gate on the original commit alone."
+        } else {
+            "The repair changed the commit. Running the gate on this job alone."
+        });
+        return Ok(None);
+    }
+    let policy = RoomPolicy::load(room.path())?;
+    let why = if policy.check.enabled {
+        (fixer.cannot_resume)(room, id)
+    } else {
+        Some("the room disabled fix rounds".into())
+    };
+    let (next, rounds) =
+        jobs.after_queue_test(id, &policy.check, why.as_deref(), repair.run.clone())?;
+    let mut prompt = match next {
+        Next::Resume(prompt) => prompt,
+        Next::Ended(check) => {
+            ensure!(
+                jobs.skip_batch_repair(id, &repair.head)?,
+                "{}",
+                check.reason
+            );
+            log.line(check.reason);
+            return Ok(None);
+        }
+    };
+    prompt.push_str(&format!(
+        "\n\n{}\n\nIf this failure does not come from your change, leave the checkout unchanged and say so. \
+         Reply with \"No fix needed.\" on its own line. The queue will test this job by itself.",
+        repair.note
+    ));
+    if let Some(dropped) = jobs.dropped_note(id) {
+        prompt.push_str(&format!(
+            "\n\nThe reviewer left part of your change out on purpose. Do not bring it back. In short: {dropped}."
+        ));
+    }
+    log.line("waiting for a chair to repair the batch failure");
+    let number = rounds.resumes;
+    let attempt = jobs.begin_fix(id, rounds).and_then(|()| {
+        log.line(format!(
+            "asking the agent to fix the batch failure in fix round {number}"
+        ));
+        (fixer.resume)(room, id, &prompt)
+    });
+    let turn = match attempt {
+        Ok(turn) => turn,
+        // The batch only suggested this job. A failed attempt is no verdict on its commit.
+        Err(error) => {
+            if jobs::check_cancelled().is_err() || !jobs.skip_batch_repair(id, &repair.head)? {
+                return Err(error);
+            }
+            log.line(format!("{error:#}"));
+            return Ok(None);
+        }
+    };
+    let answer = jobs
+        .batch_repair(id)
+        .and_then(|repair| repair.answer)
+        .context("the agent's batch repair result was not saved")?;
+    log.line(if answer.head == repair.head {
+        "The agent made no changes. Putting the job back for one gate by itself."
+    } else if answer.declined {
+        "The agent declined the repair. Putting the original commit back for its own gate."
+    } else {
+        "The agent changed the job. Putting the updated commit back for its own gate."
+    });
+    Ok(Some(turn))
 }
 
 fn send_back_prompt(reason: &str) -> String {

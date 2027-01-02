@@ -21,7 +21,7 @@ pub struct Options<'a> {
     pub exact: bool,
     /// The job a leader's call continues or starts from; it runs on that job's model.
     pub kept: Option<jobs::JobModel>,
-    /// Why the named model and effort are needed; required when either is not marked direct.
+    /// Optional context for the user approving a model or effort.
     pub model_reason: Option<String>,
     /// The call is a meeting guest's turn: what its job changes waits for explicit review (#319).
     pub meeting_guest: bool,
@@ -34,8 +34,7 @@ pub struct Options<'a> {
     pub conversation_reason: Option<String>,
     pub allow_unknown_model: bool,
     /// Roomia's own callers (backlog worker, gardener, plan dispatch) leave this and `preset`
-    /// unset, so they take routing.toml's effort and never need a
-    /// `model_reason` for it. A caller that sets either must also be able to give a reason.
+    /// unset. A preset's effort follows the same marks as an explicit effort.
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
     pub preset: Option<CallPreset>,

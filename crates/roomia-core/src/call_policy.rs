@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     adapter::{Config, Effort},
     platform::SandboxHome,
-    profile::ROOM_TOML_TABLES,
+    profile::{RETIRED_LEADER_MARKS, ROOM_TOML_TABLES},
+    test_runner::TestCmd,
     workspace::Access,
 };
 
@@ -95,7 +96,7 @@ pub fn timeout_above_role_limit(
 pub enum CallVerdict {
     /// Every value the call names is marked Direct: it may run without a reason.
     Direct,
-    /// The call needs a written reason; `reason` names the values that need it.
+    /// The user must approve the values named in `reason`.
     Ask { reason: String },
     /// The call must not run; `reason` says what is blocked.
     Refuse { reason: String },
@@ -145,7 +146,7 @@ pub fn model_verdict(
     let verb = if ask.len() == 1 { "needs" } else { "need" };
     CallVerdict::Ask {
         reason: format!(
-            "The {} {verb} a written reason for {account}.",
+            "The {} {verb} user approval for {account}.",
             ask.join(" and the ")
         ),
     }
@@ -706,6 +707,14 @@ pub struct MergePolicy {
     /// When set, adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` unless already set. At least 1.
     #[serde(default)]
     pub gate_test_threads: Option<usize>,
+    /// `[merge] keep_awake`: the process that holds the merge queue's turn holds off idle sleep
+    /// (#339).
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+}
+
+fn default_keep_awake() -> bool {
+    true
 }
 
 fn default_max_parallel_gates() -> usize {
@@ -743,6 +752,7 @@ impl Default for MergePolicy {
             batch: false,
             max_parallel_gates: default_max_parallel_gates(),
             gate_test_threads: None,
+            keep_awake: default_keep_awake(),
         }
     }
 }
@@ -785,6 +795,7 @@ impl MergePolicy {
             policy.max_parallel_gates > 0,
             "[merge].max_parallel_gates must be at least 1 (it counts gates running at once, including the integration checkout)"
         );
+        policy.keep_awake = field(table, "keep_awake")?.unwrap_or(policy.keep_awake);
         policy.gate_test_threads = field(table, "gate_test_threads")?;
         if let Some(threads) = policy.gate_test_threads {
             ensure!(threads > 0, "[merge].gate_test_threads must be at least 1");
@@ -797,12 +808,60 @@ impl MergePolicy {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TestPolicy {
     pub command: String,
     pub always: Vec<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub folders: BTreeMap<PathBuf, String>,
+    pub quick: Vec<TestCmd>,
+    pub quick_timeout: Duration,
+}
+
+impl Default for TestPolicy {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            always: Vec::new(),
+            env: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            quick: Vec::new(),
+            quick_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QuickEntry {
+    Command(String),
+    InFolder(QuickCommand),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuickCommand {
+    command: String,
+    folder: Option<String>,
+}
+
+impl QuickEntry {
+    fn into_command(self) -> Result<TestCmd> {
+        let (command, folder) = match self {
+            Self::Command(command) => (command, None),
+            Self::InFolder(entry) => (entry.command, entry.folder),
+        };
+        ensure!(
+            !command.trim().is_empty(),
+            "tests.quick command must not be empty"
+        );
+        let folder = folder
+            .map(|folder| relative_folder(&folder, "tests.quick folder"))
+            .transpose()?
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(TestCmd { folder, command })
+    }
 }
 
 impl TestPolicy {
@@ -820,6 +879,12 @@ impl TestPolicy {
             .into_iter()
             .map(|(folder, command)| Ok((relative_folder(&folder, "tests.folders")?, command)))
             .collect::<Result<_>>()?;
+        let quick: Vec<QuickEntry> = field(table, "quick")?.unwrap_or_default();
+        policy.quick = quick
+            .into_iter()
+            .map(QuickEntry::into_command)
+            .collect::<Result<_>>()?;
+        policy.quick_timeout = duration(table, "quick_timeout")?.unwrap_or(policy.quick_timeout);
         Ok(policy)
     }
 }
@@ -911,6 +976,24 @@ impl AdmissionPolicy {
             yields: false,
         })
     }
+
+    /// The machine-wide ledger and the limits by which agent jobs take a chair; `None` when
+    /// `enabled = false`. CPU pressure does not count: an agent mostly waits for its provider.
+    pub(crate) fn job_gate(&self) -> Option<crate::admission::Gate> {
+        if !self.enabled {
+            return None;
+        }
+        let dir = crate::admission::machine_dir()?;
+        Some(crate::admission::Gate {
+            dir,
+            policy: crate::admission::Policy {
+                max_cpu_pressure: f64::INFINITY,
+                ..self.policy.clone()
+            },
+            max_parallel: 0,
+            yields: false,
+        })
+    }
 }
 
 fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
@@ -956,7 +1039,6 @@ pub fn parse_memory(value: &str) -> Result<u64> {
 }
 
 pub struct LeaderPolicy {
-    pub require_model_reason: bool,
     pub max_unread: usize,
     /// `[leader] card_read_minutes`: a leader call to an agent is refused when the leader last
     /// read that agent's card longer ago than this. 0 turns the check off.
@@ -966,7 +1048,6 @@ pub struct LeaderPolicy {
 impl Default for LeaderPolicy {
     fn default() -> Self {
         Self {
-            require_model_reason: true,
             max_unread: 0,
             card_read_minutes: DEFAULT_CARD_READ_MINUTES,
         }
@@ -1089,7 +1170,7 @@ impl RoomPolicy {
         let mut root: toml::Table = toml::from_str(text)?;
         for key in root.keys() {
             ensure!(
-                ROOM_TOML_TABLES.contains(&key.as_str()),
+                ROOM_TOML_TABLES.contains(&key.as_str()) || key == RETIRED_LEADER_MARKS,
                 "unknown room.toml setting {key}; expected one of {}",
                 ROOM_TOML_TABLES.join(", ")
             );
@@ -1167,10 +1248,9 @@ impl RoomPolicy {
         policy.admission = AdmissionPolicy::take(&mut admission).context("[admission]")?;
         known_fields(&admission, "admission")?;
         policy.admission.max_parallel = policy.merge.max_parallel_gates;
-        let mut leader = field(&mut root, "leader")?.unwrap_or_default();
-        policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
-            .context("[leader]")?
-            .unwrap_or(policy.leader.require_model_reason);
+        let mut leader: toml::Table = field(&mut root, "leader")?.unwrap_or_default();
+        // Older rooms used a written reason. Only model_permissions decides now.
+        leader.remove("require_model_reason");
         policy.leader.max_unread = field(&mut leader, "max_unread")
             .context("[leader]")?
             .unwrap_or(policy.leader.max_unread);
@@ -1471,14 +1551,13 @@ mod tests {
         assert_eq!(
             verdict(&both, Some("Opus"), Some("HIGH")),
             CallVerdict::Ask {
-                reason: "The model Opus and the effort HIGH need a written reason for claude2."
-                    .into()
+                reason: "The model Opus and the effort HIGH need user approval for claude2.".into()
             }
         );
         assert_eq!(
             verdict(&both, Some("opus"), Some("low")),
             CallVerdict::Ask {
-                reason: "The effort low needs a written reason for claude2.".into()
+                reason: "The effort low needs user approval for claude2.".into()
             }
         );
     }
@@ -1670,6 +1749,14 @@ hide = [
     }
 
     #[test]
+    fn keep_awake_is_on_unless_turned_off() -> Result<()> {
+        assert!(RoomPolicy::parse("")?.merge.keep_awake);
+        let off = RoomPolicy::parse("[merge]\nkeep_awake = false")?;
+        assert!(!off.merge.keep_awake);
+        Ok(())
+    }
+
+    #[test]
     fn report_after_minutes_changes_the_short_report_threshold() -> Result<()> {
         let policy = RoomPolicy::parse("[calls]\nreport_after_minutes = 5")?;
         assert_eq!(policy.report_after_minutes, 5);
@@ -1730,6 +1817,51 @@ hide = [
         );
         let policy = RoomPolicy::parse("[tests]\nalways = [\".\"]")?;
         assert_eq!(policy.tests.always, [PathBuf::from(".")]);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_checks_accept_commands_and_optional_folders_in_order() -> Result<()> {
+        let defaults = RoomPolicy::parse("")?.tests;
+        assert!(defaults.quick.is_empty());
+        assert_eq!(defaults.quick_timeout, Duration::from_secs(120));
+
+        let tests = RoomPolicy::parse(
+            "[tests]\nquick_timeout = '2s'\nquick = [
+                'style', { command = 'platform', folder = 'app' }, { command = 'catalog' }
+            ]",
+        )?
+        .tests;
+        let commands: Vec<_> = tests
+            .quick
+            .iter()
+            .map(|cmd| (cmd.folder.as_path(), cmd.command.as_str()))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                (Path::new("."), "style"),
+                (Path::new("app"), "platform"),
+                (Path::new("."), "catalog"),
+            ]
+        );
+        assert_eq!(tests.quick_timeout, Duration::from_secs(2));
+        assert!(
+            RoomPolicy::parse("[tests]\nquick = []")?
+                .tests
+                .quick
+                .is_empty()
+        );
+        for invalid in [
+            "quick = 'style'",
+            "quick = [' ']",
+            "quick = [{ command = 'style', folder = '../outside' }]",
+            "quick = [{ command = 'style', folder = '/absolute' }]",
+            "quick = [{ command = 'style', unknown = true }]",
+            "quick_timeout = '0s'",
+        ] {
+            assert!(error(&format!("[tests]\n{invalid}")).contains("quick"));
+        }
         Ok(())
     }
 
@@ -1885,6 +2017,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(gate.max_parallel, 3);
         let policy = RoomPolicy::parse("[admission]\nenabled = false\n")?;
         assert_eq!(policy.admission.gate(room), None);
+        assert_eq!(policy.admission.job_gate(), None);
         assert!(error("[admission]\nunknown = 1").contains("unknown setting admission.unknown"));
         Ok(())
     }

@@ -192,10 +192,15 @@ fn affects_row(
     };
     let hover = c.text;
     row.id(SharedString::from(format!("{kind}-{path}")))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .py(px(s.tiny))
         .cursor_pointer()
-        .text_color(hsla(c.accent_2))
+        .text_color(hsla(c.blue))
         .hover(move |style| style.text_color(hsla(hover)))
-        .child(label)
+        .child(icon(Icon::Memory, 15., c.blue))
+        .child(div().min_w_0().child(label))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.memory.open_link(&path);
             this.memory_input = super::MemoryInput::None;

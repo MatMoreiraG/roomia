@@ -13,12 +13,12 @@ pub mod chat_prose;
 pub mod composer;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, Context,
     DispatchPhase, Div, Font, FontFallbacks, FontFeatures, FontWeight, HitboxBehavior, Hsla,
     IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
     PathBuilder, PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled,
     Window, WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder, px, relative, size,
+    multi_stop_linear_gradient, point, prelude::FluentBuilder, px, relative,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -36,39 +36,41 @@ pub fn hsla(color: Color) -> Hsla {
 
 /// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
 pub fn no_ligatures() -> FontFeatures {
-    FontFeatures(Arc::new(vec![
-        ("calt".into(), 0),
-        ("liga".into(), 0),
-        ("clig".into(), 0),
-    ]))
+    FontFeatures::new(vec![
+        (gpui::FontFeatureTag::expect_valid(*b"calt"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"liga"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"clig"), 0),
+    ])
 }
 
-/// The interface and monospace fonts, resolved against the installed families.
+/// The interface, reading and monospace fonts, resolved against the installed families.
 #[derive(Clone)]
 pub struct Fonts {
     pub ui: Font,
+    pub read: Font,
     pub mono: Font,
     pub ui_family: String,
 }
 
 impl Fonts {
     pub fn resolve(theme: &Theme, cx: &App) -> Self {
-        let installed: Vec<String> = cx
-            .text_system()
-            .all_font_names()
-            .into_iter()
-            .map(|name| name.to_lowercase())
-            .collect();
+        let installed = cx.text_system().all_font_names();
         let pick = |wanted: &[String]| -> Font {
-            let available: Vec<String> = wanted
-                .iter()
-                .filter(|family| installed.contains(&family.to_lowercase()))
-                .cloned()
+            let mut available = wanted.iter().filter_map(|family| {
+                if family.eq_ignore_ascii_case("system-ui") {
+                    return Some(Font::default().family.to_string());
+                }
+                installed
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(family))
+                    .cloned()
+            });
+            let family = available.next().or_else(|| wanted.first().cloned());
+            let mut chosen = family.map_or_else(Font::default, font);
+            chosen.weight = FontWeight(theme.sizes.text_weight);
+            let rest: Vec<_> = available
+                .filter(|name| name.as_str() != &*chosen.family)
                 .collect();
-            // Nothing installed matches: ask for the first name and let the system substitute.
-            let family = available.first().unwrap_or(&wanted[0]).clone();
-            let mut chosen = font(SharedString::from(family.clone()));
-            let rest: Vec<String> = available.into_iter().filter(|f| *f != family).collect();
             if !rest.is_empty() {
                 chosen.fallbacks = Some(FontFallbacks(Arc::new(rest)));
             }
@@ -78,6 +80,7 @@ impl Fonts {
         Self {
             ui_family: ui.family.to_string(),
             ui,
+            read: pick(&theme.fonts.read),
             mono: pick(&theme.fonts.mono),
         }
     }
@@ -99,210 +102,212 @@ pub enum Icon {
     Plug,
     Person,
     Token,
+    Book,
+    Stop,
+    Down,
+    Hand,
+    Check,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
-    let o = |x: f32, y: f32| origin + point(px(x * s / 14.), px(y * s / 14.));
-    let width = 1.3 * s / 14.;
-    let mut p = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        miter_limit: 4.,
-    }));
+    // design.js uses a 24-unit viewBox for every interface icon.
+    let scale = s / 24.;
+    let delta = |x: f32, y: f32| point(px(x * scale), px(y * scale));
+    let o = |x, y| origin + delta(x, y);
+    let width = 1.7 * scale;
+    let mut p = round_stroke(width);
     let poly = |p: &mut PathBuilder, points: &[(f32, f32)]| {
         p.move_to(o(points[0].0, points[0].1));
         for &(x, y) in &points[1..] {
             p.line_to(o(x, y));
         }
     };
+    let ellipse = |p: &mut PathBuilder, x: f32, y: f32, rx: f32, ry: f32| {
+        p.move_to(o(x + rx, y));
+        p.arc_to(delta(rx, ry), px(0.), true, true, o(x - rx, y));
+        p.arc_to(delta(rx, ry), px(0.), true, true, o(x + rx, y));
+    };
     match icon {
-        Icon::Person => {
-            poly(
-                &mut p,
-                &[
-                    (5.7, 2.),
-                    (8.3, 2.),
-                    (9.6, 3.6),
-                    (9.6, 5.4),
-                    (8.3, 7.),
-                    (5.7, 7.),
-                    (4.4, 5.4),
-                    (4.4, 3.6),
-                    (5.7, 2.),
-                ],
-            );
-            poly(
-                &mut p,
-                &[
-                    (2.5, 12.3),
-                    (3.3, 9.9),
-                    (5.4, 9.),
-                    (8.6, 9.),
-                    (10.7, 9.9),
-                    (11.5, 12.3),
-                ],
-            );
-        }
         Icon::Side => {
-            poly(
-                &mut p,
-                &[
-                    (1.8, 2.5),
-                    (12.2, 2.5),
-                    (12.2, 11.5),
-                    (1.8, 11.5),
-                    (1.8, 2.5),
-                ],
-            );
-            poly(&mut p, &[(5.3, 2.5), (5.3, 11.5)]);
+            poly(&mut p, &[(3., 4.), (21., 4.), (21., 20.), (3., 20.)]);
+            p.close();
+            poly(&mut p, &[(9., 4.), (9., 20.)]);
         }
         Icon::Chat => {
-            poly(
-                &mut p,
-                &[(2., 2.5), (12., 2.5), (12., 10.5), (2., 10.5), (2., 2.5)],
-            );
-            poly(&mut p, &[(4.5, 10.5), (4., 12.5), (6.5, 10.5)]);
-            poly(&mut p, &[(4.8, 5.5), (9.2, 5.5)]);
-            poly(&mut p, &[(4.8, 7.7), (7.4, 7.7)]);
+            poly(&mut p, &[(6., 4.), (18., 4.)]);
+            p.curve_to(o(21., 7.), o(21., 4.));
+            p.line_to(o(21., 16.));
+            p.curve_to(o(18., 18.), o(21., 18.));
+            p.line_to(o(9., 18.));
+            p.line_to(o(4., 21.));
+            p.line_to(o(4., 7.));
+            p.curve_to(o(6., 4.), o(4., 4.));
+            p.close();
+            poly(&mut p, &[(8., 9.), (17., 9.)]);
+            poly(&mut p, &[(8., 13.), (13., 13.)]);
         }
         Icon::Jobs => {
-            poly(&mut p, &[(2.5, 4.), (11.5, 4.)]);
-            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
-            poly(&mut p, &[(2.5, 10.), (8.5, 10.)]);
+            for (y, end) in [(6., 21.), (12., 18.), (18., 16.)] {
+                poly(&mut p, &[(9., y), (end, y)]);
+                poly(&mut p, &[(3., y), (4., y)]);
+            }
         }
         Icon::Memory => {
-            poly(&mut p, &[(5.5, 4.6), (8.5, 4.8)]);
-            poly(&mut p, &[(4.6, 6.), (5.9, 8.6)]);
-            poly(&mut p, &[(9.3, 6.3), (7.3, 8.7)]);
+            for (x, y) in [(6., 5.), (18., 8.), (11., 18.)] {
+                ellipse(&mut p, x, y, 3., 3.);
+            }
+            poly(&mut p, &[(9., 6.), (15., 7.)]);
+            poly(&mut p, &[(7., 8.), (10., 15.)]);
+            poly(&mut p, &[(13., 16.), (17., 11.)]);
         }
         Icon::Code => {
-            poly(&mut p, &[(4.5, 4.), (1.8, 7.), (4.5, 10.)]);
-            poly(&mut p, &[(9.5, 4.), (12.2, 7.), (9.5, 10.)]);
-            poly(&mut p, &[(8.3, 2.5), (5.7, 11.5)]);
+            poly(&mut p, &[(7., 7.), (2., 12.), (7., 17.)]);
+            poly(&mut p, &[(17., 7.), (22., 12.), (17., 17.)]);
+            poly(&mut p, &[(13., 4.), (11., 20.)]);
         }
         Icon::File => {
             poly(
                 &mut p,
-                &[
-                    (3., 1.8),
-                    (8., 1.8),
-                    (11., 4.8),
-                    (11., 12.2),
-                    (3., 12.2),
-                    (3., 1.8),
-                ],
+                &[(5., 3.), (14., 3.), (19., 8.), (19., 21.), (5., 21.)],
             );
-            poly(&mut p, &[(8., 1.8), (8., 4.8), (11., 4.8)]);
+            p.close();
+            poly(&mut p, &[(14., 3.), (14., 9.), (19., 9.)]);
         }
         Icon::Folder => {
             poly(
                 &mut p,
                 &[
-                    (1.8, 4.2),
-                    (1.8, 10.8),
-                    (12.2, 10.8),
-                    (12.2, 5.5),
-                    (6.8, 5.5),
-                    (5.5, 4.2),
-                    (1.8, 4.2),
+                    (3., 5.),
+                    (10., 5.),
+                    (12., 7.),
+                    (21., 7.),
+                    (21., 19.),
+                    (3., 19.),
                 ],
             );
+            p.close();
         }
         Icon::Plus => {
-            poly(&mut p, &[(7., 2.5), (7., 11.5)]);
-            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
+            poly(&mut p, &[(12., 5.), (12., 19.)]);
+            poly(&mut p, &[(5., 12.), (19., 12.)]);
         }
         Icon::Close => {
-            poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);
-            poly(&mut p, &[(10.5, 3.5), (3.5, 10.5)]);
-        }
-        Icon::Lock => {
-            // A body and its shackle.
-            poly(
-                &mut p,
-                &[(3., 6.5), (11., 6.5), (11., 12.), (3., 12.), (3., 6.5)],
-            );
-            poly(
-                &mut p,
-                &[
-                    (4.8, 6.5),
-                    (4.8, 4.4),
-                    (5.6, 2.8),
-                    (7., 2.3),
-                    (8.4, 2.8),
-                    (9.2, 4.4),
-                    (9.2, 6.5),
-                ],
-            );
-        }
-        Icon::Plug => {
-            poly(
-                &mut p,
-                &[
-                    (3.5, 5.),
-                    (10.5, 5.),
-                    (10.5, 8.),
-                    (8.5, 10.),
-                    (5.5, 10.),
-                    (3.5, 8.),
-                    (3.5, 5.),
-                ],
-            );
-            poly(&mut p, &[(5., 2.), (5., 5.)]);
-            poly(&mut p, &[(9., 2.), (9., 5.)]);
-            poly(&mut p, &[(7., 10.), (7., 12.5)]);
+            poly(&mut p, &[(6., 6.), (18., 18.)]);
+            poly(&mut p, &[(6., 18.), (18., 6.)]);
         }
         Icon::Gear => {
-            // Eight teeth round a ring, then the hub.
-            let ring: Vec<(f32, f32)> = (0..=16)
-                .map(|step| {
-                    let angle = step as f32 * std::f32::consts::PI / 8.0;
-                    let radius = if step % 2 == 0 { 5.6 } else { 4.4 };
-                    (7. + radius * angle.cos(), 7. + radius * angle.sin())
-                })
-                .collect();
-            poly(&mut p, &ring);
-            let hub: Vec<(f32, f32)> = (0..=12)
-                .map(|step| {
-                    let angle = step as f32 * std::f32::consts::PI / 6.0;
-                    (7. + 1.8 * angle.cos(), 7. + 1.8 * angle.sin())
-                })
-                .collect();
-            poly(&mut p, &hub);
+            poly(
+                &mut p,
+                &[
+                    (10., 3.),
+                    (14., 3.),
+                    (14.7, 5.2),
+                    (16.9, 6.5),
+                    (19.2, 6.1),
+                    (21.2, 9.7),
+                    (19.6, 11.6),
+                    (19.6, 13.4),
+                    (21.2, 15.3),
+                    (19.2, 18.9),
+                    (16.8, 18.4),
+                    (14.7, 19.6),
+                    (14., 22.),
+                    (10., 22.),
+                    (9.3, 19.6),
+                    (7.2, 18.4),
+                    (4.8, 18.9),
+                    (2.8, 15.3),
+                    (4.4, 13.4),
+                    (4.4, 11.6),
+                    (2.8, 9.7),
+                    (4.8, 6.1),
+                    (7.1, 6.5),
+                    (9.3, 5.2),
+                ],
+            );
+            p.close();
+            ellipse(&mut p, 12., 12.5, 3.4, 3.4);
+        }
+        Icon::Lock => {
+            poly(&mut p, &[(5., 10.), (19., 10.), (19., 21.), (5., 21.)]);
+            p.close();
+            poly(&mut p, &[(8., 10.), (8., 7.)]);
+            p.arc_to(delta(4., 4.), px(0.), true, true, o(16., 7.));
+            p.line_to(o(16., 10.));
+            poly(&mut p, &[(12., 15.), (12., 16.)]);
+        }
+        Icon::Plug => {
+            for x in [9., 15.] {
+                poly(&mut p, &[(x, 3.), (x, 8.)]);
+            }
+            poly(&mut p, &[(5., 8.), (19., 8.)]);
+            poly(&mut p, &[(17., 8.), (17., 12.)]);
+            p.arc_to(delta(5., 5.), px(0.), false, true, o(7., 12.));
+            p.line_to(o(7., 8.));
+            poly(&mut p, &[(12., 17.), (12., 21.)]);
+        }
+        Icon::Person => {
+            ellipse(&mut p, 12., 7., 4., 4.);
+            p.move_to(o(4., 21.));
+            p.arc_to(delta(8., 7.), px(0.), false, true, o(20., 21.));
         }
         Icon::Token => {
-            // The mockup's database cylinder (design.js `token`), drawn in its 24px
-            // viewBox scaled into the 14px icon space.
-            let radii = point(px(5.25 * s / 14.), px(2.3333 * s / 14.));
-            p.move_to(o(12.25, 4.0833));
-            p.arc_to(radii, px(0.), true, true, o(1.75, 4.0833));
-            p.arc_to(radii, px(0.), true, true, o(12.25, 4.0833));
-            p.move_to(o(1.75, 4.0833));
-            p.line_to(o(1.75, 9.9167));
-            p.cubic_bezier_to(o(12.25, 9.9167), o(1.75, 12.8333), o(12.25, 12.8333));
-            p.line_to(o(12.25, 4.0833));
-            p.move_to(o(1.75, 7.));
-            p.cubic_bezier_to(o(12.25, 7.), o(1.75, 9.9167), o(12.25, 9.9167));
+            ellipse(&mut p, 12., 7., 9., 4.);
+            poly(&mut p, &[(3., 7.), (3., 17.)]);
+            p.cubic_bezier_to(o(21., 17.), o(3., 22.), o(21., 22.));
+            p.line_to(o(21., 7.));
+            p.move_to(o(3., 12.));
+            p.cubic_bezier_to(o(21., 12.), o(3., 17.), o(21., 17.));
+        }
+        Icon::Book => {
+            p.move_to(o(12., 6.));
+            p.curve_to(o(2., 5.), o(8., 3.));
+            p.line_to(o(2., 19.));
+            p.curve_to(o(12., 20.), o(8., 17.));
+            p.curve_to(o(22., 19.), o(16., 17.));
+            p.line_to(o(22., 5.));
+            p.curve_to(o(12., 6.), o(16., 3.));
+            p.line_to(o(12., 20.));
+        }
+        Icon::Stop => {
+            poly(&mut p, &[(6., 6.), (18., 6.), (18., 18.), (6., 18.)]);
+            p.close();
+        }
+        Icon::Down => poly(&mut p, &[(6., 9.), (12., 15.), (18., 9.)]),
+        Icon::Check => poly(&mut p, &[(4., 12.), (9., 17.), (20., 6.)]),
+        Icon::Hand => {
+            let radius = |r| delta(r, r);
+            p.move_to(o(6., 13.));
+            p.line_to(o(6., 5.));
+            p.arc_to(radius(1.5), px(0.), false, true, o(9., 5.));
+            p.line_to(o(9., 11.));
+            p.line_to(o(9., 3.));
+            p.arc_to(radius(1.5), px(0.), false, true, o(12., 3.));
+            p.line_to(o(12., 11.));
+            p.line_to(o(12., 4.));
+            p.arc_to(radius(1.5), px(0.), false, true, o(15., 4.));
+            p.line_to(o(15., 11.));
+            p.line_to(o(15., 6.));
+            p.arc_to(radius(1.5), px(0.), false, true, o(18., 6.));
+            p.line_to(o(18., 14.));
+            p.arc_to(radius(7.), px(0.), false, true, o(6., 19.));
+            p.line_to(o(2., 13.));
+            p.cubic_bezier_to(o(4., 11.), o(1., 11.), o(3., 10.));
+            p.line_to(o(6., 13.));
         }
     }
     if let Ok(path) = p.build() {
         window.paint_path(path, color);
     }
-    if matches!(icon, Icon::Memory) {
-        for (x, y) in [(4., 4.5), (10., 5.), (6.5, 10.)] {
-            window.paint_quad(
-                fill(
-                    Bounds {
-                        origin: o(x - 1.5, y - 1.5),
-                        size: size(px(3. * s / 14.), px(3. * s / 14.)),
-                    },
-                    color,
-                )
-                .corner_radii(px(1.5 * s / 14.)),
-            );
-        }
-    }
+}
+
+fn round_stroke(width: f32) -> PathBuilder {
+    PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.,
+    }))
 }
 
 fn draw_agent_icon(
@@ -313,13 +318,7 @@ fn draw_agent_icon(
     s: f32,
 ) {
     let o = |x: f32, y: f32| origin + point(px(x * s / 14.), px(y * s / 14.));
-    let width = 1.4 * s / 14.;
-    let mut path = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        miter_limit: 4.,
-    }));
+    let mut path = round_stroke(1.4 * s / 14.);
     let poly = |path: &mut PathBuilder, points: &[(f32, f32)]| {
         path.move_to(o(points[0].0, points[0].1));
         for &(x, y) in &points[1..] {
@@ -341,51 +340,57 @@ fn draw_agent_icon(
                 (7., 1.),
             ],
         ),
-        AgentIcon::ClaudeAi => {
-            // Claude's starburst: spokes of uneven length around a centre. An approximation of
-            // the logo's shape, see ICONS.md.
-            const LENGTHS: [f32; 12] = [6., 4.2, 5.4, 3.8, 6., 4.4, 5.6, 3.8, 6., 4.2, 5.4, 4.];
-            for (i, len) in LENGTHS.iter().enumerate() {
-                let angle = (i as f32 + 0.35 * (i % 3) as f32) * std::f32::consts::TAU / 12.;
+        // Provider marks use design.js mark()'s own fills and stroke width.
+        AgentIcon::ClaudeAi | AgentIcon::GeminiAi | AgentIcon::Codex => {
+            let scale = s / 24.;
+            let center = origin + point(px(s / 2.), px(s / 2.));
+            path = if icon == AgentIcon::Codex {
+                round_stroke(1.65 * scale)
+            } else {
+                // Overlapping spokes share a solid center in the SVG.
+                PathBuilder::fill().with_style(PathStyle::Fill(gpui::FillOptions {
+                    fill_rule: gpui::FillRule::NonZero,
+                }))
+            };
+            let copies = match icon {
+                AgentIcon::ClaudeAi => 12,
+                AgentIcon::Codex => 6,
+                _ => 1,
+            };
+            for i in 0..copies {
+                let angle = i as f32 * std::f32::consts::TAU / copies as f32;
                 let (sin, cos) = angle.sin_cos();
-                poly(
-                    &mut path,
-                    &[
-                        (7. + cos * 1.2, 7. + sin * 1.2),
-                        (7. + cos * len, 7. + sin * len),
-                    ],
-                );
+                let at = |x: f32, y: f32| {
+                    let (x, y) = ((x - 12.) * scale, (y - 12.) * scale);
+                    center + point(px(x * cos - y * sin), px(x * sin + y * cos))
+                };
+                match icon {
+                    AgentIcon::ClaudeAi => {
+                        let top = if i % 2 == 0 { 0. } else { 2. };
+                        path.move_to(at(10.9, 12.));
+                        path.line_to(at(10.5, top));
+                        path.line_to(at(13., top));
+                        path.line_to(at(13.1, 12.));
+                        path.close();
+                    }
+                    AgentIcon::Codex => {
+                        let r = px(5.1 * scale);
+                        path.move_to(at(8., 14.3));
+                        path.line_to(at(8., 6.9));
+                        path.arc_to(point(r, r), px(0.), false, true, at(17.6, 4.8));
+                        path.move_to(at(8., 9.7));
+                        path.line_to(at(15., 5.7));
+                    }
+                    _ => {
+                        path.move_to(at(12., 0.));
+                        path.curve_to(at(24., 12.), at(14., 10.));
+                        path.curve_to(at(12., 24.), at(14., 14.));
+                        path.curve_to(at(0., 12.), at(10., 14.));
+                        path.curve_to(at(12., 0.), at(10., 10.));
+                        path.close();
+                    }
+                }
             }
-        }
-        AgentIcon::GeminiAi => poly(
-            &mut path,
-            &[
-                (7., 1.),
-                (8., 5.5),
-                (13., 7.),
-                (8., 8.),
-                (7., 13.),
-                (6., 8.),
-                (1., 7.),
-                (6., 5.5),
-                (7., 1.),
-            ],
-        ),
-        AgentIcon::Codex => {
-            poly(
-                &mut path,
-                &[
-                    (7., 1.),
-                    (12., 4.),
-                    (12., 10.),
-                    (7., 13.),
-                    (2., 10.),
-                    (2., 4.),
-                    (7., 1.),
-                ],
-            );
-            poly(&mut path, &[(2., 4.), (7., 7.), (12., 4.)]);
-            poly(&mut path, &[(7., 7.), (7., 13.)]);
         }
         AgentIcon::Agy => {
             poly(
@@ -406,34 +411,21 @@ fn draw_agent_icon(
             poly(&mut path, &[(9.5, 2.5), (12.5, 2.5)]);
         }
         AgentIcon::OpenCode => {
-            poly(
-                &mut path,
-                &[
-                    (7., 1.),
-                    (10.5, 2.),
-                    (12., 5.5),
-                    (12., 8.5),
-                    (10.5, 12.),
-                    (7., 13.),
-                    (3.5, 12.),
-                    (2., 8.5),
-                    (2., 5.5),
-                    (3.5, 2.),
-                    (7., 1.),
-                ],
-            );
-            poly(
-                &mut path,
-                &[
-                    (7., 4.),
-                    (9., 5.),
-                    (9., 9.),
-                    (7., 10.),
-                    (5., 9.),
-                    (5., 5.),
-                    (7., 4.),
-                ],
-            );
+            let unit = s / 24.;
+            let rect = |x: f32, y: f32, w: f32, h: f32| gpui::Bounds {
+                origin: origin + point(px(x * unit), px(y * unit)),
+                size: gpui::size(px(w * unit), px(h * unit)),
+            };
+            for edge in [
+                rect(3., 2., 18., 4.),
+                rect(3., 18., 18., 4.),
+                rect(3., 6., 4., 12.),
+                rect(17., 6., 4., 12.),
+            ] {
+                window.paint_quad(fill(edge, color));
+            }
+            window.paint_quad(fill(rect(7., 10., 10., 8.), color.opacity(0.5)));
+            return;
         }
         AgentIcon::Copilot => {
             poly(
@@ -569,38 +561,32 @@ pub fn chair_glyph(theme: &Theme, glyph: ChairGlyph, size_px: f32, color: Color)
     }
 }
 
+/// A flat status dot when `filled`, else a slightly larger ring.
 pub fn tint_dot(theme: &Theme, tint: Color, filled: bool) -> Div {
-    let d = theme.sizes.tint_dot;
+    let s = &theme.sizes;
     div()
-        .size(px(d))
+        .size(px(if filled { s.status_dot } else { s.tint_dot }))
         .rounded_full()
         .flex_none()
-        .when(filled, |el| {
-            el.bg(hsla(tint)).shadow(vec![
-                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(theme.opacity.dot_glow)))
-                    .blur_radius(px(d - 1.)),
-            ])
-        })
+        .when(filled, |el| el.bg(hsla(tint)))
         .when(!filled, |el| el.border_1().border_color(hsla(tint)))
 }
 
-/// A three-stop wash: GPUI gradients take two stops, so the card is split at the middle stop.
+/// A top-to-bottom wash with three stops, the second one at `middle` of the height.
 fn wash(tint: Color, stops: [f32; 3], middle: f32) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .child(div().flex_none().h(relative(middle)).bg(linear_gradient(
-            180.,
+    let whole = gpui::Bounds {
+        origin: point(0., 0.),
+        size: gpui::size(1., 1.),
+    };
+    div().absolute().inset_0().bg(multi_stop_linear_gradient(
+        180.,
+        whole,
+        [
             linear_color_stop(hsla(tint.alpha(stops[0])), 0.),
-            linear_color_stop(hsla(tint.alpha(stops[1])), 1.),
-        )))
-        .child(div().flex_1().bg(linear_gradient(
-            180.,
-            linear_color_stop(hsla(tint.alpha(stops[1])), 0.),
-            linear_color_stop(hsla(tint.alpha(stops[2])), 1.),
-        )))
+            linear_color_stop(hsla(tint.alpha(stops[1])), middle),
+        ],
+        [linear_color_stop(hsla(tint.alpha(stops[2])), 1.)],
+    ))
 }
 
 pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoElement) -> Div {
@@ -716,6 +702,13 @@ pub fn focus_ring(theme: &Theme) -> BoxShadow {
         .inset()
 }
 
+// A 2px outline offset by -1px straddles the edge. Keep focus_ring for
+// callers that can only supply a single, fully inset shadow.
+fn focus_outline(theme: &Theme) -> Vec<BoxShadow> {
+    let edge = BoxShadow::new(px(0.), px(0.), hsla(theme.colors.accent_2)).spread_radius(px(1.));
+    vec![edge.clone().inset(), edge]
+}
+
 /// Where one control's hover fade stands.
 #[derive(Default)]
 struct HoverFade {
@@ -750,10 +743,10 @@ impl HoverFade {
     }
 }
 
-/// The `quiet` fill that fades in under a hovered control. It goes in as the first child of a
+/// The background fill that fades in under a hovered control. It goes in as the first child of a
 /// `relative` element with an id, whose hover style redraws it when the pointer comes and goes.
-fn hover_fill(theme: &Theme, radius: f32) -> impl IntoElement {
-    let color = hsla(theme.colors.quiet);
+fn hover_fill(theme: &Theme, radius: f32, tint: Color) -> impl IntoElement {
+    let color = hsla(tint);
     let beat = Duration::from_millis(theme.motion.beat_ms);
     canvas(
         |bounds, window, cx| {
@@ -814,16 +807,18 @@ pub fn pressable(element: gpui::Stateful<Div>, theme: &Theme, radius: f32) -> gp
             style
                 .text_color(hsla(c.ink))
                 .bg(hsla(c.quiet))
-                .shadow(vec![focus_ring(theme)])
+                .shadow(focus_outline(theme))
         })
-        .child(hover_fill(theme, radius))
+        .child(hover_fill(theme, radius, c.quiet))
 }
 
 /// A disabled button: dimmed, with no pressed look. GPUI has no `help` cursor, so the arrow.
 pub fn disabled(element: gpui::Stateful<Div>, theme: &Theme, primary: bool) -> gpui::Stateful<Div> {
     use gpui::StatefulInteractiveElement;
+    // The fade canvas yields to the active style on mouse-down. Keep
+    // the hover color there too so pressing a disabled action has no effect.
     let pressed = if primary {
-        theme.colors.accent
+        theme.colors.accent.brightness(1.12)
     } else {
         theme.colors.quiet
     };
@@ -833,15 +828,8 @@ pub fn disabled(element: gpui::Stateful<Div>, theme: &Theme, primary: bool) -> g
         .active(|style| style.bg(hsla(pressed)))
 }
 
-/// A text button: filled with the accent when `primary`, else outlined.
-pub fn button(
-    theme: &Theme,
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    primary: bool,
-) -> gpui::Stateful<Div> {
+fn button_base(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
     use gpui::InteractiveElement;
-    let c = &theme.colors;
     let s = &theme.sizes;
     div()
         .id(id)
@@ -854,33 +842,127 @@ pub fn button(
         .py(px(s.button_pad_y))
         .whitespace_nowrap()
         .rounded(px(theme.radii.button))
-        .cursor_pointer()
-        .text_size(px(s.text))
-        .map(|el| {
-            if primary {
-                el.bg(hsla(c.accent))
-                    .text_color(hsla(c.button_text))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .hover(|style| style.bg(hsla(c.accent.brightness(1.12))))
-                    .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
-            } else {
-                let el = el
-                    .border_1()
-                    .border_color(hsla(c.line))
-                    .text_color(hsla(c.muted));
-                pressable(el, theme, theme.radii.button)
-            }
+        // The size is the surrounding text's, as the mockup's `font: inherit`.
+        .line_height(relative(s.line_height))
+        .text_color(hsla(theme.colors.muted))
+}
+
+/// A borderless action with the standard button padding.
+pub fn quiet_button(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    pressable(button_base(theme, id), theme, theme.radii.button).child(label.into())
+}
+
+/// Shared raised treatment for boxed buttons and fields.
+pub fn boxed<E: Styled>(element: E, theme: &Theme) -> E {
+    element
+        .bg(hsla(theme.colors.raised))
+        .border_1()
+        .border_color(hsla(theme.colors.line))
+        .rounded(px(theme.radii.input))
+        .px(px(10.))
+        .py(px(theme.sizes.button_pad_y))
+}
+
+/// A primary or boxed text action.
+pub fn button(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
+    let c = &theme.colors;
+    let base = button_base(theme, id);
+    let control = if primary {
+        base.relative()
+            .cursor_pointer()
+            .bg(hsla(c.accent))
+            .text_color(hsla(c.button_text))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|style| style.text_color(hsla(c.button_text)))
+            .active(|style| style.bg(hsla(c.hover)))
+            .focus_visible(|style| style.shadow(focus_outline(theme)))
+            .child(hover_fill(
+                theme,
+                theme.radii.button,
+                c.accent.brightness(1.12),
+            ))
+    } else {
+        pressable(boxed(base, theme), theme, theme.radii.input)
+    };
+    control.child(label.into())
+}
+
+/// Compact boolean control. The caller supplies the label and activation handler.
+pub fn checkbox(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    checked: bool,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
+    let c = &theme.colors;
+    let edge = theme.sizes.icon_small + 2.;
+    let control = div()
+        .id(id)
+        .role(gpui::Role::CheckBox)
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
         })
-        .child(label.into())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(edge))
+        .rounded(px(theme.radii.input * 0.25))
+        .border_1()
+        .border_color(hsla(if checked { c.accent_2 } else { c.strong }))
+        .bg(hsla(if checked { c.accent_2 } else { c.raised }))
+        .when(checked, |el| {
+            el.child(icon(Icon::Check, theme.sizes.icon_small, c.button_text))
+        });
+    if enabled {
+        control
+            .cursor_pointer()
+            .hover(|style| {
+                style.border_color(hsla(c.accent_2)).bg(hsla(if checked {
+                    c.accent_2.brightness(1.12)
+                } else {
+                    c.quiet
+                }))
+            })
+            .active(|style| style.bg(hsla(c.hover)))
+            .focus_visible(|style| style.shadow(focus_outline(theme)))
+    } else {
+        control.opacity(theme.opacity.disabled).cursor_default()
+    }
 }
 
 /// An on/off switch: a pill track with a knob, the accent when on.
 pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<Div> {
-    use gpui::InteractiveElement;
+    toggle_enabled(theme, id, on, true)
+}
+
+/// A [`toggle`] that can be disabled: faded, with a plain cursor and no hover change.
+/// GPUI takes one hover style per element, so it is chosen here and not added by the caller.
+pub fn toggle_enabled(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
     let c = &theme.colors;
     let s = &theme.sizes;
     let height = s.button * 0.75;
     let knob = height - 2.0 * s.tiny;
+    let border = if on { c.accent_2 } else { c.line };
     div()
         .id(id)
         .flex_none()
@@ -891,12 +973,21 @@ pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::
         .items_center()
         .when(on, |el| el.justify_end())
         .rounded(px(height * 0.5))
-        .cursor_pointer()
+        .map(|el| {
+            if enabled {
+                el.cursor_pointer()
+            } else {
+                el.cursor_default().opacity(theme.opacity.disabled)
+            }
+        })
         .bg(hsla(if on { c.accent } else { c.raised }))
         .border_1()
-        .border_color(hsla(if on { c.accent_2 } else { c.line }))
-        .hover(|style| style.border_color(hsla(c.accent_2)))
-        .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
+        .border_color(hsla(border))
+        .when(enabled, |el| {
+            el.hover(|style| style.border_color(hsla(c.accent_2)))
+                .active(|style| style.bg(hsla(c.hover)))
+                .focus_visible(|style| style.shadow(focus_outline(theme)))
+        })
         .child(div().size(px(knob - 2.0)).rounded_full().bg(hsla(if on {
             c.text
         } else {
@@ -977,16 +1068,18 @@ fn tooltip(
 /// The shade under a floating surface, unless shadows are off.
 pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
     element.when(super::motion::shadow(), |el| {
-        el.shadow(vec![
-            BoxShadow::new(
-                px(0.),
-                px(theme.card.shade_offset),
-                hsla(theme.colors.scrim),
-            )
-            // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
-            .blur_radius(px(theme.card.shade_blur / 2.0)),
-        ])
+        el.shadow(vec![surface_shadow(theme)])
     })
+}
+
+fn surface_shadow(theme: &Theme) -> BoxShadow {
+    BoxShadow::new(
+        px(0.),
+        px(theme.card.shade_offset),
+        hsla(theme.colors.scrim),
+    )
+    // GPUI takes the Gaussian's sigma, half of a CSS blur radius.
+    .blur_radius(px(theme.card.shade_blur / 2.0))
 }
 
 /// The motion gate always takes precedence over the preview style.
@@ -1026,12 +1119,15 @@ pub(super) fn enter(el: Div, id: impl Into<gpui::ElementId>, theme: &Theme) -> A
     .into_any_element()
 }
 
+// Menus use priority 1. GPUI sorts each deferred draw round separately.
+pub(super) const DIALOG_PRIORITY: usize = 2;
+
 /// For windows that receive the complete dialog, keep its containing block window-sized.
 pub(super) fn dialog_layer(theme: &Theme, id: &'static str, overlay: impl IntoElement) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .child(enter(div().size_full().child(overlay), id, theme))
+    div().absolute().inset_0().overflow_hidden().child(
+        gpui::deferred(enter(div().size_full().child(overlay), id, theme))
+            .with_priority(DIALOG_PRIORITY),
+    )
 }
 
 pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
@@ -1047,20 +1143,24 @@ pub(super) fn diff_number(theme: &Theme, index: usize) -> Div {
 
 /// The card of a dialog drawn over the window.
 pub fn modal_card(theme: &Theme, width: f32) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
+    floating_surface(theme)
+        .overflow_hidden()
         .w(px(width))
         .p(px(20.))
+        .gap(px(theme.sizes.pad_small))
+        .text_size(px(theme.sizes.text_label))
+}
+
+fn floating_surface(theme: &Theme) -> Div {
+    let c = &theme.colors;
+    div()
         .flex()
         .flex_col()
-        .gap(px(s.pad_small))
         .rounded(px(theme.radii.dialog))
         .border_1()
         .border_color(hsla(c.strong))
         .bg(hsla(c.raised))
         .map(|el| card_shadow(el, theme))
-        .text_size(px(s.text_label))
         .text_color(hsla(c.text))
 }
 
@@ -1106,6 +1206,8 @@ pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> ModalBac
             .absolute()
             .inset_0()
             .flex()
+            .overflow_hidden()
+            .occlude()
             .bg(hsla(theme.colors.scrim)),
     }
 }
@@ -1127,7 +1229,7 @@ pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
         .border_b_1()
         .text_size(px(theme.sizes.text_title))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(hsla(theme.colors.text))
+        .text_color(hsla(theme.colors.ink))
         .child(title)
 }
 
@@ -1180,19 +1282,11 @@ impl MenuSurface<'_> {
         use gpui::InteractiveElement;
         let theme = self.0;
         let c = &theme.colors;
-        let surface = div()
-            .flex()
-            .flex_col()
+        let surface = floating_surface(theme)
             .p(px(5.))
             .min_w(px(178.))
             .max_w(px(420.))
             .text_size(px(13.))
-            .text_color(hsla(c.text))
-            .rounded(px(theme.radii.dialog))
-            .border_1()
-            .border_color(hsla(c.strong))
-            .bg(hsla(c.raised))
-            .map(|el| card_shadow(el, theme))
             .id(id);
         MenuCard {
             surface,
@@ -1302,4 +1396,33 @@ pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> MenuCard {
         .max_h(px(s.top_menu_max_height))
         .overflow_y_scroll()
         .occlude()
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_and_backdrop_contain_overflow() {
+        let theme = Theme::default();
+        let mut card = modal_card(&theme, 420.);
+        let mut backdrop = modal_backdrop(&theme, "test-dialog");
+        for style in [card.style(), backdrop.style()] {
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+        assert_eq!(card.style().corner_radii.top_left, Some(px(20.).into()));
+    }
+
+    #[test]
+    fn dialog_shadow_uses_scrim_and_css_blur_units() {
+        let mut theme = Theme::default();
+        let shadow = surface_shadow(&theme);
+        assert_eq!(shadow.color, hsla(theme.colors.scrim));
+        assert!((shadow.color.a - 0.34).abs() < 0.001);
+        assert_eq!(shadow.offset, point(px(0.), px(12.)));
+        assert_eq!(shadow.blur_radius, px(18.));
+        theme.card.shade_blur = 24.;
+        assert_eq!(surface_shadow(&theme).blur_radius, px(12.));
+    }
 }

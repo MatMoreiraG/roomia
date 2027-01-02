@@ -44,6 +44,14 @@ pub(super) fn block(theme: &Theme, meeting: &Meeting) -> Div {
     for (speaker, spending) in &usage.participants {
         let (name, detail) = participant(meeting, *speaker);
         card = card.child(row(theme, name, detail, spending));
+        if let (Speaker::Guest(_), Some(known)) = (speaker, spending.known) {
+            card = card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(hsla(c.faint))
+                    .child(words::breakdown(known)),
+            );
+        }
     }
 
     card.child(
@@ -159,7 +167,20 @@ fn participant(meeting: &Meeting, speaker: Speaker) -> (String, Option<String>) 
 }
 
 mod words {
+    use roomia_core::adapter::Usage;
     use roomia_i18n::t;
+
+    use crate::state::memory::thousands;
+
+    pub fn breakdown(usage: Usage) -> String {
+        t(
+            "meeting.spending_breakdown",
+            "{input} input · {cached} cached · {output} output",
+        )
+        .replace("{input}", &thousands(usage.input_tokens))
+        .replace("{cached}", &thousands(usage.cached_tokens))
+        .replace("{output}", &thousands(usage.output_tokens))
+    }
 
     pub fn title() -> &'static str {
         t("meeting.spending_title", "Spending")

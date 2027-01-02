@@ -18,8 +18,6 @@ impl SettingsWindow {
         value: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
-        let key = target.key();
         // The typed controls: a row whose kind has one is drawn by it. Budget cap and ask are
         // saved as a pair, so they keep the text field.
         let paired = matches!(target, ControlKey::Misc(..)) && self.misc_tab == MiscTab::Budgets;
@@ -51,14 +49,7 @@ impl SettingsWindow {
             }
         }
         match row.kind {
-            RowKind::Toggle => {
-                let on = value == "true";
-                let toggle = toggle(&theme, SharedString::from(format!("toggle-{key}")), on)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_control(&target, Value::Bool(!on), cx)
-                    }));
-                at_row_end(toggle)
-            }
+            RowKind::Toggle => self.switch_row(&target, value, cx),
             RowKind::Choice(options) => {
                 // An unset icon style shows the icon job's default.
                 let shown = if value.is_empty() {
@@ -125,13 +116,17 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.tiny))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .border_1()
-            .border_color(hsla(if editing.is_some() { c.accent } else { c.line }))
+            .border_color(hsla(if editing.is_some() {
+                c.accent_2
+            } else {
+                c.line
+            }))
             .cursor_text()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(s.text_label))
+            .text_size(px(13.))
             .font(self.fonts.mono.clone())
             .map(|el| match &editing {
                 Some((before, after)) => el
@@ -164,21 +159,23 @@ impl SettingsWindow {
             .when(editing.is_some(), |el| {
                 el.track_focus(&self.settings_input_focus)
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    if this
-                        .view
-                        .editing
-                        .as_ref()
-                        .is_none_or(|(editing, _)| *editing != input_key)
-                    {
-                        this.view.editing = Some((input_key.clone(), LineInput::new(&seed)));
-                    }
-                    this.settings_input_focus.focus(window, cx);
-                    cx.notify();
-                }),
-            )
+            .when(editing.is_none(), |el| {
+                el.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_color(hsla(c.accent_2)))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this
+                    .view
+                    .editing
+                    .as_ref()
+                    .is_none_or(|(editing, _)| *editing != input_key)
+                {
+                    this.view.editing = Some((input_key.clone(), LineInput::new(&seed)));
+                }
+                this.settings_input_focus.focus(window, cx);
+                cx.notify();
+            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 this.settings_input_key(&target, row, event, cx)
             }))
@@ -211,7 +208,7 @@ impl SettingsWindow {
         }
     }
 
-    /// A boolean row: the switch writes the same `true`/`false` text the toggle did.
+    /// A boolean row: the compact checkbox writes a boolean.
     fn switch_row(&self, target: &ControlKey, value: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let on = value == "true";
@@ -510,14 +507,17 @@ impl SettingsWindow {
         let c = &theme.colors;
         div()
             .id(id)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.border_color(hsla(c.accent_2)))
             .h(px(s.button + s.small))
             .px(px(s.pad_small))
             .flex()
             .items_center()
             .gap(px(s.tiny))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .border_1()
-            .border_color(hsla(if open { c.accent } else { c.line }))
+            .border_color(hsla(if open { c.accent_2 } else { c.line }))
             .bg(hsla(c.raised))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))

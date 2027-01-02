@@ -25,6 +25,13 @@ use crate::{
 
 /// Maximum height of the checks list when the failing log panel is open beneath it.
 const CHECKS_MAX_HEIGHT_WITH_LOG: f32 = 200.0;
+/// Height of one check in the checks card.
+const CHECK_ROW_HEIGHT: f32 = 28.0;
+
+/// Height of a checks card that holds `jobs` rows: the rows, its padding and its border.
+fn checks_card_height(jobs: usize, pad: f32) -> f32 {
+    jobs.max(1) as f32 * CHECK_ROW_HEIGHT + pad * 2.0 + 2.0
+}
 
 mod labels {
     use roomia_i18n::t;
@@ -61,9 +68,6 @@ mod labels {
     }
     pub fn select_run() -> &'static str {
         t("ci.select_run", "Select a CI run to see its checks.")
-    }
-    pub fn checks_heading() -> &'static str {
-        t("ci.checks_heading", "Checks")
     }
     pub fn checks_loading() -> &'static str {
         t("ci.checks_loading", "Loading checks…")
@@ -124,8 +128,7 @@ fn result_color(theme: &Theme, result: CiResult) -> Color {
     match result {
         CiResult::Success => c.good,
         CiResult::Failure => c.bad,
-        CiResult::Running => c.accent,
-        CiResult::Queued | CiResult::Cancelled => c.warn,
+        CiResult::Running | CiResult::Queued | CiResult::Cancelled => c.warn,
         CiResult::Skipped | CiResult::Neutral | CiResult::Unknown => c.muted,
     }
 }
@@ -412,6 +415,32 @@ impl ProjectCi {
         true
     }
 
+    /// The sub-tab's action in the Project header.
+    pub(super) fn render_toolbar(
+        &self,
+        view: &ProjectView,
+        cx: &mut Context<ProjectView>,
+    ) -> AnyElement {
+        let refreshing = self.remote_task.is_some() || self.runs_task.is_some();
+        let label = if refreshing {
+            labels::refreshing()
+        } else {
+            labels::refresh()
+        };
+        super::header::refresh_button(
+            &view.theme,
+            "ci-refresh",
+            label,
+            refreshing,
+            &view.code.font,
+        )
+        .on_click(cx.listener(|view, _, window, cx| {
+            view.focus(window, cx);
+            view.ci.refresh(cx);
+        }))
+        .into_any_element()
+    }
+
     pub(super) fn render(
         &self,
         view: &ProjectView,
@@ -457,68 +486,55 @@ impl ProjectCi {
             RepoStatus::Ready(_) => {}
         }
 
-        let refreshing = self.remote_task.is_some() || self.runs_task.is_some();
-        let toolbar = div()
+        let list_pane = div()
             .flex_none()
-            .h(px(s.bar_height))
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
+            .min_h_0()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .children(self.repository.clone()),
-            )
-            .child(
-                button(
-                    theme,
-                    "ci-refresh",
-                    if refreshing {
-                        labels::refreshing()
-                    } else {
-                        labels::refresh()
-                    },
-                    false,
-                )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.focus(window, cx);
-                    view.ci.refresh(cx);
-                })),
-            );
-
-        let pane = pane.child(toolbar);
+            .flex_col()
+            .overflow_hidden();
+        let no_detail = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border_l_1()
+                .border_color(hsla(c.line))
+        };
+        let split = |list: Div, detail: Div| {
+            pane.child(div().flex_1().min_h_0().flex().child(list).child(detail))
+        };
 
         if self.remote_task.is_some() {
-            return pane.child(message(labels::loading().into()));
+            return split(
+                list_pane.child(message(labels::loading().into())),
+                no_detail(),
+            );
         }
         if let Some(error) = &self.remote_error {
-            return pane.child(warning(error.clone()));
+            return split(list_pane.child(warning(error.clone())), no_detail());
         }
 
-        match self.state.runs_status() {
-            RunsStatus::Idle | RunsStatus::Loading => {
-                return pane.child(message(labels::loading().into()));
-            }
+        let note = match self.state.runs_status() {
+            RunsStatus::Idle | RunsStatus::Loading => Some(message(labels::loading().into())),
             RunsStatus::AuthenticationFailed => {
-                return pane.child(warning(labels::authentication_failed().to_owned()));
+                Some(warning(labels::authentication_failed().to_owned()))
             }
-            RunsStatus::Failed(error) => return pane.child(warning(error.clone())),
-            RunsStatus::Ready => {}
+            RunsStatus::Failed(error) => Some(warning(error.clone())),
+            RunsStatus::Ready => None,
+        };
+        if let Some(note) = note {
+            return split(list_pane.child(note), no_detail());
         }
         let runs = self.state.runs();
         if runs.is_empty() {
-            return pane.child(message(labels::empty().into()));
+            return split(
+                list_pane.child(message(labels::empty().into())),
+                no_detail(),
+            );
         }
-        let pane = pane.when(self.state.stale_selection(), |el| {
-            el.child(warning(labels::stale_selection().to_owned()))
-        });
 
         let theme_for_rows = theme.clone();
         let list = uniform_list(
@@ -534,36 +550,20 @@ impl ProjectCi {
         .min_h_0()
         .w_full();
 
-        let list_pane = div()
-            .flex_none()
-            .w(relative(0.32))
-            .min_w(px(340.))
-            .max_w(px(520.))
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        let list_pane = list_pane
+            .children(
+                self.state
+                    .stale_selection()
+                    .then(|| warning(labels::stale_selection().to_owned())),
+            )
             .child(list);
 
         let detail_pane = match self.state.selected_run() {
             Some(run) => self.render_detail_pane(theme, &view.code.font, run, window, cx),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .child(message(labels::select_run().into())),
+            None => no_detail().child(message(labels::select_run().into())),
         };
 
-        pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(list_pane)
-                .child(detail_pane),
-        )
+        split(list_pane, detail_pane)
     }
 
     fn run_rows(
@@ -657,14 +657,7 @@ impl ProjectCi {
     ) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
-        let message = |text: SharedString| {
-            div()
-                .flex_none()
-                .px(px(s.pad))
-                .py(px(s.pad_small))
-                .text_color(hsla(c.faint))
-                .child(text)
-        };
+        let message = |text: SharedString| div().flex_none().text_color(hsla(c.faint)).child(text);
 
         let header = div()
             .flex_none()
@@ -709,48 +702,15 @@ impl ProjectCi {
                     .child(
                         div()
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.icon_gap))
-                            .text_size(px(s.text_small))
+                            .text_size(px(s.text))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(result_color(theme, run.result)))
-                            .child(tint_dot(theme, result_color(theme, run.result), true))
                             .child(result_label(run.result)),
                     ),
             );
 
         let run_id = run.id;
-        let subheader = div()
-            .flex_none()
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(s.text_small))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(c.muted))
-            .child(labels::checks_heading())
-            .when(
-                matches!(self.state.jobs_status(), JobsStatus::Failed(_)),
-                |el| {
-                    el.child(
-                        button(theme, "ci-retry-jobs", labels::retry(), false).on_click(
-                            cx.listener(move |view, _, window, cx| {
-                                view.focus(window, cx);
-                                if view.ci.state.selected_run_id() == Some(run_id)
-                                    && let Some((run_id, generation)) =
-                                        view.ci.state.reload_selected_jobs()
-                                {
-                                    view.ci.load_jobs(&view.repo, run_id, generation, cx);
-                                }
-                            }),
-                        ),
-                    )
-                },
-            );
-
+        let card = || detail_box(theme).mx(px(s.page_pad)).flex_none();
         let log_open = matches!(self.state.log_status(), LogStatus::Ready(_));
         let fix_open = matches!(
             self.state.fix_status(),
@@ -758,15 +718,28 @@ impl ProjectCi {
         );
         let jobs = self.state.jobs();
         let checks_body = match self.state.jobs_status() {
-            JobsStatus::Idle | JobsStatus::Loading => {
-                message(labels::checks_loading().into()).into_any_element()
-            }
-            JobsStatus::Failed(error) => message(error.clone().into())
-                .text_color(hsla(c.warn))
+            JobsStatus::Idle | JobsStatus::Loading => card()
+                .child(message(labels::checks_loading().into()))
                 .into_any_element(),
-            JobsStatus::Ready if jobs.is_empty() => {
-                message(labels::checks_empty().into()).into_any_element()
-            }
+            JobsStatus::Failed(error) => card()
+                .child(message(error.clone().into()).text_color(hsla(c.warn)))
+                .child(div().flex().justify_end().child(
+                    button(theme, "ci-retry-jobs", labels::retry(), false).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            view.focus(window, cx);
+                            if view.ci.state.selected_run_id() == Some(run_id)
+                                && let Some((run_id, generation)) =
+                                    view.ci.state.reload_selected_jobs()
+                            {
+                                view.ci.load_jobs(&view.repo, run_id, generation, cx);
+                            }
+                        },
+                    )),
+                ))
+                .into_any_element(),
+            JobsStatus::Ready if jobs.is_empty() => card()
+                .child(message(labels::checks_empty().into()))
+                .into_any_element(),
             JobsStatus::Ready => {
                 let theme_for_checks = theme.clone();
                 let list = uniform_list(
@@ -779,25 +752,17 @@ impl ProjectCi {
                 )
                 .track_scroll(&self.jobs_scroll)
                 .w_full();
-                let container = detail_box(theme)
-                    .mx(px(s.page_pad))
-                    .my(px(s.gap))
-                    .overflow_hidden();
-                if log_open || fix_open {
-                    let natural = (jobs.len() as f32 * s.project_row_height + s.pad * 2.0 + 2.)
-                        .max(s.project_row_height);
+                let container = detail_box(theme).mx(px(s.page_pad)).overflow_hidden();
+                let natural = checks_card_height(jobs.len(), s.pad);
+                // The card is as tall as its checks; a long list shrinks it and scrolls.
+                let container = if log_open || fix_open {
                     container
                         .flex_none()
                         .h(px(natural.min(CHECKS_MAX_HEIGHT_WITH_LOG)))
-                        .child(list.flex_1().min_h_0())
-                        .into_any_element()
                 } else {
-                    container
-                        .flex_1()
-                        .min_h_0()
-                        .child(list.flex_1().min_h_0())
-                        .into_any_element()
-                }
+                    container.min_h_0().h(px(natural))
+                };
+                container.child(list.flex_1().min_h_0()).into_any_element()
             }
         };
 
@@ -811,11 +776,11 @@ impl ProjectCi {
             .min_h_0()
             .flex()
             .flex_col()
+            .gap(px(s.gap))
             .overflow_hidden()
             .border_l_1()
             .border_color(hsla(c.line))
             .child(header)
-            .child(subheader)
             .child(checks_body)
             .children(log_section)
             .children(fix_section)
@@ -829,7 +794,6 @@ impl ProjectCi {
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
-        let s = &theme.sizes;
         let now = Utc::now().timestamp();
         let jobs = self.state.jobs();
         let active_log_job = self.state.log_job_id();
@@ -843,7 +807,6 @@ impl ProjectCi {
                     check,
                     active_log_job == Some(check.id),
                     now,
-                    s.project_row_height,
                     cx,
                 )
             })
@@ -851,7 +814,6 @@ impl ProjectCi {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_row(
     theme: &Theme,
     font: &Font,
@@ -859,7 +821,6 @@ fn check_row(
     check: &CiCheck,
     log_selected: bool,
     now: i64,
-    row_height: f32,
     cx: &mut Context<ProjectView>,
 ) -> AnyElement {
     let s = &theme.sizes;
@@ -876,7 +837,7 @@ fn check_row(
         .w_full()
         .flex()
         .items_center()
-        .h(px(row_height))
+        .h(px(CHECK_ROW_HEIGHT))
         .gap(px(9.))
         .whitespace_nowrap()
         .text_size(px(s.project_list_text))
@@ -903,7 +864,7 @@ fn check_row(
                 div()
                     .flex_none()
                     .text_size(px(s.text_small))
-                    .text_color(hsla(c.accent))
+                    .text_color(hsla(c.blue))
                     .child(labels::view_log()),
             )
         })
@@ -916,4 +877,15 @@ fn check_row(
                 .child(time),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_card_is_as_tall_as_its_checks() {
+        assert_eq!(checks_card_height(3, 12.0), 110.0);
+        assert_eq!(checks_card_height(0, 12.0), checks_card_height(1, 12.0));
+    }
 }

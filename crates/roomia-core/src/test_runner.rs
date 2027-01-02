@@ -26,6 +26,7 @@ use crate::{
 mod closure;
 mod detect;
 mod exec;
+mod nextest;
 mod plan;
 mod run;
 #[cfg(test)]
@@ -35,14 +36,28 @@ use closure::*;
 use detect::*;
 pub use detect::*;
 pub(crate) use exec::*;
+pub(crate) use nextest::{CASE_TIMED_OUT, CUT_OUTPUT};
+pub use nextest::{NEXTEST_INSTALL, nextest_hint_wanted};
 pub use plan::*;
 pub use run::*;
 
 /// One command to run in a folder relative to the checkout (or an absolute folder).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TestCmd {
     pub folder: PathBuf,
     pub command: String,
+}
+
+/// The tests of one command that failed, to run by themselves before the whole plan runs again.
+/// Such a run can only repeat the failure: it never stands for a pass.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Probe {
+    /// The folder and command of the [`TestCmd`] they failed in.
+    pub folder: PathBuf,
+    pub command: String,
+    /// Binary and test name, as cargo-nextest names them.
+    pub cases: BTreeSet<(String, String)>,
+    pub doctests: Vec<String>,
 }
 
 /// How long a gate command killed by a signal waits before its one rerun, so the other gates
@@ -68,8 +83,9 @@ pub struct RunOpts {
     /// Wait for memory and CPU before each command starts. `None` skips the check.
     pub admission: Option<admission::Gate>,
     /// Optional thread limit (`[merge] gate_test_threads`): adds `RUST_TEST_THREADS` and
-    /// `CARGO_BUILD_JOBS` to each command unless already set. When `None` and other gates run
-    /// under `admission`, the limit is this gate's share of the cores.
+    /// `CARGO_BUILD_JOBS` to each command unless already set, and is how many tests
+    /// cargo-nextest runs at a time. When `None` and other gates run under `admission`, the
+    /// limit is this gate's share of the cores.
     pub gate_test_threads: Option<usize>,
 }
 
@@ -87,13 +103,14 @@ impl Default for RunOpts {
     }
 }
 
-/// The overall result of a test run.
+/// The overall result of a test run, or of one command in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestState {
     Passed,
     PassedOnRetry,
     Failed,
     TimedOut,
+    Skipped,
     Unverified,
 }
 
@@ -122,7 +139,7 @@ pub struct TestCommandOutcome {
     pub folder: PathBuf,
     pub command: String,
     pub state: TestState,
-    /// Exit code, or `None` on a timeout or a spawn failure.
+    /// Exit code, or `None` on a timeout, a spawn failure, or a skipped command.
     pub status: Option<i32>,
     pub timed_out: bool,
     /// The command was killed by SIGKILL (comms C12): on a busy machine that is almost always
@@ -131,11 +148,35 @@ pub struct TestCommandOutcome {
     /// `MemAvailable` was under [`GATE_MEM_FLOOR`] when the command ended (issue 245); read
     /// only for a command that was killed or timed out.
     pub low_memory: bool,
+    /// Confirmed cgroup memory kill, independent of the host's free memory.
+    pub ceiling_hit: Option<String>,
     pub retried: bool,
     /// The first run's failure excerpt when the command was retried.
     pub first_failure: Option<String>,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
+    /// Why this command was not run ([`TestState::Skipped`]).
+    pub skip_reason: Option<String>,
+}
+
+impl TestCommandOutcome {
+    pub(crate) fn skipped(cmd: &TestCmd, reason: impl Into<String>) -> Self {
+        Self {
+            folder: cmd.folder.clone(),
+            command: cmd.command.clone(),
+            state: TestState::Skipped,
+            status: None,
+            timed_out: false,
+            killed: false,
+            low_memory: false,
+            ceiling_hit: None,
+            retried: false,
+            first_failure: None,
+            excerpt: String::new(),
+            counts: None,
+            skip_reason: Some(reason.into()),
+        }
+    }
 }
 
 /// The combined result for every command in a [`plan`].
@@ -185,8 +226,17 @@ impl TestOutcome {
         }
     }
 
+    /// At least one planned command was skipped without running.
+    pub fn has_skipped(&self) -> bool {
+        self.state == TestState::Skipped
+            || self
+                .commands
+                .iter()
+                .any(|command| command.state == TestState::Skipped)
+    }
+
     pub fn is_passed(&self) -> bool {
-        matches!(self.state, TestState::Passed | TestState::PassedOnRetry)
+        matches!(self.state, TestState::Passed | TestState::PassedOnRetry) && !self.has_skipped()
     }
 
     /// A failed run whose failing commands were all killed by SIGKILL: most likely out of

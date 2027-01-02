@@ -79,6 +79,16 @@ impl Fixture {
             room,
             _state: state,
         };
+        fs::create_dir_all(fixture.config(""))?;
+        fs::write(
+            fixture.config("settings.json"),
+            json!({"model_permissions":{"accounts":{
+                "codex":{"models":{"fixture":"direct"}},
+                "claude":{"models":{"fixture":"direct"}},
+                "opencode":{"models":{"opencode/iceman-free":"direct"}}
+            }}})
+            .to_string(),
+        )?;
         let strict = fixture.strict();
         fs::create_dir_all(&strict)?;
         fs::write(strict.join("instructions.md"), "Be strict.\n")?;
@@ -109,7 +119,8 @@ impl Fixture {
             fs::write(&path, script)?;
             roomia_core::make_test_program(&path)?;
         }
-        fixture.ok(&["trust"])?;
+        // `roomia trust` needs the user's own terminal, which a test does not have.
+        roomia_core::trust::set(&fixture.room.workspace(), true)?;
         Ok(fixture)
     }
 

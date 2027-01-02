@@ -15,8 +15,10 @@ pub(super) struct Execution {
     pub(super) success: bool,
     pub(super) status: Option<i32>,
     pub(super) timed_out: bool,
+    pub(super) program_missing: bool,
     pub(super) killed: bool,
     pub(super) low_memory: bool,
+    pub(super) ceiling_hit: Option<String>,
     pub(super) tail: String,
     pub(super) failures: Option<String>,
     pub(super) tests: FailedTests,
@@ -25,7 +27,7 @@ pub(super) struct Execution {
 pub(super) const NO_FAIL_FAST: &str = "--no-fail-fast";
 
 /// The most failed tests retried by name; more than this reruns the whole command.
-const MAX_RETRIED_TESTS: usize = 50;
+pub(super) const MAX_RETRIED_TESTS: usize = 50;
 
 /// What `cargo test` said about its failed tests, read line by line from the whole output.
 #[derive(Default)]
@@ -33,9 +35,10 @@ pub(super) struct FailedTests {
     /// The names listed under `failures:`.
     names: Vec<String>,
     listing: bool,
-    /// Passed and failed totals of the `test result:` lines.
+    /// Passed, failed and ignored totals of the `test result:` lines.
     pub(super) passed: u64,
-    failed: u64,
+    pub(super) failed: u64,
+    pub(super) ignored: u64,
     failed_results: usize,
     /// N of `error: N targets failed:`, which only a `--no-fail-fast` run prints.
     failed_targets: usize,
@@ -71,6 +74,7 @@ impl FailedTests {
             let failed = total(" failed");
             self.passed += total(" passed");
             self.failed += failed;
+            self.ignored += total(" ignored");
             self.failed_results += usize::from(failed > 0);
         } else if let Some((count, rest)) = line
             .strip_prefix("error: ")
@@ -90,17 +94,24 @@ impl FailedTests {
     /// The names to run again, only when they account for every failure of the run. Doctests
     /// (their names hold spaces) and anything else a shell could misread give `None`.
     pub(super) fn retryable(&self) -> Option<Vec<String>> {
+        self.names_if(|c| c.is_alphanumeric() || c == '_' || c == ':')
+    }
+
+    /// Like [`Self::retryable`] for doctests, whose names a shell can read in single quotes.
+    pub(super) fn retryable_doctests(&self) -> Option<Vec<String>> {
+        self.names_if(|c| c != '\'' && !c.is_control())
+    }
+
+    fn names_if(&self, allowed: impl Fn(char) -> bool) -> Option<Vec<String>> {
         let complete = !self.unnamed
             && self.failed_results > 0
             && self.failed_targets == self.failed_results
             && u64::try_from(self.names.len()) == Ok(self.failed)
             && self.names.len() <= MAX_RETRIED_TESTS
-            && self.names.iter().all(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
-            });
+            && self
+                .names
+                .iter()
+                .all(|name| !name.is_empty() && name.chars().all(&allowed));
         complete.then(|| {
             let mut names = self.names.clone();
             names.sort();
@@ -122,8 +133,17 @@ const SIGKILL_FORMS: [&str; 7] = [
     "<Signals.SIGKILL: 9>",
 ];
 
-fn is_sigkill(text: &str) -> bool {
+pub(super) fn is_sigkill(text: &str) -> bool {
     SIGKILL_FORMS.iter().any(|form| text.contains(form))
+}
+
+/// The last line of the output of a command that SIGKILL ended.
+pub(super) const KILLED_NOTE: &str =
+    "killed by a signal (SIGKILL): most likely the machine ran out of memory, not a failing test\n";
+
+/// Whether free memory is under [`GATE_MEM_FLOOR`] now.
+pub(super) fn low_memory() -> bool {
+    roomia_platform::memory::available().is_some_and(|free| free < GATE_MEM_FLOOR)
 }
 
 /// Keep from the caller's environment only the base allow list and the toolchain variables a
@@ -213,6 +233,20 @@ pub(super) fn execute(
     // With the command to learn under, which may differ from `script` by an added flag.
     learn: Option<(admission_costs::Learn<'_>, &str)>,
 ) -> Execution {
+    execute_capturing(dir, script, opts, sandbox, cancelled, learn, None)
+}
+
+/// [`execute`] for a script that runs cargo-nextest: `capture` takes nextest's report out of the
+/// output, and stops the tests that outlive a run cut short.
+pub(super) fn execute_capturing(
+    dir: &Path,
+    script: &str,
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: &impl Fn() -> bool,
+    learn: Option<(admission_costs::Learn<'_>, &str)>,
+    mut capture: Option<&mut nextest::Capture>,
+) -> Execution {
     let mut command = roomia_platform::shell::posix();
     // Merge streams before executing so the output tail keeps its original order.
     command
@@ -230,6 +264,19 @@ pub(super) fn execute(
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }
+
+    let policy = opts
+        .admission
+        .as_ref()
+        .map(|gate| gate.policy.clone())
+        .unwrap_or_default();
+    let cost = learn.map_or_else(
+        || admission::default_cost(admission::command_language(script)),
+        |(learn, name)| {
+            admission_costs::learned_cost(learn.room_state, learn.folder, dir, name, &opts.env)
+        },
+    );
+    let ceiling = admission::ceiling::Ceiling::prepare(&mut command, "gate", &policy, &cost);
 
     // Cold or warm is decided as the command starts: a rerun finds the build folder the first
     // run made and is warm.
@@ -254,6 +301,9 @@ pub(super) fn execute(
         },
         |line| {
             let text = String::from_utf8_lossy(line).into_owned();
+            if capture.as_mut().is_some_and(|capture| capture.take(&text)) {
+                return Ok(());
+            }
             if limit > 0 {
                 if lines.len() == limit {
                     lines.pop_front();
@@ -270,7 +320,22 @@ pub(super) fn execute(
         },
     );
     let peak_mb = sampler.and_then(admission_costs::Sampler::finish);
+    if let Some(capture) = &capture {
+        capture.stop_leftovers();
+    }
 
+    // POSIX shells use 127 when a program cannot be found. A missing executable can also
+    // prevent the shell from starting, so recognize ENOENT when its working directory exists.
+    let program_missing = match &result {
+        Ok(output) => output.status.code() == Some(127),
+        Err(error) => {
+            dir.is_dir()
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        }
+    };
+    let stopped = ceiling.and_then(|limit| limit.stopped("gate"));
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
@@ -315,9 +380,10 @@ pub(super) fn execute(
     {
         killed = true;
     }
+    let success = success && stopped.is_none();
+    killed |= stopped.is_some();
     // Read as the command ends, before the kill pause lets other gates finish.
-    let low_memory = (killed || timed_out)
-        && roomia_platform::memory::available().is_some_and(|free| free < GATE_MEM_FLOOR);
+    let low_memory = (killed || timed_out) && low_memory();
     if timed_out && tail.trim().is_empty() {
         tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
     }
@@ -325,9 +391,13 @@ pub(super) fn execute(
         if !tail.is_empty() && !tail.ends_with('\n') {
             tail.push('\n');
         }
-        tail.push_str(
-            "killed by a signal (SIGKILL): most likely the machine ran out of memory, not a failing test\n",
-        );
+        if let Some(reason) = &stopped {
+            failures = None;
+            tail.push_str(reason);
+            tail.push('\n');
+        } else {
+            tail.push_str(KILLED_NOTE);
+        }
     }
 
     // A run that was cut short (out of memory, timeout, cancel) did not reach its real peak, so
@@ -344,8 +414,10 @@ pub(super) fn execute(
         success,
         status,
         timed_out,
+        program_missing,
         killed,
         low_memory,
+        ceiling_hit: stopped,
         tail,
         failures,
         tests,

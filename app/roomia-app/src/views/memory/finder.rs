@@ -1,6 +1,95 @@
+use super::super::sidebar::{Glyph, glyph};
 use super::*;
 
+/// Height of the note list's search box.
+const SEARCH_HEIGHT: f32 = 36.;
+/// Size of the "Find a note" box in the graph's toolbar, as in the mockup.
+const GRAPH_FIND_WIDTH: f32 = 224.;
+const GRAPH_FIND_HEIGHT: f32 = 32.;
+
+/// Which of the note list's two searches has the box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchMode {
+    /// The Finder: titles, summaries and recent notes.
+    Titles,
+    /// The tree filtered by what the notes say.
+    FullText,
+}
+
+/// The focused search wins. With neither focused, a typed full-text search keeps the box, so the
+/// tree is never filtered by a text that is out of sight.
+fn search_mode(finder_focused: bool, search_focused: bool, search_empty: bool) -> SearchMode {
+    if finder_focused || (!search_focused && search_empty) {
+        SearchMode::Titles
+    } else {
+        SearchMode::FullText
+    }
+}
+
 impl RoomiaApp {
+    pub(super) fn memory_search_mode(&self) -> SearchMode {
+        search_mode(
+            self.memory_input == super::MemoryInput::Finder,
+            self.memory_input == super::MemoryInput::Search && !self.memory.about_focused,
+            self.memory.search.is_empty(),
+        )
+    }
+
+    /// The segmented control that picks the search shown above the note list.
+    pub(super) fn memory_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let mode = self.memory_search_mode();
+        let segment = |id: &'static str, label: &'static str, target: SearchMode| {
+            self.memory_button(id, mode == target)
+                .flex_1()
+                .px(px(10.))
+                .py(px(4.))
+                .text_size(px(12.))
+                .child(label)
+        };
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .mb(px(8.))
+            .rounded(px(theme.radii.card))
+            .bg(hsla(c.sidebar))
+            .child(
+                segment(
+                    "memory-search-titles",
+                    roomia_i18n::t("memory.search_titles", "Titles"),
+                    SearchMode::Titles,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.focus_memory_finder(window, cx))),
+            )
+            .child(
+                segment(
+                    "memory-search-full-text",
+                    roomia_i18n::t("memory.search_full_text", "Full text"),
+                    SearchMode::FullText,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.focus_memory_search(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn focus_memory_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.memory_input = super::MemoryInput::Finder;
+        self.memory_cursor = self.memory.finder_query.chars().count();
+        self.memory_finder_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_memory_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.memory.about_focused = false;
+        self.memory_input = super::MemoryInput::Search;
+        self.memory_cursor = self.memory.search.chars().count();
+        self.memory_search_focus.focus(window, cx);
+        cx.notify();
+    }
+
     /// The Finder box that sits on top of the sidebar.
     pub(super) fn memory_finder_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -12,14 +101,15 @@ impl RoomiaApp {
             .id("memory-finder")
             .track_focus(&self.memory_finder_focus)
             .flex_none()
-            .m(px(s.pad_small))
-            .px(px(s.pad_small))
-            .h(px(s.button + s.small))
+            .mb(px(10.))
+            .px(px(10.))
+            .h(px(SEARCH_HEIGHT))
             .flex()
             .items_center()
+            .bg(hsla(c.quiet))
             .border_1()
             .border_color(hsla(if focused { c.accent } else { c.line }))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .text_size(px(s.text_small))
             .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
             .child(if query.is_empty() {
@@ -29,12 +119,7 @@ impl RoomiaApp {
             })
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.memory_input = super::MemoryInput::Finder;
-                    this.memory_cursor = this.memory.finder_query.chars().count();
-                    this.memory_finder_focus.focus(window, cx);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.focus_memory_finder(window, cx)),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.memory_finder_key(event, cx);
@@ -265,7 +350,6 @@ impl RoomiaApp {
     /// The "Find a note" box of the graph's toolbar.
     pub(in crate::views) fn graph_find_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let s = &theme.sizes;
         let c = &theme.colors;
         let focused = self.memory_input == super::MemoryInput::GraphFinder;
         let query = &self.memory.graph_find_query;
@@ -273,23 +357,36 @@ impl RoomiaApp {
             .id("memory-graph-find")
             .track_focus(&self.graph_find_focus)
             .flex_none()
-            .w(px(220.))
-            .px(px(s.pad_small))
-            .h(px(s.button + s.small))
+            .w(px(GRAPH_FIND_WIDTH))
+            .px(px(10.))
+            .h(px(GRAPH_FIND_HEIGHT))
             .flex()
             .items_center()
+            .gap(px(7.))
             .overflow_hidden()
             .whitespace_nowrap()
+            .bg(hsla(c.quiet))
             .border_1()
             .border_color(hsla(if focused { c.accent } else { c.line }))
-            .rounded(px(theme.radii.button))
-            .text_size(px(s.text_small))
-            .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
-            .child(if query.is_empty() {
-                words::find_note_placeholder().to_owned()
+            .rounded(px(theme.radii.input))
+            .text_size(px(13.))
+            .text_color(hsla(if query.is_empty() {
+                c.faint.mix(c.text, 0.78)
             } else {
-                query.clone()
-            })
+                c.text
+            }))
+            .child(glyph(Glyph::Search, 15., 1.7, c.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(if query.is_empty() {
+                        words::find_note_placeholder().to_owned()
+                    } else {
+                        query.clone()
+                    }),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -433,14 +530,15 @@ impl RoomiaApp {
                 el.track_focus(&self.memory_search_focus)
             })
             .flex_none()
-            .m(px(s.pad_small))
-            .px(px(s.pad_small))
-            .h(px(s.button + s.small))
+            .mb(px(10.))
+            .px(px(10.))
+            .h(px(SEARCH_HEIGHT))
             .flex()
             .items_center()
+            .bg(hsla(c.quiet))
             .border_1()
             .border_color(hsla(if focused { c.accent } else { c.line }))
-            .rounded(px(theme.radii.button))
+            .rounded(px(theme.radii.input))
             .text_size(px(s.text_small))
             .text_color(hsla(if search.is_empty() { c.faint } else { c.text }))
             .child(if search.is_empty() {
@@ -450,13 +548,7 @@ impl RoomiaApp {
             })
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.memory.about_focused = false;
-                    this.memory_input = super::MemoryInput::Search;
-                    this.memory_cursor = this.memory.search.chars().count();
-                    this.memory_search_focus.focus(window, cx);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.focus_memory_search(window, cx)),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.memory_input_key(event, cx);
@@ -494,5 +586,24 @@ impl RoomiaApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SearchMode, search_mode};
+
+    #[test]
+    fn the_focused_search_has_the_box() {
+        for search_empty in [true, false] {
+            assert_eq!(search_mode(true, false, search_empty), SearchMode::Titles);
+            assert_eq!(search_mode(false, true, search_empty), SearchMode::FullText);
+        }
+    }
+
+    #[test]
+    fn a_typed_full_text_search_stays_in_sight() {
+        assert_eq!(search_mode(false, false, false), SearchMode::FullText);
+        assert_eq!(search_mode(false, false, true), SearchMode::Titles);
     }
 }

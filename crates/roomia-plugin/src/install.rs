@@ -54,12 +54,13 @@ pub use adoption::{Adoption, AdoptionInfo, AdoptionMoves, OriginDisplay};
 pub use archive::extract_archive;
 pub(crate) use archive::{Budget, checksum, package_path, padding, tar_parts};
 use inspect::{InstallPlan, count_storage_records, ensure_no_state_at, inspect_install_state};
-use installed::locked_temp;
 pub(crate) use installed::read_lock;
 pub use installed::{
-    BrokenPlugin, Listing, RemovalPlan, RemovalTarget, current, install_lock, installed_versions,
-    list, removal_plan, remove, remove_planned,
+    BrokenPlugin, Listing, RemovalPlan, RemovalTarget, RevertPlan, current, install_lock,
+    installed_versions, is_disabled, list, removal_plan, remove, remove_planned, revert,
+    revert_plan, set_disabled,
 };
+use installed::{locked_temp, prune_versions};
 pub use package::{InstallOutcome, Package};
 pub(crate) use pin::{Pin, read_installed, read_manifest, read_pin};
 use pin::{assets, check_payload, read_pin_inner, read_previous, valid_commit, write_pin};

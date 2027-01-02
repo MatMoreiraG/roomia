@@ -243,6 +243,52 @@ impl Agent {
         state
     }
 
+    /// Publish the files written by a successful login without opening them. The CLI keeps
+    /// its file login at the top level. Leave existing settings and session trees alone, and
+    /// never descend into a directory or follow a link supplied by the old account.
+    pub fn install_login(self, fresh: &Path, dir: &Path) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Claude | Self::Codex),
+            "unsupported login"
+        );
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "unsafe login directory"
+        );
+        let (inputs, _) = crate::platform::cli_inputs(Some(self.name()));
+        let mut moves = Vec::new();
+        for entry in fs::read_dir(fresh)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                continue;
+            }
+            ensure!(
+                kind.is_file(),
+                "unexpected link or special file in CLI login"
+            );
+            let name = entry.file_name();
+            let target = dir.join(&name);
+            // Claude writes the identity of the signed-in account here. Keeping the old
+            // file would pair a new login with the previous account. Never parse either.
+            let identity = self == Self::Claude && name == ".claude.json";
+            match fs::symlink_metadata(&target) {
+                Ok(_) if !identity && inputs.iter().any(|input| name == *input) => continue,
+                Ok(meta) => ensure!(meta.is_file(), "unsafe login destination"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            moves.push((entry.path(), target));
+        }
+        for (source, target) in moves {
+            fs::rename(source, target).context("could not install the CLI login")?;
+        }
+        // The worker check ran against the clean directory. Do not probe the old settings
+        // to refresh the cache, or keep a cached logout for the newly signed-in account.
+        let _ = fs::remove_file(login_cache(&Config::default().home, self, Some(dir)));
+        Ok(())
+    }
+
     /// Builds the adapter this agent runs with the given configuration.
     pub fn adapter(self, config: Config) -> Box<dyn Adapter> {
         match self {

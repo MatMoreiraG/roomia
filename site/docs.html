@@ -77,7 +77,7 @@ roomia quota</code></pre></div>
 <div class="install-snippet"><pre><code>roomia call auto "Summarize the README in one paragraph" --read README.md</code></pre></div>
       <p>Run one of the printed commands. It has this form, with the agent, model and effort taken from the menu:</p>
 <div class="install-snippet"><pre><code>roomia call AGENT "Summarize the README in one paragraph" --model MODEL --read README.md</code></pre></div>
-      <p>A row marked "needs a reason" also takes <code>--model-reason "WHY"</code>. A junior or senior call must declare the files it may edit, move or only read, with <code>--edit</code>, <code>--move</code> or <code>--read</code>. All three are repeatable. An intern call needs none. The local model takes no model name and gets no menu. <code>--dry-run</code> checks a call and prints what would happen without starting it.</p>
+      <p>Use <code>--category build --score 8</code> for a minimum of 8 out of 10. Unrated rows remain visible. A row marked "needs user approval" waits for your answer. A junior or senior call must declare the files it may edit, move or only read, with <code>--edit</code>, <code>--move</code> or <code>--read</code>. All three are repeatable. An intern call needs none. The local model takes no model name and gets no menu. <code>--dry-run</code> checks a call and prints what would happen without starting it.</p>
       <h3>6. Read the result</h3>
       <p>A call waits for the job and prints the reply. With <code>--background</code> it returns at once:</p>
 <div class="install-snippet"><pre><code>roomia call AGENT "Add unit tests for parse_header" --model MODEL --edit src/header.rs --background

@@ -62,6 +62,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # format = "cargo fmt --all"  # or a list run in order; formats a job's own files before they are committed
 # skip_docs_tests = false  # true: a change of only Markdown and docs/ pages lands without tests
 # batch = false  # true: test up to four queued jobs in one run and land them as one merge commit
+# keep_awake = true  # no idle sleep while a job is tested or landed (Linux, macOS); you can still suspend
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified
 # always = []  # folders always tested, e.g. ["."]
@@ -91,7 +92,6 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_block = "5m"  # no separate budget when omitted
 # progress_chars = 400
 # [leader]
-# require_model_reason = true  # require a reason to use a model not marked direct
 # max_unread = 0  # finished unread jobs allowed before another call
 # card_read_minutes = 30  # refuse a call to an agent whose card the leader last read longer ago; 0 turns it off
 # [accounts]

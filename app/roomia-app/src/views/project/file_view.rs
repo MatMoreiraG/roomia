@@ -58,12 +58,14 @@ impl ProjectView {
                             .text_color(hsla(c.muted))
                             .child(commit.summary.clone()),
                     )
+                    // A long age widens the column and takes the room from the summary.
                     .child(
-                        div().flex_none().w(px(72.)).truncate().child(
-                            DateTime::from_timestamp(commit.author_time, 0)
-                                .map(|time| crate::state::wiki_parts::age(time, now))
-                                .unwrap_or_else(|| relative_age(age)),
-                        ),
+                        div()
+                            .flex_none()
+                            .min_w(px(72.))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(relative_age(age)),
                     )
                 })
             })
