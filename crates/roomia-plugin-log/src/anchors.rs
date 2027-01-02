@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::files::{LogError, anchors_path, io_err, split_lines, sync_dir};
+use crate::files::{LogError, anchors_path, io_err, read_file, split_lines, sync_dir};
 use crate::record::{chain_hash, format_time, sha256_hex};
 use crate::verify::Reason;
 
@@ -69,7 +69,7 @@ pub(crate) struct AnchorFile {
 
 pub(crate) fn read_anchor_file(dir: &Path) -> Result<Option<AnchorFile>, LogError> {
     let path = anchors_path(dir);
-    let bytes = match fs::read(&path) {
+    let bytes = match read_file(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err(&path)(e)),

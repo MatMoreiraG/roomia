@@ -75,7 +75,7 @@ thread_local! {
     static IMPORT_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
-/// Measure only a trusted broker prompt or fetch, including its error paths.
+/// Measure only a trusted broker prompt, fetch or log write, including its error paths.
 #[must_use]
 pub struct BrokerWait(Instant);
 
@@ -354,6 +354,8 @@ pub struct Activity {
     pub logs: Vec<Log>,
     #[serde(deserialize_with = "bounded::denied")]
     pub denied: BTreeMap<Capability, u64>,
+    /// Fuel the guest used.
+    pub fuel: u64,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -832,6 +834,7 @@ mod tests {
                     message: "hello".into(),
                 }],
                 denied: BTreeMap::from([(Capability::Timer, 2), (Capability::Net, 1)]),
+                fuel: 3,
             },
         }));
     }
@@ -910,7 +913,7 @@ mod tests {
                             message: "x".into(),
                         })
                         .collect(),
-                    denied: BTreeMap::new(),
+                    ..Activity::default()
                 },
             })
         };
@@ -937,7 +940,7 @@ mod tests {
             result: Ok(()),
             activity: Activity {
                 logs: vec![log],
-                denied: BTreeMap::new(),
+                ..Activity::default()
             },
         }));
 
