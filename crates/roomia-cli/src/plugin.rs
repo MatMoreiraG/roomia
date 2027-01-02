@@ -8,11 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use roomia_core::room::Room;
 use roomia_plugin::{
-    activity_log::{self, Filter, LogError, Status},
+    activity_log::{self, Filter, LogError, Status, VerifyReport},
     approval::Approver,
     broker, cli,
     grants::{self, By, Grants},
@@ -20,6 +20,8 @@ use roomia_plugin::{
     manifest::{FILE_NAME, Manifest},
     market,
 };
+
+use crate::cli::common::{plain_line, redraws_terminal};
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -61,12 +63,39 @@ pub enum LogAction {
     Show {
         /// Plugin id.
         id: String,
+        /// Only records from this time on, such as 2026-12-29T10:00:00Z.
+        #[arg(long, value_name = "TIME")]
+        since: Option<DateTime<Utc>>,
+        /// Only this call, such as net.fetch, or every call of one interface, such as net.
+        #[arg(long)]
+        call: Option<String>,
+        /// Print each record as one JSON object per line.
+        #[arg(long)]
+        json: bool,
     },
-    /// Check that the plugin's activity log was not changed. Exits 1 when it is broken and 2
-    /// when it cannot be checked.
+    /// Check that activity logs were not changed. Exits 1 when one is broken and 2 when one
+    /// cannot be checked.
     Verify {
         /// Plugin id.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Check the log of every plugin that has one, installed or not.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop the warning about clock jumps recorded so far, once you know why the clock jumped.
+    /// The log keeps its records of them.
+    AcceptTime {
+        /// Plugin id.
         id: String,
+    },
+    /// Copy the plugin's whole activity log into one new file, then check the log as
+    /// `plugin log verify` does.
+    Export {
+        /// Plugin id.
+        id: String,
+        /// The file to write. It must not exist yet.
+        file: PathBuf,
     },
 }
 
@@ -94,10 +123,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             }
         }
         Action::Grant { id, permission } => {
-            require_terminal(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                io::stdin().is_terminal(),
-            )?;
+            cli::require_person()?;
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
             ensure!(
@@ -122,10 +148,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             permission,
             all: _,
         } => {
-            require_terminal(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                io::stdin().is_terminal(),
-            )?;
+            cli::require_person()?;
             let count = Grants::update(&Paths::user()?.grants(), |grants| {
                 Ok(grants.revoke_id(&id, permission.as_deref()))
             })?;
@@ -134,9 +157,35 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         Action::Log { action } => {
             let dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
+            let mut out = io::stdout();
             match action {
-                LogAction::Show { id } => show_log(&dir, &id)?,
-                LogAction::Verify { id } => verify_log(&dir, &id),
+                LogAction::Show {
+                    id,
+                    since,
+                    call,
+                    json,
+                } => show_log(&dir, &id, &Filter { since, call }, json)?,
+                LogAction::Verify { id: Some(id), .. } => {
+                    exit_with(report_log(&mut out, "", activity_log::verify(&dir, &id)));
+                }
+                LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&mut out, &dir)),
+                LogAction::AcceptTime { id } => {
+                    cli::require_person()?;
+                    if activity_log::accept_times(&dir, &id)? {
+                        println!("The warning for {id} is off until the clock jumps again.");
+                    } else {
+                        println!("{id} has no such warning.");
+                    }
+                }
+                LogAction::Export { id, file } => {
+                    exit_with(match activity_log::export(&dir, &id, &file) {
+                        Ok(exported) => {
+                            writeln!(out, "{}: {} records.", file.display(), exported.lines)
+                                .and_then(|()| report_log(&mut out, "", Ok(exported.report)))
+                        }
+                        Err(error) => report_log(&mut out, "", Err(error)),
+                    });
+                }
             }
         }
         Action::Run { id } => {
@@ -148,7 +197,14 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
-            let interactive = env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal();
+            let warned = cli::warn_untrusted_time(&log_dir, &id);
+            let person = cli::require_person();
+            let interactive = person.is_ok();
+            if let Err(error) = person
+                && io::stdin().is_terminal()
+            {
+                eprintln!("Plugin permissions will not be asked for: {error:#}");
+            }
             if interactive {
                 broker::verified_component(&dir, &manifest)?;
                 run_consent(&manifest, &paths.grants())?;
@@ -160,31 +216,42 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             };
             let approver =
                 interactive.then(|| Arc::new(cli::TerminalApprover) as Arc<dyn Approver>);
-            broker::run_in_room_with_approver(
+            let result = broker::run_in_room_with_approver(
                 &host, &dir, manifest, &paths, &log_dir, room, approver,
-            )?;
+            );
+            if !warned {
+                cli::warn_untrusted_time(&log_dir, &id);
+            }
+            result?;
         }
     }
     Ok(())
 }
 
-fn show_log(dir: &Path, id: &str) -> Result<()> {
-    let shown = match activity_log::show(dir, id, &Filter::default()) {
+fn show_log(dir: &Path, id: &str, filter: &Filter, json: bool) -> Result<()> {
+    let shown = match activity_log::show(dir, id, filter) {
         Ok(shown) => shown,
         Err(LogError::NotFound(_)) => {
-            println!("No activity yet.");
+            eprintln!("No activity yet.");
             return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
     let mut out = io::stdout().lock();
     for record in &shown.records {
-        // A record holds text a plugin chose, which must not drive the terminal.
-        let line: String = activity_log::format_record(record)
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        writeln!(out, "{line}")?;
+        if json {
+            // JSON leaves some of these bare. Escaped, the line means the same.
+            for c in record.to_line().trim_end().chars() {
+                if redraws_terminal(c) {
+                    write!(out, "\\u{:04x}", u32::from(c))?;
+                } else {
+                    write!(out, "{c}")?;
+                }
+            }
+            writeln!(out)?;
+        } else {
+            writeln!(out, "{}", plain_line(&activity_log::format_record(record)))?;
+        }
     }
     if shown.unreadable_lines > 0 {
         eprintln!("Unreadable lines: {}", shown.unreadable_lines);
@@ -192,36 +259,60 @@ fn show_log(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_log(dir: &Path, id: &str) {
-    let report = match activity_log::verify(dir, id) {
+/// Print one result, each line after `prefix`. Returns the exit code it asks for.
+fn report_log(
+    out: &mut impl Write,
+    prefix: &str,
+    report: Result<VerifyReport, LogError>,
+) -> io::Result<i32> {
+    let report = match report {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(error.exit_code());
+            eprintln!("{prefix}{}", plain_line(&error.to_string()));
+            return Ok(error.exit_code());
         }
     };
     for note in &report.notes {
-        println!("Note: {note}");
+        writeln!(out, "{prefix}Note: {}", plain_line(&note.to_string()))?;
     }
-    match &report.status {
-        Status::Intact => println!("OK: {} records.", report.records),
-        Status::Broken { seq, reason } => {
-            println!("Broken at seq {seq}: {reason}");
-            std::process::exit(1);
-        }
-        Status::AnchorsBroken { n, reason } => {
-            println!("Broken at anchor {n}: {reason}");
-            std::process::exit(1);
-        }
-    }
+    let line = match &report.status {
+        Status::Intact => format!("OK: {} records.", report.records),
+        Status::Broken { seq, reason } => format!("Broken at seq {seq}: {reason}"),
+        Status::AnchorsBroken { n, reason } => format!("Broken at anchor {n}: {reason}"),
+    };
+    writeln!(out, "{prefix}{}", plain_line(&line))?;
+    Ok(report.exit_code())
 }
 
-fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
-    ensure!(
-        !role_set && terminal,
-        "changing plugin grants needs a person at a terminal outside a Roomia call"
-    );
-    Ok(())
+/// Check every log, also after a broken one. Returns the exit code: a broken log outweighs an
+/// unreadable one.
+fn verify_all_logs(out: &mut impl Write, dir: &Path) -> io::Result<i32> {
+    let reports = match activity_log::verify_all(dir) {
+        Ok(reports) => reports,
+        Err(error) => return report_log(out, "", Err(error)),
+    };
+    if reports.is_empty() {
+        writeln!(out, "No activity logs.")?;
+    }
+    let mut codes = Vec::new();
+    for (id, report) in reports {
+        codes.push(report_log(out, &format!("{}: ", plain_line(&id)), report)?);
+    }
+    if codes.contains(&1) {
+        return Ok(1);
+    }
+    Ok(codes.into_iter().max().unwrap_or(0))
+}
+
+/// 1 says that a log is broken, so a result nobody could read is a 2.
+fn exit_with(code: io::Result<i32>) {
+    let code = code.unwrap_or_else(|error| {
+        eprintln!("could not print the result: {error}");
+        2
+    });
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 fn host_binary() -> Result<PathBuf> {
@@ -348,14 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn grant_and_revoke_require_a_person_at_a_terminal() {
-        assert!(require_terminal(false, true).is_ok());
-        assert!(require_terminal(false, false).is_err());
-        assert!(require_terminal(true, true).is_err());
-        assert!(require_terminal(true, false).is_err());
-    }
-
-    #[test]
     fn plugin_commands_parse_and_revoke_requires_exactly_one_selector() {
         assert!(matches!(
             Cli::try_parse_from(["plugin", "grant", "hello", "timer"]).unwrap().action,
@@ -381,6 +464,32 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello"]).is_err());
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello", "timer", "--all"]).is_err());
+    }
+
+    #[test]
+    fn log_verify_requires_an_id_or_all_and_show_takes_its_filters() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(["plugin", "log"].iter().chain(arguments)).map(|cli| cli.action)
+        };
+        assert!(parse(&["verify", "hello"]).is_ok());
+        assert!(parse(&["verify", "--all"]).is_ok());
+        assert!(parse(&["verify"]).is_err());
+        assert!(parse(&["verify", "hello", "--all"]).is_err());
+        assert!(parse(&["show", "hello", "--since", "yesterday"]).is_err());
+        let action = parse(&[
+            "show",
+            "hello",
+            "--since",
+            "2026-12-29T10:00:00-03:00",
+            "--call",
+            "net",
+            "--json",
+        ]);
+        assert!(matches!(
+            action.unwrap(),
+            Action::Log { action: LogAction::Show { since: Some(since), call: Some(call), json: true, .. } }
+                if since.to_rfc3339() == "2026-12-29T13:00:00+00:00" && call == "net"
+        ));
     }
 
     #[test]

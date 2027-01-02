@@ -63,18 +63,10 @@ pub(crate) fn user_terminal() -> Result<()> {
 /// The reason and the task are an agent's words: without control and text direction characters
 /// they cannot redraw the terminal and show the user another request than the one answered.
 pub(crate) fn plain_line(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect()
+    text.replace(redraws_terminal, " ")
 }
+
+pub(crate) use roomia_plugin::manifest::redraws as redraws_terminal;
 
 pub(crate) fn can_delegate() -> Result<()> {
     anyhow::ensure!(

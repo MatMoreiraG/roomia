@@ -203,6 +203,37 @@ fn ten_bad_manifests_report_the_problem_and_suggestion() {
             vec![("id has an invalid value", "at most 40 lowercase letters")],
         ),
         (
+            "text that hides what is around it",
+            HELLO
+                .replace("name = \"Hello\"", "name = \"Hello\\u001b[2J\"")
+                .replace("Roomia contributors", "a\\u202eb")
+                .replace("Greets the room.", "line\\u2066"),
+            vec![
+                ("name has an invalid value", "no control"),
+                ("authors has an invalid entry", "no control"),
+                ("description has an invalid value", "no control"),
+            ],
+        ),
+        (
+            "a host in look-alike letters",
+            HELLO
+                .split("[build]")
+                .next()
+                .unwrap()
+                .replace("common = [", "dangerous = [\"net\"]\ncommon = [")
+                + "\n[permissions.net]\nhosts = [\"\u{430}pi.example.org\"]\n\
+                   requests_per_minute = 1\nmegabytes_per_day = 1\n",
+            vec![("permissions.net.hosts has an invalid entry", "xn--")],
+        ),
+        (
+            "a name that fills the dialog",
+            HELLO.replace(
+                "name = \"Hello\"",
+                &format!("name = \"{}\"", "a".repeat(65)),
+            ),
+            vec![("name has an invalid value", "at most 64 characters")],
+        ),
+        (
             "version",
             HELLO.replace("version = \"0.1.0\"", "version = \"0.1.0-01\""),
             vec![("version has an invalid value", "Use SemVer")],
