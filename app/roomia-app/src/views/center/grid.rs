@@ -144,7 +144,7 @@ impl RoomiaApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .child(self.pane(Some(&room), true, cx)),
+                            .child(self.pane(Some(&room), pane::PaneMode::Split, cx)),
                     );
                 }
                 grid
@@ -154,7 +154,7 @@ impl RoomiaApp {
                     layout
                         .and_then(|layout| layout.panes.first())
                         .map(|pane| pane.room.as_path()),
-                    false,
+                    pane::PaneMode::Single,
                     cx,
                 ),
             ),

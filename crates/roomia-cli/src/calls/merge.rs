@@ -142,7 +142,8 @@ pub fn close_merge(room: &Room, id: &str, reason: &str) -> Result<Value> {
 }
 
 /// `roomia job dismiss` on a parked or blocked job whose branch adds nothing: closes it as
-/// accepted with the reason "no changes" first. Any other job is left as it is.
+/// accepted with the reason "no changes" first. Any other job, an unfinished one included (#412),
+/// is left as it is.
 pub fn close_unchanged(room: &Room, jobs: &Jobs, id: &str) -> Result<bool> {
     Ok(jobs.close_merge(room, id, "no changes", true)?.is_some())
 }

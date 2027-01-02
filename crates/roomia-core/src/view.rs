@@ -294,15 +294,13 @@ impl JobView {
     }
 }
 
-/// The room's profile name and label, and the settings that differ or changed by the leader.
+/// The room's profile name and label, and the settings that differ.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProfileView {
     pub name: String,
     pub label: String,
     pub custom: bool,
     pub differs: Vec<String>,
-    pub leader_may_change: Vec<String>,
-    pub changed_by_leader: Vec<String>,
 }
 
 /// One account's quota and the agents that share it.
@@ -624,12 +622,6 @@ fn profile_view_inner(room: &Room, mode: Mode) -> Result<Option<ProfileView>> {
         custom: difference.is_custom(),
         differs: difference
             .custom
-            .iter()
-            .map(custom::Setting::name)
-            .collect(),
-        leader_may_change: profile.leader_may_change,
-        changed_by_leader: difference
-            .leader
             .iter()
             .map(custom::Setting::name)
             .collect(),

@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     Actor, Meeting, Speaker, Status,
+    checks::CheckRequest,
     events::{Event, EventKind},
 };
 
@@ -156,6 +157,15 @@ impl Meeting {
         self.events_after_last_leader_action()
             .iter()
             .any(|event| matches!(event.kind, EventKind::Priority { .. }))
+    }
+
+    /// Checks wait behind the person's remarks, but ahead of all scheduled turns and
+    /// decisions. A stopped meeting or an expired time limit needs no new command.
+    pub fn next_check_to_route(&self, now: DateTime<Utc>) -> Option<CheckRequest> {
+        if self.status != Status::Running || self.has_pending_priority() || self.time_is_up(now) {
+            return None;
+        }
+        self.next_pending_check()
     }
 
     /// Give pending owner priority remarks precedence over `planned` while the meeting runs.
@@ -400,6 +410,33 @@ mod tests {
             meeting.prioritize_next_action("guest-1"),
             NextAction::Planned("guest-1")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_checks_wait_for_all_remarks_and_survive_a_stop() -> Result<()> {
+        let now = Utc::now();
+        let mut meeting = Meeting::draft("m".into(), "Atlas", "Lock order", now);
+        start(&mut meeting, now)?;
+        meeting.request_check("c", 1, "git status", now)?;
+        assert_eq!(meeting.next_check_to_route(now).unwrap().id, "c");
+        meeting.record_priority_input(Actor::Person, "p1", "Pause", now)?;
+        meeting.record_priority_input(Actor::Person, "p2", "Check macOS", now)?;
+        assert!(meeting.next_check_to_route(now).is_none());
+        meeting.conclude_rounds(Actor::Person, now)?;
+        assert!(meeting.incomplete());
+        assert!(meeting.next_check_to_route(now).is_none());
+        meeting.resume(Actor::Person, Limits::default(), now)?;
+        assert!(meeting.next_check_to_route(now).is_none());
+        meeting.add_event(
+            "answer",
+            EventKind::Decision {
+                speaker: Speaker::Leader,
+                text: "Both noted".into(),
+            },
+            now,
+        )?;
+        assert_eq!(meeting.next_check_to_route(now).unwrap().id, "c");
         Ok(())
     }
 

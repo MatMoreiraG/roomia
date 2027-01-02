@@ -1,6 +1,7 @@
 use super::{CallTimeout, Config};
 use crate::jobs;
 use crate::platform;
+use crate::platform::CLI_CONFIG;
 use crate::platform::HomeMounts;
 use crate::platform::SandboxHome;
 use crate::platform::SandboxMode;
@@ -13,15 +14,9 @@ use crate::route::Settings;
 use crate::worker_folders;
 use anyhow::Context;
 use anyhow::Result;
-use std::fs;
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-
-/// The user's own CLI configuration in the home: folders, and the file [`CLAUDE_JSON`].
-const CLI_CONFIG: [&str; 4] = [".claude", CLAUDE_JSON, ".codex", ".agents"];
-const CLAUDE_JSON: &str = ".claude.json";
 
 /// What the sandbox binds read-only for the worker part of a call: the global worker folders and,
 /// with a worker login, the user's own CLI folders where the sandbox would otherwise leave them
@@ -45,13 +40,6 @@ pub(crate) fn worker_read_only(
         && role.protection.isolated.is_none()
         && role.capabilities.scope() == roles::EditScope::Workspace;
     if home == SandboxHome::Real || (home == SandboxHome::HideSecrets && writable_root) {
-        let settings = Settings::load(room.path())?;
-        let sandbox = settings.sandbox_mode(config.agent(adapter), role.trusted);
-        if writable_root
-            && platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
-        {
-            reserve_cli_config(&config.home)?;
-        }
         let own = CLI_CONFIG
             .into_iter()
             .map(|name| config.home.join(name))
@@ -62,37 +50,6 @@ pub(crate) fn worker_read_only(
         paths.extend(own);
     }
     Ok(paths)
-}
-
-/// Makes the user's own CLI folders and `~/.claude.json` that are missing in `home`, for a sandbox
-/// with a writable root. A mount needs something to cover, and bubblewrap would make it on the
-/// host itself, with an empty `.claude.json` that is not valid JSON. Existing ones never change.
-fn reserve_cli_config(home: &Path) -> Result<()> {
-    for name in CLI_CONFIG {
-        let path = home.join(name);
-        let made = if name == CLAUDE_JSON {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            roomia_platform::fs::create_private(&mut options)
-                .open(&path)
-                .and_then(|mut file| std::io::Write::write_all(&mut file, b"{}\n"))
-        } else {
-            fs::create_dir(&path)
-        };
-        if let Err(error) = made
-            && error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error).with_context(|| format!("cannot create {}", path.display()));
-        }
-        // The agent could make what a broken link points to.
-        roomia_platform::fs::canonicalize(&path).with_context(|| {
-            format!(
-                "cannot keep {} read-only for the agent: it is a broken link",
-                path.display()
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// The provider's own refusal, even when the job added recovery instructions.

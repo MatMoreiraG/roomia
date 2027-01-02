@@ -8,25 +8,26 @@
 //! selection, copy/cut/paste, `Shift+Enter` for a new line, and `Enter` to send (emitting
 //! [`ComposerEvent::Send`]). Pure editing state lives in [`crate::state::composer`].
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled, TextAlign,
-    TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, canvas, deferred, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, PathBuilder, PathStyle, Pixels, Point,
+    Render, ScrollEvent, SharedString, StatefulInteractiveElement, StrokeOptions, Style, Styled,
+    TextAlign, TextInputAction, TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle,
+    Window, WrappedLine, canvas, deferred, div, fill, point, prelude::FluentBuilder, px, relative,
+    size,
 };
 
 use roomia_i18n::t;
 
-use super::{Fonts, Icon, hsla, icon, pill, tip};
+use super::{Fonts, Icon, agent_icon, chat_links, hsla, icon, pill, tip};
 use crate::{
     state::composer::{ComposerAction, ComposerState, KeyModifiers},
-    state::leader_status::ContextReading,
+    state::{icon_style, leader_status::ContextReading},
     theme::{Color, Theme},
     views::motion,
 };
@@ -40,10 +41,54 @@ pub enum ComposerEvent {
     Changed,
 }
 
+/// Context-attachment events emitted by [`Composer`] when attachment is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachEvent {
+    /// The user opened the context attachment popover (parent should refresh workspace files).
+    Open,
+    /// The user selected a room-relative file candidate from the context attachment popover.
+    SelectFile(String),
+    /// The user chose to pick files via the system file chooser.
+    Browse,
+}
+
+/// Whether an edit changed the draft text, even when its byte length stayed the same.
+fn text_changed(previous: &str, current: &str) -> bool {
+    previous != current
+}
+
+/// Applies validated room-relative `@path` references at the current selection of `state`.
+/// Returns `false` without mutating `state` when disabled or when no valid paths remain.
+fn apply_attachment_to_state(state: &mut ComposerState, relative_paths: &[String]) -> bool {
+    if state.is_disabled() {
+        return false;
+    }
+    let range = state.selected_range();
+    let text = state.text();
+    let before = &text[..range.start];
+    let after = &text[range.end..];
+    let Some(inserted) = chat_links::format_attachment_insertion(before, after, relative_paths)
+    else {
+        return false;
+    };
+    state.insert_text(&inserted)
+}
 /// Width and height of the square send button in the tools row.
 const SEND_BUTTON_PX: f32 = 30.0;
+/// The smaller send button of a meeting's composer.
+const MEETING_SEND_PX: f32 = 29.0;
+/// Least height of the text area, as in the mockup.
+const MIN_TEXT_AREA_PX: f32 = 27.0;
 /// Minimum line height so single-line height matches the mockup (~24–27 px).
 const MIN_LINE_HEIGHT_PX: f32 = 24.0;
+/// Size of the draft and placeholder text, as in the mockup.
+const TEXT_SIZE_PX: f32 = 16.0;
+/// Share of the faint colour in the placeholder; the rest is the text colour.
+const PLACEHOLDER_FAINT_SHARE: f32 = 0.78;
+/// How long the border takes to change colour, as in the mockup.
+const BORDER_MS: f32 = 180.0;
+/// How long the send arrow takes to leave and come back, as in the mockup.
+const SEND_MS: f32 = 390.0;
 /// Width of the caret bar in pixels.
 const CARET_WIDTH_PX: f32 = 2.0;
 /// Width of the subtle vertical scrollbar thumb when content overflows.
@@ -179,6 +224,14 @@ impl LayoutSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LeaderPopover {
+    Model,
+    Context,
+}
+
+pub struct OpenModelTerminal;
+
 /// Reusable GPUI multiline message composer.
 pub struct Composer {
     focus_handle: FocusHandle,
@@ -188,14 +241,32 @@ pub struct Composer {
     placeholder: SharedString,
     model: Option<String>,
     context: ContextReading,
-    context_open: bool,
+    /// Why the model named here cannot be changed here.
+    model_note: Option<&'static str>,
+    leader: Option<(String, String)>,
+    popover: Option<LeaderPopover>,
+    attach_enabled: bool,
+    attach_open: bool,
+    attach_files: Vec<String>,
+    attach_loading: bool,
     scroll_y: f32,
     keep_cursor_visible: bool,
     is_selecting: bool,
     last_layout: Option<LayoutSnapshot>,
+    /// A reply to a chair: it names the sender in place of the model and has no context meter.
+    chair: bool,
+    /// The person's message to a meeting: it is marked as priority, has no context meter and
+    /// keeps the draft until the parent says it was saved.
+    meeting: bool,
+    /// The border colour change: from, to, and when it started.
+    border: Option<(Color, Color, Instant)>,
+    /// When the last message was sent, to move the send arrow.
+    sent_at: Option<Instant>,
 }
 
+impl EventEmitter<OpenModelTerminal> for Composer {}
 impl EventEmitter<ComposerEvent> for Composer {}
+impl EventEmitter<AttachEvent> for Composer {}
 
 impl Focusable for Composer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -213,16 +284,51 @@ impl Composer {
             placeholder: SharedString::from("Message…"),
             model: None,
             context: ContextReading::default(),
-            context_open: false,
+            model_note: None,
+            leader: None,
+            popover: None,
+            attach_enabled: false,
+            attach_open: false,
+            attach_files: Vec::new(),
+            attach_loading: false,
             scroll_y: 0.0,
             keep_cursor_visible: false,
             is_selecting: false,
             last_layout: None,
+            chair: false,
+            meeting: false,
+            border: None,
+            sent_at: None,
+        }
+    }
+
+    /// Makes this the composer of a chair chat.
+    pub fn set_chair(&mut self, cx: &mut Context<Self>) {
+        self.chair = true;
+        cx.notify();
+    }
+
+    /// Makes this the composer of a meeting.
+    pub fn set_meeting(&mut self, cx: &mut Context<Self>) {
+        self.meeting = true;
+        cx.notify();
+    }
+
+    /// Clears a meeting draft once `sent` is saved, unless it was edited since.
+    pub fn clear_sent(&mut self, sent: &str, cx: &mut Context<Self>) {
+        if self.state.text().trim() == sent {
+            self.state.clear();
+            self.scroll_y = 0.0;
+            cx.emit(ComposerEvent::Changed);
+            cx.notify();
         }
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
-        if Arc::ptr_eq(&self.theme, &theme) && self.fonts.ui == fonts.ui {
+        if Arc::ptr_eq(&self.theme, &theme)
+            && self.fonts.ui == fonts.ui
+            && self.fonts.read == fonts.read
+        {
             return;
         }
         self.theme = theme;
@@ -243,21 +349,89 @@ impl Composer {
         }
     }
 
+    pub fn set_leader(&mut self, account: &str, program: &str, cx: &mut Context<Self>) {
+        if !self
+            .leader
+            .as_ref()
+            .is_some_and(|(a, p)| a == account && p == program)
+        {
+            self.leader = Some((account.to_owned(), program.to_owned()));
+            cx.notify();
+        }
+    }
+
+    pub fn open_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.attach_open = false;
+        self.popover = Some(LeaderPopover::Context);
+        cx.notify();
+    }
+
+    pub fn set_model_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.model_note != note {
+            self.model_note = note;
+            cx.notify();
+        }
+    }
+
     pub fn set_placeholder(
         &mut self,
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
-        cx.notify();
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     pub fn set_disabled(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
         self.state.set_disabled(reason);
         if self.state.is_disabled() {
             self.is_selecting = false;
+            self.attach_open = false;
         }
         cx.notify();
+    }
+
+    pub fn set_attach_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.attach_enabled != enabled {
+            self.attach_enabled = enabled;
+            if !enabled {
+                self.attach_open = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_attach_files(&mut self, files: Vec<String>, loading: bool, cx: &mut Context<Self>) {
+        if self.attach_files != files || self.attach_loading != loading {
+            self.attach_files = files;
+            self.attach_loading = loading;
+            cx.notify();
+        }
+    }
+
+    /// Inserts validated room-relative `@path` references at the current selection without
+    /// altering draft text when `relative_paths` has no valid entries or the composer is disabled.
+    pub fn insert_context_files(
+        &mut self,
+        relative_paths: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !apply_attachment_to_state(&mut self.state, relative_paths) {
+            return false;
+        }
+        self.attach_open = false;
+        self.popover = None;
+        self.keep_cursor_visible = true;
+        window.notify_text_input_changed(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
+        cx.emit(ComposerEvent::Changed);
+        cx.notify();
+        true
     }
 
     pub fn set_queued_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
@@ -286,8 +460,14 @@ impl Composer {
     }
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let kept = self.meeting.then(|| self.state.clone());
         if let Some(message) = self.state.submit() {
-            self.context_open = false;
+            if let Some(draft) = kept {
+                self.state = draft;
+            }
+            self.sent_at = Some(Instant::now());
+            self.popover = None;
+            self.attach_open = false;
             self.scroll_y = 0.0;
             self.keep_cursor_visible = true;
             window.notify_text_input_changed(&self.focus_handle);
@@ -299,8 +479,9 @@ impl Composer {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
-        if self.context_open {
-            self.context_open = false;
+        if self.popover.is_some() || self.attach_open {
+            self.popover = None;
+            self.attach_open = false;
             cx.notify();
             if stroke.key == "escape" {
                 cx.stop_propagation();
@@ -313,12 +494,13 @@ impl Composer {
             alt: stroke.modifiers.alt,
             platform: stroke.modifiers.platform,
         };
-        let prev_text_len = self.state.text().len();
+        let prev_text = self.state.text().to_owned();
+        let kept = self.meeting.then(|| self.state.clone());
         match self.state.handle_key(&stroke.key, mods) {
             ComposerAction::Ignored => {}
             ComposerAction::Changed => {
                 self.keep_cursor_visible = true;
-                if self.state.text().len() != prev_text_len {
+                if text_changed(&prev_text, self.state.text()) {
                     window.notify_text_input_changed(&self.focus_handle);
                     cx.emit(ComposerEvent::Changed);
                 } else {
@@ -328,6 +510,10 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::Send(message) => {
+                if let Some(draft) = kept {
+                    self.state = draft;
+                }
+                self.sent_at = Some(Instant::now());
                 self.scroll_y = 0.0;
                 self.keep_cursor_visible = true;
                 window.notify_text_input_changed(&self.focus_handle);
@@ -337,11 +523,17 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::Copy(copied) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(copied),
+                );
                 cx.stop_propagation();
             }
             ComposerAction::Cut(cut) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(cut),
+                );
                 self.keep_cursor_visible = true;
                 window.notify_text_input_changed(&self.focus_handle);
                 cx.emit(ComposerEvent::Changed);
@@ -349,7 +541,9 @@ impl Composer {
                 cx.notify();
             }
             ComposerAction::PasteRequested => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|item| item.text())
                     && self.state.paste(&text)
                 {
                     self.keep_cursor_visible = true;
@@ -372,7 +566,8 @@ impl Composer {
         if !self.state.is_disabled() {
             window.request_virtual_keyboard();
         }
-        self.context_open = false;
+        self.popover = None;
+        self.attach_open = false;
         self.is_selecting = true;
         let offset = self
             .last_layout
@@ -412,7 +607,8 @@ impl Composer {
         self.is_selecting = false;
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
         let Some(layout) = self.last_layout.as_ref() else {
             return;
         };
@@ -420,7 +616,7 @@ impl Composer {
         if max_scroll <= 0.0 {
             return;
         }
-        let delta_y = f32::from(event.delta.pixel_delta(layout.line_height).y);
+        let delta_y = f32::from(event.delta.pixel_delta(layout.line_height, viewport).y);
         let next = (self.scroll_y - delta_y).clamp(0.0, max_scroll);
         if (next - self.scroll_y).abs() > f32::EPSILON {
             self.scroll_y = next;
@@ -611,6 +807,7 @@ fn build_text_runs(
         len: text_len,
         font,
         color,
+        letter_spacing: gpui::Pixels::ZERO,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -775,16 +972,16 @@ impl Element for ComposerTextElement {
                 let view = composer.read(cx);
                 let line_height_f32 = view.line_height_px();
                 let line_height = px(line_height_f32);
-                let font_size = px(view.theme.sizes.text_label);
+                let font_size = px(TEXT_SIZE_PX);
                 let c = &view.theme.colors;
                 let (_, visual_lines, _) = shape_paragraphs(
                     view.state.text(),
                     &view.placeholder,
-                    view.fonts.ui.clone(),
+                    view.fonts.read.clone(),
                     font_size,
                     line_height,
                     hsla(c.text),
-                    hsla(c.faint),
+                    hsla(c.faint.mix(c.text, PLACEHOLDER_FAINT_SHARE)),
                     view.state.marked_range(),
                     wrap_width,
                     window,
@@ -809,13 +1006,13 @@ impl Element for ComposerTextElement {
         let c = &view.theme.colors;
         let line_height_f32 = view.line_height_px();
         let line_height = px(line_height_f32);
-        let font_size = px(view.theme.sizes.text_label);
+        let font_size = px(TEXT_SIZE_PX);
         let text_color = if view.state.is_disabled() {
             hsla(c.muted)
         } else {
             hsla(c.text)
         };
-        let placeholder_color = hsla(c.faint);
+        let placeholder_color = hsla(c.faint.mix(c.text, PLACEHOLDER_FAINT_SHARE));
         let text_owned = view.state.text().to_owned();
         let selection = view.state.selected_range();
         let cursor = view.state.cursor();
@@ -830,7 +1027,7 @@ impl Element for ComposerTextElement {
         let (paragraphs, _, content_height) = shape_paragraphs(
             &text_owned,
             &view.placeholder,
-            view.fonts.ui.clone(),
+            view.fonts.read.clone(),
             font_size,
             line_height,
             text_color,
@@ -940,7 +1137,7 @@ impl Element for ComposerTextElement {
         let scroll = px(prepaint.scroll_y);
         let line_height = prepaint.layout.line_height;
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
             for quad in prepaint.selection_quads.drain(..) {
                 window.paint_quad(quad);
             }
@@ -992,14 +1189,37 @@ impl Element for ComposerTextElement {
 }
 
 fn context_counts(context: ContextReading) -> String {
+    let short_tokens = |tokens: u64| match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..999_500 => format!("{}k", tokens.saturating_add(500) / 1_000),
+        _ => format!(
+            "{}M",
+            format!("{:.1}", tokens as f64 / 1_000_000.0).trim_end_matches(".0")
+        ),
+    };
     let count = |value: Option<u64>| {
         value
-            .map(|value| value.to_string())
+            .map(short_tokens)
             .unwrap_or_else(|| t("composer.unknown", "Unknown").to_owned())
     };
-    t("composer.context_counts", "{used} / {window} tokens")
-        .replace("{used}", &count(context.used))
-        .replace("{window}", &count(context.window))
+    let percent = context
+        .usage
+        .map(|usage| usage.percent)
+        .or_else(|| match (context.used, context.window) {
+            (Some(used), Some(window)) if window > 0 => {
+                Some((used as f64 * 100.0 / window as f64).round_ties_even() as i64)
+            }
+            _ => None,
+        })
+        .map(|percent| format!("{percent}%"))
+        .unwrap_or_else(|| t("composer.unknown", "Unknown").to_owned());
+    t(
+        "composer.context_usage",
+        "{percent} used · {used} of {window} tokens",
+    )
+    .replace("{percent}", &percent)
+    .replace("{used}", &count(context.used))
+    .replace("{window}", &count(context.window))
 }
 
 impl Composer {
@@ -1025,6 +1245,181 @@ impl Composer {
             .child(t("composer.context", "Context window"))
             .child(div().text_color(hsla(c.muted)).child(model.to_owned()))
             .child(context_counts(self.context))
+    }
+
+    fn model_popover(&self, model: &str, cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let hover = c.hover;
+        super::menu_surface(&self.theme)
+            .id("leader-model-menu")
+            .absolute()
+            .left_0()
+            .bottom(relative(1.))
+            .max_w_full()
+            .occlude()
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_color(hsla(c.muted))
+                    .child(model.to_owned()),
+            )
+            .when_some(self.model_note, |el, note| {
+                el.child(
+                    div()
+                        .id("leader-model-terminal")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hsla(hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.popover = None;
+                            cx.emit(OpenModelTerminal);
+                            cx.notify();
+                        }))
+                        .child(note),
+                )
+            })
+    }
+
+    fn attach_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let quiet = c.quiet;
+        let text_color = c.text;
+        let entity_id = cx.entity_id();
+
+        let body: gpui::AnyElement = if self.attach_loading && self.attach_files.is_empty() {
+            div()
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(t("composer.attach_loading", "Loading workspace files…"))
+                .into_any_element()
+        } else if self.attach_files.is_empty() {
+            div()
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(t("composer.attach_empty", "No workspace files found"))
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!(
+                    "composer-attach-list-{entity_id:?}"
+                )))
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(self.attach_files.iter().enumerate().map(|(ix, path)| {
+                    let path_for_click = path.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "composer-attach-item-{entity_id:?}-{ix}"
+                        )))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny + 2.))
+                        .rounded(px(theme.radii.button))
+                        .cursor_pointer()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .hover(move |style| style.bg(hsla(quiet)).text_color(hsla(text_color)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.attach_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.emit(AttachEvent::SelectFile(path_for_click.clone()));
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::File, 13.0, c.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font(self.fonts.mono.clone())
+                                .child(path.clone()),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "composer-attach-menu-{entity_id:?}"
+            )))
+            .absolute()
+            .left_0()
+            .bottom(relative(1.))
+            .mb(px(s.tiny))
+            .min_w(px(220.))
+            .max_w(px(420.))
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .p(px(s.small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.strong))
+            .bg(hsla(c.raised))
+            .when(motion::shadow(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(12.), hsla(c.shadow.alpha(0.34)))
+                        .blur_radius(px(36.)),
+                ])
+            })
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.attach_open {
+                    this.attach_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(t("composer.attach_title", "Add context")),
+            )
+            .child(body)
+            .child(div().h(px(1.)).bg(hsla(c.line)).my(px(2.)))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "composer-attach-browse-{entity_id:?}"
+                    )))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny + 2.))
+                    .rounded(px(theme.radii.button))
+                    .cursor_pointer()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .hover(move |style| style.bg(hsla(quiet)).text_color(hsla(text_color)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.attach_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.emit(AttachEvent::Browse);
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Folder, 13.0, c.muted))
+                    .child(t("composer.attach_browse", "Choose file…")),
+            )
     }
 }
 
@@ -1109,17 +1504,56 @@ impl Render for Composer {
             c.strong
         };
         let background = if disabled { c.sidebar } else { c.raised };
+        let (from, to, at) = self
+            .border
+            .get_or_insert_with(|| (border_color, border_color, Instant::now()));
+        let step = |at: Instant| {
+            if motion::moving() {
+                motion::eased(at, 0.0, BORDER_MS, motion::EASE)
+            } else {
+                1.0
+            }
+        };
+        if *to != border_color {
+            *from = motion::mix(*from, *to, step(*at));
+            *to = border_color;
+            *at = Instant::now();
+        }
+        let progress = step(*at);
+        let shown_border = motion::mix(*from, *to, progress);
+        let border_moving = progress < 1.0;
+
+        // The send arrow leaves upwards and comes back from below.
+        let sending = self
+            .sent_at
+            .filter(|at| motion::moving() && motion::since(*at) < SEND_MS)
+            .map(|at| motion::eased(at, 0.0, SEND_MS, motion::EASE_OUT));
+        let (arrow_dy, arrow_alpha) = sending.map_or((0.0, 1.0), |t| {
+            (
+                motion::keyframes(
+                    &[(0.0, 0.0), (1. / 3., -17.0), (2. / 3., 7.0), (1.0, 0.0)],
+                    t,
+                ),
+                motion::keyframes(&[(0.0, 1.0), (1. / 3., 0.0), (2. / 3., 0.0), (1.0, 1.0)], t),
+            )
+        });
+        let arrow_color = if can_send { c.button_text } else { c.faint };
 
         let disabled_reason = self.state.disabled_reason().map(str::to_owned);
         let queued_label = self.state.queued_label().map(str::to_owned);
 
+        let send_size = if self.meeting {
+            MEETING_SEND_PX
+        } else {
+            SEND_BUTTON_PX
+        };
         let send_button = div()
             .id(SharedString::from(format!(
                 "composer-send-{:?}",
                 cx.entity_id()
             )))
             .flex_none()
-            .size(px(SEND_BUTTON_PX))
+            .size(px(send_size))
             .rounded(px(theme.radii.button))
             .flex()
             .items_center()
@@ -1127,7 +1561,7 @@ impl Render for Composer {
             .when(can_send, |el| {
                 el.bg(hsla(c.accent))
                     .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.accent_2)))
+                    .hover(|style| style.bg(hsla(c.accent.brightness(1.12))))
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
             })
             .when(!can_send, |el| el.bg(hsla(c.hover)))
@@ -1136,50 +1570,160 @@ impl Render for Composer {
                 self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
-            .child(send_icon(
+            .child(div().relative().top(px(arrow_dy)).child(send_icon(
                 14.0,
-                if can_send { c.button_text } else { c.faint },
-            ));
+                arrow_color.alpha(arrow_color.a * arrow_alpha),
+            )))
+            .children(sending.map(|_| motion::frames()));
 
+        let attach_button = self.attach_enabled.then(|| {
+            let enabled = !disabled;
+            let open = self.attach_open;
+            let quiet = c.quiet;
+            div()
+                .id(SharedString::from(format!(
+                    "composer-attach-{:?}",
+                    cx.entity_id()
+                )))
+                .flex_none()
+                .size(px(SEND_BUTTON_PX))
+                .rounded(px(theme.radii.button))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(open && enabled, |el| el.bg(hsla(c.hover)))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |style| style.bg(hsla(quiet)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.popover = None;
+                                this.attach_open = !open;
+                                if this.attach_open {
+                                    cx.emit(AttachEvent::Open);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                })
+                .when(!enabled, |el| el.opacity(theme.opacity.disabled))
+                .tooltip(tip(
+                    t("composer.attach_tooltip", "Add context").into(),
+                    self.theme.clone(),
+                    self.fonts.ui.clone(),
+                ))
+                .child(icon(
+                    Icon::Plus,
+                    14.0,
+                    if enabled {
+                        if open { c.text } else { c.muted }
+                    } else {
+                        c.faint
+                    },
+                ))
+        });
+
+        let attach_menu = (self.attach_open && self.attach_enabled && !disabled)
+            .then(|| deferred(self.attach_popover(cx)).with_priority(1));
         let model = self
             .model
             .as_deref()
             .unwrap_or_else(|| t("composer.model_unknown", "Unknown model"));
         let percent = self.context.usage.map(|usage| usage.percent);
-        let toggle = || {
-            cx.listener(|this, _, window, cx| {
+        let toggle = |kind| {
+            cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                this.context_open = !this.context_open;
+                this.attach_open = false;
+                this.popover = (this.popover != Some(kind)).then_some(kind);
                 cx.notify();
             })
         };
         let tools_row = div()
             .relative()
             .w_full()
-            .mt(px(s.small))
+            .when(!self.chair && !self.meeting, |el| el.mt(px(6.)))
             .flex()
             .items_center()
-            .gap(px(s.small))
-            .when(self.context_open, |el| {
-                el.child(deferred(self.context_popover(model)).with_priority(1))
+            .gap(px(3.))
+            .children(attach_menu)
+            .when_some(self.popover, |el, popover| match popover {
+                LeaderPopover::Context => {
+                    el.child(deferred(self.context_popover(model)).with_priority(1))
+                }
+                LeaderPopover::Model => {
+                    el.child(deferred(self.model_popover(model, cx)).with_priority(1))
+                }
             })
-            .child(
+            .children(attach_button)
+            .when(self.chair, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(icon(Icon::Person, 13.0, c.muted))
+                        .child(t("composer.sending_as", "Sending as"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(t("composer.sender_you", "You")),
+                        ),
+                )
+            })
+            .when(self.meeting, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(icon(Icon::Person, 13.0, c.muted))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(t("composer.sender_you", "You")),
+                        )
+                        .child("·")
+                        .child(t("meeting.chat_priority", "Priority")),
+                )
+            })
+            .children((!self.chair && !self.meeting).then(|| {
                 div()
                     .id("composer-model")
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
                     .rounded(px(theme.radii.button))
-                    .bg(hsla(c.hover))
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
+                    .px(px(7.))
+                    .py(px(5.))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.text))
                     .cursor_pointer()
-                    .on_click(toggle())
-                    .child(model.to_owned()),
-            )
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .on_click(toggle(LeaderPopover::Model))
+                    .when_some(self.leader.as_ref(), |el, (account, program)| {
+                        el.child(agent_icon(
+                            icon_style::icon(theme, account, program),
+                            15.,
+                            c.text,
+                        ))
+                    })
+                    .child(div().min_w_0().truncate().child(model.to_owned()))
+                    .child(icon(Icon::Down, 12., c.muted))
+            }))
             .when_some(disabled_reason, |el, reason| {
                 el.child(
                     div()
@@ -1206,7 +1750,7 @@ impl Render for Composer {
                 })
             })
             .child(div().flex_1())
-            .child(
+            .children((!self.chair && !self.meeting).then(|| {
                 div()
                     .id("composer-context")
                     .flex_none()
@@ -1217,16 +1761,16 @@ impl Render for Composer {
                     .text_color(hsla(c.muted))
                     .cursor_pointer()
                     .hover(|style| style.text_color(hsla(c.text)))
-                    .on_click(toggle())
+                    .on_click(toggle(LeaderPopover::Context))
                     .when_some(percent, |el, percent| {
                         el.child(context_ring(percent, c.line, c.accent_2))
                             .child(format!("{percent}%"))
                     })
                     .when(percent.is_none(), |el| {
                         el.child(t("composer.context_unknown", "Context unknown"))
-                    }),
-            )
-            .child(send_button);
+                    })
+            }))
+            .child(div().flex_none().ml(px(7.)).child(send_button));
 
         div()
             .w_full()
@@ -1236,19 +1780,25 @@ impl Render for Composer {
             .rounded(px(theme.radii.composer))
             .bg(hsla(background))
             .border_1()
-            .border_color(hsla(border_color))
+            .border_color(hsla(shown_border))
+            .children(border_moving.then(motion::frames))
             .px(px(s.pad))
-            .pt(px(s.pad))
-            .pb(px(s.pad_small))
+            .map(|el| {
+                if self.chair || self.meeting {
+                    el.pt(px(8.)).pb(px(6.))
+                } else {
+                    el.pt(px(s.pad)).pb(px(s.pad_small))
+                }
+            })
             .font(self.fonts.ui.clone())
             .when(motion::shadow(), |el| {
                 el.shadow(vec![
                     BoxShadow::new(px(0.), px(4.), hsla(c.shadow.alpha(0.08))).blur_radius(px(14.)),
                 ])
             })
-            .when(self.context_open, |el| {
+            .when(self.popover.is_some(), |el| {
                 el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.context_open = false;
+                    this.popover = None;
                     cx.notify();
                 }))
             })
@@ -1257,6 +1807,7 @@ impl Render for Composer {
             .child(
                 div()
                     .w_full()
+                    .min_h(px(MIN_TEXT_AREA_PX))
                     .px(px(3.))
                     .cursor(if disabled {
                         CursorStyle::OperationNotAllowed
@@ -1281,12 +1832,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shift_enter_over_one_selected_character_changes_the_text() {
+        let mut state = ComposerState::with_text("a");
+        state.set_selected_range(0..1, false);
+        let previous = state.text().to_owned();
+        let action = state.handle_key(
+            "enter",
+            KeyModifiers {
+                shift: true,
+                control: false,
+                alt: false,
+                platform: false,
+            },
+        );
+        assert!(matches!(action, ComposerAction::Changed));
+        assert_eq!(state.text(), "\n");
+        assert!(text_changed(&previous, state.text()));
+    }
+
+    #[test]
     fn context_counts_distinguish_zero_from_missing_data() {
         let mut context = ContextReading::default();
-        assert_eq!(context_counts(context), "Unknown / Unknown tokens");
+        assert_eq!(
+            context_counts(context),
+            "Unknown used · Unknown of Unknown tokens"
+        );
         context.window = Some(200000);
-        assert_eq!(context_counts(context), "Unknown / 200000 tokens");
+        assert_eq!(
+            context_counts(context),
+            "Unknown used · Unknown of 200k tokens"
+        );
         context.used = Some(0);
-        assert_eq!(context_counts(context), "0 / 200000 tokens");
+        assert_eq!(context_counts(context), "0% used · 0 of 200k tokens");
+    }
+
+    #[test]
+    fn context_counts_show_usage_percent_and_short_tokens() {
+        let context = ContextReading {
+            used: Some(76000),
+            window: Some(200000),
+            ..Default::default()
+        };
+        assert_eq!(context_counts(context), "38% used · 76k of 200k tokens");
+    }
+
+    #[test]
+    fn context_attachment_inserts_validated_refs_and_preserves_draft_on_refusal_or_cancel() {
+        let mut state = ComposerState::with_text("Check this");
+        state.move_to(5);
+
+        // Cancelled or refused attachments keep draft text and cursor intact.
+        assert!(!apply_attachment_to_state(&mut state, &[]));
+        assert!(!apply_attachment_to_state(
+            &mut state,
+            &["../secret.rs".into(), "/etc/passwd".into()]
+        ));
+        assert_eq!(state.text(), "Check this");
+        assert_eq!(state.cursor(), 5);
+
+        // Valid room-relative reference inserts cleanly at the cursor.
+        assert!(apply_attachment_to_state(
+            &mut state,
+            &["src/main.rs".into()]
+        ));
+        assert_eq!(state.text(), "Check @src/main.rs this");
+
+        // Disabled composer refuses attachment and preserves draft.
+        state.set_disabled(Some("stopped".into()));
+        assert!(!apply_attachment_to_state(
+            &mut state,
+            &["README.md".into()]
+        ));
+        assert_eq!(state.text(), "Check @src/main.rs this");
     }
 }

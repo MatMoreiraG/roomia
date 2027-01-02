@@ -779,6 +779,24 @@ mod tests {
         .to_value();
         assert!(gate_passed_on(Some(&previous), &commit));
         assert!(!gate_passed_on(Some(&previous), &"b".repeat(40)));
+        let skipped = MergeOutcome {
+            state: MergeState::TestsFailed,
+            tested: Some(commit.clone()),
+            tests: vec![
+                TestSummary {
+                    state: "passed".into(),
+                    ..TestSummary::default()
+                },
+                TestSummary {
+                    state: "skipped".into(),
+                    reason: Some("earlier command failed".into()),
+                    ..TestSummary::default()
+                },
+            ],
+            ..MergeOutcome::default()
+        }
+        .to_value();
+        assert!(!gate_passed_on(Some(&skipped), &commit));
         let mut landing = landing(None, "Test (no Roomia mark)");
         landing.was = was(&previous);
         landing.settle_kind();

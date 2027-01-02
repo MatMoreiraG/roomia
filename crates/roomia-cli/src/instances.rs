@@ -141,13 +141,13 @@ pub(crate) fn general_settings() -> roomia_core::settings::Settings {
         .unwrap_or_default()
 }
 
-fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
+pub(crate) fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
     quota.windows.is_empty()
         || quota.unverified_cap(now).is_some()
-        || quota
-            .windows
-            .iter()
-            .any(|window| window.read_at.is_none_or(|read| now - read >= STALE_AFTER))
+        || quota.windows.iter().any(|window| {
+            window.resets_at.is_some_and(|reset| reset <= now)
+                || window.read_at.is_none_or(|read| now - read >= STALE_AFTER)
+        })
 }
 
 /// Instances of one adapter with a stale reading, one per underlying account.

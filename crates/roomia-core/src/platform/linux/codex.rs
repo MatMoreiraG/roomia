@@ -428,6 +428,25 @@ mod tests {
             for path in [&account, &sibling] {
                 assert_eq!(mount_of(&wrapper, path), None);
             }
+            // The meeting exception enables the tool without granting a writable bind.
+            crate::meeting::permissions::restrict(
+                "codex",
+                crate::instances::Agent::Codex,
+                role.role,
+                true,
+                &mut role.capabilities,
+            )?;
+            assert!(
+                headless(&role)
+                    .get_args()
+                    .any(|arg| arg == "features.shell_tool=true")
+            );
+            let guest = private(&role, &account)?;
+            // Like a normal private review, the CLI must still reach its API.
+            assert!(!guest.get_args().any(|arg| arg == "--unshare-net"));
+            for path in [room.path(), workspace.as_path()] {
+                assert_eq!(mount_of(&guest, path), Some(OsStr::new("--ro-bind")));
+            }
             assert!(private(&role, &git).is_err());
             assert!(private(&role, &workspace).is_err());
             assert!(private(&role, &home).is_err());

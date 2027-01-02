@@ -53,6 +53,7 @@ makedepends=('git' 'pkgconf' 'rust>=1.89'
 # - wl-clipboard / xclip: copy the handoff text (crates/roomia-cli/src/handoff.rs
 #   tries wl-copy, then xclip).
 optdepends=('agy: Antigravity CLI (agy) for the agy agent'
+            'cargo-nextest: run the merge gate tests of Rust projects side by side'
             'claude-code: Claude Code CLI (claude) for the claude agent'
             'codex: Codex CLI (codex) for the codex agent'
             'copilot: GitHub Copilot CLI (copilot) for the copilot agent'

@@ -1333,7 +1333,10 @@ mod takeover_tests {
         let report = PathBuf::from(std::env::var_os(REPORT).unwrap());
         let helper = (role == "parent").then(|| spawn("child", &report.with_extension("child")));
         let id = helper.as_ref().map_or(0, Child::id);
-        let staged = report.with_extension("new");
+        // Appended, not `with_extension`: the helper's report is `ready.child`, and both
+        // processes would stage into `ready.new`, so one could rename the other's file away.
+        let mut staged = report.clone().into_os_string();
+        staged.push(".new");
         fs::write(&staged, id.to_string()).unwrap();
         fs::rename(staged, &report).unwrap();
         thread::sleep(Duration::from_secs(30));

@@ -1,5 +1,6 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
 
+use gpui::{App, ClickEvent, FocusHandle, RenderOnce, StatefulInteractiveElement};
 use roomia_core::{leader_input::State as LeaderInputState, vault::garden::GardenSelection};
 
 use super::{
@@ -13,7 +14,249 @@ use crate::state::{
         LeaderSuggestion,
     },
 };
-use crate::views::widgets::card_shadow;
+use crate::theme::Theme;
+use crate::views::room_menu::check_box;
+use crate::views::widgets::{card_shadow, modal_card, modal_title};
+
+/// The width of the "Update notes" and "Verify notes" dialogs.
+const NOTES_DIALOG_WIDTH: f32 = 900.;
+
+thread_local! {
+    /// The empty and changed notes of a room with every category taken. A plan of one category
+    /// holds no count of the other, and its row still shows one.
+    static NOTE_COUNTS: RefCell<Option<(PathBuf, usize, usize)>> = const { RefCell::new(None) };
+}
+
+/// Called with the index of the picked option.
+type OnSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// Called with -1 or 1 by Left and Right.
+type OnStep = Rc<dyn Fn(isize, &mut App)>;
+
+struct SelectState {
+    focus: FocusHandle,
+    open: bool,
+    cursor: usize,
+}
+
+/// The select of a dialog row. Click, Enter, Space, Up or Down opens it; Up and Down move; Enter
+/// picks; Escape, Tab or a click outside closes.
+#[derive(IntoElement)]
+pub(super) struct VaultSelect {
+    id: ElementId,
+    theme: Arc<Theme>,
+    options: Vec<String>,
+    selected: Option<usize>,
+    /// Shown while no option is selected.
+    placeholder: String,
+    on_pick: OnSelect,
+    on_step: Option<OnStep>,
+}
+
+impl VaultSelect {
+    pub(super) fn new(
+        id: &'static str,
+        theme: Arc<Theme>,
+        options: Vec<String>,
+        selected: Option<usize>,
+        placeholder: impl Into<String>,
+        on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            theme,
+            options,
+            selected,
+            placeholder: placeholder.into(),
+            on_pick: Rc::new(on_pick),
+            on_step: None,
+        }
+    }
+
+    /// Makes Left and Right move the value by one, for amounts the list does not offer.
+    fn on_step(mut self, step: impl Fn(isize, &mut App) + 'static) -> Self {
+        self.on_step = Some(Rc::new(step));
+        self
+    }
+}
+
+impl RenderOnce for VaultSelect {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            theme,
+            options,
+            selected,
+            placeholder,
+            on_pick,
+            on_step,
+        } = self;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let state = window.use_keyed_state(id.clone(), cx, |_, cx| SelectState {
+            focus: cx.focus_handle().tab_stop(true),
+            open: false,
+            cursor: 0,
+        });
+        let (focus, open, cursor) = {
+            let state = state.read(cx);
+            (state.focus.clone(), state.open, state.cursor)
+        };
+        let focused = focus.is_focused(window);
+        let count = options.len();
+        let start = selected.unwrap_or_default();
+        let shown = selected
+            .and_then(|at| options.get(at).cloned())
+            .unwrap_or(placeholder);
+        let toggle = {
+            let state = state.clone();
+            move |window: &mut Window, cx: &mut App| {
+                state.update(cx, |state, cx| {
+                    state.open = !state.open;
+                    if state.open {
+                        state.cursor = start;
+                        state.focus.focus(window, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        let trigger = div()
+            .id("vault-select-trigger")
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.icon_gap))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if open || focused { c.accent } else { c.line }))
+            .bg(hsla(c.raised))
+            .cursor_pointer()
+            .text_color(hsla(c.text))
+            .hover(|style| style.bg(hsla(c.hover)))
+            .child(div().flex_1().min_w_0().truncate().child(shown))
+            .child(div().flex_none().text_color(hsla(c.muted)).child("▾"))
+            .on_click({
+                let toggle = toggle.clone();
+                move |event: &ClickEvent, window, cx| {
+                    // Keys are handled below; a keyboard click would toggle twice.
+                    if matches!(event, ClickEvent::Mouse(_)) {
+                        toggle(window, cx);
+                    }
+                }
+            });
+        let keys = {
+            let state = state.clone();
+            let on_pick = on_pick.clone();
+            move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
+                let key = event.keystroke.key.as_str();
+                if let Some(step) = &on_step
+                    && matches!(key, "left" | "right")
+                {
+                    cx.stop_propagation();
+                    step(if key == "left" { -1 } else { 1 }, cx);
+                    return;
+                }
+                if !open {
+                    if matches!(key, "enter" | "space" | "up" | "down") {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            toggle(window, cx);
+                        }
+                    }
+                    return;
+                }
+                // Escape closes the list, not the dialog around it.
+                if key != "tab" {
+                    cx.stop_propagation();
+                }
+                let picked = key == "enter" && !event.is_held && cursor < count;
+                state.update(cx, |state, cx| {
+                    match key {
+                        "escape" | "tab" => state.open = false,
+                        "enter" if picked => state.open = false,
+                        "up" => state.cursor = cursor.saturating_sub(1),
+                        "down" => state.cursor = (cursor + 1).min(count.saturating_sub(1)),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+                if picked {
+                    on_pick(cursor, window, cx);
+                }
+            }
+        };
+        let panel = open.then(|| {
+            div()
+                .id("vault-select-panel")
+                .flex()
+                .flex_col()
+                .p(px(s.tiny))
+                .rounded(px(theme.radii.row))
+                .border_1()
+                .border_color(hsla(c.line))
+                .bg(hsla(c.card_base))
+                .occlude()
+                .children(options.into_iter().enumerate().map(|(at, label)| {
+                    let state = state.clone();
+                    let on_pick = on_pick.clone();
+                    div()
+                        .id(ElementId::NamedInteger(
+                            "vault-select-option".into(),
+                            at as u64,
+                        ))
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny))
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .rounded(px(theme.radii.button))
+                        .cursor_pointer()
+                        .text_color(hsla(c.text))
+                        .when(cursor == at, |el| el.bg(hsla(c.hover)))
+                        .hover(|style| style.bg(hsla(c.quiet)))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .when(selected == Some(at), |el| {
+                            el.child(div().flex_none().child("✓"))
+                        })
+                        .on_click(move |_, window, cx| {
+                            state.update(cx, |state, cx| {
+                                state.open = false;
+                                cx.notify();
+                            });
+                            on_pick(at, window, cx);
+                        })
+                }))
+        });
+        div()
+            .id(id)
+            .track_focus(&focus)
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .on_key_down(keys)
+            .when(open, |el| {
+                el.on_mouse_down_out(move |_, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.open = false;
+                        cx.notify();
+                    });
+                })
+            })
+            .child(trigger)
+            .children(panel)
+    }
+}
+
+/// `180000` as `180k`; under a thousand as it is.
+fn short_tokens(tokens: u64) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        _ => format!("{}k", thousands(tokens.saturating_add(500) / 1_000)),
+    }
+}
 
 pub(super) mod leader_words {
     use roomia_i18n::t;
@@ -128,10 +371,11 @@ impl RoomiaApp {
                 .child(faint(words::tokens_spent(&thousands(*tokens))))
                 .into_any_element();
         }
-        let mut card = self.vault_dialog_card(
+        let mut card = self.notes_dialog_card(
             "memory-refresh-dialog",
             words::update_notes(),
             words::about_update_notes(),
+            cx,
         );
         match state {
             NoteRefresh::Planning => {
@@ -155,13 +399,21 @@ impl RoomiaApp {
             } => {
                 let selection = *selection;
                 let notes = plan.notes();
+                let (empty, changed) = NOTE_COUNTS
+                    .with_borrow(|counts| {
+                        counts
+                            .as_ref()
+                            .filter(|(room, ..)| self.shell.selected() == Some(room.as_path()))
+                            .map(|&(_, empty, changed)| (empty, changed))
+                    })
+                    .unwrap_or((notes - plan.refresh.min(notes), plan.refresh));
                 let empty_selection = !selection.empty && !selection.stale;
                 card = card
                     .child(
-                        self.vault_category(
+                        self.note_category(
                             "memory-refresh-empty",
                             words::empty_notes(),
-                            notes - plan.refresh.min(notes),
+                            empty,
                             selection.empty,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -175,10 +427,10 @@ impl RoomiaApp {
                         })),
                     )
                     .child(
-                        self.vault_category(
+                        self.note_category(
                             "memory-refresh-stale",
-                            words::outdated_notes(),
-                            plan.refresh,
+                            words::code_changed_notes(),
+                            changed,
                             selection.stale,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -193,6 +445,7 @@ impl RoomiaApp {
                     );
                 if empty_selection {
                     let start = button(&theme, "memory-refresh-run", words::start_writing(), false)
+                        .cursor_default()
                         .text_color(hsla(c.faint));
                     return card
                         .child(faint(words::select_category().into()))
@@ -200,20 +453,23 @@ impl RoomiaApp {
                         .into_any_element();
                 }
                 if state.nothing_to_refresh() {
+                    let start = button(&theme, "memory-refresh-run", words::start_writing(), false)
+                        .cursor_default()
+                        .text_color(hsla(c.faint));
                     return card
                         .child(line(words::nothing_to_refresh().into()))
-                        .child(self.vault_buttons(None, cx))
+                        .child(self.vault_buttons(Some(start), cx))
                         .into_any_element();
                 }
                 let count = state.count().unwrap_or_default();
                 let summary = state.summary().unwrap_or_default();
-                let (stepper, choices) = self.count_controls(
-                    "memory-refresh",
+                let amount = self.count_select(
+                    "memory-refresh-count",
                     count,
                     notes,
                     &NoteRefresh::CHOICES,
-                    |this, by| this.memory.note_refresh.step_count(by),
                     |this, choice| this.memory.note_refresh.set_count(choice),
+                    |this, by| this.memory.note_refresh.step_count(by),
                     cx,
                 );
                 let pick = &self.memory.garden_pick;
@@ -223,48 +479,48 @@ impl RoomiaApp {
                     .selected()
                     .map(|room| memory_read::leader_pick_state(room, LeaderPickKind::Refresh))
                     .unwrap_or_default();
-                let routed = button(
-                    &theme,
-                    "memory-refresh-writer-routed",
+                // "Let the leader choose", "Automatic", then the writers.
+                let mut names = Vec::new();
+                let mut labels = vec![
+                    leader_words::choose().to_owned(),
+                    words::writer_routed().to_owned(),
+                ];
+                for agent in &pick.agents {
+                    let mut label = if agent.quota_left {
+                        agent.agent.clone()
+                    } else {
+                        words::agent_no_quota(&agent.agent)
+                    };
+                    if agent.leader {
+                        label.push_str(words::agent_leader_suffix());
+                    }
+                    names.push(agent.agent.clone());
+                    labels.push(label);
+                }
+                let at = picked.and_then(|picked| names.iter().position(|name| name == picked));
+                let selected = match at {
+                    _ if leader_pick.blocks_start() => 0,
+                    Some(index) => index + 2,
+                    None if leader_pick.is_active() => 0,
+                    None => 1,
+                };
+                let app = cx.entity();
+                let writers = VaultSelect::new(
+                    "memory-refresh-writer",
+                    theme.clone(),
+                    labels,
+                    Some(selected),
                     words::writer_routed(),
-                    picked.is_none() && !leader_pick.is_active(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.pick_garden_agent(None, cx)));
-                let leader_choose = button(
-                    &theme,
-                    "memory-refresh-writer-leader",
-                    leader_words::choose(),
-                    leader_pick.is_active(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.request_leader_worker(LeaderPickKind::Refresh, cx);
-                }));
-                let writers = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(s.tiny))
-                    .child(routed)
-                    .child(leader_choose)
-                    .children(pick.agents.iter().enumerate().map(|(index, agent)| {
-                        let mut label = if agent.quota_left {
-                            agent.agent.clone()
-                        } else {
-                            words::agent_no_quota(&agent.agent)
-                        };
-                        if agent.leader {
-                            label.push_str(words::agent_leader_suffix());
-                        }
-                        let name = agent.agent.clone();
-                        button(
-                            &theme,
-                            ElementId::NamedInteger("memory-refresh-writer".into(), index as u64),
-                            label,
-                            picked == Some(agent.agent.as_str()) && !leader_pick.blocks_start(),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_garden_agent(Some(&name), cx)
-                        }))
-                    }));
+                    move |index, _, cx| {
+                        app.update(cx, |this, cx| match index {
+                            0 => this.request_leader_worker(LeaderPickKind::Refresh, cx),
+                            1 => this.pick_garden_agent(None, cx),
+                            _ => {
+                                this.pick_garden_agent(names.get(index - 2).map(String::as_str), cx)
+                            }
+                        })
+                    },
+                );
                 let leader_panel =
                     self.leader_pick_panel(LeaderPickKind::Refresh, &leader_pick, cx);
                 let models = (!leader_pick.blocks_start())
@@ -280,13 +536,12 @@ impl RoomiaApp {
                         })
                     })
                     .flatten();
-                let tokens = thousands(summary.tokens);
-                let calls = thousands(summary.batches as u64);
-                let cost = if summary.over_budget {
-                    words::refresh_estimate_over_budget(&tokens, &calls)
-                } else {
-                    words::refresh_estimate(&tokens, &calls)
-                };
+                let cost = self.token_cost(
+                    summary.tokens,
+                    summary.over_budget,
+                    count == 0,
+                    plan.left_today(),
+                );
                 let can_start = state.can_run() && !leader_pick.blocks_start();
                 let start = button(
                     &theme,
@@ -297,33 +552,19 @@ impl RoomiaApp {
                 let start = if can_start {
                     start.on_click(cx.listener(|this, _, _, cx| this.run_note_refresh(cx)))
                 } else {
-                    start.text_color(hsla(c.faint))
+                    start.cursor_default().text_color(hsla(c.faint))
                 };
                 card = card
-                    .child(faint(words::how_many_refresh().into()))
-                    .child(stepper)
-                    .child(choices)
-                    .child(faint(words::writer().into()))
-                    .child(writers)
+                    .child(self.option_row(words::how_many(), amount))
+                    .child(self.option_row(words::written_by(), writers))
                     .when_some(leader_panel, |el, panel| el.child(panel))
-                    .when(!leader_pick.blocks_start(), |el| match models {
-                        Some(models) => el.child(models),
-                        None => el.child(faint(words::model_needs_writer().into())),
-                    })
+                    .when_some(models, |el, models| el.child(models))
                     .when(plan.agents.is_empty(), |el| {
                         el.child(
                             line(words::no_vault_route_agent().into()).text_color(hsla(c.warn)),
                         )
                     })
-                    .child(
-                        self.vault_cost(cost)
-                            .when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
-                    )
-                    .child(faint(words::today_budget(
-                        &thousands(plan.spent),
-                        &thousands(plan.limit),
-                        &thousands(summary.budget_left),
-                    )))
+                    .child(cost)
                     .child(self.vault_buttons(Some(start), cx));
             }
             NoteRefresh::Running { .. }
@@ -490,6 +731,12 @@ impl RoomiaApp {
                     && matches!(app.memory.note_refresh, NoteRefresh::Planning)
                 {
                     app.memory.garden_pick = pick;
+                    if let Some(Ok(plan)) = &result
+                        && selection == GardenSelection::default()
+                    {
+                        let changed = plan.refresh.min(plan.notes());
+                        NOTE_COUNTS.set(Some((room.clone(), plan.notes() - changed, changed)));
+                    }
                     match result {
                         Some(result) => app.memory.note_refresh.planned(selection, result),
                         None => app.memory.note_refresh.needs_setup(),
@@ -545,8 +792,13 @@ impl RoomiaApp {
                     }
                 })
                 .detach();
+            let Ok(presence) = this.read_with(cx, |app, _| app.presence.clone()) else {
+                return;
+            };
             loop {
-                cx.background_executor().timer(NOTE_REFRESH_POLL).await;
+                presence
+                    .beat(NOTE_REFRESH_POLL, cx.background_executor())
+                    .await;
                 let ended = outcome.lock().ok().and_then(|mut slot| slot.take());
                 let read_room = room.clone();
                 let runs = cx
@@ -607,70 +859,191 @@ impl RoomiaApp {
             .occlude()
     }
 
-    /// The count stepper (−10, −1, +1, +10) and the quick counts (`None` is "All") both cards
-    /// share; ids start with `prefix`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn count_controls(
+    /// The card of "Update notes" and "Verify notes": the title with its close button, then
+    /// what the action does.
+    pub(super) fn notes_dialog_card(
         &self,
-        prefix: &'static str,
-        count: usize,
-        notes: usize,
-        choices: &[Option<usize>],
-        step: fn(&mut Self, isize),
-        set: fn(&mut Self, Option<usize>),
+        id: &'static str,
+        title: &'static str,
+        about: &'static str,
         cx: &mut Context<Self>,
-    ) -> (gpui::Div, gpui::Div) {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let step_button = |name: &str, label: &'static str, by: isize| {
-            button(
-                &theme,
-                ElementId::Name(format!("{prefix}-{name}").into()),
-                label,
-                false,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                step(this, by);
-                cx.notify();
-            }))
-        };
-        let stepper = div()
-            .flex()
-            .items_center()
-            .gap(px(s.tiny))
-            .child(step_button("minus-10", "−10", -10))
-            .child(step_button("minus-1", "−1", -1))
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let close = pressable(
+            div()
+                .id("memory-vault-close")
+                .flex_none()
+                .p(px(theme.sizes.tiny))
+                .rounded(px(theme.radii.button))
+                .child(icon(Icon::Close, theme.sizes.icon, c.muted)),
+            theme,
+            theme.radii.button,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.memory.note_refresh.close();
+            this.memory.note_review.close();
+            cx.notify();
+        }));
+        modal_card(theme, NOTES_DIALOG_WIDTH)
+            .max_w(gpui::relative(0.92))
+            .id(id)
+            .max_h(gpui::relative(0.9))
+            .overflow_y_scroll()
+            .occlude()
+            // A click inside the card must not reach the backdrop.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(modal_title(
+                theme,
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(title))
+                    .child(close),
+            ))
             .child(
                 div()
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(thousands(count as u64)),
+                    .mt(px(10.))
+                    .mb(px(14.))
+                    .text_size(px(14.))
+                    .line_height(px(22.4))
+                    .text_color(hsla(c.muted))
+                    .child(about),
             )
-            .child(step_button("plus-1", "+1", 1))
-            .child(step_button("plus-10", "+10", 10));
-        let quick = div()
+    }
+
+    /// One selectable category row: a checkbox, its label, and how many notes it holds.
+    pub(super) fn note_category(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        count: usize,
+        checked: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let c = &self.theme.colors;
+        div()
+            .id(id)
             .flex()
-            .gap(px(s.tiny))
-            .children(choices.iter().enumerate().map(|(index, choice)| {
-                let label = choice
-                    .map(|n| thousands(n as u64))
-                    .unwrap_or_else(|| words::all().to_owned());
-                let picked = choice.unwrap_or(notes).min(notes) == count;
-                let choice = *choice;
-                button(
-                    &theme,
-                    ElementId::NamedInteger(format!("{prefix}-choice").into(), index as u64),
-                    label,
-                    picked,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    set(this, choice);
-                    cx.notify();
-                }))
-            }));
-        (stepper, quick)
+            .items_center()
+            .gap(px(8.))
+            .py(px(11.))
+            .text_size(px(13.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .child(check_box(&self.theme, Some(checked)))
+            .child(div().flex_1().child(name))
+            .child(
+                div()
+                    .text_size(px(self.theme.sizes.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(words::note_count(count)),
+            )
+    }
+
+    /// A dialog row with a label on the left and its select on the right.
+    pub(super) fn option_row(&self, name: &'static str, control: impl IntoElement) -> gpui::Div {
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(8.))
+            .py(px(11.))
+            .text_size(px(13.))
+            .border_b_1()
+            .border_color(hsla(self.theme.colors.line))
+            .child(
+                div()
+                    .h(px(self.theme.sizes.button + self.theme.sizes.small))
+                    .flex()
+                    .items_center()
+                    .child(name),
+            )
+            .child(div().w(px(260.)).max_w(gpui::relative(0.65)).child(control))
+    }
+
+    /// The "How many" select: all the notes, the quick counts below that, and the current count
+    /// when it is none of them (the one that fits today's budget). Left and Right step by one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn count_select(
+        &self,
+        id: &'static str,
+        count: usize,
+        notes: usize,
+        quick: &[Option<usize>],
+        set: fn(&mut Self, Option<usize>),
+        step: fn(&mut Self, isize),
+        cx: &mut Context<Self>,
+    ) -> VaultSelect {
+        let mut choices: Vec<Option<usize>> = quick
+            .iter()
+            .copied()
+            .filter(|choice| choice.is_none_or(|n| n < notes))
+            .collect();
+        if count > 0
+            && !choices
+                .iter()
+                .any(|choice| choice.unwrap_or(notes) == count)
+        {
+            choices.insert(1.min(choices.len()), Some(count));
+        }
+        let labels = choices
+            .iter()
+            .map(|choice| match choice {
+                Some(n) => words::count_oldest(*n),
+                None => words::count_all(notes),
+            })
+            .collect();
+        let selected = choices
+            .iter()
+            .position(|choice| choice.unwrap_or(notes) == count);
+        let app = cx.entity();
+        let stepped = app.clone();
+        VaultSelect::new(
+            id,
+            self.theme.clone(),
+            labels,
+            selected,
+            words::count_none(),
+            move |index, _, cx| {
+                if let Some(&choice) = choices.get(index) {
+                    app.update(cx, |this, cx| {
+                        set(this, choice);
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .on_step(move |by, cx| {
+            stepped.update(cx, |this, cx| {
+                step(this, by);
+                cx.notify();
+            })
+        })
+    }
+
+    /// The cost line: the estimate, or why today's budget does not allow the run.
+    pub(super) fn token_cost(
+        &self,
+        tokens: u64,
+        over_budget: bool,
+        none_fits: bool,
+        left: u64,
+    ) -> gpui::Div {
+        let (text, warn) = if over_budget {
+            let tokens = short_tokens(tokens);
+            (
+                words::about_tokens_over_budget(&tokens, &short_tokens(left)),
+                true,
+            )
+        } else if none_fits {
+            (words::no_budget_for_a_note(&short_tokens(left)), true)
+        } else {
+            (words::about_tokens(&short_tokens(tokens)), false)
+        };
+        self.vault_cost(text)
+            .when(warn, |el| el.text_color(hsla(self.theme.colors.warn)))
     }
 
     /// Status, error, and confirmation box for leader-assisted worker selection in both

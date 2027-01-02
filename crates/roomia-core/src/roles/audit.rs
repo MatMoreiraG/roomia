@@ -400,7 +400,7 @@ impl Audit {
             .then(|| writes::Snapshot::capture(&protection.room, &protection.workspace))
             .transpose()?;
         // The room's configuration files are journaled separately for every role so a rewrite
-        // roomia itself makes (Settings, `profile set`, quota limits) only removes blame and
+        // roomia itself makes (Settings, `room set`, quota limits) only removes blame and
         // never blames a change that was not blamed before.
         let config_writes =
             writes::Snapshot::capture_config(&protection.room, &protection.workspace)?;

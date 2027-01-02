@@ -6,11 +6,9 @@
 //! must be installed or the room refuses to start; built-in agents left out are written to
 //! routing.toml as disabled; without the list every built-in agent is in and routing skips missing
 //! ones); the room.toml tables ([`ROOM_TABLES`]) with their keys, including `[workspace] path`,
-//! `[tests]`, `[check]`, `[posture] leader`, `[limits.AGENT]` and `[vault]`; `[routing.AGENT]` keys
-//! (a registered account needs no `adapter`; its adapter and directory come from the user's account
-//! list at `roomia init`); and `leader_may_change`, naming settings that must have a value. Quota,
-//! folder trust, sandbox, commit or push permission, `[tests]`, the workspace path and
-//! `[posture] leader` are never offered to the leader though a profile may set them.
+//! `[tests]`, `[check]`, `[posture] leader`, `[limits.AGENT]` and `[vault]`; and `[routing.AGENT]`
+//! keys (a registered account needs no `adapter`; its adapter and directory come from the user's
+//! account list at `roomia init`). Older files hold `leader_may_change`; it loads and does nothing.
 //!
 //! The room keeps its own `profile` link and `[languages]` approvals and proposals. Profiles refuse
 //! an account's `config_dir` and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
@@ -20,10 +18,9 @@
 //! files stay what every reader uses; the profile file is never rewritten. [`check`] runs every
 //! reader and loads the room's profile, and the CLI adds [`Profile::missing_agents`].
 //!
-//! Part 2: [`setup`] (install questionnaire and `profile.default`), [`leader`] (leader changes to
-//! marked settings, logged to `profile-changes.jsonl`; fixed settings refused), [`custom`] (fixed
-//! differences in `profile-custom.toml`, reset, one-setting edits, `save_as`), [`fields`] (Room tab
-//! field list).
+//! Part 2: [`setup`] (install questionnaire and `profile.default`), [`leader`] (room file edits
+//! and their log, `profile-changes.jsonl`), [`custom`] (differences in `profile-custom.toml`,
+//! reset, the user's one-setting edits, `save_as`), [`fields`] (Room tab field list).
 
 pub mod custom;
 pub mod fields;
@@ -115,8 +112,8 @@ const NOT_IN_PROFILES: [(&str, &str); 3] = [
     ),
 ];
 
-/// The 'leader may change' checkbox: the settings (`room.chairs`) the leader may change.
-pub const LEADER_MAY_CHANGE: &str = "leader_may_change";
+/// A key older profiles and room.toml files may hold. Nothing reads it; they still load.
+pub(crate) const RETIRED_LEADER_MARKS: &str = "leader_may_change";
 
 const ROUTING_LIMITS: &str =
     "legacy routing limits are not part of a profile: set [limits.ACCOUNT] instead";
@@ -312,8 +309,6 @@ pub struct Profile {
     pub description: Option<String>,
     /// The agents in the room; `None` keeps every built-in agent.
     pub agents: Option<Vec<String>>,
-    /// The settings the leader may change (`room.chairs`); every other setting is fixed.
-    pub leader_may_change: Vec<String>,
     /// The room.toml tables.
     room: toml::Table,
     /// `[routing.AGENT]` tables by agent.
@@ -370,11 +365,7 @@ impl Profile {
                 ensure!(seen.insert(agent), "agents names {agent} twice");
             }
         }
-        let mut leader_may_change = field::<Vec<String>>(&mut root, LEADER_MAY_CHANGE)
-            .with_context(|| {
-                format!("{LEADER_MAY_CHANGE} must be an array of settings such as \"room.chairs\"")
-            })?
-            .unwrap_or_default();
+        root.remove(RETIRED_LEADER_MARKS);
         for (table, reason) in NOT_IN_PROFILES {
             ensure!(!root.contains_key(table), "{reason}");
         }
@@ -387,14 +378,12 @@ impl Profile {
         let mut routing: toml::Table = field(&mut root, "routing")
             .context("routing must hold one table per agent")?
             .unwrap_or_default();
-        // Older profiles give agents `tiers`; drop them and their marks so they still load.
+        // Older profiles give agents `tiers`; drop them so they still load.
         for (_, value) in &mut routing {
             if let Some(table) = value.as_table_mut() {
                 table.remove("tiers");
             }
         }
-        leader_may_change
-            .retain(|mark| !(mark.starts_with("routing.") && mark.ends_with(".tiers")));
         for (key, value) in &root {
             ensure!(
                 ROOM_TABLES.contains(&key.as_str()),
@@ -440,24 +429,14 @@ impl Profile {
         }
         // Account tables are checked by `render`, once the account's adapter is known.
         Settings::parse_at(&toml::to_string(&own)?, Path::new("/"))?;
-        leader::check_marks(&leader_may_change, &root, &routing)?;
         Ok(Self {
             name: name.into(),
             source,
             description,
             agents,
-            leader_may_change,
             room: root,
             routing,
         })
-    }
-
-    /// Whether the profile marks `setting` as one the leader may change.
-    pub fn leader_may_change(&self, setting: &str) -> bool {
-        let setting = roles::current_setting(setting);
-        self.leader_may_change
-            .iter()
-            .any(|marked| marked == setting.as_ref())
     }
 
     /// The value this profile sets for a dotted room setting (e.g. `"room.chairs"`), if set.
@@ -613,18 +592,6 @@ fn canonical_text(text: &str) -> Result<String> {
         .and_then(toml_edit::Item::as_table_like_mut)
     {
         roles::canonicalize_routing(routing);
-    }
-    if let Some(marks) = document
-        .get_mut(LEADER_MAY_CHANGE)
-        .and_then(toml_edit::Item::as_array_mut)
-    {
-        for mark in marks.iter_mut() {
-            if let Some(name) = mark.as_str()
-                && let std::borrow::Cow::Owned(name) = roles::current_setting(name)
-            {
-                roles::replace_toml_name(mark, &name);
-            }
-        }
     }
     Ok(document.to_string())
 }
@@ -948,12 +915,10 @@ weight = 3
     #[test]
     fn legacy_role_settings_in_profiles_render_with_current_names() -> Result<()> {
         let profile = parse(concat!(
-            "leader_may_change = ['roles.operator.max_time']\n",
             "[roles]\noperator = false\n",
             "[roles.senior]\nmax_time = '30m'\n",
             "[routing.codex]\nrole = 'operator'\n",
         ))?;
-        assert!(profile.leader_may_change("roles.senior.max_time"));
         assert_eq!(
             profile
                 .room_value("roles.operator")
@@ -965,6 +930,20 @@ weight = 3
         assert!(!rendered.routing.contains("operator"));
         assert!(rendered.routing.contains("role = \"senior\""));
         assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.senior);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_leader_marks_load_and_do_nothing() -> Result<()> {
+        for marks in ["['room.chairs', 'nope']", "'room.chairs'"] {
+            let profile = parse(&format!(
+                "leader_may_change = {marks}\n[room]\nchairs = 2\n"
+            ))?;
+            let rendered = profile.render(Path::new("/"), no_accounts)?;
+            assert!(!rendered.room.contains(RETIRED_LEADER_MARKS));
+        }
+        let old_room = "leader_may_change = ['room.chairs']\n[room]\nchairs = 2\n";
+        assert_eq!(RoomPolicy::parse(old_room)?.chairs, 2);
         Ok(())
     }
 
@@ -1070,39 +1049,6 @@ weekly_cap = 80
             (
                 "agents = [\"codex\"]\n[routing.codex]\nenabled = false\n",
                 "contradicts agents",
-            ),
-            (
-                "leader_may_change = [\"room.chairs\"]\n",
-                "which the profile does not set",
-            ),
-            ("leader_may_change = \"room.chairs\"\n", "must be an array"),
-            (
-                "leader_may_change = [\"merge.sandbox_tests\"]\n[merge]\nsandbox_tests = true\n",
-                "never offered",
-            ),
-            (
-                "leader_may_change = [\"roles.senior\"]\n[roles]\nsenior = true\n",
-                "user's trust choices",
-            ),
-            (
-                "leader_may_change = [\"limits.claude.weekly_cap\"]\n[limits.claude]\nweekly_cap = 50\n",
-                "quota",
-            ),
-            (
-                "leader_may_change = [\"tests.command\"]\n[tests]\ncommand = \"cargo test\"\n",
-                "never offered",
-            ),
-            (
-                "leader_may_change = [\"workspace.path\"]\n[workspace]\npath = \".\"\n",
-                "never offered",
-            ),
-            (
-                "leader_may_change = [\"posture.leader\"]\n[posture]\nleader = \"claude2\"\n",
-                "never offered",
-            ),
-            (
-                "leader_may_change = [\"room\"]\n[room]\nchairs = 2\n",
-                "is not a setting",
             ),
             ("[profile]\nname = \"x\"\n", "room.toml"),
             ("profile = \"x\"\n", "room.toml"),

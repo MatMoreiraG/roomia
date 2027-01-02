@@ -1,7 +1,9 @@
 //! The Project tab's Commits sub-tab: the paginated local history as one virtualized row per
 //! commit (agent mark, subject, unpublished marker, short SHA and age), with selection by mouse
-//! and keys and full attribution/author in the row tooltip. Git runs on background threads; the
-//! rows come from [`ProjectCommitsState`], which drops replies for requests it has since replaced.
+//! and keys and full attribution/author in the row tooltip. The list is full width until a commit
+//! is activated (click or Enter), which opens its detail beside it. Git runs on background
+//! threads; the rows come from [`ProjectCommitsState`], which drops replies for requests it has
+//! since replaced.
 
 use std::{collections::HashMap, ops::Range, path::Path, path::PathBuf};
 
@@ -33,6 +35,8 @@ use crate::{
 const PAGE_STEP: usize = 10;
 /// The next page loads once the selection is this many rows from the end.
 const LOAD_AHEAD: usize = 5;
+/// Height of a row's Revert button, which sets the height of the row.
+const ROW_BUTTON_HEIGHT: f32 = 34.;
 
 /// What one read of the repository gives: its state, and the first page of commits.
 type HeadRead = (Result<RepoState, String>, Result<CommitPage, String>);
@@ -42,6 +46,16 @@ mod labels {
 
     pub fn badge_unpushed() -> &'static str {
         t("commits.badge_unpushed", "not pushed")
+    }
+    // The row's short ages are the wiki parts screen's, under its keys.
+    pub fn age_minutes(count: i64) -> String {
+        t("wiki_parts.age_minutes", "{count}m").replace("{count}", &count.to_string())
+    }
+    pub fn age_hours(count: i64) -> String {
+        t("wiki_parts.age_hours", "{count}h").replace("{count}", &count.to_string())
+    }
+    pub fn age_days(count: i64) -> String {
+        t("wiki_parts.age_days", "{count}d").replace("{count}", &count.to_string())
     }
     pub fn badge_local() -> &'static str {
         t("commits.badge_local", "local")
@@ -228,9 +242,9 @@ impl ProjectCommits {
         }
     }
 
-    /// Loads detail for the selected commit when nothing is loaded or in flight for it yet.
+    /// Loads the open detail when nothing is loaded or in flight for it yet.
     fn ensure_detail_loaded(&mut self, cx: &mut Context<ProjectView>) {
-        if self.state.selected_sha().is_none() {
+        if !self.state.detail_open() {
             self.detail.reset();
             return;
         }
@@ -325,7 +339,8 @@ impl ProjectCommits {
     }
 
     /// Up and Down move the selection, Home and End go to the ends, Page Up and Page Down move
-    /// by a page and Escape clears the selection. Returns whether the key was taken.
+    /// by a page, Enter opens the selected commit's detail and Escape clears the selection and
+    /// closes it. Returns whether the key was taken.
     pub(super) fn key(&mut self, stroke: &Keystroke, cx: &mut Context<ProjectView>) -> bool {
         if stroke.modifiers.modified() {
             return false;
@@ -344,11 +359,12 @@ impl ProjectCommits {
             "end" => self.state.select_last(),
             "pageup" => self.state.select_page_up(PAGE_STEP),
             "pagedown" => self.state.select_page_down(PAGE_STEP),
+            "enter" => self.state.activate_selected(),
             "escape" => self.state.clear_selection(),
             _ => return false,
         };
         if changed {
-            if self.state.selected_sha().is_some() {
+            if self.state.detail_open() {
                 self.detail
                     .load_selected(self.root.as_deref(), &mut self.state, cx);
             } else {
@@ -360,8 +376,8 @@ impl ProjectCommits {
         true
     }
 
-    fn select_row(&mut self, index: usize, cx: &mut Context<ProjectView>) {
-        if self.state.select_index(index) {
+    fn activate_row(&mut self, index: usize, cx: &mut Context<ProjectView>) {
+        if self.state.activate_index(index) {
             self.detail
                 .load_selected(self.root.as_deref(), &mut self.state, cx);
         }
@@ -382,8 +398,8 @@ impl ProjectCommits {
 
     // ---- drawing ----
 
-    /// The sub-tab's list (and selected commit detail pane beside it), or the message that stands
-    /// in for it.
+    /// The sub-tab's list (and the activated commit's detail pane beside it), or the message that
+    /// stands in for it.
     pub(super) fn render_list(
         &self,
         theme: &Arc<Theme>,
@@ -507,7 +523,8 @@ impl ProjectCommits {
             .filter_map(|ix| commits.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let is_selected = selected == Some(ix);
-                let age = relative_age((now - row.author_time()).max(0));
+                let seconds = (now - row.author_time()).max(0);
+                let age = relative_age(seconds);
                 let mark = if let Some(agent) = row_agent(&row.attribution) {
                     let program = blame::program(agent);
                     agent_icon(
@@ -571,12 +588,11 @@ impl ProjectCommits {
                         .flex_none()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
-                        .child(age.clone()),
+                        .child(short_age(seconds)),
                 )
                 .child(
                     revert_button(theme, ("project-commit-revert", ix), row.sha(), cx)
-                        .h(px(s.project_row_height - s.tiny))
-                        .text_size(px(s.text_small)),
+                        .h(px(ROW_BUTTON_HEIGHT)),
                 )
                 .tooltip(wrapped_tip(
                     commit_tooltip(row, &age).into(),
@@ -586,7 +602,7 @@ impl ProjectCommits {
                 ))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.focus(window, cx);
-                    view.commits.select_row(ix, cx);
+                    view.commits.activate_row(ix, cx);
                 }))
                 .into_any_element()
             })
@@ -605,6 +621,15 @@ fn row_agent(attribution: &CommitAttribution) -> Option<&str> {
             Origin::OutsideAi { tool } if !tool.is_empty() => Some(tool.as_str()),
             _ => None,
         })
+}
+
+/// The age at the end of a row, in whole minutes, hours or days.
+fn short_age(seconds: i64) -> String {
+    match seconds {
+        ..3_600 => labels::age_minutes(seconds / 60),
+        3_600..86_400 => labels::age_hours(seconds / 3_600),
+        _ => labels::age_days(seconds / 86_400),
+    }
 }
 
 fn owner_initial(author: &str) -> String {
@@ -729,6 +754,15 @@ mod tests {
     }
 
     #[test]
+    fn short_age_changes_unit_at_the_hour_and_the_day() {
+        assert_eq!(short_age(59), "0m");
+        assert_eq!(short_age(3_599), "59m");
+        assert_eq!(short_age(3_600), "1h");
+        assert_eq!(short_age(86_399), "23h");
+        assert_eq!(short_age(86_400), "1d");
+    }
+
+    #[test]
     fn commit_tooltip_surfaces_original_subject_only_when_resolved() {
         let verified_facts = JobFacts {
             id: "ab12c".into(),
@@ -773,6 +807,8 @@ mod tests {
             },
             Some(&verified_facts),
         );
+        // The row shows the provider mark of the job's agent.
+        assert_eq!(row_agent(&resolved.attribution), Some("claude2"));
         assert_eq!(
             commit_tooltip(&resolved, "5 minutes ago"),
             "Fix the parser.\nRoomia chair job ab12c\nclaude2 · ab12c · Roomia · 1234567 · 5 minutes ago"
@@ -807,6 +843,8 @@ mod tests {
             },
             Some(&missing_facts),
         );
+        // An unknown agent keeps the letter.
+        assert_eq!(row_agent(&unknown.attribution), None);
         assert_eq!(
             commit_tooltip(&unknown, "5 minutes ago"),
             "Roomia chair job xy98z\njob xy98z · Roomia · 1234567 · 5 minutes ago"

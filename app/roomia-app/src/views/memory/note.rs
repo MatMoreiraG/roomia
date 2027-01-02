@@ -53,7 +53,7 @@ impl RoomiaApp {
             .then(|| staleness_mark(selected.state, !loaded.note.paths().is_empty()))
             .flatten();
         let show_unverified = is_unverified(selected);
-        let mut actions = div().flex().flex_wrap().gap(px(s.small)).when(!page, |el| {
+        let mut actions = div().flex().flex_wrap().gap(px(8.)).when(!page, |el| {
             el.children(
                 [NoteAction::MarkWrong, NoteAction::MarkOutdated]
                     .into_iter()
@@ -84,27 +84,40 @@ impl RoomiaApp {
                 )),
             );
         }
+        actions = actions.child(
+            button(
+                &theme,
+                "memory-show-graph",
+                roomia_i18n::t("memory.show_graph", "Show in graph"),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.memory.set_view(MemoryView::Graph);
+                this.memory.graph.focus_on_entry = this.memory.selected_path().map(str::to_owned);
+                cx.notify();
+            })),
+        );
+        let title = note_title(selected);
         let mut reader_theme = (*theme).clone();
         reader_theme.colors.accent_2 = c.blue;
         reader_theme.colors.text = c.muted;
-        let mut body = linked_body(
-            &loaded.blocks,
+        let body = linked_body(
+            &loaded.blocks[repeated_title_blocks(&loaded.blocks, &title)..],
             &Reader {
                 links,
                 notes: self.memory.notes(),
                 theme: &reader_theme,
                 mono: &self.fonts.mono,
+                ui: &self.fonts.ui,
                 code_links: page && self.tabs().contains(&super::Tab::Project),
             },
             cx,
         );
         let size = s.text + 2.;
         let fonts = cx.text_system();
-        let ch = fonts.layout_width(fonts.resolve_font(&self.fonts.ui), px(size), '0');
-        if let Some(article) = body.downcast_mut::<gpui::Div>() {
-            article.text_style().line_height = Some(px(size * 1.8).into());
-        }
+        let ch = fonts.layout_width(fonts.resolve_font(&self.fonts.read), px(size), '0');
         let body = div()
+            .font(self.fonts.read.clone())
             .flex_none()
             .w_full()
             .min_w_0()
@@ -120,14 +133,18 @@ impl RoomiaApp {
                 .into_any_element()
         } else {
             div()
+                .flex_none()
+                .min_w_0()
                 .flex()
-                .flex_wrap()
+                .flex_col()
+                .items_start()
                 .children(backlinks.iter().filter_map(|&index| {
                     self.memory.notes().get(index).map(|backlink| {
                         let path = backlink.path.clone();
                         div()
                             .id(SharedString::from(format!("backlink-{path}")))
                             .flex_none()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -138,7 +155,7 @@ impl RoomiaApp {
                             .map(|el| pressable(el, &theme, theme.radii.button))
                             .text_color(hsla(c.blue))
                             .child(icon(Icon::Memory, 15., c.blue))
-                            .child(note_title(backlink))
+                            .child(div().min_w_0().child(note_title(backlink)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.open_link(&path);
                                 this.memory_input = super::MemoryInput::None;
@@ -163,7 +180,7 @@ impl RoomiaApp {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(s.pad_small))
+                    .gap(px(8.))
                     .when(can_back, |el| {
                         el.child(
                             button(&theme, "memory-back", words::back(), false).on_click(
@@ -177,26 +194,16 @@ impl RoomiaApp {
                     })
                     .flex_wrap()
                     .child(icon(Icon::Folder, 16., c.text))
-                    .child(div().flex_1().min_w_0().text_size(px(14.)).child(format!(
-                        "{} / {}",
-                        selected.path.rsplit_once('/').map_or("", |(dir, _)| dir),
-                        words::view_notes()
-                    )))
-                    .child(actions)
+                    // A floor, so the actions wrap below the path instead of crushing it.
                     .child(
-                        button(
-                            &theme,
-                            "memory-show-graph",
-                            roomia_i18n::t("memory.show_graph", "Show in graph"),
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.memory.set_view(MemoryView::Graph);
-                            this.memory.graph.focus_on_entry =
-                                this.memory.selected_path().map(str::to_owned);
-                            cx.notify();
-                        })),
-                    ),
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .child(breadcrumb(&selected.path, words::view_notes())),
+                    )
+                    .child(actions),
             )
             .when_some(self.memory.error.as_ref(), |el, error| {
                 el.child(
@@ -211,61 +218,24 @@ impl RoomiaApp {
                 self.memory_comment_view(&selected.path, cx),
                 |el, comment| el.child(comment),
             )
-            .when(
-                status.is_some() || mark.is_some() || show_unverified,
-                |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(s.small))
-                            .when_some(status, |row, status| {
-                                let (text, background) = if is_proposed(selected) {
-                                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
-                                } else {
-                                    (c.muted, c.raised)
-                                };
-                                row.child(pill(&theme, status.to_owned(), text, background))
-                            })
-                            .when_some(mark, |row, mark| {
-                                let color = mark.color(&theme);
-                                row.child(pill(
-                                    &theme,
-                                    mark.text(),
-                                    color,
-                                    color.alpha(theme.opacity.pill_soft),
-                                ))
-                            })
-                            .when(show_unverified, |el| {
-                                el.child(pill(
-                                    &theme,
-                                    words::unverified(),
-                                    c.warn,
-                                    c.warn.alpha(theme.opacity.pill_soft),
-                                ))
-                            }),
-                    )
-                },
-            )
             .child(
                 div()
                     .flex_none()
                     .mt(px(20.))
                     .mb(px(8.))
                     .text_size(px(24.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(note_title(selected)),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(title),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .min_w_0()
-                    .text_size(px(s.text - 1.0))
-                    .whitespace_normal()
-                    .text_color(hsla(c.muted))
-                    .child(note_metadata(selected)),
-            )
+            .child(NoteDetails {
+                theme: theme.clone(),
+                path: selected.path.clone(),
+                status: status.map(|status| (status.to_owned(), is_proposed(selected))),
+                mark,
+                unverified: show_unverified,
+                metadata: note_metadata(selected),
+            })
             .child(body)
             .when_some(self.memory_affects_section(selected, cx), |el, section| {
                 el.child(section)
@@ -276,7 +246,8 @@ impl RoomiaApp {
                     .mt(px(24.))
                     .mb(px(10.))
                     .text_size(px(15.))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
                     .child(words::linked_from()),
             )
             .child(linked_from);
@@ -524,6 +495,130 @@ impl RoomiaApp {
     }
 }
 
+/// The note's warnings, and behind "Details" its metadata and provenance.
+#[derive(gpui::IntoElement)]
+struct NoteDetails {
+    theme: Arc<crate::theme::Theme>,
+    path: String,
+    /// The note's `status` field, and whether it is a proposal.
+    status: Option<(String, bool)>,
+    mark: Option<StalenessMark>,
+    unverified: bool,
+    metadata: String,
+}
+
+impl gpui::RenderOnce for NoteDetails {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let key = SharedString::from(format!("memory-details-{}", self.path));
+        let state = window.use_keyed_state(key, cx, |_, _| false);
+        let open = *state.read(cx);
+        let theme = self.theme;
+        let c = &theme.colors;
+        let mark_pill = |mark: StalenessMark| {
+            let color = mark.color(&theme);
+            pill(
+                &theme,
+                mark.text(),
+                color,
+                color.alpha(theme.opacity.pill_soft),
+            )
+        };
+        let toggle = pressable(
+            div()
+                .id("memory-note-details")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(theme.radii.button))
+                .text_size(px(12.))
+                .text_color(hsla(c.muted)),
+            &theme,
+            theme.radii.button,
+        )
+        .child(crate::views::widgets::disclosure(&theme, open))
+        .child(roomia_i18n::t("memory.note_details", "Details"))
+        .on_click(move |_, _, cx| {
+            state.update(cx, |value, cx| {
+                *value = !open;
+                cx.notify();
+            });
+        });
+        let warnings = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme.sizes.small))
+            .when_some(self.status, |row, (status, proposed)| {
+                let (text, background) = if proposed {
+                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                } else {
+                    (c.muted, c.raised)
+                };
+                row.child(pill(&theme, status, text, background))
+            })
+            .when_some(self.mark.filter(|mark| mark.actionable()), |row, mark| {
+                row.child(mark_pill(mark))
+            })
+            .when(self.unverified, |row| {
+                row.child(pill(
+                    &theme,
+                    words::unverified(),
+                    c.warn,
+                    c.warn.alpha(theme.opacity.pill_soft),
+                ))
+            })
+            .child(toggle);
+        div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(theme.sizes.small))
+            .child(warnings)
+            .when(open, |el| {
+                el.when_some(self.mark.filter(|mark| !mark.actionable()), |el, mark| {
+                    el.child(mark_pill(mark))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .text_color(hsla(c.muted))
+                        .child(self.metadata),
+                )
+            })
+    }
+}
+
+/// The folder of the note at `path`, then the view's name.
+fn breadcrumb(path: &str, view: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir} / {view}"),
+        None => view.to_owned(),
+    }
+}
+
+/// How many leading blocks only say the title again: a first level-1 heading with its text.
+fn repeated_title_blocks(blocks: &[Block], title: &str) -> usize {
+    let Some(Block::Heading { level: 1, spans }) = blocks.first() else {
+        return 0;
+    };
+    let heading: String = spans
+        .iter()
+        .map(|span| match span {
+            Span::Text(text) | Span::Code(text) => text.as_str(),
+            Span::Wikilink { label, .. } => label.as_str(),
+        })
+        .collect();
+    usize::from(heading.trim() == title.trim())
+}
+
 fn note_metadata(note: &MemoryNote) -> String {
     let mut fields = Vec::new();
     for field in ["type", "writer", "created", "checked"] {
@@ -570,6 +665,11 @@ enum StalenessMark {
 }
 
 impl StalenessMark {
+    /// Whether the reader has something to fix, so the mark stays in sight.
+    fn actionable(self) -> bool {
+        matches!(self, Self::MaybeOutdated | Self::AnchorLost)
+    }
+
     fn text(self) -> &'static str {
         match self {
             Self::MaybeOutdated => Staleness::MaybeOutdated.label(),
@@ -604,7 +704,31 @@ fn staleness_mark(state: Staleness, has_paths: bool) -> Option<StalenessMark> {
 
 #[cfg(test)]
 mod staleness_mark_tests {
-    use super::{Staleness, StalenessMark, staleness_mark};
+    use super::{Staleness, StalenessMark, breadcrumb, repeated_title_blocks, staleness_mark};
+
+    #[test]
+    fn only_marks_that_need_a_fix_stay_in_sight() {
+        assert!(StalenessMark::MaybeOutdated.actionable());
+        assert!(StalenessMark::AnchorLost.actionable());
+        assert!(!StalenessMark::Unknown.actionable());
+        assert!(!StalenessMark::NotTiedToCode.actionable());
+    }
+
+    #[test]
+    fn a_root_note_has_no_leading_slash() {
+        assert_eq!(breadcrumb("Start.md", "Notes"), "Notes");
+        assert_eq!(breadcrumb("a/b/c.md", "Notes"), "a/b / Notes");
+    }
+
+    #[test]
+    fn only_a_first_heading_that_repeats_the_title_is_skipped() {
+        let parse = crate::state::note_blocks::parse;
+        assert_eq!(repeated_title_blocks(&parse("# Title\n\nText"), "Title"), 1);
+        assert_eq!(repeated_title_blocks(&parse("# Other\n\nText"), "Title"), 0);
+        assert_eq!(repeated_title_blocks(&parse("## Title"), "Title"), 0);
+        assert_eq!(repeated_title_blocks(&parse("Title"), "Title"), 0);
+        assert_eq!(repeated_title_blocks(&[], "Title"), 0);
+    }
 
     #[test]
     fn anchor_lost_and_unknown_are_marked_with_their_reason() {

@@ -1,8 +1,8 @@
 //! Planning: the persisted record of a room's meetings, one JSON file each under
 //! `<room>/meetings/`.
 //!
-//! This module only keeps the record and checks its state changes; it runs no agent and
-//! dispatches nothing. The fields of [`Meeting`] are private so every change goes through a
+//! The meeting runs no agent. [`edits::answer`] hands approved work to the merge runner.
+//! The fields of [`Meeting`] are private so every change goes through a
 //! checked method, applied and saved with [`Meeting::update`].
 //!
 //! ```text
@@ -147,7 +147,7 @@ pub struct Turn {
     /// The job that produced the turn.
     #[serde(default)]
     pub job: Option<String>,
-    /// Set when the job edited files: they stay out of the merge queue until approved.
+    /// Summary of the edits of this turn. A separate edit job is on its [`edits::EditRequest`].
     #[serde(default)]
     pub changes: Option<Approval>,
 }
@@ -193,6 +193,9 @@ pub struct Meeting {
     status: Status,
     setup: Setup,
     round: u32,
+    /// Messages each guest may post in the meeting, as the leader set it; `None` is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replies: Option<u32>,
     /// Concluded before the last round was over.
     incomplete: bool,
     running_since: Option<DateTime<Utc>>,
@@ -201,6 +204,8 @@ pub struct Meeting {
     events: Vec<events::Event>,
     event_sequence: u64,
     turns: Vec<Turn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<edits::EditRequest>,
     minutes: String,
     plan: Option<ProposedPlan>,
     plan_version: u32,
@@ -221,6 +226,7 @@ impl Meeting {
             status: Status::Draft,
             setup: Setup::default(),
             round: 0,
+            replies: None,
             incomplete: false,
             running_since: None,
             ran_seconds: 0,
@@ -228,6 +234,7 @@ impl Meeting {
             events: Vec::new(),
             event_sequence: 0,
             turns: Vec::new(),
+            edits: Vec::new(),
             minutes: String::new(),
             plan: None,
             plan_version: 0,
@@ -434,8 +441,9 @@ impl Meeting {
         Ok(n)
     }
 
-    /// Answer a guest's pending edits, in any status so an archive strands none.
-    pub fn answer_changes(&mut self, actor: Actor, turn: u32, approve: bool) -> Result<()> {
+    /// Update the turn only through [`edits::answer`] or [`edits::recover`]. Even archived
+    /// meetings can have outstanding reviews.
+    fn answer_changes(&mut self, actor: Actor, turn: u32, approve: bool) -> Result<()> {
         ensure!(actor == Actor::Person, "only the person answers changes");
         let changes = self
             .turns
@@ -448,6 +456,35 @@ impl Meeting {
             None => bail!("turn {turn} has no changes"),
         }
         Ok(())
+    }
+
+    /// Newest usage first, including replies with requests alone. Older records
+    /// may only have a job on the spoken turn. A resume starts fresh conversations.
+    pub fn guest_jobs(&self) -> impl Iterator<Item = (u8, &str)> {
+        let since = self.running_since;
+        let usage = self
+            .events
+            .iter()
+            .rev()
+            .filter_map(move |event| match &event.kind {
+                events::EventKind::Usage {
+                    speaker: Speaker::Guest(seat),
+                    job: Some(job),
+                    ..
+                } if since.is_none_or(|start| event.at >= start) => Some((*seat, job.as_str())),
+                _ => None,
+            });
+        usage.chain(
+            self.turns
+                .iter()
+                .rev()
+                .filter_map(move |turn| match turn.speaker {
+                    Speaker::Guest(seat) if since.is_none_or(|start| turn.at >= start) => {
+                        Some((seat, turn.job.as_deref()?))
+                    }
+                    _ => None,
+                }),
+        )
     }
 
     /// End the discussion, by the leader or the person. This approves nothing.
@@ -506,6 +543,7 @@ impl Meeting {
             "the plan is already approved"
         );
         ensure!(!decision.trim().is_empty(), "the plan has no decision");
+        self.check_steps(&steps)?;
         let generated = self.has_generated_minutes();
         self.plan_version = self
             .plan_version

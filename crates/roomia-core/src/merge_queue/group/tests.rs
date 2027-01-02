@@ -98,7 +98,7 @@ impl Pair {
     }
 
     fn recover(&self, fx: &Fixture) -> Result<()> {
-        batch::recover(&self.queue, &self.turn()?, &fx.room)
+        batch::recover(&self.queue, &self.turn()?, &fx.room).map(drop)
     }
 
     fn assert_back_in_the_queue(&self) -> Result<()> {
@@ -192,22 +192,32 @@ fn a_batch_that_did_not_land_goes_back_and_each_job_lands_alone() -> Result<()> 
     Ok(())
 }
 
+/// #413: the block of an earlier run stays on the record of a job that was queued again, and
+/// must not turn the queue's landing into a hand landing.
 #[test]
 fn a_refresh_after_a_batch_landed_leaves_interrupted_members_for_recovery() -> Result<()> {
-    let fx = Fixture::new()?;
-    let pair = Pair::new(&fx)?;
-    let jobs = Jobs::new(&fx.room);
-    for (id, head) in BATCHED.iter().zip(&pair.heads) {
-        jobs.record_merge(id, json!({"state": "blocked", "head": head}))?;
-        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+    for stage in [batch::Stage::Landing, batch::Stage::Landed] {
+        let fx = Fixture::new()?;
+        let pair = Pair::new(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        for (id, head) in BATCHED.iter().zip(&pair.heads) {
+            let reason = "the merge queue process died again while handling this job; not retried";
+            jobs.record_merge(
+                id,
+                json!({"state": "blocked", "reason": reason, "head": head}),
+            )?;
+            assert_eq!(jobs.status(Some(id))?["status"], "blocked");
+        }
+        pair.stop_at(&fx, stage, true)?;
+        assert!(snapshot(&fx.room)?.landed_outside.is_empty(), "{stage:?}");
+        for id in BATCHED {
+            assert_eq!(jobs.status(Some(id))?["status"], "blocked", "{stage:?}");
+        }
+        pair.recover(&fx)?;
+        pair.assert_landed_and_done(&fx)?;
+        assert!(snapshot(&fx.room)?.landed_outside.is_empty(), "{stage:?}");
     }
-    pair.stop_at(&fx, batch::Stage::Landing, true)?;
-    assert!(snapshot(&fx.room)?.landed_outside.is_empty());
-    for id in BATCHED {
-        assert_eq!(jobs.status(Some(id))?["status"], "blocked");
-    }
-    pair.recover(&fx)?;
-    pair.assert_landed_and_done(&fx)
+    Ok(())
 }
 
 #[test]
@@ -434,6 +444,16 @@ fn a_batch_is_refused_beside_another_or_with_one_job_or_a_foreign_candidate() ->
 /// also ends the job, as a call does. Exit code 0 means accepted, else see [`code_of`].
 #[cfg(unix)]
 fn fork_job(fx: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
+    fork_job_with(fx, id, pending, &|pending| Ok(fx.process(id, pending)))
+}
+
+#[cfg(unix)]
+fn fork_job_with(
+    fx: &Fixture,
+    id: &str,
+    pending: PendingMerge,
+    merge: &dyn Fn(PendingMerge) -> Result<MergeOutcome>,
+) -> Result<Pid> {
     // SAFETY: the child never returns into the test harness; it leaves with `_exit`.
     match unsafe { fork() }? {
         ForkResult::Child => {
@@ -449,7 +469,7 @@ fn fork_job(fx: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
                         "started": Utc::now(), "pid": pid, "birth": jobs::process_birth(pid),
                     }))?,
                 )?;
-                let outcome = fx.process(id, pending);
+                let outcome = merge(pending)?;
                 let state = outcome.state;
                 Jobs::new(&fx.room).finish_merge(id, state.landed(), outcome.reason)?;
                 Ok(code_of(state))
@@ -634,7 +654,8 @@ fn a_batch_that_fails_its_tests_is_tried_again_one_job_at_a_time() -> Result<()>
 
 /// Sets a `cargo test` that adds the files of the commit it tests, as one line, to the
 /// returned file, then runs the shell lines `check`. There `broken FILE` ends the run with a
-/// compile error in that file.
+/// compile error in that file. It has no cargo-nextest: the question for its version fails and is
+/// not a run.
 fn fake_cargo(fx: &Fixture, check: &str) -> Result<PathBuf> {
     let runs = fx.dir.join("runs");
     let bin = fx.dir.join("bin");
@@ -643,7 +664,8 @@ fn fake_cargo(fx: &Fixture, check: &str) -> Result<PathBuf> {
     fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\necho * >> '{}'\nbroken() {{\nprintf '%s\\n' \
+            "#!/bin/sh\n[ \"$*\" = 'nextest --version' ] && exit 101\n\
+                 echo * >> '{}'\nbroken() {{\nprintf '%s\\n' \
                  'error[E0425]: cannot find value `x` in this scope' \" --> $1:1:1\" \
                  'error: could not compile `calc` (lib) due to 1 previous error'\nexit 101\n}}\n\
                  {check}\nexit 0\n",
@@ -841,6 +863,291 @@ fn a_job_that_does_not_fit_ends_the_batch_and_is_not_passed_over() -> Result<()>
 }
 
 #[test]
+fn a_named_culprit_goes_to_repair_before_its_solo_gate() -> Result<()> {
+    for reply in ["fixed", "unchanged", "declined"] {
+        let wrong = reply != "fixed";
+        let fx = Fixture::new()?;
+        let count = fx.dir.join("count");
+        let checks = if wrong {
+            format!(
+                r#"n=0; if [ -e '{count}' ]; then read n < '{count}'; fi;
+                echo "$((n + 1))" > '{count}'; [ "$n" -ge 2 ] || broken bad"#,
+                count = count.display()
+            )
+        } else {
+            r#"[ ! -e bad ] || { read text < bad; [ "$text" = fixed ] || broken bad; }"#.into()
+        };
+        let runs = fake_cargo(&fx, &checks)?;
+        let config = fx.room.path().join("room.toml");
+        let text = fs::read_to_string(&config)?;
+        fs::write(&config, format!("{text}\n[check]\nenabled = true\n"))?;
+        fx.batch_on()?;
+        let queue = fx.queue()?;
+        let turn = queue.try_turn()?.context("the turn is taken")?;
+        let culprit = usize::from(wrong);
+        let mut files = vec!["one", "two"];
+        files.insert(culprit, "bad");
+        let mut children = Vec::new();
+        let mut original = String::new();
+        let called = fx.dir.join("repair-prompt");
+        for (index, (id, file)) in QUEUED.into_iter().zip(files).enumerate() {
+            let pending = fx.pending(id, file, "original\n")?;
+            if index == culprit {
+                original.clone_from(&pending.head);
+            }
+            children.push(fork_job_with(&fx, id, pending, &|pending| {
+                let settled = settle(&fx, id, pending, None, &|room, id, prompt| {
+                    assert_eq!(id, QUEUED[culprit]);
+                    assert!(!called.exists());
+                    assert!(prompt.contains("cannot find value"), "{prompt}");
+                    assert!(prompt.contains("bad:1:1"), "{prompt}");
+                    assert!(prompt.contains("merge batch with jobs"), "{prompt}");
+                    assert!(entry_of(&queue, id).is_none());
+                    assert_eq!(
+                        fs::read_to_string(&runs)?
+                            .lines()
+                            .filter(|line| line.contains("bad"))
+                            .count(),
+                        2,
+                        "no solo gate yet"
+                    );
+                    fs::write(&called, prompt)?;
+                    let text = match reply {
+                        "fixed" => {
+                            commit(&Worktree::load(room, id)?.path, "bad", "fixed\n")?;
+                            "Fixed."
+                        }
+                        "declined" => {
+                            commit(&Worktree::load(room, id)?.path, "bad", "unneeded edit\n")?;
+                            "No fix needed."
+                        }
+                        _ => "The batch failure comes from another change.",
+                    };
+                    adapter::turn(Some("session"), Some(text), adapter::Usage::default())
+                })?;
+                Ok(settled.outcome)
+            })?);
+            wait_until("the queue entry", || entry_of(&queue, id).is_some())?;
+        }
+        drop(turn);
+        for child in children {
+            assert_eq!(exit_code(child)?, 0);
+        }
+        assert!(called.exists());
+        assert_eq!(
+            fs::read_to_string(&runs)?,
+            "bad one seed two\nbad one seed two\none seed two\nbad one seed two\n"
+        );
+        let mut rest = QUEUED[..3].to_vec();
+        let id = rest.remove(culprit);
+        assert_eq!(merge_of(&fx, rest[0])["batch"], json!([rest[1]]));
+        let result = merge_of(&fx, id);
+        assert_eq!(result["tested"], fx.head()?);
+        assert_eq!(result["head"] == original.as_str(), wrong);
+        assert_eq!(
+            fs::read_to_string(fx.project.join("bad"))?,
+            if wrong { "original\n" } else { "fixed\n" }
+        );
+        let log = fx.log(id)?;
+        assert!(log.contains("Leaving the queue for repair"), "{log}");
+        if reply == "unchanged" {
+            assert!(log.contains("The agent made no changes"), "{log}");
+        } else if reply == "declined" {
+            assert!(
+                log.contains("The agent said no fix was needed. Its edits are saved"),
+                "{log}"
+            );
+            let saved = git(
+                &fx.project,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/roomia/dropped/",
+                ],
+            )?;
+            assert_eq!(
+                git(&fx.project, &["show", &format!("{saved}:bad")])?,
+                "unneeded edit"
+            );
+        }
+        assert_queue_is_clean(&fx)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_split_releases_its_live_owner_and_recovery_finishes_the_blocked_job() -> Result<()> {
+    let fx = Fixture::new()?;
+    let config = fx.room.path().join("room.toml");
+    let runs = fake_cargo(
+        &fx,
+        &format!(
+            "if [ -e {bad} ]; then echo '[' > '{path}'; broken {bad}; fi",
+            bad = BATCHED[1],
+            path = config.display()
+        ),
+    )?;
+    fx.batch_on()?;
+    let settings = format!(
+        "{}\n[check]\nenabled = true\n",
+        fs::read_to_string(&config)?
+    );
+    fs::write(&config, &settings)?;
+    let queue = fx.queue()?;
+    let turn = queue.try_turn()?.context("the turn is taken")?;
+    let id = BATCHED[0];
+    let pending = fx.pending(id, "good", "original\n")?;
+    let head = pending.head.clone();
+    let child = fork_job_with(&fx, id, pending, &|pending| {
+        let outcome = fx.process(id, pending);
+        let kept = entry_of(&queue, id).context("missing retained entry")?;
+        assert!(
+            !kept.holder_alive(fx.room.path()),
+            "the owner is still running"
+        );
+        Ok(outcome)
+    })?;
+    wait_until("the owner's entry", || entry_of(&queue, id).is_some())?;
+    let follower = Pair::of(&fx, &BATCHED[1..])?;
+    queue.rewrite(&follower.entries[0], |entry| {
+        entry.pid = process::id();
+        entry.birth = jobs::process_birth(entry.pid);
+        true
+    })?;
+    drop(turn);
+    assert_eq!(exit_code(child)?, code_of(MergeState::Blocked));
+    fs::write(&config, settings)?;
+    let jobs = Jobs::new(&fx.room);
+    assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
+    assert_eq!(fx.head()?, fx.base);
+
+    follower.recover(&fx)?;
+    assert!(jobs.batch_repair(BATCHED[1]).is_some());
+    let path = queue.first()?.context("missing survivor")?.0;
+    let entry = read_entry(&path)?.context("missing entry")?;
+    assert!(entry.must_test);
+    recover(&queue, &follower.turn()?, &path, entry, fx.room.path())?;
+    let done = jobs.finished_landing(id).context("job stayed blocked")?;
+    assert!(done.recovered);
+    assert_eq!(done.tested, Some(head));
+    assert_eq!(fs::read_to_string(runs)?.lines().last(), Some("good seed"));
+    assert_queue_is_clean(&fx)
+}
+
+#[test]
+fn a_waiter_restarts_the_dead_culprits_repair_in_the_other_room() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = count_runs(&fx)?;
+    let pair = Pair::new(&fx)?;
+    let culprit = BATCHED[1];
+    {
+        let turn = pair.turn()?;
+        let mut running = pair.batch(&fx, &turn)?;
+        running.start_tests(&pair.candidate)?;
+        running.save_split(
+            1,
+            "at r3abc:1:1".into(),
+            CheckRun::Failed {
+                digest: "compile error".into(),
+            },
+        )?;
+    }
+    // Stop the launch at the log open so the test never starts a real job runner.
+    let jobs = Jobs::new(&fx.room);
+    fs::create_dir(jobs.path(culprit, "log")?)?;
+    let other = Room::init_with_workspace(fx.dir.join("other-room"), Some(&fx.project))?;
+    let mut entry = fx.dead_entry("waiting", EntryState::Queued, &fx.base, 0);
+    entry.room = EntryRoom::for_room(&other)?;
+    let mine = pair.queue.append(&other, &entry)?;
+    let cancel = Cancel {
+        room: other.path(),
+        id: &entry.id,
+        own: true,
+    };
+    let waited = wait_turn(
+        &pair.queue,
+        &other,
+        &mine,
+        &entry.head,
+        &Jobs::new(&other),
+        &cancel,
+    )?;
+    assert!(matches!(waited, Waited::Turn(_)));
+    assert!(jobs.batch_repair(culprit).is_some());
+    assert!(fx.log(culprit)?.contains("could not restart the repair"));
+    assert!(!fx.landed(&pair.heads[1])?);
+    assert_eq!(fs::read_to_string(runs)?, "run\n");
+    Ok(())
+}
+
+#[test]
+fn recovery_finishes_a_saved_repair_split_and_keeps_the_other_jobs_together() -> Result<()> {
+    for phase in ["planned", "saved", "removed"] {
+        let fx = Fixture::new()?;
+        let runs = count_runs(&fx)?;
+        fx.batch_on()?;
+        let three = Pair::of(&fx, &QUEUED[..3])?;
+        let jobs = Jobs::new(&fx.room);
+        let culprit = QUEUED[1];
+        let failed = CheckRun::Failed {
+            digest: "compile error at r3abc:1:1".into(),
+        };
+        {
+            let turn = three.turn()?;
+            let mut running = three.batch(&fx, &turn)?;
+            running.start_tests(&three.candidate)?;
+            running.save_split(1, "the compile error at r3abc:1:1".into(), failed.clone())?;
+        }
+        if phase != "planned" {
+            // Replay after the repair and the other entries were saved, but before the batch
+            // journal was removed. The old culprit entry may have survived too.
+            let journal = fs::read(batch::path(&three.queue))?;
+            let entry = fs::read(&three.entries[1])?;
+            three.recover(&fx)?;
+            fs::write(batch::path(&three.queue), journal)?;
+            if phase == "saved" {
+                fs::write(&three.entries[1], entry)?;
+            }
+        }
+        // The original owner could report a blocked merge before the split was replayed.
+        if phase == "saved" {
+            jobs.finish_merge(QUEUED[0], false, Some("could not finish the split".into()))?;
+        }
+        three.recover(&fx)?;
+        assert!(!three.entries[1].exists());
+        assert!(!batch::path(&three.queue).exists());
+        assert_eq!(
+            jobs.batch_repair(culprit).context("missing repair")?.run,
+            failed
+        );
+        assert_eq!(fx.head()?, fx.base);
+        {
+            let turn = three.turn()?;
+            recover(
+                &three.queue,
+                &turn,
+                &three.entries[0],
+                read_entry(&three.entries[0])?.context("missing survivor")?,
+                fx.room.path(),
+            )?;
+        }
+        assert_eq!(
+            fs::read_to_string(&runs)?,
+            "run
+"
+        );
+        assert_eq!(merge_of(&fx, QUEUED[0])["batch"], json!([QUEUED[2]]));
+        assert!(
+            jobs.finished_landing(QUEUED[0])
+                .is_some_and(|done| done.recovered)
+        );
+        assert!(fx.landed(&three.heads[0])? && fx.landed(&three.heads[2])?);
+        assert!(!fx.landed(&three.heads[1])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
     // The owner died after it took a job out of the batch, or while it did.
     for interrupted in [false, true] {
@@ -853,7 +1160,7 @@ fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
             running.start_tests(&three.candidate)?;
             let record = fs::read(batch::path(&three.queue))?;
             let last = fs::read(&three.entries[2])?;
-            running.split(Some((0, "the failing test x".into())))?;
+            running.split(Some((0, "the failing test x".into())), None)?;
             if interrupted {
                 fs::write(batch::path(&three.queue), record)?;
                 fs::write(&three.entries[2], last)?;
@@ -887,6 +1194,117 @@ fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
         three.assert_landed_and_done(&fx)?;
     }
     Ok(())
+}
+
+/// The room lands documentation without tests, but not a job from a batch that failed.
+#[test]
+fn a_documentation_job_from_a_failed_batch_is_tested_before_it_lands() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = fx.dir.join("runs");
+    fx.config(&format!(
+        "[merge]\nsandbox_tests = false\nretry_failed_test = false\nskip_docs_tests = true\n\
+             [tests]\ncommand = 'echo * >> {}; test ! -e bad'\n",
+        runs.display()
+    ))?;
+
+    let (heads, children) = queue_two(&fx, [("bad", "1\n"), ("note.md", "2\n")])?;
+
+    assert_eq!(exit_code(children[0])?, code_of(MergeState::TestsFailed));
+    assert_eq!(exit_code(children[1])?, 0, "accepted, not unverified");
+    assert_eq!(
+        fs::read_to_string(&runs)?,
+        "bad note.md seed\nbad seed\nnote.md seed\n"
+    );
+    assert_eq!(fx.head()?, heads[1]);
+    assert_queue_is_clean(&fx)
+}
+
+#[test]
+fn every_job_put_back_from_a_failed_batch_must_be_tested() -> Result<()> {
+    let must_test = |three: &Pair| -> Result<Vec<bool>> {
+        three
+            .entries
+            .iter()
+            .map(|path| Ok(read_entry(path)?.context("the entry")?.must_test))
+            .collect()
+    };
+    for culprit in [None, Some((0, "the failing test x".to_owned()))] {
+        let fx = Fixture::new()?;
+        let three = Pair::of(&fx, &QUEUED[..3])?;
+        let turn = three.turn()?;
+        let mut running = three.batch(&fx, &turn)?;
+        running.start_tests(&three.candidate)?;
+        running.split(culprit, None)?;
+        assert_eq!(must_test(&three)?, [true; 3]);
+    }
+
+    // The owner died before it put the first job back.
+    let fx = Fixture::new()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    {
+        let turn = three.turn()?;
+        let mut running = three.batch(&fx, &turn)?;
+        running.start_tests(&three.candidate)?;
+        running.save_failure()?;
+    }
+    assert_eq!(must_test(&three)?, [false; 3]);
+    three.recover(&fx)?;
+    three.assert_back_in_the_queue()?;
+    assert_eq!(must_test(&three)?, [true; 3]);
+
+    // A batch that ended for another reason asks for nothing.
+    let fx = Fixture::new()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    three.stop_at(&fx, batch::Stage::Testing, false)?;
+    three.recover(&fx)?;
+    assert_eq!(must_test(&three)?, [false; 3]);
+    Ok(())
+}
+
+#[test]
+fn the_dead_jobs_of_one_part_of_a_failed_batch_are_tested_together() -> Result<()> {
+    let fx = Fixture::new()?;
+    let runs = count_runs(&fx)?;
+    fx.batch_on()?;
+    let three = Pair::of(&fx, &QUEUED[..3])?;
+    let turn = three.turn()?;
+    let mut running = three.batch(&fx, &turn)?;
+    running.start_tests(&three.candidate)?;
+    running.split(Some((0, "the failing test x".into())), None)?;
+
+    let first = three.queue.line()?.remove(0);
+    assert_eq!(first, three.entries[1]);
+    let entry = read_entry(&first)?.context("the entry")?;
+    recover(&three.queue, &turn, &first, entry, fx.room.path())?;
+
+    assert_eq!(fs::read_to_string(&runs)?, "run\n", "one run for both");
+    assert_eq!(merge_of(&fx, QUEUED[1])["batch"], json!([QUEUED[2]]));
+    assert!(fx.landed(&three.heads[1])? && fx.landed(&three.heads[2])?);
+    // The named job is by itself and still waits.
+    assert!(!fx.landed(&three.heads[0])?);
+    assert_eq!(three.queue.entries()?, three.entries[..1]);
+    Ok(())
+}
+
+/// The room of a landed member cannot be opened, so nobody could be told that the job landed.
+#[test]
+fn a_landed_batch_keeps_its_record_while_a_room_cannot_be_opened() -> Result<()> {
+    let fx = Fixture::new()?;
+    let pair = Pair::new(&fx)?;
+    pair.stop_at(&fx, batch::Stage::Landing, true)?;
+    let config = fx.room.path().join("room.toml");
+    let good = fs::read(&config)?;
+    fs::write(&config, "[merge")?;
+
+    let error = format!("{:#}", pair.recover(&fx).unwrap_err());
+
+    assert!(error.contains("cannot be opened"), "{error}");
+    assert_eq!(pair.queue.entries()?, pair.entries);
+    assert!(batch::path(&pair.queue).exists());
+
+    fs::write(&config, good)?;
+    pair.recover(&fx)?;
+    pair.assert_landed_and_done(&fx)
 }
 
 /// The fix round of a job that a failed batch pointed to: its prompt names that batch, and

@@ -261,6 +261,168 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
     Ok(())
 }
 
+/// Marks a disabled plugin, in its plugin folder: upgrades and origin adoption keep it, and
+/// `remove` deletes it with the folder.
+const DISABLED: &str = ".disabled";
+
+/// Whether the user disabled `id`. A marker that cannot be checked counts.
+pub fn is_disabled(plugins: &Path, id: &str) -> bool {
+    !matches!(
+        fs::symlink_metadata(plugins.join(id).join(DISABLED)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
+}
+
+/// Disable or enable an installed plugin. Its grants, settings and storage stay. `Ok(false)`
+/// means it already was that way.
+pub fn set_disabled(paths: &Paths, id: &str, disabled: bool) -> Result<bool> {
+    manifest::valid_id(id).map_err(anyhow::Error::msg)?;
+    let _lock = install_lock(&paths.plugins)?;
+    recover_adoption_locked(paths)?;
+    let dir = paths.plugins.join(id);
+    ensure!(
+        fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir())
+            && !installed_versions(&dir)?.is_empty(),
+        "plugin {id} is not installed"
+    );
+    if is_disabled(&paths.plugins, id) == disabled {
+        return Ok(false);
+    }
+    let marker = dir.join(DISABLED);
+    if disabled {
+        File::create(&marker)?.sync_all()?;
+    } else {
+        fs::remove_file(&marker)?;
+    }
+    roomia_core::platform::os::fs::sync_dir(&dir)?;
+    Ok(true)
+}
+
+/// Keep the newest version and the one installed before it, which `revert` goes back to. An
+/// upgrade is always a higher version, so the two highest are those. Callers hold the install
+/// lock.
+pub(super) fn prune_versions(paths: &Paths, id_dir: &Path) -> Result<()> {
+    let mut versions = installed_versions(id_dir)?;
+    versions.sort();
+    for version in &versions[..versions.len().saturating_sub(2)] {
+        let dir = id_dir.join(version.to_string());
+        let trash = locked_temp().tempdir_in(&paths.plugins)?;
+        let removed = trash.path().join("package");
+        set_readonly(&dir, false)?;
+        fs::rename(&dir, &removed)?;
+        make_removable(&removed)?;
+        trash.close()?;
+    }
+    Ok(())
+}
+
+/// What `revert` does, for the consent asked before it does.
+pub struct RevertPlan {
+    /// The installed version, which the revert deletes.
+    pub current: String,
+    /// The version installed before it.
+    pub previous: Manifest,
+    pub commit: String,
+}
+
+/// Check that `id` has a previous version that can be installed again.
+pub fn revert_plan(paths: &Paths, id: &str) -> Result<RevertPlan> {
+    manifest::valid_id(id).map_err(anyhow::Error::msg)?;
+    let _lock = install_lock(&paths.plugins)?;
+    recover_adoption_locked(paths)?;
+    plan_revert(paths, id)
+}
+
+fn plan_revert(paths: &Paths, id: &str) -> Result<RevertPlan> {
+    let id_dir = paths.plugins.join(id);
+    ensure!(
+        fs::symlink_metadata(&id_dir).is_ok_and(|metadata| metadata.is_dir()),
+        "plugin {id} is not installed"
+    );
+    let mut versions = installed_versions(&id_dir)?;
+    versions.sort();
+    let [.., previous, current] = versions.as_slice() else {
+        bail!("plugin {id} has no previous version to revert to");
+    };
+    let newest = read_previous(&id_dir.join(current.to_string()), id, current)?;
+    let dir = id_dir.join(previous.to_string());
+    let manifest = read_installed(&dir, id, previous)?;
+    ensure!(
+        manifest.origin == newest.origin,
+        "the previous version of {id} comes from another origin"
+    );
+    check_payload(&dir, &manifest)?;
+    broker::check_not_revoked(paths, &manifest)?;
+    let commit = read_pin(&dir, &manifest)?
+        .map(|pin| pin.commit)
+        .context("the previous version has no pinned commit")?;
+    Ok(RevertPlan {
+        current: current.to_string(),
+        previous: manifest,
+        commit,
+    })
+}
+
+/// Go back to the previous version after the caller obtained consent for `shown`. Every grant is
+/// replaced by the available common permissions and the `dangerous` ones confirmed now, so a
+/// revert never widens permissions by itself.
+pub fn revert(paths: &Paths, shown: &RevertPlan, by: By, dangerous: &[String]) -> Result<PathBuf> {
+    let manifest = &shown.previous;
+    let id = &manifest.id;
+    let mut permissions: Vec<&String> = manifest
+        .permissions
+        .common
+        .iter()
+        .filter(|permission| grants::declared(manifest, permission))
+        .collect();
+    for permission in dangerous {
+        ensure!(
+            manifest.permissions.dangerous.contains(permission),
+            "permission {permission:?} was not requested"
+        );
+        permissions.push(permission);
+    }
+
+    let _lock = install_lock(&paths.plugins)?;
+    recover_adoption_locked(paths)?;
+    let plan = plan_revert(paths, id)?;
+    ensure!(
+        plan.current == shown.current
+            && plan.commit == shown.commit
+            && plan.previous.version == manifest.version
+            && plan.previous.state_key() == manifest.state_key()
+            && plan.previous.module_sha256 == manifest.module_sha256,
+        "installed state of {id} changed while waiting for confirmation; retry the revert"
+    );
+
+    let id_dir = paths.plugins.join(id);
+    let newest = id_dir.join(&plan.current);
+    let trash = locked_temp().tempdir_in(&paths.plugins)?;
+    let removed = trash.path().join("package");
+    let reverted = Grants::update(&paths.grants(), |grants| {
+        let now = Utc::now();
+        grants.revoke(manifest, None);
+        grants.renew(manifest, now)?;
+        for permission in permissions {
+            grants.grant(manifest, permission, by, now)?;
+        }
+        set_readonly(&newest, false)?;
+        fs::rename(&newest, &removed).with_context(|| format!("removing {}", newest.display()))?;
+        Ok(())
+    });
+    if let Err(error) = reverted {
+        if removed.exists() {
+            fs::rename(&removed, &newest)?;
+        }
+        let _ = set_readonly(&newest, true);
+        return Err(error);
+    }
+    // The revert is done. The next command deletes what cannot be deleted now.
+    let _ = make_removable(&removed);
+    let _ = trash.close();
+    Ok(id_dir.join(&manifest.version))
+}
+
 /// The newest installed version of `id`, for a command that then writes the plugin's settings,
 /// grants or storage. An interrupted adoption is finished first: until then the old
 /// version is still in place, and anything written under its key would make every later replay

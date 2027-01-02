@@ -43,7 +43,7 @@ mod test_support;
 mod vault_facts;
 mod wait;
 
-pub use auto_review::AutoReview;
+pub use auto_review::{AutoReview, BulkDone, BulkReview};
 use conversation::running_turn;
 pub use history::{JobModel, SessionJob};
 pub(crate) use inbox::JobSnapshot;
@@ -55,10 +55,11 @@ pub(crate) use job_log::test_umask_zero;
 pub(crate) use job_log::with_test_output;
 use job_log::*;
 pub(crate) use job_log::{
-    CliProgress, active, cancellable, cancelled_record, cli_progress, closed_record, current_id,
-    observe_cli_output, output, progress_tail, take_log_error, update_cli,
+    CliProgress, active, agent_ceiling, cancellable, cancelled_record, cli_progress, closed_record,
+    current_id, observe_cli_output, output, progress_tail, record_ceiling, take_log_error,
+    update_cli,
 };
-pub use job_log::{check_cancelled, fallback_allowed};
+pub use job_log::{check_cancelled, fallback_allowed, redact_secrets};
 pub(crate) use landing::MERGE_INTERRUPTED_ERROR;
 use landing::*;
 use record::*;
@@ -66,7 +67,9 @@ pub use record::{
     BeforeOrAfter, Conversation, Dismissal, FreshSession, LimitedConversation, REVIEW_PHASE,
     ReviewWork, StageTimes, Status, Stop, StopKind, TestCommandTime,
 };
-pub(crate) use record::{ParentState, PreparedVault, REVIEW_HINT, tokens_short};
+pub(crate) use record::{
+    ParentState, PreparedVault, REVIEW_HINT, Repair, RepairAnswer, tokens_short,
+};
 use review::*;
 use review_policy::*;
 pub use reviewed::{
@@ -167,6 +170,9 @@ pub(crate) struct Job {
     /// resolver): [`MAX_UNFINISHED`] never holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     uncapped: bool,
+    /// Best-effort enforcement can differ between the agent and the merge gate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory_ceiling: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
     /// How the job's last conversation ended (#249): its round trips and why, for the vault note.
@@ -258,6 +264,10 @@ pub(crate) struct Job {
     /// The reasons that took the call above a limit, by kind (`role`, `caps`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     above_default_reasons: BTreeMap<String, String>,
+    /// The call the user's approval or a written reason let run above the agent's highest role.
+    /// A send-back of the same call needs no new one (#416, #429).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_approval: Option<RoleApproval>,
     /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
@@ -322,6 +332,9 @@ pub(crate) struct Job {
     /// The fix rounds after failed merge queue tests (#350); a leader's send-back starts over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fix_rounds: Option<Rounds>,
+    /// The fix round the job still has to go through or is in (#339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair: Option<Repair>,
     /// Fixed, write-once timestamps for each stage of the job (#350 slice 1a); `started` still
     /// shifts past review and merge waits for runtime and estimate callers.
     #[serde(default, skip_serializing_if = "StageTimes::is_empty")]
@@ -385,6 +398,10 @@ pub(crate) struct Job {
     /// What the automatic reviewer said about the newest sealed commit it read (#226).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_review: Option<AutoReview>,
+    /// When the user sent this landed job to the leader as overdue for review (#255). A job
+    /// waiting for review keeps that on its review request instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leader_asked: Option<DateTime<Utc>>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
@@ -425,6 +442,7 @@ fn user_caps() -> BTreeMap<String, usize> {
 
 /// The `jobs` directory of one room. A handle made by [`Jobs::new`] is fenced to that room: a
 /// runner that keeps it across a move cannot write into a new room that reuses the old path.
+#[derive(Clone)]
 pub struct Jobs(PathBuf, RoomFence);
 
 /// Stable job IDs and shared locks held until the caller finishes delivering a wait.
@@ -790,20 +808,6 @@ pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
     {
         roomia_platform::process::is_running(roomia_platform::process::Identity { pid, birth })
     }
-}
-
-#[cfg(target_os = "linux")]
-fn detach(command: &mut Command) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    // setsid is async signal safe between fork and exec.
-    unsafe { command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(io::Error::from)) };
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detach(command: &mut Command) -> Result<()> {
-    roomia_platform::process::detach(command);
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

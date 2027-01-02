@@ -27,7 +27,7 @@ impl ProjectView {
                             .map_err(|error| error.to_string())
                     })
                     .await;
-                let Ok(every) = this.update(cx, |view, cx| {
+                let Ok((every, presence)) = this.update(cx, |view, cx| {
                     let outcome = view.repo.apply_result(&request, result);
                     if outcome.changed() {
                         view.ci.sync(&view.repo, view.sub == ProjectSub::Ci, cx);
@@ -41,11 +41,11 @@ impl ProjectView {
                             .sync(root, &view.repo, view.sub == ProjectSub::Prs, cx);
                         cx.notify();
                     }
-                    view.every
+                    (view.every, view.presence.clone())
                 }) else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }
@@ -94,7 +94,7 @@ impl ProjectView {
                     })
                     .await;
                 previous = (!read.as_ref().is_some_and(Result::is_err)).then_some(stamp);
-                let Ok(every) = this.update(cx, |view, cx| {
+                let Ok((every, presence)) = this.update(cx, |view, cx| {
                     if let Some((path, now)) = image {
                         view.image_checked(&path, now, cx);
                     }
@@ -105,22 +105,23 @@ impl ProjectView {
                             view.remember_scroll();
                             let scroll = view.listing.scroll();
                             view.listing.refresh(&read.index);
+                            view.sync_rows();
                             if scroll != view.listing.scroll() {
-                                view.scroll.scroll_to_item_strict(
-                                    view.listing.scroll(),
-                                    ScrollStrategy::Top,
-                                );
+                                view.scroll.scroll_to(ListOffset {
+                                    item_ix: view.listing.scroll(),
+                                    offset_in_item: px(0.),
+                                });
                             }
                         }
                         view.read = Some(read);
                         view.select_preview(cx);
                         cx.notify();
                     }
-                    view.every
+                    (view.every, view.presence.clone())
                 }) else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                presence.pause(every, cx.background_executor()).await;
             }
         })
     }
@@ -385,13 +386,7 @@ impl ProjectView {
             return;
         }
         // Only the folders of the rows on screen, one walk at a time.
-        let (top, page) = {
-            let scroll = self.scroll.0.borrow();
-            let row = px(self.list_row_height());
-            let top = -scroll.base_handle.offset().y / row;
-            let page = scroll.base_handle.bounds().size.height / row;
-            (top.max(0.) as usize, page.max(0.) as usize)
-        };
+        let (top, page) = self.visible_rows();
         let Some(dir) = self
             .listing
             .rows()

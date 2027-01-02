@@ -31,26 +31,34 @@ use super::{
 use crate::{
     state::{
         project_file,
-        project_issues::ProjectSub,
+        project_issues::{
+            BoundTarget, ProjectSub, ResolveOutcome, WriteTargetCheck, verify_write_target,
+        },
         project_pulls::{
             CheckOutcome, CheckSummary, DEFAULT_PAGE_SIZE, DetailState, DiffState, ListStatus,
             ProjectPullsState, PullDetailData, PullFile, PullFilterState, PullState, PullSummary,
         },
-        project_remote::{RemoteRequest, RemoteResolver},
+        project_remote::RemoteRequest,
         project_repo::{ProjectRepoState, RepoStatus},
     },
     theme::{Color, Theme},
-    views::widgets::{Icon, button, hsla, icon, no_ligatures, pill, tint_dot},
+    views::widgets::{
+        Icon, button, disabled, hsla, icon, no_ligatures, pill, quiet_button, tint_dot, tip,
+    },
 };
 
 /// Rows moved by Page Up and Page Down.
 const PAGE_STEP: isize = 10;
-/// Maximum height of the checks summary box inside the PR detail pane.
-const CHECKS_MAX_HEIGHT: f32 = 110.0;
-/// Maximum height of the changed-files list above the diff viewport.
-const FILES_LIST_MAX_HEIGHT: f32 = 180.0;
-/// Maximum height of the PR description/conversation box above review threads.
-const CONVERSATION_MAX_HEIGHT: f32 = 200.0;
+/// Height of one check in the PR checks box, and the gap between two.
+const CHECK_LINE_HEIGHT: f32 = 20.0;
+const CHECK_GAP: f32 = 8.0;
+/// Maximum height of the checks list: four whole rows, so none is cut at rest.
+const CHECKS_MAX_HEIGHT: f32 = 4.0 * CHECK_LINE_HEIGHT + 3.0 * CHECK_GAP;
+/// Height of one file in the changed-files list, and the gap between two.
+const FILE_LINE_HEIGHT: f32 = 20.0;
+const FILE_GAP: f32 = 8.0;
+/// Maximum height of the changed-files list above the diff viewport: seven whole rows.
+const FILES_LIST_MAX_HEIGHT: f32 = 7.0 * FILE_LINE_HEIGHT + 6.0 * FILE_GAP;
 
 mod labels {
     use roomia_i18n::t;
@@ -169,6 +177,14 @@ mod labels {
     pub fn unknown_author() -> &'static str {
         t("pulls.unknown_author", "Unknown author")
     }
+    pub fn remote_changed(expected: &str, actual: &str) -> String {
+        t(
+            "pulls.remote_changed",
+            "The selected GitHub remote changed from {expected} to {actual}. Refresh before retrying.",
+        )
+        .replace("{expected}", expected)
+        .replace("{actual}", actual)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,22 +243,52 @@ fn check_summary_label(summary: CheckSummary) -> Option<(&'static str, CheckOutc
 }
 
 fn pr_dot_color(theme: &Theme, pull: &PullSummary) -> Color {
-    if pull.state == PullState::Open
-        && let Some(outcome) = pull.checks.and_then(CheckSummary::overall)
-    {
+    if let Some(outcome) = pull.checks.and_then(CheckSummary::overall) {
         return check_outcome_color(theme, outcome);
     }
     state_color(theme, pull.state)
+}
+
+fn row_metadata(
+    number: u64,
+    author: &str,
+    state: PullState,
+    checks: Option<CheckSummary>,
+) -> String {
+    let mut meta = format!("#{number} · {author}");
+    if state != PullState::Open {
+        meta.push_str(" · ");
+        meta.push_str(state_label(state));
+    }
+    if let Some((check_text, _)) = checks.and_then(check_summary_label) {
+        meta.push_str(" · ");
+        meta.push_str(check_text);
+    }
+    meta
+}
+
+/// The text of a description, review or comment, at the reading size.
+fn prose(theme: &Theme, text: String) -> Div {
+    div()
+        .text_size(px(16.))
+        .line_height(px(16. * 1.8))
+        .text_color(hsla(theme.colors.muted))
+        .child(text)
+}
+
+pub(super) fn card(theme: &Theme) -> Div {
+    super::detail_box(theme)
+        .flex_none()
+        .rounded(px(17.))
+        .px(px(14.))
+        .py(px(12.))
 }
 
 /// Controller for the PRs sub-tab: repository binding, resolved GitHub target, pure PR state,
 /// cached parsed diff, mounted [`PullThreads`] entity, scroll handles, and background tasks.
 pub(super) struct ProjectPrs {
     root: Option<PathBuf>,
-    binding: Option<RemoteResolver>,
     shown: bool,
-    repository: Option<String>,
-    remote_error: Option<String>,
     remote_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
     detail_task: Option<Task<()>>,
@@ -250,12 +296,11 @@ pub(super) struct ProjectPrs {
     state: ProjectPullsState,
     detail_tab: DetailTab,
     parsed_diff: Option<(u64, String, ParsedDiff)>,
-    threads: Option<(u64, Entity<PullThreads>)>,
+    threads: Option<(BoundTarget, u64, Entity<PullThreads>)>,
     list_scroll: UniformListScrollHandle,
     checks_scroll: ScrollHandle,
     files_scroll: ScrollHandle,
     diff_scroll: UniformListScrollHandle,
-    conversation_scroll: ScrollHandle,
     pub(super) new_form: NewPullForm,
     pub(super) actions: PullActions,
 }
@@ -264,10 +309,7 @@ impl ProjectPrs {
     pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
         Self {
             root: None,
-            binding: None,
             shown: false,
-            repository: None,
-            remote_error: None,
             remote_task: None,
             list_task: None,
             detail_task: None,
@@ -280,7 +322,6 @@ impl ProjectPrs {
             checks_scroll: ScrollHandle::new(),
             files_scroll: ScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
-            conversation_scroll: ScrollHandle::new(),
             new_form: NewPullForm::new(cx),
             actions: PullActions::new(cx),
         }
@@ -292,7 +333,22 @@ impl ProjectPrs {
         self.list_task = None;
         self.detail_task = None;
         self.diff_task = None;
-        self.remote_error = Some(notice.to_owned());
+        self.state.set_remote_error(Some(notice.to_owned()));
+    }
+
+    fn reset_view_for_repository_change(&mut self) {
+        self.remote_task = None;
+        self.list_task = None;
+        self.detail_task = None;
+        self.diff_task = None;
+        self.parsed_diff = None;
+        self.threads = None;
+        self.new_form.reset();
+        self.actions.reset();
+        self.list_scroll = UniformListScrollHandle::new();
+        self.checks_scroll = ScrollHandle::new();
+        self.files_scroll = ScrollHandle::new();
+        self.diff_scroll = UniformListScrollHandle::new();
     }
 
     /// Synchronizes the PRs sub-tab with the active workspace, repository binding, and visibility.
@@ -304,77 +360,76 @@ impl ProjectPrs {
         shown: bool,
         cx: &mut Context<ProjectView>,
     ) {
-        let current_binding = RemoteResolver::new(repo);
-        let binding_changed = self.binding != current_binding || self.root.as_deref() != root;
-        if binding_changed {
+        let root_changed = self.root.as_deref() != root;
+        if root_changed {
             self.root = root.map(Path::to_owned);
-            self.binding = current_binding;
-            self.repository = None;
-            self.remote_error = None;
-            self.remote_task = None;
-            self.list_task = None;
-            self.detail_task = None;
-            self.diff_task = None;
             self.state.reset();
-            self.parsed_diff = None;
-            self.threads = None;
-            self.new_form.reset();
-            self.actions.reset();
-            self.list_scroll = UniformListScrollHandle::new();
-            self.checks_scroll = ScrollHandle::new();
-            self.files_scroll = ScrollHandle::new();
-            self.diff_scroll = UniformListScrollHandle::new();
-            self.conversation_scroll = ScrollHandle::new();
+            self.reset_view_for_repository_change();
         }
-        let on_screen = shown && self.binding.is_some();
-        let opened = on_screen && (binding_changed || !self.shown);
+        let binding_changed = self.state.sync_repo(repo);
+        if binding_changed {
+            self.reset_view_for_repository_change();
+        }
+        let changed = root_changed || binding_changed;
+        let on_screen = shown && self.state.has_binding();
+        let opened = on_screen && (changed || !self.shown);
         self.shown = on_screen;
         if !shown {
             self.remote_task = None;
             self.list_task = None;
             self.detail_task = None;
             self.diff_task = None;
+            self.state.cancel_in_flight();
             return;
         }
         if opened {
-            if self.repository.is_some() {
-                self.refresh_list(repo, cx);
-            } else {
-                self.resolve_remote(repo, cx);
-            }
+            self.refresh(repo, cx);
         }
     }
 
-    fn resolve_remote(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
-        let Some(resolver) = RemoteResolver::new(repo) else {
+    fn refresh(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
+        let Some(token) = self.state.begin_resolve(repo) else {
             return;
         };
-        self.remote_error = None;
+        self.list_task = None;
+        self.detail_task = None;
+        self.diff_task = None;
         self.remote_task = Some(cx.spawn(async move |this, cx| {
-            let request = resolver.clone();
             let resolved = cx
-                .background_spawn(async move { request.resolve(git) })
+                .background_spawn({
+                    let resolver = token.resolver().clone();
+                    async move { resolver.resolve(git) }
+                })
                 .await;
             this.update(cx, |view, cx| {
-                if !resolver.is_current(&view.repo) {
-                    return;
-                }
-                view.prs.remote_task = None;
-                match resolved {
-                    Ok(Some(repository)) => {
-                        view.prs.repository = Some(repository);
-                        view.prs.remote_error = None;
+                let outcome = view.prs.state.apply_resolve(
+                    &view.repo,
+                    &token,
+                    resolved,
+                    labels::no_github_remote(),
+                );
+                match outcome {
+                    ResolveOutcome::Stale => return,
+                    ResolveOutcome::Unavailable(_) => {
+                        view.prs.reset_view_for_repository_change();
+                    }
+                    ResolveOutcome::Changed(target) => {
+                        view.prs.reset_view_for_repository_change();
                         if view.sub == ProjectSub::Prs {
-                            view.prs.refresh_list(&view.repo, cx);
+                            view.prs.refresh_list_for(&view.repo, target, cx);
                         }
                     }
-                    Ok(None) => {
-                        view.prs.repository = None;
-                        view.prs.remote_error = Some(labels::no_github_remote().to_owned());
-                    }
-                    Err(error) => {
-                        view.prs.repository = None;
-                        view.prs.remote_error = Some(error);
+                    ResolveOutcome::Same(target) => {
+                        view.prs.remote_task = None;
+                        if view.sub == ProjectSub::Prs {
+                            view.prs.refresh_list_for(&view.repo, target.clone(), cx);
+                            if let Some((number, generation)) =
+                                view.prs.state.reload_selected_detail()
+                            {
+                                view.prs
+                                    .load_detail_for(&view.repo, target, number, generation, cx);
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -382,17 +437,6 @@ impl ProjectPrs {
             .ok();
         }));
         cx.notify();
-    }
-
-    fn refresh(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
-        if self.repository.is_some() {
-            self.refresh_list(repo, cx);
-            if let Some((number, generation)) = self.state.reload_selected_detail() {
-                self.load_detail(repo, number, generation, cx);
-            }
-        } else {
-            self.resolve_remote(repo, cx);
-        }
     }
 
     fn set_filter(
@@ -411,19 +455,28 @@ impl ProjectPrs {
         self.actions.blur_comment();
         self.list_scroll = UniformListScrollHandle::new();
         self.diff_scroll = UniformListScrollHandle::new();
-        if self.repository.is_some() {
-            self.refresh_list(repo, cx);
+        if let Some(target) = self.state.current_target(repo) {
+            self.refresh_list_for(repo, target, cx);
         }
         cx.notify();
     }
 
     fn refresh_list(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
-        let Some(repository) = self.repository.clone() else {
+        let Some(target) = self.state.current_target(repo) else {
             return;
         };
+        self.refresh_list_for(repo, target, cx);
+    }
+
+    fn refresh_list_for(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: BoundTarget,
+        cx: &mut Context<ProjectView>,
+    ) {
         let filter = self.state.filter().to_github();
         let generation = self.state.begin_list_load();
-        let request = match RemoteRequest::new(repo, &repository) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.state.apply_list(generation, Err(error.to_owned()));
@@ -436,22 +489,27 @@ impl ProjectPrs {
                 .background_spawn(async move { request.run(|gh| gh.list_pulls(filter)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.prs.list_task = None;
-                let Some(current_repo) = view.prs.repository.as_deref() else {
-                    return;
-                };
-                if let Some(result) = remote_result.into_current(&view.repo, current_repo)
-                    && view.prs.state.apply_list(generation, result)
+                if view
+                    .prs
+                    .state
+                    .apply_bound_list(&view.repo, &target, generation, remote_result)
                 {
+                    view.prs.list_task = None;
                     if matches!(view.prs.state.list_status(), ListStatus::Ready) {
                         view.prs.new_form.refreshed();
                     }
                     if let Some((number, detail_gen)) = view.prs.state.ensure_detail_load() {
-                        view.prs.load_detail(&view.repo, number, detail_gen, cx);
+                        view.prs.load_detail_for(
+                            &view.repo,
+                            target.clone(),
+                            number,
+                            detail_gen,
+                            cx,
+                        );
                     }
                     if view.prs.detail_tab == DetailTab::Threads {
                         let theme = view.theme.clone();
-                        view.prs.ensure_threads(&theme, cx);
+                        view.prs.ensure_threads(&theme, &view.repo, cx);
                     }
                     cx.notify();
                 }
@@ -468,10 +526,21 @@ impl ProjectPrs {
         generation: u64,
         cx: &mut Context<ProjectView>,
     ) {
-        let Some(repository) = self.repository.clone() else {
+        let Some(target) = self.state.current_target(repo) else {
             return;
         };
-        let request = match RemoteRequest::new(repo, &repository) {
+        self.load_detail_for(repo, target, number, generation, cx);
+    }
+
+    fn load_detail_for(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: BoundTarget,
+        number: u64,
+        generation: u64,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.state
@@ -482,19 +551,24 @@ impl ProjectPrs {
         };
         self.files_scroll = ScrollHandle::new();
         self.checks_scroll = ScrollHandle::new();
-        self.conversation_scroll = ScrollHandle::new();
         self.detail_task = Some(cx.spawn(async move |this, cx| {
             let remote_result = cx
                 .background_spawn(async move { request.run(|gh| gh.view_pull(number)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.prs.detail_task = None;
-                let Some(current_repo) = view.prs.repository.as_deref() else {
-                    return;
-                };
-                if let Some(result) = remote_result.into_current(&view.repo, current_repo)
-                    && view.prs.state.apply_detail(generation, number, result)
-                {
+                let expanded = view.prs.state.selected_file().is_some();
+                if view.prs.state.apply_bound_detail(
+                    &view.repo,
+                    &target,
+                    generation,
+                    number,
+                    remote_result,
+                ) {
+                    view.prs.detail_task = None;
+                    // The state preselects the first file. Keep the overview until a row is opened.
+                    if !expanded {
+                        view.prs.state.select_file(None);
+                    }
                     if let DetailState::Ready(detail) = view.prs.state.detail() {
                         let oid = detail.pull.head_oid.clone();
                         let is_open =
@@ -526,10 +600,10 @@ impl ProjectPrs {
         generation: u64,
         cx: &mut Context<ProjectView>,
     ) {
-        let Some(repository) = self.repository.clone() else {
+        let Some(target) = self.state.current_target(repo) else {
             return;
         };
-        let request = match RemoteRequest::new(repo, &repository) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.state
@@ -545,13 +619,14 @@ impl ProjectPrs {
                 .background_spawn(async move { request.run(|gh| gh.pull_diff(number)) })
                 .await;
             this.update(cx, |view, cx| {
-                view.prs.diff_task = None;
-                let Some(current_repo) = view.prs.repository.as_deref() else {
-                    return;
-                };
-                if let Some(result) = remote_result.into_current(&view.repo, current_repo)
-                    && view.prs.state.apply_diff(generation, number, result)
-                {
+                if view.prs.state.apply_bound_diff(
+                    &view.repo,
+                    &target,
+                    generation,
+                    number,
+                    remote_result,
+                ) {
+                    view.prs.diff_task = None;
                     view.prs.refresh_parsed_diff();
                     cx.notify();
                 }
@@ -592,42 +667,51 @@ impl ProjectPrs {
         }
     }
 
-    fn ensure_threads(&mut self, theme: &Arc<Theme>, cx: &mut Context<ProjectView>) {
+    fn ensure_threads(
+        &mut self,
+        theme: &Arc<Theme>,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
         let Some(number) = self.state.selected_number() else {
             self.threads = None;
             return;
         };
-        if self.threads.as_ref().is_some_and(|(n, _)| *n == number) {
-            return;
-        }
-        let Some(repository) = self.repository.as_deref() else {
+        let Some(target) = self.state.current_target(repo) else {
             self.threads = None;
             return;
         };
-        let Ok(github) = Github::new(repository) else {
+        if self
+            .threads
+            .as_ref()
+            .is_some_and(|(t, n, _)| *t == target && *n == number)
+        {
+            return;
+        }
+        let Ok(github) = Github::new(target.repository()) else {
             self.threads = None;
             return;
         };
         let theme = theme.clone();
         let entity = cx.new(|cx| PullThreads::new(theme, github, number, cx));
-        self.threads = Some((number, entity));
+        self.threads = Some((target, number, entity));
     }
 
-    fn select_row(
+    fn select_pull(
         &mut self,
-        index: usize,
+        number: u64,
         theme: &Arc<Theme>,
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
         self.actions.blur_comment();
-        if let Some((number, generation)) = self.state.select_index(index) {
+        if let Some((number, generation)) = self.state.select_number(number) {
             self.diff_task = None;
             self.parsed_diff = None;
             self.load_detail(repo, number, generation, cx);
         }
         if self.detail_tab == DetailTab::Threads {
-            self.ensure_threads(theme, cx);
+            self.ensure_threads(theme, repo, cx);
         }
         if let Some(selected) = self.state.selected_index() {
             self.list_scroll
@@ -642,9 +726,8 @@ impl ProjectPrs {
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
-        if !self.state.select_file(Some(path)) {
-            return;
-        }
+        let open = self.state.selected_file() != Some(path.as_str());
+        self.state.select_file(open.then_some(path));
         self.sync_selected_file_diff(repo, cx);
         cx.notify();
     }
@@ -662,7 +745,7 @@ impl ProjectPrs {
         self.detail_tab = tab;
         match tab {
             DetailTab::Files => self.sync_selected_file_diff(repo, cx),
-            DetailTab::Threads => self.ensure_threads(theme, cx),
+            DetailTab::Threads => self.ensure_threads(theme, repo, cx),
         }
         cx.notify();
     }
@@ -690,18 +773,47 @@ impl ProjectPrs {
             .open(default_head.as_deref(), &default_base, window, cx);
     }
 
+    fn unavailable_write_error(repo: &ProjectRepoState) -> String {
+        match RemoteRequest::new(repo, "") {
+            Err(error) if repo.binding().is_none() => error.to_owned(),
+            _ => labels::no_github_remote().to_owned(),
+        }
+    }
+
+    fn handle_write_target_mismatch(
+        &mut self,
+        check: WriteTargetCheck,
+        on_transient_error: impl FnOnce(&mut Self, String),
+        cx: &mut Context<ProjectView>,
+    ) {
+        match check {
+            WriteTargetCheck::Changed { expected, actual } => {
+                self.state
+                    .invalidate_for_remote_change(labels::remote_changed(&expected, &actual));
+                self.reset_view_for_repository_change();
+            }
+            WriteTargetCheck::NoGithubRemote => {
+                self.state
+                    .invalidate_for_remote_change(labels::no_github_remote().to_owned());
+                self.reset_view_for_repository_change();
+            }
+            WriteTargetCheck::ResolveFailed(error) => on_transient_error(self, error),
+            WriteTargetCheck::Matches => {}
+        }
+        cx.notify();
+    }
+
     pub(super) fn submit_new_pull(
         &mut self,
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
-        let Some(repository) = self.repository.clone() else {
-            self.new_form
-                .set_error(labels::no_github_remote().to_owned());
+        let Some(target) = self.state.current_target(repo) else {
+            self.new_form.set_error(Self::unavailable_write_error(repo));
             cx.notify();
             return;
         };
-        let request = match RemoteRequest::new(repo, &repository) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.new_form.set_error(error.to_owned());
@@ -713,31 +825,61 @@ impl ProjectPrs {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
-            let remote = cx
-                .background_spawn(async move {
-                    request.run(|gh| {
-                        gh.create_pull(&params.base, &params.head, &params.title, &params.body)
-                            .map(|created| created.number)
-                    })
+            let outcome = cx
+                .background_spawn({
+                    let target = target.clone();
+                    async move {
+                        match verify_write_target(&target, git) {
+                            WriteTargetCheck::Matches => Ok(request.run(|gh| {
+                                gh.create_pull(
+                                    &params.base,
+                                    &params.head,
+                                    &params.title,
+                                    &params.body,
+                                )
+                                .map(|created| created.number)
+                            })),
+                            other => Err(other),
+                        }
+                    }
                 })
                 .await;
             this.update(cx, |view, cx| {
-                let Some(current_repo) = view.prs.repository.as_deref() else {
+                if !view.prs.state.is_current_target(&view.repo, &target) {
                     return;
-                };
-                let Some(result) = remote.into_current(&view.repo, current_repo) else {
-                    return;
-                };
-                if let Some(number) = view.prs.new_form.finish_create(result) {
-                    if view.prs.state.filter() == PullFilterState::Closed {
-                        view.prs.state.set_filter(PullFilterState::Open);
-                    }
-                    if let Some((num, detail_gen)) = view.prs.state.select_number(number) {
-                        view.prs.load_detail(&view.repo, num, detail_gen, cx);
-                    }
                 }
-                view.prs.refresh_list(&view.repo, cx);
-                cx.notify();
+                match outcome {
+                    Ok(remote) => {
+                        let Some(result) =
+                            view.prs.state.accept_result(&view.repo, &target, remote)
+                        else {
+                            return;
+                        };
+                        if let Some(number) = view.prs.new_form.finish_create(result) {
+                            if view.prs.state.filter() == PullFilterState::Closed {
+                                view.prs.state.set_filter(PullFilterState::Open);
+                            }
+                            if let Some((num, detail_gen)) = view.prs.state.select_number(number) {
+                                view.prs.load_detail_for(
+                                    &view.repo,
+                                    target.clone(),
+                                    num,
+                                    detail_gen,
+                                    cx,
+                                );
+                            }
+                        }
+                        view.prs.refresh_list(&view.repo, cx);
+                        cx.notify();
+                    }
+                    Err(check) => view.prs.handle_write_target_mismatch(
+                        check,
+                        |prs, error| {
+                            prs.new_form.finish_create(Err(error));
+                        },
+                        cx,
+                    ),
+                }
             })
             .ok();
         });
@@ -751,13 +893,13 @@ impl ProjectPrs {
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
-        let Some(repository) = self.repository.clone() else {
+        let Some(target) = self.state.current_target(repo) else {
             self.actions
-                .set_comment_error(number, labels::no_github_remote().to_owned());
+                .set_comment_error(number, Self::unavailable_write_error(repo));
             cx.notify();
             return;
         };
-        let request = match RemoteRequest::new(repo, &repository) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.actions.set_comment_error(number, error.to_owned());
@@ -769,23 +911,47 @@ impl ProjectPrs {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
-            let remote = cx
-                .background_spawn(async move { request.run(|gh| gh.comment_pull(number, &body)) })
+            let outcome = cx
+                .background_spawn({
+                    let target = target.clone();
+                    async move {
+                        match verify_write_target(&target, git) {
+                            WriteTargetCheck::Matches => {
+                                Ok(request.run(|gh| gh.comment_pull(number, &body)))
+                            }
+                            other => Err(other),
+                        }
+                    }
+                })
                 .await;
             this.update(cx, |view, cx| {
-                let Some(current_repo) = view.prs.repository.as_deref() else {
+                if !view.prs.state.is_current_target(&view.repo, &target) {
                     return;
-                };
-                let Some(result) = remote.into_current(&view.repo, current_repo) else {
-                    return;
-                };
-                view.prs.actions.finish_comment(number, result);
-                if view.prs.state.selected_number() == Some(number)
-                    && let Some((num, detail_gen)) = view.prs.state.reload_selected_detail()
-                {
-                    view.prs.load_detail(&view.repo, num, detail_gen, cx);
                 }
-                cx.notify();
+                match outcome {
+                    Ok(remote) => {
+                        let Some(result) =
+                            view.prs.state.accept_result(&view.repo, &target, remote)
+                        else {
+                            return;
+                        };
+                        view.prs.actions.finish_comment(number, result);
+                        if view.prs.state.selected_number() == Some(number)
+                            && let Some((num, detail_gen)) = view.prs.state.reload_selected_detail()
+                        {
+                            view.prs
+                                .load_detail_for(&view.repo, target, num, detail_gen, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(check) => view.prs.handle_write_target_mismatch(
+                        check,
+                        |prs, error| {
+                            prs.actions.finish_comment(number, Err(error));
+                        },
+                        cx,
+                    ),
+                }
             })
             .ok();
         });
@@ -799,13 +965,10 @@ impl ProjectPrs {
         repo: &ProjectRepoState,
         cx: &mut Context<ProjectView>,
     ) {
-        let Some(repository) = self.repository.clone() else {
+        let Some(target) = self.state.current_target(repo) else {
             if let Some((kind, _)) = self.actions.begin_confirmed_action(number) {
-                self.actions.finish_action(
-                    number,
-                    kind,
-                    Err(labels::no_github_remote().to_owned()),
-                );
+                self.actions
+                    .finish_action(number, kind, Err(Self::unavailable_write_error(repo)));
             }
             cx.notify();
             return;
@@ -813,7 +976,7 @@ impl ProjectPrs {
         let Some((kind, expected_sha)) = self.actions.begin_confirmed_action(number) else {
             return;
         };
-        let request = match RemoteRequest::new(repo, &repository) {
+        let request = match RemoteRequest::new(repo, target.repository()) {
             Ok(request) => request,
             Err(error) => {
                 self.actions
@@ -823,45 +986,75 @@ impl ProjectPrs {
             }
         };
         let task = cx.spawn(async move |this, cx| {
-            let remote = cx
-                .background_spawn(async move {
-                    request.run(|gh| {
-                        let fresh = gh.view_pull(number)?;
-                        let options = match kind {
-                            PullActionKind::Close => None,
-                            PullActionKind::Merge | PullActionKind::Squash => {
-                                Some(gh.merge_options()?)
-                            }
-                        };
-                        if let Err(reason) =
-                            revalidate_pull_action(&fresh, &expected_sha, kind, options.as_ref())
-                        {
-                            anyhow::bail!("{reason}");
+            let outcome = cx
+                .background_spawn({
+                    let target = target.clone();
+                    async move {
+                        match verify_write_target(&target, git) {
+                            WriteTargetCheck::Matches => Ok(request.run(|gh| {
+                                let fresh = gh.view_pull(number)?;
+                                let options = match kind {
+                                    PullActionKind::Close => None,
+                                    PullActionKind::Merge | PullActionKind::Squash => {
+                                        Some(gh.merge_options()?)
+                                    }
+                                };
+                                if let Err(reason) = revalidate_pull_action(
+                                    &fresh,
+                                    &expected_sha,
+                                    kind,
+                                    options.as_ref(),
+                                ) {
+                                    anyhow::bail!("{reason}");
+                                }
+                                match kind {
+                                    PullActionKind::Close => gh.close_pull(number),
+                                    PullActionKind::Merge => {
+                                        gh.merge_pull(
+                                            number,
+                                            &expected_sha,
+                                            github::MergeMethod::Merge,
+                                        )?;
+                                        Ok(())
+                                    }
+                                    PullActionKind::Squash => {
+                                        gh.merge_pull(
+                                            number,
+                                            &expected_sha,
+                                            github::MergeMethod::Squash,
+                                        )?;
+                                        Ok(())
+                                    }
+                                }
+                            })),
+                            other => Err(other),
                         }
-                        match kind {
-                            PullActionKind::Close => gh.close_pull(number),
-                            PullActionKind::Merge => {
-                                gh.merge_pull(number, &expected_sha, github::MergeMethod::Merge)?;
-                                Ok(())
-                            }
-                            PullActionKind::Squash => {
-                                gh.merge_pull(number, &expected_sha, github::MergeMethod::Squash)?;
-                                Ok(())
-                            }
-                        }
-                    })
+                    }
                 })
                 .await;
             this.update(cx, |view, cx| {
-                let Some(current_repo) = view.prs.repository.as_deref() else {
+                if !view.prs.state.is_current_target(&view.repo, &target) {
                     return;
-                };
-                let Some(result) = remote.into_current(&view.repo, current_repo) else {
-                    return;
-                };
-                view.prs.actions.finish_action(number, kind, result);
-                view.prs.refresh(&view.repo, cx);
-                cx.notify();
+                }
+                match outcome {
+                    Ok(remote) => {
+                        let Some(result) =
+                            view.prs.state.accept_result(&view.repo, &target, remote)
+                        else {
+                            return;
+                        };
+                        view.prs.actions.finish_action(number, kind, result);
+                        view.prs.refresh(&view.repo, cx);
+                        cx.notify();
+                    }
+                    Err(check) => view.prs.handle_write_target_mismatch(
+                        check,
+                        |prs, error| {
+                            prs.actions.finish_action(number, kind, Err(error));
+                        },
+                        cx,
+                    ),
+                }
             })
             .ok();
         });
@@ -913,7 +1106,7 @@ impl ProjectPrs {
             self.load_detail(repo, number, generation, cx);
         }
         if self.detail_tab == DetailTab::Threads {
-            self.ensure_threads(theme, cx);
+            self.ensure_threads(theme, repo, cx);
         }
         if let Some(selected) = self.state.selected_index() {
             self.list_scroll
@@ -965,24 +1158,48 @@ impl ProjectPrs {
             RepoStatus::Ready(_) => {}
         }
 
-        let pane = pane.child(self.render_toolbar(theme, cx));
+        let list_pane = div()
+            .flex_none()
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        let no_detail = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border_l_1()
+                .border_color(hsla(c.line))
+        };
+        let split = |list: Div, detail: Div| {
+            pane.child(div().flex_1().min_h_0().flex().child(list).child(detail))
+        };
 
-        if self.remote_task.is_some() {
-            return pane.child(message(labels::loading().into()));
+        if self.remote_task.is_some() && self.state.repository().is_none() {
+            return split(
+                list_pane.child(message(labels::loading().into())),
+                no_detail(),
+            );
         }
-        if let Some(error) = &self.remote_error {
-            return pane.child(warning(error.clone()));
+        if let Some(error) = self.state.remote_error() {
+            return split(list_pane.child(warning(error.to_owned())), no_detail());
         }
 
-        let modal = self.new_form.render(theme, self.repository.is_some(), cx);
+        let modal = self
+            .new_form
+            .render(theme, self.state.repository().is_some(), cx);
 
         let visible = self.state.visible_pulls();
         if visible.is_empty() {
-            let empty_pane = match self.state.list_status() {
+            let list_pane = match self.state.list_status() {
                 ListStatus::Idle | ListStatus::Loading => {
-                    pane.child(message(labels::loading().into()))
+                    list_pane.child(message(labels::loading().into()))
                 }
-                ListStatus::Failed(error) => pane.child(
+                ListStatus::Failed(error) => list_pane.child(
                     div()
                         .flex()
                         .items_center()
@@ -1000,14 +1217,14 @@ impl ProjectPrs {
                             button(theme, "pulls-list-retry", labels::retry(), false).on_click(
                                 cx.listener(|view, _, window, cx| {
                                     view.focus(window, cx);
-                                    view.prs.refresh_list(&view.repo, cx);
+                                    view.prs.refresh(&view.repo, cx);
                                 }),
                             ),
                         ),
                 ),
-                ListStatus::Ready => pane.child(message(labels::empty().into())),
+                ListStatus::Ready => list_pane.child(message(labels::empty().into())),
             };
-            return empty_pane.children(modal);
+            return split(list_pane, no_detail()).children(modal);
         }
 
         let inline_error = match self.state.list_status() {
@@ -1055,150 +1272,89 @@ impl ProjectPrs {
                 )
         });
 
-        let list_pane = div()
-            .flex_none()
-            .w(relative(0.32))
-            .min_w(px(340.))
-            .max_w(px(520.))
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        let list_pane = list_pane
             .children(inline_error)
             .child(list)
             .children(load_more_bar);
 
         let detail_pane = match self.state.selected_pull() {
-            Some(pull) => self.render_detail_pane(theme, &view.code, pull, cx),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .child(message(labels::select_pr().into())),
+            Some(pull) => self.render_detail_pane(theme, &view.code, &view.repo, pull, cx),
+            None => no_detail().child(message(labels::select_pr().into())),
         };
 
-        pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(list_pane)
-                .child(detail_pane),
-        )
-        .children(modal)
+        split(list_pane, detail_pane).children(modal)
     }
 
-    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
-        let s = &theme.sizes;
+    pub(super) fn repository(&self) -> Option<&str> {
+        self.state.repository()
+    }
+
+    pub(super) fn render_toolbar(&self, view: &ProjectView, cx: &mut Context<ProjectView>) -> Div {
+        let theme = &view.theme;
         let c = &theme.colors;
         let refreshing = self.remote_task.is_some() || self.list_task.is_some();
         let active_filter = self.state.filter();
-        let filter_switch = div()
-            .flex()
-            .flex_none()
-            .h(px(s.button))
-            .rounded(px(theme.radii.button))
-            .overflow_hidden()
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_small))
-            .children(
-                PullFilterState::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, filter)| {
-                        let active = active_filter == filter;
-                        div()
-                            .id(("pulls-filter", ix))
-                            .flex()
-                            .items_center()
-                            .px(px(s.pad_small))
-                            .cursor_pointer()
-                            .text_color(hsla(if active { c.text } else { c.muted }))
-                            .bg(hsla(if active { c.raised } else { c.bar }))
-                            .when(ix > 0, |el| el.border_l_1().border_color(hsla(c.line)))
-                            .hover(|el| el.bg(hsla(c.hover)))
-                            .child(filter_label(filter))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.focus(window, cx);
-                                view.prs.set_filter(filter, &view.repo, cx);
-                            }))
-                    }),
-            );
-
+        let filters = PullFilterState::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, filter)| {
+                let selected = filter == active_filter;
+                quiet_button(theme, ("pulls-filter", index), filter_label(filter))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_color(hsla(if selected { c.ink } else { c.muted }))
+                    .when(selected, |el| el.bg(hsla(c.hover)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        view.prs.set_filter(filter, &view.repo, cx);
+                    }))
+            });
         div()
-            .flex_none()
-            .h(px(s.bar_height))
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .children(self.repository.clone()),
-                    )
-                    .when(self.state.total_count() > 0, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(labels::count_of(
-                                    self.state.visible_pulls().len(),
-                                    self.state.total_count(),
-                                )),
-                        )
-                    }),
-            )
+            .gap(px(4.))
             .child(
                 div()
                     .flex_none()
                     .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(filter_switch)
-                    .child(
-                        button(
-                            theme,
-                            "pulls-refresh",
-                            if refreshing {
-                                labels::refreshing()
-                            } else {
-                                labels::refresh()
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus(window, cx);
-                            view.prs.refresh(&view.repo, cx);
-                        })),
-                    )
-                    .child(
-                        button(theme, "pulls-new", action_words::new_pull(), false)
-                            .when(self.repository.is_none(), |el| {
-                                el.cursor_default().opacity(theme.opacity.stopped)
-                            })
-                            .when(self.repository.is_some(), |el| {
-                                el.on_click(cx.listener(|view, _, window, cx| {
-                                    view.prs.open_new_form(&view.repo, window, cx);
-                                }))
-                            }),
-                    ),
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(theme.radii.card))
+                    .bg(hsla(c.quiet))
+                    .children(filters),
+            )
+            .child(
+                super::header::refresh_button(
+                    theme,
+                    "pulls-refresh",
+                    if refreshing {
+                        labels::refreshing()
+                    } else {
+                        labels::refresh()
+                    },
+                    refreshing,
+                    &view.code.font,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.prs.refresh(&view.repo, cx);
+                })),
+            )
+            .child(
+                button(theme, "pulls-new", action_words::new_pull(), false)
+                    .h(px(32.))
+                    .text_size(px(13.))
+                    .when(self.state.repository().is_none(), |el| {
+                        disabled(el, theme, false)
+                    })
+                    .when(self.state.repository().is_some(), |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.prs.open_new_form(&view.repo, window, cx);
+                        }))
+                    }),
             )
     }
 
@@ -1223,15 +1379,8 @@ impl ProjectPrs {
                     .author
                     .as_deref()
                     .unwrap_or_else(|| labels::unknown_author());
-                let mut meta = format!(
-                    "#{} · {} → {} · {}",
-                    pr.number, pr.head_ref, pr.base_ref, author
-                );
-                if let Some((check_text, _)) = pr.checks.and_then(check_summary_label) {
-                    meta.push_str(" · ");
-                    meta.push_str(check_text);
-                }
-                let state_fg = state_color(theme, pr.state);
+                let meta = row_metadata(pr.number, author, pr.state, pr.checks);
+                let number = pr.number;
                 let theme_click = theme.clone();
 
                 crate::views::project::list_row(
@@ -1239,13 +1388,14 @@ impl ProjectPrs {
                     theme,
                     is_selected,
                 )
+                .h(px(72.))
                 .items_start()
-                .gap(px(s.pad))
+                .gap(px(12.))
                 .font_features(features.clone())
                 .child(
                     div()
                         .flex_none()
-                        .pt(px(5.0))
+                        .pt(px(1.))
                         .child(tint_dot(theme, dot_color, true)),
                 )
                 .child(
@@ -1254,29 +1404,15 @@ impl ProjectPrs {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(s.icon_gap))
+                        .gap(px(4.))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(s.tiny))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(s.text_label))
-                                        .text_color(hsla(c.ink))
-                                        .child(pr.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(s.text_small))
-                                        .text_color(hsla(state_fg))
-                                        .child(state_label(pr.state)),
-                                ),
+                                .w_full()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .text_color(hsla(c.ink))
+                                .child(pr.title.clone()),
                         )
                         .child(
                             div()
@@ -1289,7 +1425,7 @@ impl ProjectPrs {
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.focus(window, cx);
-                    view.prs.select_row(ix, &theme_click, &view.repo, cx);
+                    view.prs.select_pull(number, &theme_click, &view.repo, cx);
                 }))
                 .into_any_element()
             })
@@ -1300,6 +1436,7 @@ impl ProjectPrs {
         &self,
         theme: &Arc<Theme>,
         code: &Code,
+        repo: &ProjectRepoState,
         pull: &PullSummary,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -1307,7 +1444,7 @@ impl ProjectPrs {
         let c = &theme.colors;
         let features = no_ligatures();
 
-        let header = self.render_detail_header(theme, pull, cx);
+        let header = self.render_detail_header(theme, code, pull, cx);
         let body = match self.state.detail() {
             DetailState::Idle | DetailState::Loading { .. } => div()
                 .flex_1()
@@ -1349,7 +1486,7 @@ impl ProjectPrs {
                 ),
             DetailState::Ready(detail) => match self.detail_tab {
                 DetailTab::Files => self.render_files_tab(theme, code, detail, cx),
-                DetailTab::Threads => self.render_threads_tab(theme, detail),
+                DetailTab::Threads => self.render_threads_tab(theme, repo, detail),
             },
         };
 
@@ -1357,7 +1494,7 @@ impl ProjectPrs {
             DetailState::Ready(detail) => {
                 Some(
                     self.actions
-                        .render(theme, detail, self.repository.is_some(), cx),
+                        .render(theme, detail, self.state.repository().is_some(), cx),
                 )
             }
             DetailState::Idle | DetailState::Loading { .. } | DetailState::Failed { .. } => None,
@@ -1368,19 +1505,30 @@ impl ProjectPrs {
             .min_w_0()
             .min_h_0()
             .flex()
-            .flex_col()
-            .overflow_hidden()
             .border_l_1()
             .border_color(hsla(c.line))
             .font_features(features)
-            .child(header)
-            .child(body)
-            .children(actions_bar)
+            .child(
+                div()
+                    .id(("pulls-reader", pull.number))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .gap(px(14.))
+                    .p(px(21.))
+                    .child(header)
+                    .child(body)
+                    .children(actions_bar),
+            )
     }
 
     fn render_detail_header(
         &self,
         theme: &Arc<Theme>,
+        code: &Code,
         pull: &PullSummary,
         cx: &mut Context<ProjectView>,
     ) -> Div {
@@ -1390,6 +1538,7 @@ impl ProjectPrs {
             .author
             .as_deref()
             .unwrap_or_else(|| labels::unknown_author());
+        let metadata = format!("GitHub · {author} · {} → {}", pull.head_ref, pull.base_ref);
         let check_badge = pull.checks.and_then(check_summary_label);
         let theme_files = theme.clone();
         let theme_threads = theme.clone();
@@ -1443,11 +1592,9 @@ impl ProjectPrs {
 
         div()
             .flex_none()
-            .px(px(s.page_pad))
-            .pt(px(s.page_pad))
             .flex()
             .flex_col()
-            .gap(px(s.gap))
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
@@ -1466,7 +1613,7 @@ impl ProjectPrs {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(s.h1))
+                                    .text_size(px(24.))
                                     .text_color(hsla(c.ink))
                                     .child(pull.title.clone()),
                             )
@@ -1483,8 +1630,7 @@ impl ProjectPrs {
                                 state_color(theme, pull.state),
                                 c.raised,
                             )),
-                    )
-                    .child(tabs),
+                    ),
             )
             .child(
                 div()
@@ -1496,13 +1642,17 @@ impl ProjectPrs {
                     .child(
                         div()
                             .min_w_0()
+                            .id("pulls-branches")
                             .truncate()
                             .text_color(hsla(c.muted))
-                            .child(format!("{author} · {} → {}", pull.head_ref, pull.base_ref)),
+                            .child(metadata.clone())
+                            .tooltip(tip(metadata.into(), theme.clone(), code.font.clone())),
                     )
+                    .child(tabs)
                     .children(check_badge.map(|(label, outcome)| {
                         div()
                             .flex_none()
+                            .text_size(px(s.text))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(check_outcome_color(theme, outcome)))
                             .child(label)
@@ -1518,24 +1668,27 @@ impl ProjectPrs {
         cx: &mut Context<ProjectView>,
     ) -> Div {
         div()
-            .flex_1()
+            .flex_none()
             .min_w_0()
-            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(theme.sizes.gap))
-            .pt(px(theme.sizes.gap))
-            .px(px(theme.sizes.page_pad))
+            .gap(px(14.))
             .children((!detail.checks.is_empty()).then(|| self.render_checks_box(theme, detail)))
             .child(self.render_changed_files(theme, detail, cx))
-            .child(self.render_diff_section(theme, code, cx))
+            .when(self.state.selected_file().is_some(), |el| {
+                el.child(
+                    self.render_diff_section(theme, code, cx)
+                        .flex_none()
+                        .h(px(360.)),
+                )
+            })
+            .children(self.render_conversation(theme, detail))
     }
 
     fn render_checks_box(&self, theme: &Theme, detail: &PullDetailData) -> Div {
         let s = &theme.sizes;
         let c = &theme.colors;
-        super::detail_box(theme)
-            .flex_none()
+        card(theme)
             .child(
                 div()
                     .flex_none()
@@ -1556,7 +1709,7 @@ impl ProjectPrs {
                     .max_h(px(CHECKS_MAX_HEIGHT))
                     .flex()
                     .flex_col()
-                    .gap(px(s.pad_small))
+                    .gap(px(CHECK_GAP))
                     .children(detail.checks.iter().map(|check| {
                         let color = check_outcome_color(theme, check.outcome);
                         let label = match &check.workflow {
@@ -1565,9 +1718,12 @@ impl ProjectPrs {
                         };
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
+                            .h(px(CHECK_LINE_HEIGHT))
                             .gap(px(9.))
-                            .text_size(px(s.text_small))
+                            .text_size(px(14.))
+                            .line_height(px(CHECK_LINE_HEIGHT))
                             .child(tint_dot(theme, color, true))
                             .child(
                                 div()
@@ -1580,6 +1736,7 @@ impl ProjectPrs {
                             .child(
                                 div()
                                     .flex_none()
+                                    .text_size(px(s.text_small))
                                     .text_color(hsla(c.faint))
                                     .child(check.detail.clone()),
                             )
@@ -1618,17 +1775,14 @@ impl ProjectPrs {
                 .max_h(px(FILES_LIST_MAX_HEIGHT))
                 .flex()
                 .flex_col()
-                .gap(px(s.pad_small))
+                .gap(px(FILE_GAP))
                 .children(detail.files.iter().enumerate().map(|(ix, file)| {
                     self.render_file_row(theme, ix, file, selected_file == Some(&file.path), cx)
                 }))
                 .into_any_element()
         };
 
-        super::detail_box(theme)
-            .flex_none()
-            .child(header)
-            .child(list)
+        card(theme).flex_none().child(header).child(list)
     }
 
     fn render_file_row(
@@ -1650,9 +1804,15 @@ impl ProjectPrs {
             .items_center()
             .gap(px(9.))
             .whitespace_nowrap()
+            .h(px(FILE_LINE_HEIGHT))
+            .line_height(px(FILE_LINE_HEIGHT))
             .text_size(px(s.text))
             .when(selected, |el| super::selected_row(el, theme))
-            .child(icon(Icon::File, s.icon, c.muted))
+            .child(icon(
+                if selected { Icon::Down } else { Icon::File },
+                s.icon,
+                c.muted,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1766,7 +1926,6 @@ impl ProjectPrs {
 
         let mut font = code.font.clone();
         font.features = no_ligatures();
-        let font_size = theme.terminal.font_size;
         let theme = theme.clone();
         let line_count = parsed.len();
         let list = uniform_list(
@@ -1780,7 +1939,7 @@ impl ProjectPrs {
         .min_h_0()
         .w_full()
         .font(font)
-        .text_size(px(font_size));
+        .text_size(px(13.));
 
         container.children(truncated_banner).child(list)
     }
@@ -1792,38 +1951,30 @@ impl ProjectPrs {
         render_diff_rows(theme, code, parsed, range, "pull-diff-line")
     }
 
-    fn render_threads_tab(&self, theme: &Theme, detail: &PullDetailData) -> Div {
+    /// The description, reviews and comments at full height; the detail pane scrolls them.
+    fn render_conversation(&self, theme: &Theme, detail: &PullDetailData) -> Option<Div> {
         let s = &theme.sizes;
         let c = &theme.colors;
         let has_conversation =
             !detail.body.is_empty() || !detail.reviews.is_empty() || !detail.comments.is_empty();
 
-        let conversation = has_conversation.then(|| {
+        has_conversation.then(|| {
             div()
-                .id("pulls-detail-conversation")
-                .track_scroll(&self.conversation_scroll)
-                .overflow_y_scroll()
                 .flex_none()
-                .max_h(px(CONVERSATION_MAX_HEIGHT))
-                .px(px(s.page_pad))
-                .py(px(s.pad_small))
-                .border_b_1()
-                .border_color(hsla(c.line_soft))
                 .flex()
                 .flex_col()
-                .gap(px(s.gap))
+                .gap(px(14.))
                 .text_size(px(s.text))
                 .when(!detail.body.is_empty(), |el| {
                     el.child(
-                        super::detail_box(theme)
-                            .flex_none()
+                        card(theme)
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(hsla(c.muted))
                                     .child(labels::description_heading()),
                             )
-                            .child(div().text_color(hsla(c.text)).child(detail.body.clone())),
+                            .child(prose(theme, detail.body.clone())),
                     )
                 })
                 .when(!detail.reviews.is_empty(), |el| {
@@ -1831,7 +1982,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.gap))
+                            .gap(px(14.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1843,8 +1994,7 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                super::detail_box(theme)
-                                    .flex_none()
+                                card(theme)
                                     .child(
                                         div()
                                             .font_weight(FontWeight::BOLD)
@@ -1852,11 +2002,7 @@ impl ProjectPrs {
                                             .child(format!("{author} · {}", review.state)),
                                     )
                                     .when(!review.body.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(hsla(c.text))
-                                                .child(review.body.clone()),
-                                        )
+                                        el.child(prose(theme, review.body.clone()))
                                     })
                             })),
                     )
@@ -1866,7 +2012,7 @@ impl ProjectPrs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s.gap))
+                            .gap(px(14.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1878,35 +2024,64 @@ impl ProjectPrs {
                                     .author
                                     .as_deref()
                                     .unwrap_or_else(|| labels::unknown_author());
-                                super::detail_box(theme)
-                                    .flex_none()
+                                card(theme)
                                     .child(
                                         div()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(hsla(c.text))
                                             .child(format!("{author} · {}", comment.created_at)),
                                     )
-                                    .child(
-                                        div().text_color(hsla(c.text)).child(comment.body.clone()),
-                                    )
+                                    .child(prose(theme, comment.body.clone()))
                             })),
                     )
                 })
+        })
+    }
+
+    fn render_threads_tab(
+        &self,
+        theme: &Theme,
+        repo: &ProjectRepoState,
+        detail: &PullDetailData,
+    ) -> Div {
+        let threads_view = self.state.current_target(repo).and_then(|target| {
+            self.threads
+                .as_ref()
+                .filter(|(t, number, _)| {
+                    *t == target && self.state.selected_number() == Some(*number)
+                })
+                .map(|(_, _, entity)| entity.clone())
         });
 
-        let threads_view = self
-            .threads
-            .as_ref()
-            .filter(|(number, _)| self.state.selected_number() == Some(*number))
-            .map(|(_, entity)| entity.clone());
-
         div()
-            .flex_1()
+            .flex_none()
             .min_w_0()
-            .min_h_0()
             .flex()
             .flex_col()
-            .children(conversation)
+            .gap(px(14.))
+            .children(self.render_conversation(theme, detail))
             .children(threads_view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_preserves_drafts_and_check_outcomes_without_branch_clutter() {
+        let passed = CheckSummary {
+            total: 1,
+            passed: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            row_metadata(401, "Codex", PullState::Open, Some(passed)),
+            format!("#401 · Codex · {}", labels::checks_passed())
+        );
+        assert_eq!(
+            row_metadata(7, "Ada", PullState::Draft, None),
+            format!("#7 · Ada · {}", labels::state_draft())
+        );
     }
 }

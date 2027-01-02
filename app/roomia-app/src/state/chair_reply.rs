@@ -4,18 +4,32 @@
 //! turn sent again. Pure functions over plain facts; every rule mirrors a check
 //! `Jobs::send_conversation_turn`, `Jobs::continuation` or `Config::resume_eligibility`
 //! makes, and nothing here offers a capability core does not.
+//!
+//! [`Replies`] keeps what was typed and sent, and [`deliver`] sends one turn: a blocking call for
+//! a background thread, with the turn saved in the job's thread as its receipt.
 
 #![allow(dead_code)]
 
-use std::path::Path;
-
-use roomia_core::{
-    jobs::{Conversation, Status},
-    route::ConversationOnLimit,
-    thread::DeliveryState,
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
 };
 
-use super::chat_drafts::{ChatDrafts, DraftKey};
+use roomia_core::{
+    adapter::capture,
+    jobs::{Conversation, Jobs, Status},
+    registry::RoomPaths,
+    room::Room,
+    route::{ConversationOnLimit, Settings},
+    thread::{DeliveryState, Thread, ThreadId},
+};
+
+use super::chat_drafts::{ChatDrafts, DraftKey, PendingSend, PendingSendStatus, SendId};
+
+/// Longest wait for `roomia jobs reply`, which only saves the turn and starts its runner.
+const DELIVER_TIMEOUT: Duration = Duration::from_secs(60);
 
 mod words {
     use roomia_i18n::t;
@@ -23,6 +37,22 @@ mod words {
     /// The composer badge while a sent reply waits in the job thread's queue.
     pub fn queued() -> &'static str {
         t("chair_reply.queued", "Queued")
+    }
+
+    pub fn saved_not_started(error: &str) -> String {
+        t(
+            "chair_reply.saved_not_started",
+            "Your message is saved in the queue, but it could not start: {error}",
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn unreadable_thread() -> String {
+        t(
+            "chair_reply.unreadable_thread",
+            "The saved messages of this job cannot be read in full",
+        )
+        .to_owned()
     }
 }
 
@@ -109,6 +139,9 @@ pub struct ChairReply {
     pub queued_label: Option<&'static str>,
     /// Turns waiting in the thread's queue.
     pub queued_turns: usize,
+    /// The round-trip limit a send has to raise first, for a conversation held at its limit
+    /// with `on_limit = ask`. The composer says so before the person sends.
+    pub raises_limit: Option<u32>,
     /// The job's recorded session can be resumed: it exists and the preflight, when run,
     /// did not refuse it.
     pub resume: bool,
@@ -130,6 +163,10 @@ pub fn reply(facts: &Facts) -> ChairReply {
         composer: turn || cont,
         queued_label: queued.then(words::queued),
         queued_turns: facts.queued_turns,
+        raises_limit: facts
+            .conversation
+            .filter(|conversation| turn && conversation.round_trips >= conversation.limit)
+            .map(|conversation| conversation.limit),
         resume: facts.session && !matches!(facts.resume_check, Some(Err(_))),
         retry: (turn || cont)
             && matches!(
@@ -176,6 +213,243 @@ fn accepts_turn(facts: &Facts) -> bool {
 /// turns instead.
 fn continues_session(facts: &Facts) -> bool {
     facts.session && !facts.status.pending() && facts.resume_check == Some(Ok(()))
+}
+
+/// One turn on its way to a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outgoing {
+    pub job_id: String,
+    /// Names this intent to send. Core saves one turn per operation, so trying again with the
+    /// same one never sends the message twice.
+    pub operation: String,
+    pub text: String,
+    /// The person was told that sending raises the round-trip limit.
+    pub raise_limit: bool,
+}
+
+/// How a send ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The turn is in the job's thread. `problem` tells why it could not start yet.
+    Saved { problem: Option<String> },
+    /// The turn is not in the thread, and the process that would have saved it is gone.
+    NotSaved(String),
+    /// The thread could not be read, so the turn may be saved.
+    Unknown(String),
+}
+
+/// What was typed in the chair chats and sent from them, for as long as the app runs.
+#[derive(Default)]
+pub struct Replies {
+    pub drafts: ChatDrafts,
+    /// Why the last send of a job went wrong, by room and job.
+    problems: HashMap<(PathBuf, String), Problem>,
+}
+
+struct Problem {
+    text: String,
+    /// The turn is saved and only waits to start, so the problem ends when it does.
+    saved: bool,
+}
+
+impl Replies {
+    /// Records `text` as being sent to `job_id`. `None` for a blank message.
+    pub fn start(
+        &mut self,
+        key: &DraftKey,
+        job_id: &str,
+        text: &str,
+        raise_limit: bool,
+        now_micros: i64,
+    ) -> Option<(SendId, Outgoing)> {
+        let send = self.drafts.enqueue(key, text)?;
+        // The time keeps the id apart from those of earlier runs of the app.
+        let operation = format!("app:{job_id}:{now_micros}:{}", send.id.get());
+        self.drafts.set_operation_id(key, send.id, &operation);
+        self.problems.remove(&(key.room.clone(), job_id.to_owned()));
+        let out = Outgoing {
+            job_id: job_id.to_owned(),
+            operation,
+            text: send.text,
+            raise_limit,
+        };
+        Some((send.id, out))
+    }
+
+    /// The send to `job_id` whose outcome is not known. Jobs of one session share the drafts,
+    /// and an operation is only safe to repeat on the job it was first sent to.
+    pub fn unconfirmed(&self, key: &DraftKey, job_id: &str) -> Option<&PendingSend> {
+        let prefix = format!("app:{job_id}:");
+        self.drafts.pending(key).iter().find(|send| {
+            matches!(send.status, PendingSendStatus::Ambiguous { .. })
+                && send
+                    .operation_id
+                    .as_deref()
+                    .is_some_and(|operation| operation.starts_with(&prefix))
+        })
+    }
+
+    /// Sends the unconfirmed turn of `job_id` again under its own operation. `None` when there
+    /// is none, or it is already on its way.
+    pub fn retry(
+        &mut self,
+        key: &DraftKey,
+        job_id: &str,
+        raise_limit: bool,
+    ) -> Option<(SendId, Outgoing)> {
+        let id = self.unconfirmed(key, job_id)?.id;
+        let send = self.drafts.retry(key, id)?;
+        let out = Outgoing {
+            job_id: job_id.to_owned(),
+            operation: send.operation_id.clone()?,
+            text: send.text.clone(),
+            raise_limit,
+        };
+        Some((id, out))
+    }
+
+    /// Records how a send ended. A message that was not saved goes back to the composer; one
+    /// that may be saved does not, since sending it from there would be a second turn. Returns
+    /// whether the turn is saved.
+    pub fn settle(&mut self, key: &DraftKey, id: SendId, job_id: &str, delivery: Delivery) -> bool {
+        let slot = (key.room.clone(), job_id.to_owned());
+        match delivery {
+            Delivery::Saved { problem } => {
+                self.drafts.acknowledge(key, id);
+                if let Some(problem) = problem {
+                    let text = words::saved_not_started(&problem);
+                    self.problems.insert(slot, Problem { text, saved: true });
+                }
+                true
+            }
+            Delivery::NotSaved(reason) => {
+                self.drafts.mark_failed(key, id, &reason);
+                self.drafts.restore_to_composer(key, id);
+                let problem = Problem {
+                    text: reason,
+                    saved: false,
+                };
+                self.problems.insert(slot, problem);
+                false
+            }
+            Delivery::Unknown(reason) => {
+                self.drafts.mark_ambiguous(key, id, reason);
+                false
+            }
+        }
+    }
+
+    /// Why the last send to `job_id` went wrong.
+    pub fn problem(&self, room: &Path, job_id: &str) -> Option<&str> {
+        self.problems
+            .get(&(room.to_owned(), job_id.to_owned()))
+            .map(|problem| problem.text.as_str())
+    }
+
+    /// Forgets that a saved turn could not start once no turn of `target` waits for that.
+    pub fn note_progress(&mut self, room: &Path, target: &Target) {
+        if target.facts.turn_running || target.facts.queued_turns == 0 {
+            let slot = (room.to_owned(), target.job_id.clone());
+            if self
+                .problems
+                .get(&slot)
+                .is_some_and(|problem| problem.saved)
+            {
+                self.problems.remove(&slot);
+            }
+        }
+    }
+}
+
+/// Blocking: sends `out` with `roomia jobs reply`. The turn runs in a process of `binary`, never
+/// of the app itself.
+pub fn deliver(binary: Result<PathBuf, String>, room: &Path, out: &Outgoing) -> Delivery {
+    deliver_with(room, out, || {
+        let binary = binary?;
+        let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+        capture(reply_command(&binary, room, out), DELIVER_TIMEOUT)
+            .and_then(|output| output.ensure_success("roomia"))
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
+fn reply_command(binary: &Path, room: &Path, out: &Outgoing) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["jobs", "reply", "--author", "person", "--operation"])
+        // After `--` a message that starts with a dash is still a message.
+        .args([&out.operation, "--", &out.job_id, &out.text]);
+    command
+}
+
+/// Success is a receipt. After a failure the thread tells whether the turn was saved before it.
+fn deliver_with(
+    room: &Path,
+    out: &Outgoing,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Delivery {
+    // A turn saved by an earlier try already has its place under the limit.
+    if out.raise_limit
+        && saved(room, out) == Ok(false)
+        && let Err(error) = raise_limit(room, &out.job_id)
+    {
+        return Delivery::NotSaved(error);
+    }
+    let Err(error) = send() else {
+        return Delivery::Saved { problem: None };
+    };
+    match saved(room, out) {
+        Ok(true) => Delivery::Saved {
+            problem: Some(error),
+        },
+        Ok(false) => Delivery::NotSaved(error),
+        Err(_) => Delivery::Unknown(error),
+    }
+}
+
+fn open(room: &Path) -> Result<Room, String> {
+    super::read::open_room(room, &RoomPaths::read())
+}
+
+/// Whether the thread of the job holds the turn of `out`.
+fn saved(room: &Path, out: &Outgoing) -> Result<bool, String> {
+    let room = open(room)?;
+    let thread = ThreadId::new(out.job_id.as_str())
+        .and_then(|id| Thread::load(room.path(), &id))
+        .map_err(|error| format!("{error:#}"))?;
+    let Some(thread) = thread else {
+        return Ok(false);
+    };
+    if thread
+        .turns
+        .iter()
+        .any(|turn| turn.operation.as_str() == out.operation)
+    {
+        return Ok(true);
+    }
+    if thread.unreadable() > 0 {
+        return Err(words::unreadable_thread());
+    }
+    Ok(false)
+}
+
+/// Gives a conversation held at its limit with `on_limit = ask` as many round trips as an
+/// approved card does. Nothing changes when it is not at its limit.
+fn raise_limit(room: &Path, job_id: &str) -> Result<(), String> {
+    let raise = || -> anyhow::Result<()> {
+        let room = open(room).map_err(anyhow::Error::msg)?;
+        let jobs = Jobs::new(&room);
+        if let Some(limited) = jobs.conversation_limit_reached(job_id)?
+            && limited.conversation.on_limit == ConversationOnLimit::Ask
+        {
+            let by = Settings::load(room.path())?.conversation_round_trips(&limited.agent);
+            jobs.raise_conversation_limit(job_id, by)?;
+        }
+        Ok(())
+    };
+    raise().map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]
@@ -270,6 +544,11 @@ mod tests {
         let mut facts = done_conversation();
         facts.conversation = Some(conversation(8, 8, ConversationOnLimit::Ask));
         assert!(reply(&facts).composer);
+        assert_eq!(reply(&facts).raises_limit, Some(8));
+        // Below its limit, or taking no turn, nothing is raised.
+        assert_eq!(reply(&done_conversation()).raises_limit, None);
+        facts.chair = false;
+        assert_eq!(reply(&facts).raises_limit, None);
     }
 
     #[test]
@@ -371,5 +650,231 @@ mod tests {
             facts.resume_check = Some(Ok(()));
             assert!(reply(&facts).composer, "{status:?}");
         }
+    }
+
+    /// A room with the finished conversation job `j1`, at `round_trips` of 8.
+    fn conversation_room(root: &Path, round_trips: u32) -> PathBuf {
+        let project = roomia_platform::fs::canonicalize(root)
+            .unwrap()
+            .join("project");
+        let room = project.join(".roomia");
+        std::fs::create_dir_all(room.join("jobs")).unwrap();
+        std::fs::write(room.join("sessions.json"), "{}").unwrap();
+        std::fs::write(
+            room.join("room.toml"),
+            format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            room.join("jobs/j1.json"),
+            format!(
+                r#"{{"id":"j1","status":"done","agent":"codex","account":"work","task":"Task",
+                   "started":"2026-12-01T10:01:00Z","finished":"2026-12-01T10:01:30Z","pid":0,
+                   "session":"s1","chair":1,"conversation":{{"round_trips":{round_trips},
+                   "limit":8,"on_limit":"ask"}}}}"#
+            ),
+        )
+        .unwrap();
+        room
+    }
+
+    /// Reruns one test of this binary with a private home and state: raising a limit saves the
+    /// job, which also writes to the user's registry of rooms.
+    fn isolated(test: &str, dir: &Path) -> bool {
+        if std::env::var_os("ROOMIA_APP_ISOLATED").is_some() {
+            return false;
+        }
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("ROOMIA_APP_ISOLATED", "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", home.join("local"))
+            .env("APPDATA", home.join("roaming"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    /// Saves the turn as `roomia jobs reply` does.
+    fn save(room: &Path, out: &Outgoing) {
+        use roomia_core::thread::{Author, NewTurn, OperationId};
+        let new = NewTurn {
+            operation: OperationId::new(out.operation.as_str()).unwrap(),
+            author: Author::Person,
+            text: out.text.clone(),
+            state: DeliveryState::Queued,
+            strict: false,
+            job: Some(out.job_id.clone()),
+        };
+        let id = ThreadId::new(out.job_id.as_str()).unwrap();
+        Thread::append(room, &id, new, chrono::Utc::now()).unwrap();
+    }
+
+    fn turns(room: &Path) -> usize {
+        Thread::load(room, &ThreadId::new("j1").unwrap())
+            .unwrap()
+            .map_or(0, |thread| thread.turns.len())
+    }
+
+    #[test]
+    fn a_failure_after_the_turn_was_saved_does_not_offer_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = conversation_room(dir.path(), 1);
+        let mut replies = Replies::default();
+        let key = DraftKey::new(&room, "j1");
+        let (id, out) = replies.start(&key, "j1", "go on", false, 7).unwrap();
+        let delivery = deliver_with(&room, &out, || {
+            save(&room, &out);
+            Err("no runner".into())
+        });
+        assert_eq!(
+            delivery,
+            Delivery::Saved {
+                problem: Some("no runner".into())
+            }
+        );
+        assert!(replies.settle(&key, id, "j1", delivery));
+        assert!(!replies.drafts.has_pending(&key) && !replies.drafts.has_draft(&key));
+        let mut target = super::super::job_read::reply_target(&room, "j1").unwrap();
+        replies.note_progress(&room, &target);
+        assert!(replies.problem(&room, "j1").unwrap().contains("no runner"));
+        target.facts.queued_turns = 0;
+        replies.note_progress(&room, &target);
+        assert_eq!(replies.problem(&room, "j1"), None);
+        assert!(replies.retry(&key, "j1", false).is_none());
+    }
+
+    #[test]
+    fn a_message_that_was_not_saved_returns_to_the_composer() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = conversation_room(dir.path(), 1);
+        let mut replies = Replies::default();
+        let key = DraftKey::new(&room, "j1");
+        assert!(replies.start(&key, "j1", "  ", false, 7).is_none());
+        let (id, out) = replies.start(&key, "j1", "go on", false, 7).unwrap();
+        let delivery = deliver_with(&room, &out, || Err("refused".into()));
+        assert_eq!(delivery, Delivery::NotSaved("refused".into()));
+        assert!(!replies.settle(&key, id, "j1", delivery));
+        assert_eq!(replies.drafts.draft_text(&key), Some("go on"));
+        assert_eq!(replies.problem(&room, "j1"), Some("refused"));
+        // Sending it from the composer is a new intent, and clears the problem.
+        let (_, again) = replies.start(&key, "j1", "go on", false, 8).unwrap();
+        assert_ne!(again.operation, out.operation);
+        assert_eq!(replies.problem(&room, "j1"), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_turn_is_sent_again_as_the_same_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = conversation_room(dir.path(), 1);
+        let mut replies = Replies::default();
+        let key = DraftKey::new(&room, "j1");
+        let (id, out) = replies.start(&key, "j1", "go on", false, 7).unwrap();
+        // On its way: there is nothing to send again.
+        assert!(replies.retry(&key, "j1", false).is_none());
+
+        let file = room.join("threads/j1/thread.json");
+        let mut kept = String::new();
+        let delivery = deliver_with(&room, &out, || {
+            save(&room, &out);
+            kept = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, "{not json").unwrap();
+            Err("timed out".into())
+        });
+        assert_eq!(delivery, Delivery::Unknown("timed out".into()));
+        assert!(!replies.settle(&key, id, "j1", delivery));
+        // The text stays out of the composer, where it would become a second turn.
+        assert!(!replies.drafts.has_draft(&key));
+        // Another job of the session has another thread, which does not know the operation.
+        assert!(replies.retry(&key, "j2", false).is_none());
+
+        std::fs::write(&file, kept).unwrap();
+        let (again_id, again) = replies.retry(&key, "j1", false).unwrap();
+        assert_eq!((again_id, &again), (id, &out));
+        assert!(replies.retry(&key, "j1", false).is_none());
+        let delivery = deliver_with(&room, &again, || {
+            save(&room, &again);
+            Ok(())
+        });
+        assert!(replies.settle(&key, id, "j1", delivery));
+        assert_eq!(turns(&room), 1);
+        assert!(replies.drafts.is_empty());
+    }
+
+    #[test]
+    fn the_limit_is_raised_once_and_only_when_the_person_was_told() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::chair_reply::tests::the_limit_is_raised_once_and_only_when_the_person_was_told",
+            dir.path(),
+        ) {
+            return;
+        }
+        let room = conversation_room(dir.path(), 8);
+        let limit = || {
+            super::super::job_read::reply_target(&room, "j1")
+                .unwrap()
+                .facts
+                .conversation
+                .unwrap()
+                .limit
+        };
+        let out = |raise_limit| Outgoing {
+            job_id: "j1".into(),
+            operation: "app:j1:7:1".into(),
+            text: "go on".into(),
+            raise_limit,
+        };
+        deliver_with(&room, &out(false), || Err("at its limit".into()));
+        assert_eq!(limit(), 8);
+        deliver_with(&room, &out(true), || Err("no runner".into()));
+        let raised = limit();
+        assert!(raised > 8);
+        deliver_with(&room, &out(true), || Ok(()));
+        assert_eq!(limit(), raised);
+    }
+
+    #[test]
+    fn the_reply_command_keeps_the_message_one_argument() {
+        let out = Outgoing {
+            job_id: "j1".into(),
+            operation: "app:j1:7:1".into(),
+            text: "--strict; $(rm x)\nline".into(),
+            raise_limit: false,
+        };
+        let command = reply_command(Path::new("/opt/roomia"), Path::new("/work/my room"), &out);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--room",
+                "/work/my room",
+                "jobs",
+                "reply",
+                "--author",
+                "person",
+                "--operation",
+                "app:j1:7:1",
+                "--",
+                "j1",
+                "--strict; $(rm x)\nline",
+            ]
+        );
     }
 }

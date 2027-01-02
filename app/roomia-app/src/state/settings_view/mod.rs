@@ -164,7 +164,6 @@ impl SettingsView {
     }
 
     /// Opens a tab on the sub-tab last open in it.
-    #[cfg(test)]
     pub fn show_tab(&mut self, tab: Tab) {
         self.show_sub(self.remembered_sub(tab));
     }

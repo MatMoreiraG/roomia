@@ -311,6 +311,68 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     Ok(())
 }
 
+/// #416, #429: the approval or the reason a job got for its role also covers its send-back.
+// Senior is on by default only on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_send_back_does_not_ask_again_for_the_role_of_its_job() -> Result<()> {
+    for mode in ["ask", "reason"] {
+        let fixture = WorktreeFixture::new(true, "off")?;
+        let room = &fixture.room;
+        let path = room.path().join("room.toml");
+        let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
+        fs::write(&path, text)?;
+        let path = room.path().join("routing.toml");
+        let text = fs::read_to_string(&path)?.replacen("role = 'senior'", "role = 'junior'", 1);
+        fs::write(&path, text)?;
+        let config = fixture.root.path().join(".config/roomia");
+        fs::create_dir_all(&config)?;
+        fs::write(
+            config.join("settings.json"),
+            json!({"above_default": {"chair-a": {"role": mode}}, "model_permissions": {"accounts": {
+                "chair-a": {"models": {"fixture": "direct"}}
+            }}}).to_string(),
+        )?;
+        let mcp = |name, args| -> Result<Value> {
+            Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
+        };
+
+        let user = (mode == "ask")
+            .then(|| answer_role_request(room.path(), call_approval::Answer::Approve));
+        let started = data(&mcp(
+            "call_agent",
+            json!({
+                "plan": "none", "reason": OUTSIDE_REASON, "agent": "chair-a", "role": "senior",
+                "role_reason": "Needs a shell.", "task": "dirty", "paths": ["."],
+                "background": true,
+            }),
+        )?);
+        if let Some(user) = user {
+            assert_eq!(user.join().unwrap()?.role.as_deref(), Some("senior"));
+        }
+        let id = started["id"].as_str().context("missing job ID")?;
+        wait_for_job_status(room, id, "review")?;
+
+        // Nobody answers a card here.
+        data(&mcp(
+            "job_review_send_back",
+            json!({"id": id, "note": "Please revise the saved file"}),
+        )?);
+        let revised = wait_for_job_status(room, id, "review")?;
+        assert_eq!(revised["role"], "senior", "{mode}: {revised}");
+        assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+        let diff = roomia_core::jobs::Jobs::new(room).review_diff(room, id)?;
+        assert!(
+            diff["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+revised after review"),
+            "{mode}: {diff}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn continuing_calls_still_serialize_their_agent_runs() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;

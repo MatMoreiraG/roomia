@@ -115,6 +115,8 @@ pub struct SetupDraft {
     pub proposal_pending: bool,
     /// True when the user has local edits not yet saved to disk.
     pub dirty: bool,
+    /// Whether the starting guests were added, so that removed ones do not come back.
+    pub seeded: bool,
 }
 
 impl SetupDraft {
@@ -133,6 +135,7 @@ impl SetupDraft {
             editing_instructions: None,
             proposal_pending: false,
             dirty: false,
+            seeded: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl SetupDraft {
             editing_instructions: None,
             proposal_pending: false,
             dirty: false,
+            seeded: false,
         }
     }
 
@@ -455,6 +459,51 @@ impl Operations {
     /// Drops the failures of `room`, leaving what is in flight.
     pub fn dismiss_errors(&mut self, room: &Path) {
         self.errors.retain(|operation, _| operation.room() != room);
+    }
+}
+
+/// Where the person's last answer to a meeting's plan stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanAnswer {
+    /// The approval (`approve`) or rejection is being saved.
+    Saving { approve: bool },
+    /// It was not recorded, for this reason.
+    Failed(String),
+}
+
+/// The plan answers in flight and the failed ones, by workspace room and meeting ID. An answer
+/// only records what the person decided; it starts no job.
+#[derive(Debug, Default)]
+pub struct PlanAnswers(HashMap<(PathBuf, String), PlanAnswer>);
+
+impl PlanAnswers {
+    /// Marks an answer as in flight and drops the last failure. Returns `false` when one already
+    /// is, so a plan is never approved and rejected at once.
+    pub fn begin(&mut self, room: &Path, id: &str, approve: bool) -> bool {
+        if matches!(self.get(room, id), Some(PlanAnswer::Saving { .. })) {
+            return false;
+        }
+        self.0.insert(
+            (room.to_owned(), id.to_owned()),
+            PlanAnswer::Saving { approve },
+        );
+        true
+    }
+
+    pub fn finish(&mut self, room: &Path, id: &str, result: Result<(), String>) {
+        let key = (room.to_owned(), id.to_owned());
+        match result {
+            Ok(()) => {
+                self.0.remove(&key);
+            }
+            Err(error) => {
+                self.0.insert(key, PlanAnswer::Failed(error));
+            }
+        }
+    }
+
+    pub fn get(&self, room: &Path, id: &str) -> Option<&PlanAnswer> {
+        self.0.get(&(room.to_owned(), id.to_owned()))
     }
 }
 
@@ -1577,6 +1626,33 @@ mod tests {
         operations.finish(&resume, Err("busy".into()));
         operations.dismiss_errors(Path::new("/room"));
         assert_eq!(operations.error(&resume), None);
+    }
+
+    #[test]
+    fn a_plan_takes_one_answer_at_a_time_and_keeps_its_failure() {
+        let room = Path::new("/room");
+        let mut answers = PlanAnswers::default();
+
+        assert!(answers.begin(room, "m1", true));
+        assert!(!answers.begin(room, "m1", false));
+        assert_eq!(
+            answers.get(room, "m1"),
+            Some(&PlanAnswer::Saving { approve: true })
+        );
+        assert!(answers.begin(room, "m2", false));
+
+        answers.finish(room, "m1", Err("the plan changed".into()));
+        assert_eq!(
+            answers.get(room, "m1"),
+            Some(&PlanAnswer::Failed("the plan changed".into()))
+        );
+        assert!(answers.begin(room, "m1", false));
+        answers.finish(room, "m1", Ok(()));
+        assert_eq!(answers.get(room, "m1"), None);
+        assert_eq!(
+            answers.get(room, "m2"),
+            Some(&PlanAnswer::Saving { approve: false })
+        );
     }
 
     fn ts(offset_secs: i64) -> DateTime<Utc> {

@@ -34,7 +34,7 @@ fn wait_for_approval(
         None => call_approval::wait(room.path(), request)?,
     };
     if let Some(refused) = call_approval::refusal(request, state, ApprovalTimeout::Deny) {
-        if state == call_approval::State::Expired {
+        if state == call_approval::State::Expired && request.kind != call_approval::Kind::Model {
             anyhow::bail!(
                 "{refused} For a new request, the user can run \
                  `roomia --room {} approvals answer ID approve` (or `deny`) in another terminal \
@@ -48,6 +48,50 @@ fn wait_for_approval(
         return Err(refused.into());
     }
     Ok(())
+}
+
+/// An ask mark always requires the user's answer for this choice. A written
+/// explanation is shown on the card but cannot authorize the call.
+pub(super) fn approve_model(
+    cx: &CallContext,
+    instance: &Instance,
+    config: &Config,
+    options: &Options<'_>,
+    dry: Option<&mut DryRun>,
+) -> Result<()> {
+    let model = config.model.as_deref().unwrap_or("CLI default");
+    let effort = config.effort.map(Effort::name).unwrap_or("CLI default");
+    let detail = format!("model {model}, effort {effort} requires user approval");
+    if !options.interactive {
+        let error = anyhow::anyhow!("{detail}. An unattended call needs a direct mark.");
+        if let Some(dry) = dry {
+            dry.refuse(&error);
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if let Some(dry) = dry {
+        dry.asks.push(detail);
+        return Ok(());
+    }
+    let reason = written_reason(options);
+    let request = call_approval::file(
+        cx.room.path(),
+        call_approval::New {
+            kind: call_approval::Kind::Model,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail,
+            percent: None,
+            role: None,
+            reason: reason.as_deref(),
+            task: cx.task,
+        },
+    )?;
+    if !options.mcp {
+        eprintln!("{}. {}", request.detail, answer_hint(cx.room, &request));
+    }
+    wait_for_approval(cx.room, &request, options)
 }
 
 /// The quota cap is checked before the ask level and stays a hard stop.

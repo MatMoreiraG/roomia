@@ -1185,7 +1185,7 @@ mod tests {
         fs::write(
             room.path().join("languages/rust.toml"),
             "name = \"Rust\"\nextensions = [\"rs\"]\ntest_markers = [\"Cargo.toml\"]\n\
-             test_command = \"cargo test\"\n",
+             test_command = \"cargo check && cargo test\"\n",
         )?;
         fs::write(
             room.path().join("room.toml"),

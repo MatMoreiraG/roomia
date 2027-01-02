@@ -1,5 +1,21 @@
 use super::*;
 
+/// A curved link's bow, as a share of its length.
+pub(super) const LINK_BOW: f32 = 0.12;
+/// A bow that leaves the straight line by less than this many pixels is not drawn.
+const MIN_BOW_SAG: f32 = 1.0;
+
+/// The bow of a curved link `length` pixels long. Its middle leaves the straight line by half the
+/// control point's offset; when that is too little to see, as for most links once zoomed out, the
+/// link is drawn straight (four lines to tessellate instead of two curves), with the same taper.
+pub(super) fn link_bow(length: f32) -> f32 {
+    if length * LINK_BOW * 0.5 < MIN_BOW_SAG {
+        0.0
+    } else {
+        LINK_BOW
+    }
+}
+
 /// Lays out one frame: culls off-screen content, picks level of detail and colours for hover and
 /// selection. Pure, so tests can measure its cost, which follows what is on screen, not the whole
 /// graph: big graphs find visible nodes via the position grid and links via each node's list; a
@@ -49,7 +65,16 @@ pub(super) fn build_scene_on(
             edges: &graph.edges,
         };
         let colors = shared.region_colors(level, theme);
-        return map_scene(level, &colors, &view, graph.hover_region, theme, budget);
+        let rings = &mut shared.rings.borrow_mut();
+        return map_scene(
+            level,
+            &colors,
+            &view,
+            graph.hover_region,
+            theme,
+            budget,
+            rings,
+        );
     }
     if graph.level() == Level::Map
         && let Some(level) = &graph.map_level
@@ -67,7 +92,16 @@ pub(super) fn build_scene_on(
             edges: &graph.edges,
         };
         let colors = shared.region_colors(level, theme);
-        return map_scene(level, &colors, &view, graph.hover_region, theme, budget);
+        let rings = &mut shared.rings.borrow_mut();
+        return map_scene(
+            level,
+            &colors,
+            &view,
+            graph.hover_region,
+            theme,
+            budget,
+            rings,
+        );
     }
     let camera = graph.camera;
     let zoom = camera.zoom;
@@ -288,7 +322,11 @@ pub(super) fn build_scene_on(
                 to: b,
                 start_width: if curved { width * 1.7 } else { width },
                 end_width: if curved { width * 0.45 } else { width },
-                bow: if curved { 0.12 } else { 0.0 },
+                bow: if curved {
+                    link_bow((b[0] - a[0]).hypot(b[1] - a[1]))
+                } else {
+                    0.0
+                },
             };
             if touches {
                 push_edge(

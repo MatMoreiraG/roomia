@@ -30,11 +30,11 @@ pub fn terminal_font(family: &str, cx: &App) -> Font {
     cjk.sort_by_key(|name| (cjk_rank(name), name.clone()));
     nerd.extend(cjk);
     font.fallbacks = Some(FontFallbacks(Arc::new(nerd)));
-    font.features = FontFeatures(Arc::new(vec![
-        ("calt".into(), 0),
-        ("liga".into(), 0),
-        ("clig".into(), 0),
-    ]));
+    font.features = FontFeatures::new(vec![
+        (gpui::FontFeatureTag::expect_valid(*b"calt"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"liga"), 0),
+        (gpui::FontFeatureTag::expect_valid(*b"clig"), 0),
+    ]);
     font
 }
 

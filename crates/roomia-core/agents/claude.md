@@ -9,3 +9,4 @@ summary: Strongest for ambiguous, architectural or review-heavy work; heavier fi
 - The quota is usually the leader's own, so every call competes with the leader's turns. Check `quota` before heavy use.
 - The intern role caps effort at medium and turns Bash off.
 - A senior call needs `expected_shell` (such as `cargo fmt*`) or `shell_free`, or it runs as junior. Bash commands outside the list are recorded as `shell_deviations`.
+- Writes: intern only under `deliverables/`, junior and senior in the job's checkout (the shared workspace with `worktrees = false`). Read-only calls get no Edit, Write or NotebookEdit.

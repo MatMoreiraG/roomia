@@ -755,13 +755,21 @@ impl RoomiaApp {
                 scores
             },
         );
-        self.scores_window = match opened {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                eprintln!("could not open the Model test window: {error:#}");
-                None
-            }
-        };
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            this.update(cx, |this, cx| {
+                this.scores_window = match opened {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        eprintln!("could not open the Model test window: {error:#}");
+                        None
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Whether a running model test keeps the app open. Its window then comes to the front and

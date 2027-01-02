@@ -63,14 +63,24 @@ pub(super) fn request_command(room: &Room, meeting: &str) -> Result<String> {
 
 pub(super) fn return_command(room: &Room, meeting: &str, request: &str) -> Result<String> {
     let from = calling_leader(room)?;
-    let reply = read_answer()?;
-    let stored = store_reply(room.path(), meeting, request, &from, Utc::now(), || {
-        read_proposal(room, &reply)
-    })?;
+    let stored = record_proposal(room, meeting, request, &from, &read_answer()?)?;
     Ok(format!(
         "Stored {} suggested guest(s) on meeting {meeting}. The person reviews them and starts it.",
         stored.setup().guests.len()
     ))
+}
+
+/// Records `reply`, the guests the leader session `from` suggests for request `request`.
+pub(super) fn record_proposal(
+    room: &Room,
+    meeting: &str,
+    request: &str,
+    from: &Target,
+    reply: &str,
+) -> Result<Meeting> {
+    store_reply(room.path(), meeting, request, from, Utc::now(), || {
+        read_proposal(room, reply)
+    })
 }
 
 /// The leader's answer to a request, from stdin.
@@ -298,7 +308,7 @@ fn seats(reply: &str) -> Vec<(String, Option<String>)> {
 }
 
 /// The catalog entry of one account and model; `None` for an account the room cannot resolve.
-fn participant(
+pub(super) fn participant(
     room: &Room,
     routing: &Routing,
     file: &SettingsFile,

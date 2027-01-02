@@ -353,33 +353,76 @@ fn a_long_allowed_model_list_is_summarized() {
 }
 
 #[test]
-fn an_account_without_a_routing_table_shows_read_only_rows() -> anyhow::Result<()> {
+fn an_account_without_a_routing_table_can_set_role_and_sandbox() -> anyhow::Result<()> {
     if isolated_profile_test(
-        "state::settings_view::tests::misc::an_account_without_a_routing_table_shows_read_only_rows",
+        "state::settings_view::tests::misc::an_account_without_a_routing_table_can_set_role_and_sandbox",
     ) {
         return Ok(());
     }
+    let account = tempfile::tempdir()?;
+    let account_dir = account.path().to_str().unwrap();
     let store = accounts::store()?;
     std::fs::create_dir_all(store.parent().unwrap())?;
     std::fs::write(
         &store,
-        r#"{"claude2":{"service":"claude","dir":"/claude2"}}"#,
+        serde_json::json!({
+            "claude2": {"service": "claude", "dir": account_dir},
+            "claude3": {"service": "claude", "dir": "/claude3", "scoped": true},
+        })
+        .to_string(),
     )?;
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("routing.toml"), "[claude]\n")?;
-    let page = read_routing_with(Some(dir.path()), None, &["claude2".to_owned()])?;
+    standard_room(dir.path())?;
+    // The senior check below opens the room.
+    fs::write(dir.path().join("sessions.json"), "{}")?;
+    let registered = ["claude2".to_owned(), "claude3".to_owned()];
+    let read = || read_routing_with(Some(dir.path()), None, &registered);
+    let page = read()?;
     for (key, value) in [("adapter", "claude"), ("weight", "1")] {
         let row = routing_row(&page, &format!("routing.claude2.{key}")).unwrap();
         assert_eq!(row.value, value);
     }
-    let group = page.groups.iter().find(|group| group.name == "claude2");
+    let role = routing_row(&page, "routing.claude2.role").expect("claude2 role row");
+    assert!(role.editable && role.role.is_some());
+    let sandbox = routing_row(&page, "routing.claude2.sandbox").expect("claude2 sandbox row");
+    assert!(sandbox.editable);
+    // A room-scoped account stays read-only until it is linked.
+    let scoped = page.groups.iter().find(|group| group.name == "claude3");
     assert!(
-        group
+        scoped
             .unwrap()
             .rows
             .iter()
             .filter(|row| row.key.starts_with("routing."))
             .all(|row| !row.editable && !row.resettable)
     );
+
+    // Picking senior is checked against the table the save would write.
+    let senior = MiscAction {
+        key: role.key.clone(),
+        value: Some("senior".into()),
+    };
+    senior.senior_gate(&page, false)?;
+
+    MiscAction {
+        key: role.key.clone(),
+        value: Some("intern".into()),
+    }
+    .run(&page, false)?;
+    let page = read()?;
+    MiscAction {
+        key: "routing.claude2.sandbox".into(),
+        value: Some("required".into()),
+    }
+    .run(&page, false)?;
+
+    let saved: toml::Table = toml::from_str(&fs::read_to_string(dir.path().join("routing.toml"))?)?;
+    assert_eq!(saved["claude2"]["adapter"].as_str(), Some("claude"));
+    assert_eq!(saved["claude2"]["config_dir"].as_str(), Some(account_dir));
+    assert_eq!(saved["claude2"]["role"].as_str(), Some("intern"));
+    assert_eq!(saved["claude2"]["sandbox"].as_str(), Some("required"));
+    let page = read()?;
+    let role = routing_row(&page, "routing.claude2.role").unwrap();
+    assert_eq!(role.value, "intern");
     Ok(())
 }

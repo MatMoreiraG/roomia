@@ -214,10 +214,10 @@ pub fn could_not_run_git(error: &str) -> String {
     t("project.could_not_run_git", "Could not run git: {error}").replace("{error}", error)
 }
 pub fn repo_ahead(count: u64) -> String {
-    t("project.repo_ahead", "↑{count}").replace("{count}", &count.to_string())
+    t("project.repo_ahead", "{count} ahead").replace("{count}", &count.to_string())
 }
 pub fn repo_behind(count: u64) -> String {
-    t("project.repo_behind", "↓{count}").replace("{count}", &count.to_string())
+    t("project.repo_behind", "{count} behind").replace("{count}", &count.to_string())
 }
 pub fn repo_detached() -> &'static str {
     t("project.repo_detached", "Detached HEAD")

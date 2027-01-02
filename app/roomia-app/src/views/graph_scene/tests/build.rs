@@ -129,6 +129,26 @@ fn a_scene_draws_every_note_in_view_and_labels_the_hovered_one() {
 }
 
 #[test]
+fn a_link_too_short_to_show_its_bow_is_drawn_straight_and_keeps_its_taper() {
+    assert_eq!(link_bow(16.0), 0.0);
+    assert_eq!(link_bow(17.0), LINK_BOW);
+
+    let notes = synthetic_notes(60, 3);
+    let theme = crate::theme::Theme::default();
+    let mut graph = placed(&notes);
+    // Zoomed out, but not so far that no link is curved.
+    graph.camera.zoom = 0.25;
+    let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+    let edges: Vec<_> = scene.edges.iter().flat_map(|batch| &batch.edges).collect();
+    assert!(!edges.is_empty());
+    for edge in edges {
+        let length = (edge.to[0] - edge.from[0]).hypot(edge.to[1] - edge.from[1]);
+        assert_eq!(edge.bow, link_bow(length), "{edge:?}");
+        assert!(edge.start_width > edge.end_width, "{edge:?}");
+    }
+}
+
+#[test]
 fn a_rebuild_tag_draws_a_thin_ring_and_writer_alone_does_not() {
     let notes = vec![
         note("knowledge/tagged.md", "tags: [rebuild]"),

@@ -2,14 +2,12 @@
 //!
 //! Layout:
 //! - One card with the topic input over the fixed room leader
-//! - Guest list (1 to 3 guests): agent mark, guest, model and effort columns (unavailable
-//!   choices stay visible and disabled with their reason), role and remove control. The role moves
-//!   under the columns when the row is narrow
+//! - Guest list with the model above the account and effort, then role and remove controls.
 //! - Role button per guest, opening the editor in [`super::instructions`]
 //! - "Include me" checkbox and Start button (disabled with its reason until valid)
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::Path,
     rc::Rc,
@@ -20,16 +18,19 @@ use std::{
 use chrono::{Local, Utc};
 use gpui::{
     AnyElement, AvailableSpace, Context, Div, ElementId, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement,
-    PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas, div, point,
-    prelude::FluentBuilder, px, relative, size, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, ListSizingBehavior,
+    MouseButton, ParentElement, PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas,
+    div, point, prelude::FluentBuilder, px, relative, size, uniform_list,
 };
 use roomia_core::{
-    adapter::Effort,
+    adapter::{self, Effort},
+    call_policy::RoomPolicy,
+    contract,
     instances::Agent,
     meeting::{
-        Actor, Guest, MAX_GUESTS, Meeting, Status, slots::RunningUpdate, validate::Participant,
+        Actor, Guest, MAX_GUESTS, Meeting, Seat, permissions, slots::RunningUpdate,
+        validate::Participant,
     },
     roles,
     room::Room,
@@ -39,8 +40,10 @@ use roomia_core::{
 
 use super::{
     super::{
-        Details, RoomiaApp, hsla,
-        widgets::{agent_icon, button, card_shadow, disabled, note, pressable, wrapped_tip},
+        Details, MOTION_FRAME, MotionFrame, RoomiaApp, hsla,
+        widgets::{
+            agent_icon, button, card_shadow, checkbox, disabled, note, pressable, wrapped_tip,
+        },
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
@@ -54,26 +57,69 @@ use crate::{
             self, Availability, EffortOption, ParticipantCatalog, ParticipantOption, SeatRejection,
         },
         room::Leader,
+        settings_view,
     },
     theme::{Color, Theme},
 };
 
 // Sizes of the mockup's `.setup` page.
 const SETUP_MAX_WIDTH: f32 = 704.0;
-const CARD_RADIUS: f32 = 9.0;
-const BUTTON_RADIUS: f32 = 6.5;
-// Columns of a guest row. The model takes what the others leave and is never the narrowest
-// while the row has `SEAT_COLUMNS_WIDTH`.
-const GUEST_WIDTH: f32 = 104.0;
-const MODEL_WIDTH: f32 = 190.0;
-const EFFORT_WIDTH: f32 = 120.0;
-const ROLE_WIDTH: f32 = 132.0;
-const COLUMN_GAP: f32 = 10.0;
-const SEAT_COLUMNS_WIDTH: f32 = GUEST_WIDTH + MODEL_WIDTH + EFFORT_WIDTH + 2.0 * COLUMN_GAP;
 const SPINNER_PERIOD_S: f32 = 1.25;
 const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
 const MODEL_MENU_ROW_HEIGHT: f32 = 30.0;
+const TOPIC_MAX_CHARS: usize = 90;
+const STARTING_GUESTS: usize = 2;
+
+/// The page's vertical spacing, which the mockup tightens in short windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spacing {
+    page_y: f32,
+    card_top: f32,
+    topic_y: f32,
+    leader_y: f32,
+    tools_top: f32,
+    tools_bottom: f32,
+    guest_y: f32,
+    footer_top: f32,
+}
+
+impl Spacing {
+    fn for_window_height(height: f32) -> Self {
+        let mut spacing = Self {
+            page_y: 20.0,
+            card_top: 12.0,
+            topic_y: 12.0,
+            leader_y: 9.0,
+            tools_top: 17.0,
+            tools_bottom: 10.0,
+            guest_y: 9.0,
+            footer_top: 16.0,
+        };
+        if height <= 800.0 {
+            spacing.card_top = 7.0;
+            spacing.topic_y = 7.0;
+            spacing.leader_y = 7.0;
+            spacing.tools_top = 10.0;
+            spacing.tools_bottom = 7.0;
+            spacing.guest_y = 5.0;
+            spacing.footer_top = 10.0;
+        }
+        if height <= 780.0 {
+            spacing.page_y = 10.0;
+        }
+        if height <= 670.0 {
+            spacing.page_y = 6.0;
+            spacing.topic_y = 4.0;
+            spacing.leader_y = 4.0;
+            spacing.tools_top = 6.0;
+            spacing.tools_bottom = 6.0;
+            spacing.guest_y = 3.0;
+            spacing.footer_top = 6.0;
+        }
+        spacing
+    }
+}
 
 /// Which selector dropdown on a guest row is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +141,75 @@ pub(super) struct SetupUiState {
     model_query: String,
     model_scroll: UniformListScrollHandle,
     pub instructions: Option<InstructionsEditor>,
+    /// What the room's files say about guest edits; `None` until first read.
+    edit_room: Option<Result<EditRoom, String>>,
+    /// The next render reads the room's files again.
+    edit_room_wanted: Cell<bool>,
+    /// The account whose conversations could not be turned on, and why.
+    conversation_error: Option<(String, String)>,
+    /// The window height the last frame was drawn in; only drawing knows it.
+    window_height: Rc<Cell<f32>>,
+}
+
+/// The room's side of whether a guest may edit, read off the UI thread.
+struct EditRoom {
+    routing: route::Settings,
+    policy: roles::Policy,
+    /// Whether the room's jobs get their own checkout.
+    worktrees: bool,
+    /// Why the workspace cannot give a job its own checkout; `None` if it can.
+    unavailable: Option<String>,
+}
+
+impl EditRoom {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let room = Room::open(path)?;
+        Ok(Self {
+            routing: route::Settings::load(path)?,
+            policy: roles::Policy::load(&room)?,
+            worktrees: RoomPolicy::load(path)?.worktrees(),
+            // A Git failure is a reason too: an error here would also stop Start for guests
+            // that only speak.
+            unavailable: adapter::isolated_checkout_unavailable(&room).map_or_else(
+                |error| Some(format!("{error:#}")),
+                |reason| reason.map(str::to_owned),
+            ),
+        })
+    }
+
+    /// Whether Start would refuse `account` until its conversations are allowed.
+    fn needs_conversation(&self, account: &str) -> bool {
+        !self.routing.conversation(account)
+    }
+
+    /// Why `guest` cannot edit files, whether or not it is set to; `None` if it can.
+    fn block(&self, catalog: &ParticipantCatalog, guest: &Guest) -> Option<String> {
+        if !self.worktrees {
+            return Some(words::edit_no_checkout().to_owned());
+        }
+        if let Some(reason) = &self.unavailable {
+            return Some(words::edit_checkout_unavailable(reason));
+        }
+        let seat = &guest.runs_on;
+        let adapter = catalog
+            .find(&seat.account, seat.model.as_deref())
+            .or_else(|| catalog.for_account(&seat.account).next())
+            .and_then(|entry| Agent::parse(&entry.program).ok());
+        let Some(adapter) = adapter else {
+            return Some(words::reason_unknown_account().to_owned());
+        };
+        // The same check as at Start, first read-only to tell the two refusals apart.
+        let mut probe = guest.clone();
+        probe.can_edit = false;
+        if let Err(error) = probe.permissions(adapter, &self.routing, &self.policy) {
+            return Some(error.to_string());
+        }
+        probe.can_edit = true;
+        probe
+            .permissions(adapter, &self.routing, &self.policy)
+            .is_err()
+            .then(|| words::edit_role(&seat.account))
+    }
 }
 
 impl SetupUiState {
@@ -110,6 +225,10 @@ impl SetupUiState {
             model_query: String::new(),
             model_scroll: UniformListScrollHandle::new(),
             instructions: None,
+            edit_room: None,
+            edit_room_wanted: Cell::new(true),
+            conversation_error: None,
+            window_height: Rc::new(Cell::new(f32::MAX)),
         }
     }
 
@@ -117,6 +236,12 @@ impl SetupUiState {
         self.topic_focused = false;
         self.open_menu = None;
         self.instructions = None;
+        self.reload_edit_room();
+    }
+
+    /// The room's settings may have changed; the old answer shows until the new one arrives.
+    pub(super) fn reload_edit_room(&self) {
+        self.edit_room_wanted.set(true);
     }
 
     /// Returns whether the form moved to another slot.
@@ -150,6 +275,9 @@ impl RoomiaApp {
         let empty_catalog = ParticipantCatalog::default();
         let catalog = self.meetings.catalog(room).unwrap_or(&empty_catalog);
         let ui = self.meetings.setup_ui(room);
+        if ui.is_some_and(|state| state.edit_room_wanted.replace(false)) {
+            self.setup_load_edit_room(room, cx);
+        }
 
         let room_leader = match self.pane_details(room) {
             Some(Details::Ready(details)) => Some(&details.leader),
@@ -160,18 +288,14 @@ impl RoomiaApp {
             Some(start_waits().to_owned())
         } else {
             start_block_reason(draft, catalog)
+                .or_else(|| guest_block_reason(draft, catalog, self.setup_room_files(room)))
         };
         let start = Operation::Start(room.to_owned());
         let starting = self.meetings.operations.is_pending(&start);
         let start_error = self.meetings.operations.error(&start);
         let open_menu = ui.and_then(|state| state.open_menu);
 
-        // Header: "New meeting · slot" and the subtle draft/proposed status pill.
-        let status_badge = match draft.status {
-            Some(Status::Proposed) => Some(words::status_proposed()),
-            Some(Status::Draft) => Some(words::status_draft()),
-            _ => None,
-        };
+        // Header: "New meeting · slot".
         let header = div()
             .flex()
             .items_center()
@@ -192,20 +316,7 @@ impl RoomiaApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis(),
-            )
-            .when_some(status_badge, |el, label| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(s.pad_small * 0.75))
-                        .py(px(s.tiny * 0.5))
-                        .rounded(px(theme.radii.pill))
-                        .bg(hsla(c.quiet))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.muted))
-                        .child(label),
-                )
-            });
+            );
 
         // One card: the topic input over the fixed leader.
         let topic_focused = ui
@@ -216,7 +327,7 @@ impl RoomiaApp {
             .bg(hsla(c.raised))
             .border_1()
             .border_color(hsla(if topic_focused { c.accent_2 } else { c.line }))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(theme.radii.card))
             .child(self.setup_topic_field(room, slot, draft, ui, cx))
             .child(self.setup_leader_row(room, draft, room_leader, catalog));
 
@@ -237,7 +348,11 @@ impl RoomiaApp {
             .line_height(relative(1.42))
             .font_weight(FontWeight(450.0))
             .child(header)
-            .child(div().mt(px(12.0)).child(inert(topic_card, pending, 1.0)))
+            .child(
+                div()
+                    .mt(px(self.setup_spacing(room).card_top))
+                    .child(inert(topic_card, pending, 1.0)),
+            )
             .child(guests_section)
             .child(footer);
 
@@ -262,7 +377,7 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .py(px(20.0))
+            .py(px(self.setup_spacing(room).page_y))
             .focusable()
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let mods = &event.keystroke.modifiers;
@@ -304,8 +419,61 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .child(page)
+            .children(ui.map(|ui| watch_window_height(ui.window_height.clone())))
             .children(self.setup_instructions_dialog(room, slot, draft, cx))
             .into_any_element()
+    }
+
+    fn setup_spacing(&self, room: &Path) -> Spacing {
+        let height = self
+            .meetings
+            .setup_ui(room)
+            .map_or(f32::MAX, |ui| ui.window_height.get());
+        Spacing::for_window_height(height)
+    }
+
+    fn setup_load_edit_room(&self, room: &Path, cx: &mut Context<Self>) {
+        let room_path = room.to_owned();
+        let load_path = room_path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(
+                    async move { EditRoom::load(&load_path).map_err(|error| format!("{error:#}")) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                    ui.edit_room = Some(loaded);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The room's files as last read; `None` until read, or when they cannot be read.
+    fn setup_room_files(&self, room: &Path) -> Option<&EditRoom> {
+        self.meetings
+            .setup_ui(room)?
+            .edit_room
+            .as_ref()?
+            .as_ref()
+            .ok()
+    }
+
+    /// Why `guest` cannot be allowed to edit files now; `None` if it can. One rule for the
+    /// dialog and the guest row, and [`EditRoom::block`] is also what Start applies.
+    pub(super) fn setup_edit_block(&self, room: &Path, guest: &Guest) -> Option<String> {
+        let loaded = self
+            .meetings
+            .setup_ui(room)
+            .and_then(|ui| ui.edit_room.as_ref());
+        match (loaded, self.meetings.catalog(room)) {
+            (Some(Err(_)), _) => Some(words::edit_unreadable().to_owned()),
+            (Some(Ok(edit_room)), Some(catalog)) => edit_room.block(catalog, guest),
+            _ => Some(words::edit_checking().to_owned()),
+        }
     }
 
     fn setup_topic_field(
@@ -351,7 +519,7 @@ impl RoomiaApp {
                     .flex_1()
                     .min_w_0()
                     .px(px(15.0))
-                    .py(px(12.0))
+                    .py(px(self.setup_spacing(room).topic_y))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(18.0))
@@ -430,8 +598,13 @@ impl RoomiaApp {
 
         // Handle clipboard paste for single-line topic input.
         if (m.control || m.platform) && key == "v" {
-            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(pasted) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
+                let mut remaining =
+                    TOPIC_MAX_CHARS.saturating_sub(ui.topic_input.text().chars().count());
                 for ch in pasted.chars() {
                     let mapped = if matches!(ch, '\n' | '\r' | '\t') {
                         ' '
@@ -440,9 +613,13 @@ impl RoomiaApp {
                     } else {
                         ch
                     };
+                    if remaining == 0 {
+                        break;
+                    }
                     let mut buf = [0u8; 4];
                     let text = mapped.encode_utf8(&mut buf);
                     ui.topic_input.key(text, Some(text));
+                    remaining -= 1;
                 }
                 let updated = ui.topic_input.text();
                 self.meetings.dismiss_start_error(room);
@@ -461,7 +638,26 @@ impl RoomiaApp {
 
         let typed = line_input::typed(event.keystroke.key_char.as_deref(), m.control, m.platform);
         let ui = self.meetings.sync_topic(room, slot, &current_topic, cx);
-        let outcome = ui.topic_input.key(key, typed);
+        let at_limit = ui.topic_input.text().chars().count() >= TOPIC_MAX_CHARS;
+        let inserts = key == "space"
+            || (typed.is_some()
+                && !matches!(
+                    key,
+                    "backspace"
+                        | "delete"
+                        | "left"
+                        | "right"
+                        | "home"
+                        | "end"
+                        | "enter"
+                        | "escape"
+                        | "tab"
+                ));
+        let outcome = if at_limit && inserts {
+            Outcome::Edited
+        } else {
+            ui.topic_input.key(key, typed)
+        };
         match outcome {
             Outcome::Edited => {
                 let updated = ui.topic_input.text();
@@ -503,7 +699,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(8.0))
             .mx(px(15.0))
-            .py(px(9.0))
+            .py(px(self.setup_spacing(room).leader_y))
             .border_t_1()
             .border_color(hsla(c.line))
             .text_size(px(13.0))
@@ -529,16 +725,27 @@ impl RoomiaApp {
             }
             _ => program_of(catalog, &seat.account),
         };
-        let model = seat.model.as_ref().map(|model| {
-            catalog
-                .find(&seat.account, Some(model))
-                .map_or_else(|| model.clone(), |entry| entry.label.clone())
-        });
+        // The default seat names no model or effort: the running leader reports them.
+        let live = self
+            .leaders
+            .get(room)
+            .filter(|pane| pane.live() && pane.launch.account == seat.account)
+            .and_then(|pane| pane.status.as_ref());
+        let model = seat
+            .model
+            .as_ref()
+            .map(|model| {
+                catalog
+                    .find(&seat.account, Some(model))
+                    .map_or_else(|| model.clone(), |entry| entry.label.clone())
+            })
+            .or_else(|| live.and_then(|status| status.model.clone()));
+        let effort = seat
+            .effort
+            .map(|effort| words::effort_name(effort).to_owned())
+            .or_else(|| live.and_then(|status| status.effort.as_deref().map(title_case)));
         let mut details: Vec<String> = model.into_iter().collect();
-        details.extend(
-            seat.effort
-                .map(|effort| words::effort_value(words::effort_name(effort))),
-        );
+        details.extend(effort.map(|effort| words::effort_value(&effort)));
         if details.is_empty() && program != seat.account {
             details.push(program.clone());
         }
@@ -587,7 +794,8 @@ impl RoomiaApp {
 
         let pending = self.proposal_pending(room, slot);
         let at_limit = draft.guests.len() >= MAX_GUESTS;
-        let has_selectable = catalog.selectable().next().is_some();
+        let has_selectable =
+            pick_default_participant(catalog, &[], self.setup_room_files(room)).is_some();
         let can_add = has_selectable && !pending;
 
         let room_add = room.to_owned();
@@ -604,12 +812,12 @@ impl RoomiaApp {
                 .gap(px(6.0))
                 .px(px(9.0))
                 .py(px(6.0))
-                .rounded(px(BUTTON_RADIUS))
+                .rounded(px(theme.radii.button))
                 .text_size(px(13.0))
                 .text_color(hsla(c.muted))
                 .when(!can_add, |el| disabled(el, theme, false))
                 .when(can_add, |el| {
-                    pressable(el, theme, BUTTON_RADIUS)
+                    pressable(el, theme, theme.radii.button)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.setup_add_guest(&room_add, &slot_add, cx);
@@ -652,8 +860,8 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .pt(px(17.0))
-            .pb(px(10.0))
+            .pt(px(self.setup_spacing(room).tools_top))
+            .pb(px(self.setup_spacing(room).tools_bottom))
             .child(
                 div()
                     .flex_none()
@@ -753,8 +961,8 @@ impl RoomiaApp {
             .items_center()
             .justify_center()
             .p(px(6.0))
-            .rounded(px(BUTTON_RADIUS))
-            .map(|el| pressable(el, theme, BUTTON_RADIUS))
+            .rounded(px(theme.radii.button))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(wrapped_tip(
                 words::remove_guest().into(),
                 theme.clone(),
@@ -772,68 +980,81 @@ impl RoomiaApp {
             |entry| entry.program.clone(),
         );
 
-        let column = || div().flex().flex_col().items_start().min_w_0();
-        let columns = div()
+        let details = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(COLUMN_GAP))
-            .text_size(px(13.0))
+            .gap_x(px(9.))
+            .text_size(px(13.))
             .text_color(hsla(c.muted))
-            .child(
-                column()
-                    .flex_none()
-                    .w(px(GUEST_WIDTH))
-                    .child(account_selector),
-            )
-            .child(column().flex_1().child(model_selector))
-            .child(
-                column()
-                    .flex_none()
-                    .w(px(EFFORT_WIDTH))
-                    .child(effort_selector),
+            .child(account_selector)
+            .when(
+                current_entry.is_some_and(ParticipantOption::takes_effort),
+                |el| {
+                    el.child(div().text_color(hsla(c.faint)).child("·"))
+                        .child(effort_selector)
+                },
             );
-
         let mut config = div()
             .flex_1()
-            .flex_basis(px(SEAT_COLUMNS_WIDTH))
             .min_w_0()
             .flex()
             .flex_col()
-            .child(columns);
+            .items_start()
+            .child(model_selector)
+            .child(details);
 
-        if let Err(rejection) = validation {
+        let files = self.setup_room_files(room);
+        let account = &guest.runs_on.account;
+        if let Some(note) = Agent::parse(&program)
+            .ok()
+            .and_then(permissions::shell_note)
+        {
+            config = config.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(note),
+            );
+        }
+        let rejected = validation
+            .err()
+            .map(|rejection| seat_rejection_reason(&rejection))
+            .or_else(|| guest_refusal(files, account, &program));
+        if let Some(reason) = rejected {
             config = config.child(
                 div()
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.bad))
-                    .child(seat_rejection_reason(&rejection)),
+                    .child(reason),
             );
+        } else {
+            if files.is_some_and(|files| files.needs_conversation(account)) {
+                config = config.child(self.setup_conversation_prompt(room, seat, account, cx));
+            }
+            if guest.can_edit
+                && self
+                    .meetings
+                    .setup_ui(room)
+                    .is_some_and(|ui| ui.edit_room.is_some())
+                && let Some(reason) = self.setup_edit_block(room, guest)
+            {
+                // A saved permission that no longer works is said here, and Start leaves it out.
+                config = config.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(words::edit_off(&reason)),
+                );
+            }
         }
-
-        // The role wraps under the columns when both do not fit.
-        let body = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(COLUMN_GAP))
-            .gap_y(px(4.0))
-            .child(config)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(ROLE_WIDTH))
-                    .flex()
-                    .child(self.setup_instructions_button(room, slot, guest, cx)),
-            );
 
         div()
             .w_full()
             .flex()
             .items_center()
             .gap(px(12.0))
-            .py(px(9.0))
+            .py(px(self.setup_spacing(room).guest_y))
             .pl(px(5.0))
             .border_b_1()
             .border_color(hsla(c.line))
@@ -842,8 +1063,68 @@ impl RoomiaApp {
                 23.0,
                 theme.tint(&program),
             ))
-            .child(body)
+            .child(config)
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .w(relative(0.36))
+                    .flex()
+                    .child(self.setup_instructions_button(room, slot, guest, cx)),
+            )
             .child(remove_btn)
+    }
+
+    /// Says before Start that `account` does not converse yet, with the button that allows it.
+    fn setup_conversation_prompt(
+        &self,
+        room: &Path,
+        seat: u8,
+        account: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let error = self
+            .meetings
+            .setup_ui(room)
+            .and_then(|ui| ui.conversation_error.as_ref())
+            .filter(|(failed, _)| failed == account)
+            .map(|(_, error)| error.clone());
+        let room_allow = room.to_owned();
+        let account_allow = account.to_owned();
+        let allow = button(
+            theme,
+            SharedString::from(format!(
+                "planning-setup-allow-conversation-{seat}-{}",
+                room.display()
+            )),
+            words::allow_conversation(),
+            false,
+        )
+        .text_size(px(s.text_small))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.setup_allow_conversation(&room_allow, &account_allow, cx);
+        }));
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(s.text_small))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(hsla(c.warn))
+                    .child(words::needs_conversation(account)),
+            )
+            .child(allow)
+            .when_some(error, |el, error| {
+                el.child(div().w_full().text_color(hsla(c.bad)).child(error))
+            })
     }
 
     fn setup_account_selector(
@@ -870,7 +1151,7 @@ impl RoomiaApp {
             open,
             has_error,
             true,
-            false,
+            PickLabel::Name,
         );
 
         let menu = open.then(|| {
@@ -882,10 +1163,14 @@ impl RoomiaApp {
                 SharedString::from(format!("setup-account-menu-{seat}-{}", room.display())),
             );
 
+            let files = self.setup_room_files(room);
             for (index, account) in accounts.into_iter().enumerate() {
-                let selectable = catalog
-                    .for_account(account)
-                    .any(ParticipantOption::is_selectable);
+                let program = program_of(catalog, account);
+                let refusal = guest_refusal(files, account, &program);
+                let selectable = refusal.is_none()
+                    && catalog
+                        .for_account(account)
+                        .any(ParticipantOption::is_selectable);
                 let selected = account == current_account;
                 let row_id = ElementId::NamedInteger(
                     SharedString::from(format!("setup-acc-{seat}-{}", room.display())),
@@ -896,7 +1181,20 @@ impl RoomiaApp {
                     let slot_pick = slot.to_owned();
                     let picked_account = account.to_owned();
                     menu.choice(
-                        menu_row(theme, row_id, account, selected),
+                        menu_row(theme, row_id, account, selected).when_some(
+                            Agent::parse(&program)
+                                .ok()
+                                .and_then(permissions::shell_note),
+                            |row, note| {
+                                row.flex_wrap().child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme.sizes.text_small))
+                                        .text_color(hsla(theme.colors.muted))
+                                        .child(note),
+                                )
+                            },
+                        ),
                         selected,
                         theme,
                         cx,
@@ -911,7 +1209,8 @@ impl RoomiaApp {
                         },
                     );
                 } else {
-                    let reason = account_unavailability_reason(catalog, account);
+                    let reason =
+                        refusal.unwrap_or_else(|| account_unavailability_reason(catalog, account));
                     menu.row(disabled_menu_row(theme, row_id, account, &reason));
                 }
             }
@@ -919,8 +1218,6 @@ impl RoomiaApp {
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Account), trigger, menu, cx)
-            .max_w_full()
-            .min_w_0()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -941,7 +1238,10 @@ impl RoomiaApp {
             .any(|entry| entry.model.is_some());
 
         let shown_label: String = match current_entry {
-            Some(entry) => model_menu_label(entry).to_owned(),
+            Some(entry) => match provider_of(entry) {
+                Some(provider) => format!("{} · {provider}", model_menu_label(entry)),
+                None => model_menu_label(entry).to_owned(),
+            },
             None => guest
                 .runs_on
                 .model
@@ -963,10 +1263,10 @@ impl RoomiaApp {
             open && !only_default,
             has_error,
             !only_default,
-            true,
+            PickLabel::Headline,
         );
         if only_default {
-            return div().max_w_full().min_w_0().child(trigger);
+            return div().w_full().min_w_0().child(trigger);
         }
 
         let menu = open.then(|| {
@@ -1021,7 +1321,8 @@ impl RoomiaApp {
                                 let row = &rows[index];
                                 let id =
                                     ElementId::NamedInteger("setup-model-row".into(), index as u64);
-                                let el = row.render(&theme, id, active_row == Some(index));
+                                let active = active_row == Some(index);
+                                let el = row.render(&theme, id, active, index > 0);
                                 let el = el.when(row.is_selectable(), |el| {
                                     let entity = entity.clone();
                                     let pick = pick.clone();
@@ -1038,6 +1339,9 @@ impl RoomiaApp {
                     }
                 },
             )
+            // The card is as wide as its content, so the list must report a width.
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .with_width_from_item(widest_model_row(&rows))
             .track_scroll(&scroll)
             .h(px(
                 MODEL_MENU_ROW_HEIGHT * rows.len().min(MODEL_MENU_VISIBLE_ROWS) as f32
@@ -1062,7 +1366,6 @@ impl RoomiaApp {
                 theme,
                 SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
             )
-            .w(px(SEAT_MENU_MAX_WIDTH))
             .overflow_hidden()
             .child(filter)
             .when(!has_matches, |el| {
@@ -1088,8 +1391,9 @@ impl RoomiaApp {
             (card, navigation)
         });
 
+        // The column aligns its children to the start, so the model asks for the whole width.
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Model), trigger, menu, cx)
-            .max_w_full()
+            .w_full()
             .min_w_0()
     }
 
@@ -1103,27 +1407,11 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let s = &theme.sizes;
         let seat = guest.seat;
 
-        let takes_effort = current_entry.is_some_and(ParticipantOption::takes_effort);
-        if !takes_effort {
-            let pill = seat_pick(
-                theme,
-                SharedString::from(format!("setup-effort-{seat}-{}", room.display())),
-                words::no_effort(),
-                false,
-                false,
-                false,
-                false,
-            )
-            .tooltip(wrapped_tip(
-                words::effort_not_supported().into(),
-                theme.clone(),
-                self.fonts.ui.clone(),
-                s.chair_tooltip_width,
-            ));
-            return div().relative().flex_none().child(pill);
+        // A model without an effort setting shows nothing.
+        if !current_entry.is_some_and(ParticipantOption::takes_effort) {
+            return div();
         }
 
         let shown_label = words::effort_value(
@@ -1148,7 +1436,7 @@ impl RoomiaApp {
             open,
             has_error,
             true,
-            false,
+            PickLabel::Plain,
         );
 
         let menu = open.then(|| {
@@ -1292,43 +1580,49 @@ impl RoomiaApp {
                 }
             }));
 
-        div().child(trigger).when_some(popup, |el, popup| {
-            el.on_children_prepainted(move |bounds, window, cx| {
-                let Some((trigger, popup)) = bounds.first().zip(popup.borrow_mut().take()) else {
-                    return;
-                };
-                let viewport = window.viewport_size();
-                let margin = px(8.0);
-                let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
-                let width = (viewport.width - margin * 2.0).clamp(px(1.0), px(SEAT_MENU_MAX_WIDTH));
-                let mut popup = popup
-                    .min_w(width.min(px(180.0)))
-                    .max_w(width)
-                    .max_h(cap)
-                    .into_any_element();
-                let measured = popup.layout_as_root(
-                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                    window,
-                    cx,
-                );
-                let gap = px(3.0);
-                let max_x = (viewport.width - measured.width - margin).max(margin);
-                let max_y = (viewport.height - measured.height - margin).max(margin);
-                let below = trigger.bottom() + gap;
-                let above = trigger.top() - gap - measured.height;
-                let left = trigger.left();
-                let right = trigger.right() - measured.width;
-                let x = if left <= max_x { left } else { right }.clamp(margin, max_x);
-                let y = if below <= max_y || above < margin {
-                    below
-                } else {
-                    above
-                }
-                .clamp(margin, max_y);
-                // Draw across the setup page's scroll clip while keeping the trigger's position.
-                window.defer_draw(popup, point(x, y), 1, None);
+        div()
+            .min_w_0()
+            .max_w_full()
+            .child(trigger)
+            .when_some(popup, |el, popup| {
+                el.on_children_prepainted(move |bounds, window, cx| {
+                    let Some((trigger, popup)) = bounds.first().zip(popup.borrow_mut().take())
+                    else {
+                        return;
+                    };
+                    let viewport = window.viewport_size();
+                    let margin = px(8.0);
+                    let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
+                    let width =
+                        (viewport.width - margin * 2.0).clamp(px(1.0), px(SEAT_MENU_MAX_WIDTH));
+                    let mut popup = popup
+                        .min_w(width.min(px(180.0)))
+                        .max_w(width)
+                        .max_h(cap)
+                        .into_any_element();
+                    let measured = popup.layout_as_root(
+                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                        window,
+                        cx,
+                    );
+                    let gap = px(3.0);
+                    let max_x = (viewport.width - measured.width - margin).max(margin);
+                    let max_y = (viewport.height - measured.height - margin).max(margin);
+                    let below = trigger.bottom() + gap;
+                    let above = trigger.top() - gap - measured.height;
+                    let left = trigger.left();
+                    let right = trigger.right() - measured.width;
+                    let x = if left <= max_x { left } else { right }.clamp(margin, max_x);
+                    let y = if below <= max_y || above < margin {
+                        below
+                    } else {
+                        above
+                    }
+                    .clamp(margin, max_y);
+                    // Draw across the setup page's scroll clip while keeping the trigger's position.
+                    window.defer_draw(popup, point(x, y), 1, None);
+                })
             })
-        })
     }
 
     fn setup_footer(
@@ -1374,7 +1668,12 @@ impl RoomiaApp {
                     cx.notify();
                 }
             }))
-            .child(check_box(theme, checked))
+            .child(checkbox(
+                theme,
+                SharedString::from(format!("planning-setup-include-me-box-{}", room.display())),
+                checked,
+                true,
+            ))
             .child(words::include_me());
 
         let start_enabled = blocker.is_none() && !starting;
@@ -1424,7 +1723,7 @@ impl RoomiaApp {
         };
 
         div()
-            .mt(px(16.0))
+            .mt(px(self.setup_spacing(room).footer_top))
             .flex()
             .flex_wrap()
             .items_center()
@@ -1459,38 +1758,73 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    /// Gives the selected new draft its starting guests, once the catalog is known.
+    pub(super) fn setup_seed_guests(&mut self, room: &Path) {
+        let Some(catalog) = self.meetings.catalog(room) else {
+            return;
+        };
+        let Some(mut draft) = self
+            .meetings
+            .tab(room)
+            .and_then(|tab| tab.selected_draft())
+            .cloned()
+        else {
+            return;
+        };
+        seed_guests(&mut draft, catalog, self.setup_room_files(room));
+        if let Some(selected) = self
+            .meetings
+            .tab_mut(room)
+            .and_then(|tab| tab.selected_draft_mut())
+        {
+            *selected = draft;
+        }
+    }
+
     fn setup_add_guest(&mut self, room: &Path, slot: &str, cx: &mut Context<Self>) {
         let Some(catalog) = self.meetings.catalog(room) else {
             return;
         };
-        let existing_accounts: Vec<String> = self
-            .meetings
-            .tab(room)
-            .and_then(|tab| tab.draft(slot))
-            .map(|draft| {
-                draft
-                    .guests
-                    .iter()
-                    .map(|g| g.runs_on.account.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(participant) = pick_default_participant(catalog, &existing_accounts) else {
+        let Some(draft) = self.meetings.tab(room).and_then(|tab| tab.draft(slot)) else {
             return;
         };
-        let seat_value = participant.to_seat(participant.default_effort);
+        let Some(guest) = default_guest(draft, catalog, self.setup_room_files(room)) else {
+            return;
+        };
         if let Some(draft) = self.meetings.tab_mut(room).and_then(|t| t.draft_mut(slot)) {
-            let next_seat = (1..=MAX_GUESTS as u8)
-                .find(|&n| draft.guests.iter().all(|g| g.seat != n))
-                .unwrap_or(1);
-            draft.add_guest(seat_value, words::guest_default_role(next_seat), "");
+            draft.add_guest(guest.runs_on, guest.role, guest.instructions);
         }
-        if let Some(ui) = self.meetings.setup_ui_mut(room) {
-            ui.open_menu = None;
-            ui.topic_focused = false;
-            self.meetings.dismiss_start_error(room);
-        }
+        // The state starts a read of the room's files, which the new row reports on.
+        let ui = self.meetings.ensure_setup_ui(room, cx);
+        ui.open_menu = None;
+        ui.topic_focused = false;
+        self.meetings.dismiss_start_error(room);
         cx.notify();
+    }
+
+    /// Writes `conversation = true` for `account` off the UI thread, then reads the room again.
+    fn setup_allow_conversation(&mut self, room: &Path, account: &str, cx: &mut Context<Self>) {
+        let room_path = room.to_owned();
+        let account = account.to_owned();
+        cx.spawn(async move |this, cx| {
+            let (write_room, write_account) = (room_path.clone(), account.clone());
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    settings_view::allow_conversation(&write_room, &write_account)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ui) = this.meetings.setup_ui_mut(&room_path) {
+                    ui.conversation_error = saved.err().map(|error| (account, error));
+                    ui.reload_edit_room();
+                    this.meetings.dismiss_start_error(&room_path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn setup_remove_guest(&mut self, room: &Path, slot: &str, seat: u8, cx: &mut Context<Self>) {
@@ -1525,10 +1859,20 @@ impl RoomiaApp {
             return;
         };
         if let Some(draft) = self.meetings.tab_mut(room).and_then(|t| t.draft_mut(slot)) {
+            let previous = draft.guest(seat).map(|guest| guest.runs_on.clone());
+            let other = draft
+                .guests
+                .iter()
+                .find(|guest| guest.seat != seat && guest.runs_on.account.as_str() == account)
+                .map(|guest| guest.seat);
             draft.set_guest_runs_on(seat, runs_on);
+            if let (Some(previous), Some(other)) = (previous, other) {
+                draft.set_guest_runs_on(other, previous);
+            }
         }
         if let Some(ui) = self.meetings.setup_ui_mut(room) {
             ui.open_menu = None;
+            ui.reload_edit_room();
             self.meetings.dismiss_start_error(room);
         }
         cx.notify();
@@ -1654,14 +1998,17 @@ impl RoomiaApp {
                 .background_executor()
                 .spawn(async move {
                     let now = Utc::now();
-                    let room_handle =
-                        Room::open(&load_path).map_err(|e| (format!("{e:#}"), None, None))?;
-                    let route_settings = route::Settings::load(&load_path)
-                        .map_err(|e| (format!("{e:#}"), None, None))?;
-                    let policy = roles::Policy::load(&room_handle)
-                        .map_err(|e| (format!("{e:#}"), None, None))?;
+                    let edit_room =
+                        EditRoom::load(&load_path).map_err(|e| (format!("{e:#}"), None, None))?;
                     let catalog = meeting_catalog::load(Some(&load_path), &settings, now);
                     let participants = catalog_to_participants(&catalog);
+                    // Never send "can edit" for a guest that cannot.
+                    let mut setup = setup;
+                    for guest in &mut setup.guests {
+                        if guest.can_edit && edit_room.block(&catalog, guest).is_some() {
+                            guest.can_edit = false;
+                        }
+                    }
 
                     let id = match meeting_id {
                         Some(id) => id,
@@ -1681,8 +2028,8 @@ impl RoomiaApp {
                         meeting.start_checked(
                             Actor::Person,
                             &participants,
-                            &route_settings,
-                            &policy,
+                            &edit_room.routing,
+                            &edit_room.policy,
                             now,
                         )?;
                         Ok(())
@@ -1704,12 +2051,13 @@ impl RoomiaApp {
                             && let Some(token) = tab.begin_refresh()
                         {
                             if let Some(draft) = tab.draft_mut(&slot_for_ui) {
-                                draft.meeting_id = Some(id);
+                                draft.meeting_id = Some(id.clone());
                             }
                             let rooms = update.into_rooms(tab.rooms());
                             tab.apply_refresh(token, Ok(rooms));
                         }
                         this.sync_planning_leader(&room_path);
+                        this.launch_conductor(&room_path, &id, cx);
                     }
                     Err((error, kept_id, catalog)) => {
                         if let Some(catalog) = catalog {
@@ -1749,6 +2097,22 @@ fn inert(content: Div, inert: bool, opacity: f32) -> Div {
         .relative()
         .child(content.opacity(opacity))
         .child(div().absolute().top_0().left_0().size_full().occlude())
+}
+
+/// Draws nothing; notes the window height and redraws when it calls for other spacing.
+fn watch_window_height(seen: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let height = f32::from(window.viewport_size().height);
+            let before = Spacing::for_window_height(seen.replace(height));
+            if before != Spacing::for_window_height(height) {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// The mockup's `small`: 12px muted.
@@ -1860,7 +2224,7 @@ pub(super) fn hover_glyph(
 }
 
 /// The 14px ring whose top and right turn once per period.
-pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
+pub(super) fn spinner(theme: &Theme, frame: Rc<MotionFrame>) -> impl IntoElement {
     let track = hsla(theme.colors.line);
     let arc = hsla(theme.colors.blue);
     canvas(
@@ -1868,7 +2232,10 @@ pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
         move |bounds, _, window, _| {
             static START: OnceLock<Instant> = OnceLock::new();
             let turn = if super::super::motion::moving() {
-                window.request_animation_frame();
+                // It waits for another program, so it must not redraw at the display's rate.
+                if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                    frame.painted(Instant::now() + MOTION_FRAME);
+                }
                 let elapsed = START.get_or_init(Instant::now).elapsed().as_secs_f32();
                 (elapsed / SPINNER_PERIOD_S).fract()
             } else {
@@ -1899,25 +2266,17 @@ pub(super) fn spinner(theme: &Theme) -> impl IntoElement {
     .flex_none()
 }
 
-fn check_box(theme: &Theme, checked: bool) -> Div {
-    let c = &theme.colors;
-    let s = &theme.sizes;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(s.button * 0.6))
-        .rounded(px(theme.radii.button * 0.5))
-        .border_1()
-        .border_color(hsla(if checked { c.accent_2 } else { c.line }))
-        .bg(hsla(if checked { c.accent } else { c.raised }))
-        .text_size(px(s.text_small))
-        .text_color(hsla(c.text))
-        .when(checked, |el| el.child("✓"))
+/// How a [`seat_pick`] shows its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickLabel {
+    /// The agent's name, whole.
+    Name,
+    /// The model, larger.
+    Headline,
+    Plain,
 }
 
-/// A borderless picker of a guest line; `headline` is the model's larger one.
+/// A borderless picker of a guest line.
 fn seat_pick(
     theme: &Theme,
     id: SharedString,
@@ -1925,9 +2284,17 @@ fn seat_pick(
     open: bool,
     has_error: bool,
     enabled: bool,
-    headline: bool,
+    style: PickLabel,
 ) -> Stateful<Div> {
     let c = &theme.colors;
+    let text = div().whitespace_nowrap().child(label.to_owned());
+    // Only the model, which has the whole column, may shrink: in a box as wide as its content,
+    // an ellipsis cuts a label that has room.
+    let text = if style == PickLabel::Headline {
+        text.min_w_0().overflow_hidden().text_ellipsis()
+    } else {
+        text.flex_none()
+    };
     div()
         .id(id.clone())
         .group(id.clone())
@@ -1937,10 +2304,10 @@ fn seat_pick(
         .px(px(5.0))
         .py(px(2.0))
         .mx(px(-5.0))
-        .max_w_full()
-        .min_w_0()
-        .rounded(px(BUTTON_RADIUS))
-        .when(headline, |el| {
+        // No width cap: the stretched box takes back what the negative margins remove.
+        .when(style == PickLabel::Headline, |el| el.min_w_0())
+        .rounded(px(theme.radii.button))
+        .when(style == PickLabel::Headline, |el| {
             el.text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla(c.ink))
@@ -1950,14 +2317,7 @@ fn seat_pick(
         .when(enabled, |el| {
             el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
         })
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label.to_owned()),
-        )
+        .child(text)
         .when(enabled, |el| {
             el.child(hover_glyph(id, Glyph::Down, 13.0, c.faint, c.text))
         })
@@ -2060,7 +2420,7 @@ fn seat_menu_card(theme: &Theme, id: SharedString) -> Stateful<Div> {
         .p(px(5.0))
         .text_size(px(13.0))
         .text_color(hsla(c.text))
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(theme.radii.card))
         .border_1()
         .border_color(hsla(c.strong))
         .bg(hsla(c.raised))
@@ -2081,7 +2441,7 @@ fn menu_row(theme: &Theme, id: ElementId, label: &str, selected: bool) -> Statef
         .gap(px(8.0))
         .px(px(9.0))
         .py(px(6.0))
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(theme.radii.button))
         .cursor_pointer()
         .text_size(px(13.0))
         .text_color(hsla(if selected { c.highlight } else { c.text }))
@@ -2131,7 +2491,34 @@ impl ModelMenuRow {
         }
     }
 
-    fn render(&self, theme: &Theme, id: ElementId, active: bool) -> Stateful<Div> {
+    /// Roughly how many characters the row takes, to pick the one that sizes the menu.
+    fn text_len(&self) -> usize {
+        match self {
+            Self::Provider(title) => title.chars().count(),
+            Self::Model {
+                label,
+                selected,
+                permission,
+                availability,
+                ..
+            } => {
+                let extra = if !self.is_selectable() {
+                    model_unavailability_reason(*permission, availability)
+                        .chars()
+                        .count()
+                        + 2
+                } else {
+                    let degraded = availability_reason(availability).chars().count();
+                    // The check mark of the selected row.
+                    degraded + if *selected { 3 } else { 0 }
+                };
+                label.chars().count() + extra
+            }
+        }
+    }
+
+    /// `divided` draws the line between a provider group and the rows above it.
+    fn render(&self, theme: &Theme, id: ElementId, active: bool, divided: bool) -> Stateful<Div> {
         let c = &theme.colors;
         match self {
             Self::Provider(title) => small_text(theme, title.clone())
@@ -2139,8 +2526,7 @@ impl ModelMenuRow {
                 .flex()
                 .items_center()
                 .px(px(9.0))
-                .border_t_1()
-                .border_color(hsla(c.line)),
+                .when(divided, |el| el.border_t_1().border_color(hsla(c.line))),
             Self::Model {
                 label,
                 selected,
@@ -2168,6 +2554,13 @@ impl ModelMenuRow {
             }
         }
     }
+}
+
+fn widest_model_row(rows: &[ModelMenuRow]) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .max_by_key(|(_, row)| row.text_len())
+        .map(|(index, _)| index)
 }
 
 fn model_menu_label(entry: &ParticipantOption) -> &str {
@@ -2301,15 +2694,103 @@ fn catalog_to_participants(catalog: &ParticipantCatalog) -> Vec<Participant> {
         .collect()
 }
 
-/// Picks the first selectable participant, preferring an account not already seated.
+/// Why `account` cannot be a guest, even one that edits nothing; `None` if it can. Before the
+/// room's files are read, only what the CLI itself rules out is known.
+fn guest_refusal(room: Option<&EditRoom>, account: &str, program: &str) -> Option<String> {
+    let adapter = Agent::parse(program).ok()?;
+    if !permissions::needs_shell_to_read(adapter) && !contract::of(adapter).shell_off {
+        return Some(words::guest_no_shell(program));
+    }
+    let room = room?;
+    let probe = Guest {
+        seat: 1,
+        runs_on: Seat {
+            account: account.to_owned(),
+            model: None,
+            effort: None,
+        },
+        role: String::new(),
+        instructions: String::new(),
+        can_edit: false,
+    };
+    probe
+        .permissions(adapter, &room.routing, &room.policy)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// Picks the first selectable participant that can be a guest, preferring an account not already
+/// seated.
 fn pick_default_participant<'a>(
     catalog: &'a ParticipantCatalog,
     used_accounts: &[String],
+    room: Option<&EditRoom>,
 ) -> Option<&'a ParticipantOption> {
+    let can_guest =
+        |entry: &&ParticipantOption| guest_refusal(room, &entry.account, &entry.program).is_none();
     catalog
         .selectable()
+        .filter(can_guest)
         .find(|entry| !used_accounts.iter().any(|acc| acc == &entry.account))
-        .or_else(|| catalog.selectable().next())
+        .or_else(|| catalog.selectable().find(can_guest))
+}
+
+/// The guest "Add guest" seats in `draft`, with what Start needs already filled in; `None` if no
+/// participant can be one.
+fn default_guest(
+    draft: &SetupDraft,
+    catalog: &ParticipantCatalog,
+    room: Option<&EditRoom>,
+) -> Option<Guest> {
+    let used: Vec<String> = draft
+        .guests
+        .iter()
+        .map(|guest| guest.runs_on.account.clone())
+        .collect();
+    let participant = pick_default_participant(catalog, &used, room)?;
+    let seat =
+        (1..=MAX_GUESTS as u8).find(|&n| draft.guests.iter().all(|guest| guest.seat != n))?;
+    let (role, instructions) = words::guest_default_brief(seat);
+    Some(Guest {
+        seat,
+        runs_on: participant.to_seat(participant.default_effort),
+        role: role.to_owned(),
+        instructions: instructions.to_owned(),
+        can_edit: false,
+    })
+}
+
+/// Adds the starting guests to a draft that was never saved and has had none. They are not the
+/// person's edit, so `dirty` stays as it was.
+fn seed_guests(draft: &mut SetupDraft, catalog: &ParticipantCatalog, room: Option<&EditRoom>) {
+    if draft.seeded || draft.meeting_id.is_some() || !draft.guests.is_empty() {
+        return;
+    }
+    let dirty = draft.dirty;
+    for _ in 0..STARTING_GUESTS {
+        let Some(guest) = default_guest(draft, catalog, room) else {
+            break;
+        };
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+    }
+    draft.seeded = !draft.guests.is_empty();
+    draft.dirty = dirty;
+}
+
+/// The first guest that Start would refuse for what the room's files say, and why.
+fn guest_block_reason(
+    draft: &SetupDraft,
+    catalog: &ParticipantCatalog,
+    room: Option<&EditRoom>,
+) -> Option<String> {
+    draft.guests.iter().find_map(|guest| {
+        let account = &guest.runs_on.account;
+        let reason = guest_refusal(room, account, &program_of(catalog, account)).or_else(|| {
+            room.is_some_and(|room| room.needs_conversation(account))
+                .then(|| words::needs_conversation(account))
+        })?;
+        Some(words::blocker_guest_seat(guest.seat, &reason))
+    })
 }
 
 /// First reason the Start button must remain disabled, or `None` when the setup is valid.
@@ -2438,6 +2919,9 @@ mod words {
     pub fn add_guest() -> &'static str {
         t("meeting.setup_add_guest", "Add guest")
     }
+    pub fn allow_conversation() -> &'static str {
+        t("meeting.setup_allow_conversation", "Allow conversations")
+    }
     pub fn blocker_blank_role(n: u8) -> String {
         t(
             "meeting.setup_blocker_blank_role",
@@ -2484,6 +2968,41 @@ mod words {
     pub fn default_model() -> &'static str {
         t("meeting.setup_default_model", "Default")
     }
+    pub fn edit_checking() -> &'static str {
+        t(
+            "meeting.setup_edit_checking",
+            "Checking whether this guest can edit…",
+        )
+    }
+    pub fn edit_no_checkout() -> &'static str {
+        t(
+            "meeting.setup_edit_no_checkout",
+            "This room does not give jobs their own checkout.",
+        )
+    }
+    pub fn edit_checkout_unavailable(reason: &str) -> String {
+        t(
+            "meeting.setup_edit_checkout_unavailable",
+            "No isolated checkout: {reason}.",
+        )
+        .replace("{reason}", reason)
+    }
+    pub fn edit_off(reason: &str) -> String {
+        t("meeting.setup_edit_off", "Editing is off: {reason}").replace("{reason}", reason)
+    }
+    pub fn edit_role(account: &str) -> String {
+        t(
+            "meeting.setup_edit_role",
+            "The role of {account} cannot edit files.",
+        )
+        .replace("{account}", account)
+    }
+    pub fn edit_unreadable() -> &'static str {
+        t(
+            "meeting.setup_edit_unreadable",
+            "The room settings could not be read.",
+        )
+    }
     pub fn effort_name(effort: Effort) -> &'static str {
         match effort {
             Effort::Low => t("meeting.setup_effort_low", "Low"),
@@ -2494,17 +3013,48 @@ mod words {
             Effort::Ultra => t("meeting.setup_effort_ultra", "Ultra"),
         }
     }
-    pub fn effort_not_supported() -> &'static str {
-        t(
-            "meeting.setup_effort_not_supported",
-            "This model does not take an effort setting.",
-        )
-    }
     pub fn effort_value(effort: &str) -> String {
         t("meeting.setup_effort_value", "{effort} effort").replace("{effort}", effort)
     }
-    pub fn guest_default_role(n: u8) -> String {
-        t("meeting.setup_guest_default_role", "Guest {n}").replace("{n}", &n.to_string())
+    /// The role name and instructions a new guest gets in `seat`.
+    pub fn guest_default_brief(seat: u8) -> (&'static str, &'static str) {
+        match seat {
+            1 => (
+                t("meeting.setup_role_architect", "Architect"),
+                t(
+                    "meeting.setup_role_architect_brief",
+                    "Find the smallest useful release. Separate what can ship first from what can wait.",
+                ),
+            ),
+            2 => (
+                t("meeting.setup_role_researcher", "Researcher"),
+                t(
+                    "meeting.setup_role_researcher_brief",
+                    "Check the evidence behind each claim. Ask the leader for command output and flag anything we cannot verify.",
+                ),
+            ),
+            _ => (
+                t("meeting.setup_role_critic", "Critic"),
+                t(
+                    "meeting.setup_role_critic_brief",
+                    "Challenge the release criteria. Find a failure mode and propose a check that would catch it.",
+                ),
+            ),
+        }
+    }
+    pub fn guest_no_shell(agent: &str) -> String {
+        t(
+            "meeting.setup_guest_no_shell",
+            "{agent} cannot turn its shell off, so it cannot be a guest.",
+        )
+        .replace("{agent}", agent)
+    }
+    pub fn needs_conversation(account: &str) -> String {
+        t(
+            "meeting.setup_needs_conversation",
+            "{account} does not allow conversations.",
+        )
+        .replace("{account}", account)
     }
     pub fn guests() -> &'static str {
         t("meeting.setup_guests", "Guests")
@@ -2557,9 +3107,6 @@ mod words {
     }
     pub fn leader_none() -> &'static str {
         t("meeting.setup_leader_none", "No leader configured")
-    }
-    pub fn no_effort() -> &'static str {
-        t("meeting.setup_no_effort", "—")
     }
     pub fn provider_resting(provider: &str) -> String {
         t("meeting.setup_provider_resting", "{provider} · resting").replace("{provider}", provider)
@@ -2641,12 +3188,6 @@ mod words {
     pub fn starting() -> &'static str {
         t("meeting.setup_starting", "Starting…")
     }
-    pub fn status_draft() -> &'static str {
-        t("meeting.setup_status_draft", "Draft")
-    }
-    pub fn status_proposed() -> &'static str {
-        t("meeting.setup_status_proposed", "Proposed")
-    }
     pub fn topic() -> &'static str {
         t("meeting.setup_topic", "Topic")
     }
@@ -2663,10 +3204,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::{TimeZone, Utc};
-    use roomia_core::{
-        meeting::Seat,
-        settings::{AccountPermissions, Settings},
-    };
+    use roomia_core::settings::{AccountPermissions, Settings};
 
     use super::*;
     use crate::state::settings_models::{AccountCatalog, CatalogEntry, PinState};
@@ -2783,10 +3321,132 @@ mod tests {
     #[test]
     fn pick_default_participant_prefers_unused_account() {
         let catalog = sample_catalog();
-        let first = pick_default_participant(&catalog, &[]).unwrap();
+        let first = pick_default_participant(&catalog, &[], None).unwrap();
         assert_eq!(first.account, "claude");
-        let second = pick_default_participant(&catalog, &["claude".to_owned()]).unwrap();
+        let second = pick_default_participant(&catalog, &["claude".to_owned()], None).unwrap();
         assert_eq!(second.account, "codex");
+    }
+
+    /// A catalog of one model for each program, on the account of the same name.
+    fn catalog_of(programs: &[&str]) -> ParticipantCatalog {
+        let now = Utc.with_ymd_and_hms(2026, 12, 29, 20, 0, 0).unwrap();
+        let catalogs = programs
+            .iter()
+            .map(|&program| {
+                let catalog = AccountCatalog {
+                    program: program.to_owned(),
+                    models: vec![CatalogEntry {
+                        id: format!("{program}-model-high"),
+                        label: format!("{program} model"),
+                    }],
+                    efforts: Vec::new(),
+                    updated_at: Some(now),
+                    attempted_at: Some(now),
+                    error: None,
+                    refreshed: true,
+                };
+                (program.to_owned(), catalog)
+            })
+            .collect::<BTreeMap<_, _>>();
+        ParticipantCatalog::build(
+            &catalogs,
+            &Settings::default(),
+            &PinState::default(),
+            &BTreeMap::new(),
+            now,
+        )
+    }
+
+    /// A room with `routing` as its routing.toml.
+    fn room_with(routing: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sessions.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("routing.toml"), routing).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_guest_that_does_not_edit_is_offered_only_agents_that_can_guest() {
+        let dir = room_with("[agy]\nrole = 'junior'\n[cursor]\n");
+        let files = EditRoom::load(dir.path()).unwrap();
+        let catalog = catalog_of(&["agy", "cursor"]);
+
+        assert_eq!(guest_refusal(Some(&files), "agy", "agy"), None);
+        // Known from the CLI alone, before the room is read.
+        assert_eq!(
+            guest_refusal(None, "cursor", "cursor"),
+            Some(words::guest_no_shell("cursor"))
+        );
+        for used in [Vec::new(), vec!["agy".to_owned()]] {
+            let picked = pick_default_participant(&catalog, &used, Some(&files)).unwrap();
+            assert_eq!(picked.account, "agy");
+        }
+        assert!(pick_default_participant(&catalog_of(&["cursor"]), &[], None).is_none());
+    }
+
+    #[test]
+    fn a_guest_without_conversations_is_reported_before_start_and_can_be_allowed() {
+        let dir = room_with("[codex]\n");
+        let catalog = catalog_of(&["codex"]);
+        let mut draft = SetupDraft::new("Atlas", None);
+        let guest = default_guest(&draft, &catalog, None).unwrap();
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+
+        let files = EditRoom::load(dir.path()).unwrap();
+        assert!(files.needs_conversation("codex"));
+        assert_eq!(
+            guest_block_reason(&draft, &catalog, Some(&files)),
+            Some(words::blocker_guest_seat(
+                1,
+                &words::needs_conversation("codex")
+            ))
+        );
+
+        settings_view::allow_conversation(dir.path(), "codex").unwrap();
+        let files = EditRoom::load(dir.path()).unwrap();
+        assert!(!files.needs_conversation("codex"));
+        assert_eq!(guest_block_reason(&draft, &catalog, Some(&files)), None);
+    }
+
+    #[test]
+    fn a_new_guest_has_instructions_and_does_not_block_start() {
+        let catalog = sample_catalog();
+        let mut draft = SetupDraft::new("Atlas", None);
+        draft.set_topic("Ship M06");
+        draft.set_leader(Some(Seat {
+            account: "claude".into(),
+            model: None,
+            effort: None,
+        }));
+        let guest = default_guest(&draft, &catalog, None).unwrap();
+        assert_eq!(
+            (guest.role.as_str(), guest.instructions.as_str()),
+            words::guest_default_brief(1)
+        );
+        assert!(!guest.can_edit);
+        draft.add_guest(guest.runs_on, guest.role, guest.instructions);
+        assert_eq!(start_block_reason(&draft, &catalog), None);
+    }
+
+    #[test]
+    fn a_new_draft_starts_with_two_guests_once() {
+        let catalog = sample_catalog();
+        let mut draft = SetupDraft::new("Atlas", None);
+        seed_guests(&mut draft, &catalog, None);
+        let roles: Vec<&str> = draft.guests.iter().map(|g| g.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                words::guest_default_brief(1).0,
+                words::guest_default_brief(2).0
+            ]
+        );
+        assert!(!draft.dirty);
+
+        draft.remove_guest(1);
+        draft.remove_guest(2);
+        seed_guests(&mut draft, &catalog, None);
+        assert!(draft.guests.is_empty());
     }
 
     #[test]

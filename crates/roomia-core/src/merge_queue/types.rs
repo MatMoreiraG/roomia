@@ -4,11 +4,17 @@ use super::*;
 pub struct PendingMerge {
     pub(crate) worktree: Worktree,
     pub(crate) head: String,
+    /// Only carried across automatic fix rounds. A manual retry starts fresh.
+    pub(super) failed_gate: Option<Box<FailedGate>>,
 }
 
 impl PendingMerge {
     pub(crate) fn new(worktree: Worktree, head: String) -> Self {
-        Self { worktree, head }
+        Self {
+            worktree,
+            head,
+            failed_gate: None,
+        }
     }
 
     /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later
@@ -81,12 +87,15 @@ impl MergeState {
 pub struct TestSummary {
     pub folder: PathBuf,
     pub command: String,
-    /// passed, passed_on_retry, failed or timed_out.
+    /// passed, passed_on_retry, failed, timed_out or skipped.
     pub state: String,
     pub exit: Option<i32>,
     pub retried: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<String>,
+    /// Why a skipped command did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What the queue did with one job. `jobs.rs` stores it as an opaque JSON value

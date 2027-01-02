@@ -3,7 +3,12 @@
 //! right. Rows, details and diffs come from `state::job_read` on background threads; this file
 //! only draws.
 
-use std::{ops::Range, path::Path, time::Instant};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use gpui::{
@@ -14,8 +19,10 @@ use gpui::{
 };
 
 use roomia_core::{
+    adapter::capture,
     jobs::{NextStep, ReviewState, Reviewer, Status},
     models::display_name,
+    thread::TurnId,
     vault::explain_reply::display_report,
     workspace::hunks::send_back_note,
 };
@@ -23,8 +30,8 @@ use roomia_core::{
 use super::{
     RoomiaApp, Tab, motion, project, widgets,
     widgets::{
-        Effect, Icon, agent_icon, button, chat_prose::Prose, disabled, focus_ring, hsla, menu_card,
-        no_ligatures, note, pressable,
+        Effect, Icon, agent_icon, button, chat_prose::Prose, disabled, focus_ring, hsla, icon,
+        menu_card, no_ligatures, note, pressable,
     },
 };
 use crate::state::{
@@ -33,10 +40,10 @@ use crate::state::{
     icon_style,
     job_read::{self, JobCommand, ReviewCommand},
     jobs::{
-        Choice, DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind,
-        against_estimate, cancellable, deviation_summary, done_and_left, duration, gardener_label,
-        kept_checkout, local_time, no_diff_reason, outcome_line, prompt_part_line, quota_line,
-        result_label, short_time, technical, verdict_line,
+        BulkRun, Choice, DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage,
+        TagKind, against_estimate, cancellable, deviation_summary, done_and_left, duration,
+        gardener_label, kept_checkout, local_time, no_diff_reason, outcome_line, overdue_after,
+        prompt_part_line, quota_line, short_time, technical, tokens, verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -90,9 +97,9 @@ fn job_feedback(el: Div, changed: Option<&Instant>, theme: &Theme) -> Div {
     }
 }
 
-/// Five adjacent diagonal paths reproduce the six CSS stops on a 390% wide plane.
+/// The six CSS stops on a 390% wide plane that slides across the box.
 pub(super) fn sweep(theme: &Theme, t: f32) -> Div {
-    use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
+    use gpui::{Bounds, linear_color_stop, multi_stop_linear_gradient, point, size};
     let wash = theme.colors.wash;
     let clear = wash.alpha(0.);
     let cyan = motion::cyan(&theme.colors).alpha(0.26);
@@ -102,53 +109,28 @@ pub(super) fn sweep(theme: &Theme, t: f32) -> Div {
         1. - motion::bezier(motion::EASE_IN_OUT, (t - 0.4) / 0.6)
     };
     let progress = motion::bezier(motion::EASE_IN_OUT, t);
+    let plane = Bounds {
+        origin: point(-2.9 * (1. - progress), 0.),
+        size: size(3.9, 1.),
+    };
+    let stop = |color, at| linear_color_stop(hsla(color), at);
+    // `size_full` gives the element its height when it is laid out as a root.
     div()
         .absolute()
         .inset_0()
-        .overflow_hidden()
+        .size_full()
         .opacity(opacity)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let w = bounds.size.width;
-                    let skew = bounds.size.height * 21_f32.to_radians().tan();
-                    let span = w * 3.9 + skew;
-                    let x = bounds.left() - w * (2.9 * (1. - progress));
-                    let stops = [
-                        (0.29, clear),
-                        (0.40, wash),
-                        (0.47, cyan),
-                        (0.48, clear),
-                        (0.52, wash),
-                        (0.68, clear),
-                    ];
-                    for pair in stops.windows(2) {
-                        let [(a, from), (b, to)] = [pair[0], pair[1]];
-                        let l = x + span * a;
-                        let r = x + span * b;
-                        let mut path = PathBuilder::fill();
-                        path.move_to(point(l, bounds.top()));
-                        path.line_to(point(r, bounds.top()));
-                        path.line_to(point(r - skew, bounds.bottom()));
-                        path.line_to(point(l - skew, bounds.bottom()));
-                        path.close();
-                        if let Ok(path) = path.build() {
-                            let inset = f32::from(skew) / f32::from(r - l + skew * 2.);
-                            window.paint_path(
-                                path,
-                                linear_gradient(
-                                    111.,
-                                    linear_color_stop(hsla(from), inset),
-                                    linear_color_stop(hsla(to), 1. - inset),
-                                ),
-                            );
-                        }
-                    }
-                },
-            )
-            .size_full(),
-        )
+        .bg(multi_stop_linear_gradient(
+            111.,
+            plane,
+            [stop(clear, 0.29), stop(wash, 0.40)],
+            [
+                stop(cyan, 0.47),
+                stop(clear, 0.48),
+                stop(wash, 0.52),
+                stop(clear, 0.68),
+            ],
+        ))
 }
 
 /// Cover the outside of the iris with the tab background. GPUI clips subtrees
@@ -353,6 +335,33 @@ fn split_heading(heading: &str) -> (&str, Option<String>) {
     (title, subtitle)
 }
 
+/// Space above and below a history row's two lines.
+const ROW_PAD: f32 = 14.;
+/// Space between a history row's two lines.
+const LINE_GAP: f32 = 7.;
+
+/// The height of a history row: its padding, both lines and the separator.
+fn row_height(title_size: f32, meta_size: f32) -> f32 {
+    2. * ROW_PAD + 1. + LINE_GAP + (title_size + meta_size) * 1.42
+}
+
+/// A provider's identity colour, as the Quota card draws it; other programs keep their tint.
+fn provider_color(theme: &Theme, program: &str) -> Color {
+    let c = &theme.colors;
+    match program {
+        "claude" => c.coral,
+        "codex" => c.teal,
+        "agy" | "gemini" => c.blue,
+        "opencode" => c.purple,
+        _ => theme.tint(program),
+    }
+}
+
+/// `a/b/c.rs` as `("a/b/", "c.rs")`.
+fn split_path(path: &str) -> (&str, &str) {
+    path.split_at(path.rfind('/').map_or(0, |slash| slash + 1))
+}
+
 /// A review tag, in the panel.
 fn tag_chip(theme: &Theme, tag: TagKind) -> Div {
     chip(theme, tag.label(), tag.color(theme))
@@ -461,16 +470,19 @@ impl RoomiaApp {
             .relative()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .min_h(px(50.))
             .gap(px(7.))
             .px(px(s.page_pad))
-            .py(px(10.))
+            // The 13px boxed actions (32.5px) must fit in the 50px head.
+            .py(px(8.))
             .border_b_1()
             .border_color(hsla(c.line))
             .text_size(px(13.))
             .child(heading)
             .child(div().flex_1())
+            .when(count > 0, |el| el.children(self.jobs_actions(cx)))
             .children(queue_entry)
             .when(has_queue && count > 0, |el| {
                 el.child(
@@ -506,7 +518,11 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(count > 0, |el| el.child(self.jobs_filter_row(window, cx)))
+            // Inside the list's column, so the panel beside it starts right under the header.
+            .when(count > 0, |el| {
+                el.children(self.jobs_bulk_choice(cx))
+                    .child(self.jobs_filter_row(window, cx))
+            })
             .child(body);
         let panel = self.job_panel(window, cx);
         let split = div()
@@ -528,6 +544,231 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    /// The header's actions on many jobs at once (#255): have a model review every unreviewed
+    /// one, or send the leader the overdue ones.
+    fn jobs_actions(&self, cx: &mut Context<Self>) -> [gpui::Stateful<Div>; 2] {
+        let theme = &self.theme;
+        let idle = self.jobs.bulk == BulkRun::Idle;
+        let label: SharedString = match self.jobs.bulk {
+            BulkRun::Running { count } => text::reviewing(count).into(),
+            _ => text::review_all().into(),
+        };
+        let review = button(theme, "jobs-review-all", label, false).map(|el| {
+            if idle {
+                el.on_click(cx.listener(|this, _, _, cx| this.open_bulk_review(cx)))
+            } else {
+                disabled(el, theme, false)
+            }
+        });
+        let after = overdue_after(self.settings.jobs.review_overdue_minutes);
+        let overdue = self.jobs.overdue(after, Utc::now());
+        let can_send = overdue > 0 && !self.jobs.asking_overdue;
+        let send = button(
+            theme,
+            "jobs-send-overdue",
+            text::send_overdue(overdue),
+            false,
+        )
+        .map(|el| {
+            if can_send {
+                el.on_click(cx.listener(|this, _, _, cx| this.send_overdue(cx)))
+            } else {
+                disabled(el, theme, false)
+            }
+        });
+
+        [review, send]
+    }
+
+    /// While a reviewer is picked for the bulk review: the choice, what it would read and the
+    /// confirmation, over the filters.
+    fn jobs_bulk_choice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let BulkRun::Choosing {
+            agents,
+            agent,
+            plan,
+        } = &self.jobs.bulk
+        else {
+            return None;
+        };
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let row = || div().flex().flex_wrap().items_center().gap(px(s.small));
+        let line = |value: SharedString, color: Color| {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(value)
+        };
+        let bar = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .px(px(s.page_pad))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_size(px(13.));
+
+        let choices = std::iter::once(None)
+            .chain(agents.iter().cloned().map(Some))
+            .enumerate()
+            .map(|(index, choice)| {
+                let picked = choice == *agent;
+                let label: SharedString = choice
+                    .clone()
+                    .map_or_else(|| text::automatic().into(), SharedString::from);
+                button(
+                    theme,
+                    ElementId::NamedInteger("jobs-bulk-agent".into(), index as u64),
+                    label,
+                    picked,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_bulk_reviewer(choice.clone(), cx);
+                }))
+            });
+        let counted = plan.as_ref().and_then(|plan| plan.as_ref().ok());
+        let summary = match plan {
+            None => line(text::counting().into(), c.faint),
+            Some(Err(error)) => line(error.clone().into(), c.bad),
+            Some(Ok(plan)) => line(
+                text::bulk_count(plan.jobs.len(), &tokens(plan.tokens)).into(),
+                c.text,
+            ),
+        };
+        let can_start = counted.is_some_and(|plan| !plan.jobs.is_empty());
+        let start = button(theme, "jobs-bulk-start", text::start_review(), true).map(|el| {
+            if can_start {
+                el.on_click(cx.listener(|this, _, _, cx| this.start_bulk_review(cx)))
+            } else {
+                disabled(el, theme, true)
+            }
+        });
+        let cancel = button(theme, "jobs-bulk-cancel", text::cancel(), false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.jobs.bulk.close();
+                cx.notify();
+            }),
+        );
+        Some(
+            bar.child(
+                row()
+                    .child(line(text::filter_reviewer().into(), c.muted))
+                    .children(choices),
+            )
+            .child(summary)
+            .when_some(counted.filter(|plan| plan.skipped > 0), |el, plan| {
+                el.child(line(text::bulk_skipped(plan.skipped).into(), c.faint))
+            })
+            .child(row().child(start).child(cancel)),
+        )
+    }
+
+    fn open_bulk_review(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.bulk.open() {
+            self.count_bulk_review(cx);
+        }
+    }
+
+    fn pick_bulk_reviewer(&mut self, agent: Option<String>, cx: &mut Context<Self>) {
+        if self.jobs.bulk.pick(agent) {
+            self.count_bulk_review(cx);
+        }
+    }
+
+    /// Counts, off the UI thread, what the picked reviewer would read.
+    fn count_bulk_review(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let BulkRun::Choosing { agent, .. } = &self.jobs.bulk else {
+            return;
+        };
+        let agent = agent.clone();
+        cx.spawn(async move |this, cx| {
+            let (read_room, read_agent) = (room.clone(), agent.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::bulk_plan(&read_room, read_agent.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() == Some(room.as_path())
+                    && app.jobs.bulk.planned(agent.as_deref(), result)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Runs `roomia merge ai-review` on the counted jobs off the UI thread.
+    fn start_bulk_review(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some((agent, ids)) = self.jobs.bulk.start() else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::bulk_review(binary, &room, agent.as_deref(), &ids) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.jobs.bulk.finish();
+                let message = match result {
+                    Ok(done) => {
+                        let line = text::bulk_done(done.reviewed, done.failed);
+                        match done.why {
+                            Some(why) => format!("{line} {why}"),
+                            None => line,
+                        }
+                    }
+                    Err(error) => error,
+                };
+                app.show_toast(message, cx);
+                app.read_jobs(cx);
+                app.read_selected_room(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_overdue(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        if std::mem::replace(&mut self.jobs.asking_overdue, true) {
+            return;
+        }
+        let minutes = self.settings.jobs.review_overdue_minutes;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::ask_leader_overdue(&room, minutes) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.jobs.asking_overdue = false;
+                let message = match result {
+                    Ok(count) => text::sent_overdue(count),
+                    Err(error) => error,
+                };
+                app.show_toast(message, cx);
+                app.read_jobs(cx);
+                app.read_selected_room(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// The filters above the history list: state, agent, reviewer and text.
     fn jobs_filter_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
@@ -545,9 +786,10 @@ impl RoomiaApp {
             .id("jobs-text-filter")
             .track_focus(&self.jobs_filter_focus)
             .flex_none()
-            .w(gpui::relative(0.20))
-            .min_w(px(145.))
-            .max_w(px(270.))
+            // 16% of the window, as the mockup's `16vw`.
+            .w(px(
+                (f32::from(window.viewport_size().width) * 0.16).clamp(145., 270.)
+            ))
             .h(px(32.))
             .px(px(10.))
             .gap(px(7.))
@@ -589,7 +831,7 @@ impl RoomiaApp {
             .flex()
             .flex_wrap()
             .items_center()
-            .min_h(px(50.))
+            .min_h(px(53.))
             .gap(px(7.))
             .px(px(s.page_pad))
             .py(px(10.))
@@ -634,7 +876,7 @@ impl RoomiaApp {
                         agent_icon(
                             icon_style::icon(theme, agent, program),
                             14.,
-                            theme.tint(program),
+                            provider_color(theme, program),
                         )
                         .into_any_element(),
                     )
@@ -861,13 +1103,20 @@ impl RoomiaApp {
     }
 
     /// The diff's lines. For a waiting job, the first line of each change has its keep or drop
-    /// control after the text, and a click on a line of a hunk writes a note on it (#170).
+    /// control after the text, and a click on a line of a hunk writes a note on it (#170). For a
+    /// landed job that can be reverted, the control picks the change to revert.
     fn job_diff_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
             return Vec::new();
         };
         let marks = self.jobs.open().and_then(|id| self.jobs.marks(id));
         let editing = marks.and_then(Marks::editing).map(|(line, _)| line);
+        let picks = !doc.landed
+            || self.jobs.open().is_some_and(|id| {
+                self.jobs.row_list().iter().any(|row| {
+                    row.id == id && row.review.as_ref().is_some_and(|review| review.revertible)
+                })
+            });
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -885,15 +1134,20 @@ impl RoomiaApp {
                     LineKind::Removed => c.diff_removed,
                     LineKind::Plain => c.muted,
                 };
-                let takes_note = unit.is_some()
+                let takes_note = !doc.landed
+                    && unit.is_some()
                     && matches!(kind, LineKind::Added | LineKind::Removed | LineKind::Plain);
-                let toggle = doc.unit_from(ix).map(|unit| {
+                let toggle = doc.unit_from(ix).filter(|_| picks).map(|unit| {
                     let id = unit.id;
-                    let label = match (dropped, unit.whole.is_some()) {
-                        (false, false) => text::drop_change(),
-                        (false, true) => text::drop_file(),
-                        (true, false) => text::keep_change(),
-                        (true, true) => text::keep_file(),
+                    let label = match (doc.landed, dropped, unit.whole.is_some()) {
+                        (false, false, false) => text::drop_change(),
+                        (false, false, true) => text::drop_file(),
+                        (false, true, false) => text::keep_change(),
+                        (false, true, true) => text::keep_file(),
+                        (true, false, false) => text::revert_change(),
+                        (true, false, true) => text::revert_file(),
+                        (true, true, false) => text::unrevert_change(),
+                        (true, true, true) => text::unrevert_file(),
                     };
                     div()
                         .id(ElementId::NamedInteger("job-diff-drop".into(), id as u64))
@@ -977,7 +1231,7 @@ impl RoomiaApp {
         let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
             return None;
         };
-        if doc.units.is_empty() {
+        if doc.units.is_empty() || doc.landed {
             return None;
         }
         let marks = self.jobs.marks(self.jobs.open()?)?;
@@ -1077,6 +1331,7 @@ impl RoomiaApp {
         let c = &theme.colors;
         let now = Utc::now();
         let open = self.jobs.open().map(ToOwned::to_owned);
+        let (title_size, meta_size) = (s.text_title - 1., s.text_small);
         range
             .filter_map(|ix| self.jobs.visible_row(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
@@ -1112,8 +1367,8 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))
-                    .text_size(px(14.))
-                    .line_height(px(14. * 1.42))
+                    .text_size(px(title_size))
+                    .line_height(px(title_size * 1.42))
                     .child(
                         div()
                             .flex_1()
@@ -1144,7 +1399,7 @@ impl RoomiaApp {
                     agent_icon(
                         icon_style::icon(&theme, &row.agent, agent_program),
                         14.,
-                        theme.tint(agent_program),
+                        provider_color(&theme, agent_program),
                     )
                 });
                 let agent_display = div()
@@ -1164,20 +1419,20 @@ impl RoomiaApp {
                             .text_color(hsla(c.muted))
                             .child(row.agent.clone()),
                     );
-                // When, the outcome, how long and who did it.
+                // The outcome, how long and who did it; then when and with which model.
                 let second = div()
                     .flex()
                     .items_center()
                     .gap(px(14.))
                     .overflow_hidden()
-                    .text_size(px(12.))
-                    .line_height(px(12. * 1.42))
+                    .text_size(px(meta_size))
+                    .line_height(px(meta_size * 1.42))
                     .font_weight(FontWeight::NORMAL)
                     .child(
                         div()
                             .flex_none()
                             .font(self.fonts.mono.clone())
-                            .text_size(px(11.))
+                            .text_size(px(meta_size - 1.))
                             .text_color(hsla(c.faint))
                             .font_features(no_ligatures())
                             .child(id.clone()),
@@ -1187,19 +1442,19 @@ impl RoomiaApp {
                         div()
                             .flex_none()
                             .text_color(hsla(c.muted))
-                            .child(short_time(row.started)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(hsla(c.muted))
                             .child(duration(row.seconds(now))),
                     )
                     .child(agent_display)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(c.faint))
+                            .child(short_time(row.started)),
+                    )
                     .when(!row.model.is_empty(), |el| {
                         el.child(
                             div()
-                                .flex_none()
+                                .min_w_0()
                                 .max_w(px(s.jobs_model_width))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
@@ -1230,7 +1485,7 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(15.))
                     .px(px(s.page_pad))
-                    .py(px(14.))
+                    .py(px(ROW_PAD))
                     .border_b_1()
                     .border_color(hsla(c.line))
                     .text_color(hsla(c.muted))
@@ -1260,7 +1515,7 @@ impl RoomiaApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(7.))
+                            .gap(px(LINE_GAP))
                             .child(first)
                             .child(second),
                     )
@@ -1269,7 +1524,7 @@ impl RoomiaApp {
                             div()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .text_size(px(s.text_small))
+                                .text_size(px(meta_size))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(hsla(c.muted))
                                 .child(review),
@@ -1280,7 +1535,7 @@ impl RoomiaApp {
                 // Keep uniform_list's measured row height stable during the stamp.
                 div()
                     .relative()
-                    .h(px(2. * 14. + 1. + 7. + (14. + 12.) * 1.42))
+                    .h(px(row_height(title_size, meta_size)))
                     .overflow_hidden()
                     .child(job_feedback(div().size_full().child(row), changed, &theme))
                     .into_any_element()
@@ -1304,58 +1559,50 @@ impl RoomiaApp {
             _ => None,
         };
         // The row is the fresher of the two; the detail covers a job that left the list.
-        let status = self
-            .jobs
-            .row_list()
-            .iter()
-            .find(|row| row.id == id)
+        let row = self.jobs.row_list().iter().find(|row| row.id == id);
+        let status = row
             .map(|row| row.status)
             .or(detail.map(|detail| detail.job.status));
-        let stage = self
-            .jobs
-            .row_list()
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| row.stage);
-        let landed_outside = detail.is_some_and(|detail| detail.job.landed_outside.is_some())
-            || self.outside_entry(&id).is_some();
+        let now = Utc::now();
+        let agent = row
+            .map(|row| row.agent.as_str())
+            .or(detail.map(|detail| detail.job.agent.as_str()))
+            .filter(|agent| !agent.is_empty());
+        let spent = row
+            .map(|row| row.seconds(now))
+            .or(detail.map(|detail| detail.job.elapsed(now)));
+        let title = row.map(|row| row.title.clone()).or_else(|| {
+            detail.and_then(|detail| {
+                let first = detail.job.full_task.trim().lines().next();
+                first.map(ToOwned::to_owned)
+            })
+        });
         let head = div()
-            .h(px(s.pane_head_height))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.pad_small))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .when_some(status, |el, status| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .size(px(s.status_dot))
-                        .rounded_full()
-                        .bg(hsla(if landed_outside {
-                            c.good
-                        } else {
-                            Dot::of(status).color(&theme)
-                        })),
+            .gap(px(8.))
+            .children(agent.map(|agent| {
+                let program = program_of(agent);
+                agent_icon(
+                    icon_style::icon(&theme, agent, program),
+                    18.,
+                    provider_color(&theme, program),
                 )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if landed_outside {
-                            text::landed_outside()
-                        } else {
-                            stage.map_or_else(|| result_label(status), Stage::label)
-                        }),
-                )
-            })
+            }))
             .child(
                 div()
-                    .font(self.fonts.mono.clone())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
+                    .text_color(hsla(c.muted))
                     .font_features(no_ligatures())
-                    .child(id.clone()),
+                    .child(match spent {
+                        Some(spent) => format!("{id} · {}", duration(spent)),
+                        None => id.clone(),
+                    }),
             )
             .child(div().flex_1())
             .child(
@@ -1373,7 +1620,7 @@ impl RoomiaApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(s.pad_small + s.small));
+            .gap(px(s.small));
         let body = match self.jobs.detail(&id) {
             None | Some(Loaded::Loading) => body.child(note(&theme, text::reading_one())),
             Some(Loaded::Failed(error)) => body.child(
@@ -1405,6 +1652,17 @@ impl RoomiaApp {
             })
             .border_color(hsla(c.line))
             .child(head)
+            .children(title.map(|title| {
+                div()
+                    .flex_none()
+                    .pt(px(18.))
+                    .pb(px(8.))
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(title)
+            }))
             .child(body);
         Some(
             div()
@@ -1447,11 +1705,22 @@ impl RoomiaApp {
         };
         let section = |title: &'static str| {
             div()
-                .pt(px(s.small))
-                .text_size(px(s.text_small))
+                .text_size(px(s.text_title))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(c.muted))
+                .text_color(hsla(c.ink))
                 .child(title)
+        };
+        // A heading inside a fold.
+        let sub = |title: &'static str| section(title).text_size(px(13.));
+        // One part of the report: its heading, 24px below the last part, and what goes under it.
+        // The body's own gap makes up the rest of both spaces.
+        let block = |title: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.small))
+                .pt(px(24. - s.small))
+                .child(section(title).mb(px(10. - s.small)))
         };
         let text = |value: String| {
             div()
@@ -1466,6 +1735,7 @@ impl RoomiaApp {
             text: value,
             theme: theme.clone(),
             fonts: fonts.clone(),
+            wave: None,
         };
         let dash = || "–".to_owned();
         let agent = match &job.account {
@@ -1481,7 +1751,8 @@ impl RoomiaApp {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(s.small))
+            .gap(px(9.))
+            .pt(px(12.))
             .child({
                 let id = id.clone();
                 button(&theme, "job-open-chat", text::open_chat(), true)
@@ -1491,7 +1762,10 @@ impl RoomiaApp {
                 let id = id.clone();
                 button(&theme, "job-copy-id", text::copy_id(), false).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(id.clone()),
+                        );
                         this.show_toast(text::copied_id().into(), cx);
                     },
                 ))
@@ -1513,33 +1787,31 @@ impl RoomiaApp {
                 .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(&id, cx))),
             );
         }
-        if let Some(log) = detail.log.clone() {
-            actions = actions.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(text::diagnostics()),
-                    )
-                    .child(
-                        div()
-                            .id("job-open-log")
-                            .flex_none()
-                            .px(px(s.pad_small))
-                            .py(px(s.tiny))
-                            .rounded(px(theme.radii.button))
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .map(|el| pressable(el, &theme, theme.radii.button))
-                            .child(text::open_log())
-                            .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
-                    ),
-            );
-        }
+        let diagnostics = detail.log.clone().map(|log| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(text::diagnostics()),
+                )
+                .child(
+                    div()
+                        .id("job-open-log")
+                        .flex_none()
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny))
+                        .rounded(px(theme.radii.button))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .map(|el| pressable(el, &theme, theme.radii.button))
+                        .child(text::open_log())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
+                )
+        });
 
         let review = self
             .jobs
@@ -1579,11 +1851,6 @@ impl RoomiaApp {
             landed_outside,
             error.as_deref(),
         );
-        let outcome_color = if landed_outside {
-            c.good
-        } else {
-            Dot::of(status).color(&theme)
-        };
         // The outcome line has the cause in one line; the whole error is folded under it.
         let saved_note = error
             .as_deref()
@@ -1615,18 +1882,50 @@ impl RoomiaApp {
                 let reply = display_report(reply);
                 preview_text(reply, PREVIEW_LINES, PREVIEW_CHARS, detail.reply_cut).0
             });
+        // Who did it and how long it took, in sentences.
+        let who = (!agent.is_empty()).then(|| match job.model.as_deref() {
+            Some(model) => text::report_who_model(&agent, &display_name(model)),
+            None => text::report_who(&agent),
+        });
+        let started = short_time(job.started);
+        let spent = duration(seconds);
+        let when = if job.finished.is_some() {
+            text::report_took(&started, &spent)
+        } else if matches!(status, Status::Queued | Status::Waiting) {
+            // These count no runtime.
+            text::report_not_running(&started)
+        } else {
+            text::report_so_far(&started, &spent)
+        };
+        let summary = match who {
+            Some(who) => format!("{who} {when}"),
+            None => when,
+        };
         let task_open = self.jobs.expanded(Fold::Task);
-        let quota_open = self.jobs.expanded(Fold::Quota);
+        // The quota fold holds all the technical fields, the quota readings among them.
+        let technical_open = self.jobs.expanded(Fold::Quota);
         let fold_head = |button_id: &'static str,
                          title: &'static str,
                          fold: Fold,
                          open: bool,
                          cx: &mut Context<Self>| {
             section(title)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pt(px(24. - s.small))
                 .id(button_id)
                 .cursor_pointer()
                 .hover(|style| style.text_color(hsla(c.text)))
-                .child(if open { " ▾" } else { " ▸" })
+                .child(jobs_icon(
+                    if open {
+                        JobsIcon::Down
+                    } else {
+                        JobsIcon::Right
+                    },
+                    12.,
+                    c.muted,
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jobs.toggle_fold(fold);
                     cx.notify();
@@ -1645,14 +1944,21 @@ impl RoomiaApp {
             )
         };
 
+        // State and model in one muted line, red when the job says why it stopped.
+        let mut state = outcome;
+        if landed_outside {
+            state = format!("{state} · {}", text::landed_outside());
+        }
+        if let Some(model) = job.model.as_deref() {
+            state = format!("{state} · {}", display_name(model));
+        }
         let body = body
             .child(
                 div()
-                    .text_size(px(s.text_label))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(outcome_color))
-                    .child(outcome),
+                    .text_color(hsla(if error.is_some() { c.bad } else { c.muted }))
+                    .child(state),
             )
+            .child(actions)
             .when_some(saved_note, |el, saved| el.child(note(&theme, saved)))
             .when_some(details, |el, details| {
                 el.child(fold_head(
@@ -1670,10 +1976,11 @@ impl RoomiaApp {
                     )
                 })
             })
-            .child(actions)
             .when_some(review, |el, review| {
-                el.child(section(text::section_review()))
-                    .child(self.job_review(&id, status, review, window, cx))
+                el.child(
+                    block(text::section_review())
+                        .child(self.job_review(&id, status, review, window, cx)),
+                )
             })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
@@ -1683,45 +1990,49 @@ impl RoomiaApp {
                         .child(error.to_owned()),
                 )
             })
-            .when_some(merge_note, |el, (note, color)| {
-                el.child(section(text::section_merge()))
-                    .child(text(note).text_color(hsla(color)))
-            })
             .when_some(diff, |el, diff| {
-                el.child(section(text::section_changes()))
-                    .child(self.job_changed_files(diff, cx))
+                el.child(block(text::section_changes()).child(self.job_changed_files(diff, cx)))
             })
-            .when_some(detail.report.cost, |el, cost| {
-                el.child(section(text::section_cost()))
-                    .child(text(cost.line()))
-            })
+            // Who did it and when, then what the agent says it did and what came of it.
+            .child(
+                block(text::section_activity()).child(
+                    div()
+                        .line_height(px(13. * 1.5))
+                        .text_color(hsla(c.text))
+                        .child(summary),
+                ),
+            )
             .when_some(done, |el, done| {
-                el.child(section(text::section_done()))
-                    .child(prose("done", done))
+                el.child(block(text::section_done()).child(prose("done", done)))
             })
             .when_some(left, |el, left| {
-                el.child(section(text::section_left()))
-                    .child(prose("left", left))
+                el.child(block(text::section_left()).child(prose("left", left)))
             })
             .when_some(reply_preview, |el, reply| {
-                el.child(section(text::section_reply()))
-                    .child(prose("reply", reply))
+                el.child(block(text::section_reply()).child(prose("reply", reply)))
             })
             .when(detail.reply.is_some(), |el| {
                 el.child(chat_link("job-reply-chat", id.clone(), cx))
             })
             .when(detail.reply.is_none() && !status.pending(), |el| {
-                el.child(section(text::section_reply()))
-                    .child(note(&theme, text::no_reply()))
+                el.child(block(text::section_reply()).child(note(&theme, text::no_reply())))
             })
             .when_some(detail.report.verdict.as_ref(), |el, verdict| {
-                el.child(section(text::section_verdict()))
-                    .child(text(verdict_line(verdict)))
+                el.child(
+                    block(text::section_verdict())
+                        .child(text(verdict_line(verdict)).text_size(px(13.))),
+                )
+            })
+            .when_some(merge_note, |el, (note, color)| {
+                el.child(
+                    block(text::section_merge())
+                        .child(text(note).text_size(px(13.)).text_color(hsla(color))),
+                )
             })
             .when_some(deviation_summary(job), |el, (heading, lines)| {
                 el.child(
                     div()
-                        .pt(px(s.small))
+                        .pt(px(24. - s.small))
                         .text_size(px(s.text_small))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(c.muted))
@@ -1732,14 +2043,33 @@ impl RoomiaApp {
                         .text_color(hsla(c.muted))
                         .font(self.fonts.mono.clone())
                 }))
-            })
-            // Who ran it and when.
-            .child(
+            });
+        let body = body.child(fold_head(
+            "job-fold-task",
+            text::section_task(),
+            Fold::Task,
+            task_open,
+            cx,
+        ));
+        let body = body.when(task_open, |el| {
+            el.child(text(job.full_task.trim().to_owned()))
+                .child(chat_link("job-task-chat", id.clone(), cx))
+        });
+        // The raw fields, for whoever wants them.
+        body.child(fold_head(
+            "job-fold-technical",
+            text::section_technical(),
+            Fold::Quota,
+            technical_open,
+            cx,
+        ))
+        .when(technical_open, |el| {
+            el.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
-                    .pt(px(s.pad_small))
+                    .children(diagnostics)
                     .child(field(text::field_agent(), agent))
                     .child(field(
                         text::field_model(),
@@ -1764,47 +2094,30 @@ impl RoomiaApp {
                         against_estimate(seconds, job.estimate_minutes),
                     )),
             )
+            .when_some(detail.report.cost, |el, cost| {
+                el.child(sub(text::section_cost())).child(text(cost.line()))
+            })
             .when_some(
                 detail
                     .prompt_parts
                     .as_ref()
                     .filter(|parts| !parts.is_empty()),
                 |el, parts| {
-                    el.child(section(text::section_prompt()))
+                    el.child(sub(text::section_prompt()))
                         .children(parts.iter().map(|part| {
                             text(prompt_part_line(part))
                                 .text_color(hsla(c.faint))
                                 .font(self.fonts.mono.clone())
                         }))
                 },
-            );
-        let body = body.child(fold_head(
-            "job-fold-task",
-            text::section_task(),
-            Fold::Task,
-            task_open,
-            cx,
-        ));
-        let body = body.when(task_open, |el| {
-            el.child(text(job.full_task.trim().to_owned()))
-                .child(chat_link("job-task-chat", id.clone(), cx))
-        });
-        if job.quota_attempts.is_empty() {
-            return body;
-        }
-        body.child(fold_head(
-            "job-fold-quota",
-            text::section_quota(),
-            Fold::Quota,
-            quota_open,
-            cx,
-        ))
-        .when(quota_open, |el| {
-            el.children(
-                job.quota_attempts
-                    .iter()
-                    .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
             )
+            .when(!job.quota_attempts.is_empty(), |el| {
+                el.child(sub(text::section_quota())).children(
+                    job.quota_attempts
+                        .iter()
+                        .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
+                )
+            })
         })
     }
 
@@ -1831,6 +2144,19 @@ impl RoomiaApp {
                 .child(text)
         };
         let row = || div().flex().flex_wrap().items_center().gap(px(s.small));
+        // What a model said, which is no party's review.
+        let auto_note = review.auto.as_ref().map(|auto| {
+            let (line, color) = if auto.cleared {
+                let reviewer = auto.reviewer.clone().unwrap_or_default();
+                (text::auto_cleared(&reviewer), c.faint)
+            } else {
+                (text::auto_escalated(&auto.reason), c.warn)
+            };
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(SharedString::from(line))
+        });
 
         let can_open = review.no_diff.is_none();
         let open = review_button(&theme, "job-open-diff", text::open_diff(), can_open)
@@ -1899,16 +2225,35 @@ impl RoomiaApp {
         }
         if status != Status::Review {
             // Its own row, after everything that was there, so nothing moves.
-            return block.when(review.revertible, |el| {
-                let command = idle.then_some(ReviewCommand::Revert);
-                el.child(row().child(self.command_button(
-                    id,
-                    "job-revert",
-                    text::revert(),
-                    command,
-                    cx,
-                )))
-            });
+            return block
+                .when(review.revertible, |el| {
+                    // With changes picked on the diff, only those go back; the label says so.
+                    let only = self
+                        .jobs
+                        .marks(id)
+                        .map(Marks::to_revert)
+                        .unwrap_or_default();
+                    let count = only.len();
+                    let label = if count == 0 {
+                        text::revert()
+                    } else {
+                        text::revert_chosen()
+                    };
+                    let command = idle.then_some(ReviewCommand::Revert { only });
+                    el.child(row().child(self.command_button(id, "job-revert", label, command, cx)))
+                        .when(count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(SharedString::from(text::revert_chosen_note(count))),
+                            )
+                        })
+                })
+                .when(review.asked_leader && status == Status::Done, |el| {
+                    el.child(hint(text::sent_to_leader()))
+                })
+                .when_some(auto_note, |el, note| el.child(note));
         }
 
         let typed = self.jobs.note.text().trim().to_owned();
@@ -2021,20 +2366,7 @@ impl RoomiaApp {
                         .child(text::line_notes(note_count)),
                 )
             })
-            .when_some(review.auto, |el, auto| {
-                let (line, color) = if auto.cleared {
-                    let reviewer = auto.reviewer.unwrap_or_default();
-                    (text::auto_cleared(&reviewer), c.faint)
-                } else {
-                    (text::auto_escalated(&auto.reason), c.warn)
-                };
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(color))
-                        .child(SharedString::from(line)),
-                )
-            })
+            .when_some(auto_note, |el, note| el.child(note))
     }
 
     /// A button that runs `command` on job `id`; without one it is drawn disabled.
@@ -2131,6 +2463,7 @@ impl RoomiaApp {
             ReviewCommand::Approve { .. }
                 | ReviewCommand::SendBack { .. }
                 | ReviewCommand::Reject { .. }
+                | ReviewCommand::Revert { .. }
         );
         cx.spawn(async move |this, cx| {
             let (run_room, run_id) = (room.clone(), id.clone());
@@ -2178,46 +2511,76 @@ impl RoomiaApp {
             .filter(|entry| matches!(entry.state, QueueState::LandedOutside(..)))
     }
 
-    /// The changed files of the sealed job, one clickable line per path.
+    /// The changed files of the sealed job, one clickable row per path with its totals.
     fn job_changed_files(&self, diff: &Diff, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let (s, c) = (&theme.sizes, &theme.colors);
-        let lines = diff.file_lines();
+        let files = match diff {
+            Diff::Ready(files) => files.as_slice(),
+            _ => &[],
+        };
         div()
             .flex()
             .flex_col()
-            .text_size(px(s.text_small))
+            .text_size(px(13.))
             .child(
                 div()
+                    .text_size(px(s.text_small))
                     .text_color(hsla(if matches!(diff, Diff::Failed(_)) {
                         c.bad
                     } else {
-                        c.muted
+                        c.faint
                     }))
                     .child(diff.summary()),
             )
-            .children(
-                lines
-                    .into_iter()
-                    .zip(diff.paths())
-                    .enumerate()
-                    .map(|(n, (line, path))| {
+            .children(files.iter().enumerate().map(|(n, file)| {
+                let path = file.path.clone();
+                let (folder, name) = split_path(&file.path);
+                let total = |value: String, color: Color| {
+                    div().flex_none().text_color(hsla(color)).child(value)
+                };
+                let row = div()
+                    .id(ElementId::NamedInteger("job-file".into(), n as u64))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(11.))
+                    .border_b_1()
+                    .border_color(hsla(c.line))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(icon(Icon::File, 14., c.muted))
+                    .child(
+                        // The folder gives way first, so the file name stays readable.
                         div()
-                            .id(ElementId::NamedInteger("job-file".into(), n as u64))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font(self.fonts.mono.clone())
-                            .text_color(hsla(c.text))
-                            .cursor_pointer()
-                            .rounded(px(theme.radii.row))
-                            .hover(|style| style.bg(hsla(c.hover)))
-                            .child(line)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(hsla(c.faint))
+                                    .child(folder.to_owned()),
                             )
-                    }),
-            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(hsla(c.text))
+                                    .child(name.to_owned()),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)));
+                match (file.added, file.removed) {
+                    (Some(added), Some(removed)) => row
+                        .child(total(format!("+{added}"), c.diff_added))
+                        .child(total(format!("−{removed}"), c.diff_removed)),
+                    _ => row.child(total(text::binary().to_owned(), c.muted)),
+                }
+            }))
             .when_some(self.open_error.clone(), |el, error| {
                 el.child(div().text_color(hsla(c.bad)).child(error))
             })
@@ -2296,6 +2659,36 @@ impl RoomiaApp {
         id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.run_on_job(
+            id,
+            move |binary, room, id, timeout| job_read::run(binary, room, command, id, timeout),
+            cx,
+        );
+    }
+
+    /// Cancels one waiting turn of job `id`; the other turns and the replies stay.
+    pub(super) fn cancel_queued_turn(&mut self, id: &str, turn: TurnId, cx: &mut Context<Self>) {
+        self.run_on_job(
+            id,
+            move |binary, room, id, timeout| {
+                let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+                let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+                capture(cancel_turn_command(&binary, room, id, turn), timeout)
+                    .and_then(|output| output.ensure_success("roomia"))
+                    .map_err(|error| format!("{error:#}"))
+            },
+            cx,
+        );
+    }
+
+    fn run_on_job(
+        &mut self,
+        id: &str,
+        run: impl FnOnce(Result<PathBuf, String>, &Path, &str, Duration) -> Result<(), String>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
@@ -2309,12 +2702,13 @@ impl RoomiaApp {
             let read_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { job_read::run(binary, &room, command, &read_id, timeout) })
+                .spawn(async move { run(binary, &room, &read_id, timeout) })
                 .await;
             let failed = result.is_err();
             let alive = this.update(cx, |app, cx| {
                 app.jobs
                     .finish_command(&id, result, Instant::now(), visible_for);
+                app.check_chat_now(&id);
                 app.read_jobs(cx);
                 app.read_selected_room(cx);
                 cx.notify();
@@ -2327,6 +2721,17 @@ impl RoomiaApp {
         .detach();
         cx.notify();
     }
+}
+
+/// `roomia --room ROOM jobs cancel JOB TURN`: names one turn of one job's conversation.
+pub(super) fn cancel_turn_command(binary: &Path, room: &Path, job: &str, turn: TurnId) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["jobs", "cancel", job])
+        .arg(turn.0.to_string());
+    command
 }
 
 mod text {
@@ -2474,6 +2879,15 @@ mod text {
         t("jobs.section.changes", "Changes")
     }
 
+    // Keys shared with other screens that say the same thing.
+    pub fn section_activity() -> &'static str {
+        t("plugins.activity", "Activity")
+    }
+
+    pub fn binary() -> &'static str {
+        t("commits.detail_binary", "binary")
+    }
+
     pub fn section_details() -> &'static str {
         t("jobs.section.details", "Details")
     }
@@ -2498,6 +2912,46 @@ mod text {
 
     pub fn section_task() -> &'static str {
         t("jobs.section.task", "Task")
+    }
+
+    pub fn section_technical() -> &'static str {
+        t("jobs.section.technical", "Technical details")
+    }
+
+    pub fn report_who(agent: &str) -> String {
+        t("jobs.report.who", "{agent} worked on this.").replace("{agent}", agent)
+    }
+
+    pub fn report_who_model(agent: &str, model: &str) -> String {
+        t(
+            "jobs.report.who_model",
+            "{agent} worked on this with {model}.",
+        )
+        .replace("{agent}", agent)
+        .replace("{model}", model)
+    }
+
+    pub fn report_took(started: &str, duration: &str) -> String {
+        t("jobs.report.took", "Started {started}, it took {duration}.")
+            .replace("{started}", started)
+            .replace("{duration}", duration)
+    }
+
+    pub fn report_not_running(started: &str) -> String {
+        t(
+            "jobs.report.not_running",
+            "Asked {started}, not running now.",
+        )
+        .replace("{started}", started)
+    }
+
+    pub fn report_so_far(started: &str, duration: &str) -> String {
+        t(
+            "jobs.report.so_far",
+            "Started {started}, {duration} so far.",
+        )
+        .replace("{started}", started)
+        .replace("{duration}", duration)
     }
 
     pub fn section_prompt() -> &'static str {
@@ -2538,6 +2992,18 @@ mod text {
 
     pub fn revert() -> &'static str {
         t("jobs.review.revert", "Revert")
+    }
+
+    pub fn revert_chosen() -> &'static str {
+        t("jobs.review.revert_chosen", "Revert chosen changes")
+    }
+
+    pub fn revert_chosen_note(count: usize) -> String {
+        t(
+            "jobs.review.revert_chosen_note",
+            "Revert takes back the {count} change(s) picked on the diff, in a new commit. The rest of the job stays.",
+        )
+        .replace("{count}", &count.to_string())
     }
 
     pub fn sent_to_leader() -> &'static str {
@@ -2640,6 +3106,66 @@ mod text {
         .replace("{reason}", reason)
     }
 
+    pub fn review_all() -> &'static str {
+        t("jobs.bulk.review_all", "Review all with AI")
+    }
+
+    pub fn reviewing(count: usize) -> String {
+        t("jobs.bulk.reviewing", "Reviewing {count} job(s)...")
+            .replace("{count}", &count.to_string())
+    }
+
+    pub fn automatic() -> &'static str {
+        t("jobs.bulk.automatic", "Automatic")
+    }
+
+    pub fn counting() -> &'static str {
+        t("jobs.bulk.counting", "Counting the unreviewed jobs...")
+    }
+
+    pub fn bulk_count(jobs: usize, tokens: &str) -> String {
+        t(
+            "jobs.bulk.count",
+            "{jobs} job(s) to review, about {tokens} tokens.",
+        )
+        .replace("{jobs}", &jobs.to_string())
+        .replace("{tokens}", tokens)
+    }
+
+    pub fn bulk_skipped(count: usize) -> String {
+        t(
+            "jobs.bulk.skipped",
+            "{count} left for a person: security sensitive, no reviewer of another provider, or no diff to send.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
+    pub fn start_review() -> &'static str {
+        t("jobs.bulk.start", "Start review")
+    }
+
+    pub fn bulk_done(reviewed: usize, failed: usize) -> String {
+        t(
+            "jobs.bulk.done",
+            "Reviewed {reviewed} job(s), {failed} failed.",
+        )
+        .replace("{reviewed}", &reviewed.to_string())
+        .replace("{failed}", &failed.to_string())
+    }
+
+    pub fn send_overdue(count: usize) -> String {
+        t("jobs.bulk.send_overdue", "Send overdue to leader ({count})")
+            .replace("{count}", &count.to_string())
+    }
+
+    pub fn sent_overdue(count: usize) -> String {
+        t(
+            "jobs.bulk.sent_overdue",
+            "Sent {count} overdue job(s) to the leader.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
     pub fn drop_change() -> &'static str {
         t("jobs.diff.drop", "Drop")
     }
@@ -2654,6 +3180,22 @@ mod text {
 
     pub fn keep_file() -> &'static str {
         t("jobs.diff.keep_file", "Dropped: keep whole file")
+    }
+
+    pub fn revert_change() -> &'static str {
+        t("jobs.diff.revert", "Pick to revert")
+    }
+
+    pub fn unrevert_change() -> &'static str {
+        t("jobs.diff.unrevert", "To revert: keep")
+    }
+
+    pub fn revert_file() -> &'static str {
+        t("jobs.diff.revert_file", "Pick whole file to revert")
+    }
+
+    pub fn unrevert_file() -> &'static str {
+        t("jobs.diff.unrevert_file", "To revert: keep whole file")
     }
 
     pub fn noted() -> &'static str {
@@ -2726,6 +3268,20 @@ mod tests {
             preview_text("short", 3, 240, true),
             ("short…".to_owned(), true)
         );
+    }
+
+    #[test]
+    fn history_rows_are_about_73_pixels_apart() {
+        assert!((row_height(14., 12.) - 73.).abs() < 0.5);
+    }
+
+    #[test]
+    fn split_path_keeps_the_file_name_apart() {
+        assert_eq!(
+            split_path("app/src/views/jobs.rs"),
+            ("app/src/views/", "jobs.rs")
+        );
+        assert_eq!(split_path("Cargo.toml"), ("", "Cargo.toml"));
     }
 
     #[test]

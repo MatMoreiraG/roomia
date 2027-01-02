@@ -428,12 +428,13 @@ fn a_map_cable_crossing_the_view_survives_panning_its_end_off_screen() {
     assert!(after.cables[0].from[0] < 0.0 && after.cables[0].to[0] > 0.0);
     assert_eq!(before.cables[0].color, after.cables[0].color);
     let path = cable_path(&after.cables[0], Point::default()).unwrap();
-    let mask = ContentMask {
-        bounds: Bounds {
+    let mask = gpui::GpuContentMask::new(
+        Bounds {
             origin: Point::default(),
             size: size(px(width), px(height)),
-        },
-    };
+        }
+        .scale(1.0),
+    );
     assert!(gpui::PaintedPath::new(path, 1.0, mask, after.cables[0].color.into()).tile_count() > 0);
 }
 

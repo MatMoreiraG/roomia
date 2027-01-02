@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`load`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`realtime`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -265,29 +265,54 @@ pub mod process {
     /// A child that leads its own process group, so the whole tree can be stopped.
     pub struct GroupChild {
         child: Child,
+        #[cfg(unix)]
+        leader: Identity,
     }
 
     impl GroupChild {
+        /// Record the leader immediately after spawning a child in a new session
+        /// (for example with [`take_terminal`]), before any wait can release its pid.
+        pub fn new(child: Child) -> Self {
+            Self {
+                #[cfg(unix)]
+                leader: Identity {
+                    pid: child.id(),
+                    birth: imp::group_start(child.id()),
+                },
+                child,
+            }
+        }
+
         pub fn child(&mut self) -> &mut Child {
             &mut self.child
         }
 
+        /// The original session leader, while its pid is still held by this child.
+        pub fn leader(&self) -> io::Result<u32> {
+            let pid = self.child.id();
+            #[cfg(unix)]
+            if pid != self.leader.pid || !imp::same_child(pid, self.leader.birth) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "child session changed",
+                ));
+            }
+            Ok(pid)
+        }
+
         /// Send `stop` to the child's whole group.
         pub fn stop(&self, stop: Stop) -> io::Result<()> {
-            imp::kill_group(self.child.id(), stop)
+            imp::kill_group(self.leader()?, stop)
         }
     }
 
-    /// Spawn `cmd` as the leader of a new process group.
+    /// Spawn `cmd` as the leader of a new process group and, on Unix, a new session.
     pub fn spawn_group(cmd: &mut Command) -> io::Result<GroupChild> {
         imp::prepare_group(cmd);
-        Ok(GroupChild {
-            child: cmd.spawn()?,
-        })
+        cmd.spawn().map(GroupChild::new)
     }
 
-    /// Send `stop` to the group led by `id`, after checking the pid is a group (not 0 or 1)
-    /// and, when `id` has a start time, that it still matches.
+    /// Stop a remembered group only while its leader's start time still matches.
     pub fn stop_group(id: Identity, stop: Stop) -> io::Result<()> {
         if id.pid <= 1 {
             return Err(io::Error::new(
@@ -295,7 +320,7 @@ pub mod process {
                 "invalid process group",
             ));
         }
-        if id.birth.is_some() && birth(id.pid) != id.birth {
+        if id.birth.is_none() || birth(id.pid) != id.birth {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "process identity changed",
@@ -325,6 +350,15 @@ pub mod process {
     /// Start `cmd` detached from this session (a new session on Unix).
     pub fn detach(cmd: &mut Command) {
         imp::detach(cmd);
+    }
+
+    /// [`detach`] for an agent job runner, which gives way first when the machine is under load
+    /// (issue 431). The child, and what it starts, run at low CPU priority (nice 10, below normal
+    /// on Windows), at low IO priority on Linux and macOS, and on Linux with an `oom_score_adj`
+    /// of at least 500. The caller's own priority does not change, and nothing here stops the
+    /// child from starting. Never use it for a leader or the app.
+    pub fn detach_background(cmd: &mut Command) {
+        imp::detach_background(cmd);
     }
 
     /// Close every descriptor above stderr on exec, without changing the parent's descriptors.
@@ -411,8 +445,7 @@ pub mod process {
         imp::thaw(pid)
     }
 
-    /// The guard for signalling a process group: refuses pid <= 1 and the caller's own or
-    /// parent's group, with an error that says why.
+    /// Refuse invalid ids, the caller's pid, its session and its parent's group.
     #[cfg(unix)]
     pub fn checked_group(pid: i64) -> io::Result<i32> {
         imp::checked_group(pid)
@@ -1770,6 +1803,121 @@ pub mod memory {
         #[cfg(not(unix))]
         {
             None
+        }
+    }
+}
+
+/// The CPU time a realtime thread may use without blocking (`RLIMIT_RTTIME`, issue 430).
+///
+/// With a soft limit of 0 the kernel sends SIGKILL to a process as soon as one of its threads
+/// runs with realtime scheduling. PipeWire sets such a limit when rtkit is missing, and child
+/// processes inherit it. Linux only: elsewhere the functions report `ErrorKind::Unsupported`.
+pub mod realtime {
+    use std::io;
+
+    /// A soft limit below this many microseconds is too small to run with. rtkit's own limit
+    /// (200 ms) and the kernel's default (none) are well above it.
+    pub const MIN_SOFT_US: u64 = 10_000;
+
+    /// The value of a limit that is not set.
+    pub const UNLIMITED: u64 = u64::MAX;
+
+    /// The soft and hard limits, in microseconds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Limit {
+        pub soft: u64,
+        pub hard: u64,
+    }
+
+    /// The limit this process inherited and the one it has after [`protect`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Protection {
+        pub inherited: Limit,
+        pub current: Limit,
+    }
+
+    impl Protection {
+        pub fn raised(self) -> bool {
+            self.current.soft != self.inherited.soft
+        }
+
+        /// Still too small: the hard limit did not allow more.
+        pub fn too_low(self) -> bool {
+            self.current.soft < MIN_SOFT_US
+        }
+    }
+
+    /// The soft limit to set in place of `limit.soft`: the hard limit, when the soft one is
+    /// too small and the hard one is not. `None` when there is nothing to do or no way.
+    pub fn raised_soft(limit: Limit) -> Option<u64> {
+        (limit.soft < MIN_SOFT_US && limit.hard >= MIN_SOFT_US).then_some(limit.hard)
+    }
+
+    /// This process's limit now.
+    pub fn limit() -> io::Result<Limit> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::realtime_limit()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RLIMIT_RTTIME is a Linux limit",
+            ))
+        }
+    }
+
+    /// Raise a soft limit that is too small, when the hard limit allows. What this process
+    /// starts afterwards inherits the result. A failed raise leaves the limit as it was.
+    pub fn protect() -> io::Result<Protection> {
+        let inherited = limit()?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut current = inherited;
+        #[cfg(target_os = "linux")]
+        if let Some(soft) = raised_soft(inherited) {
+            let raised = Limit { soft, ..inherited };
+            if crate::linux::set_realtime_limit(raised).is_ok() {
+                current = raised;
+            }
+        }
+        Ok(Protection { inherited, current })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_a_small_soft_limit_under_a_large_enough_hard_one_is_raised() {
+            for (soft, hard, raised) in [
+                (0, UNLIMITED, Some(UNLIMITED)),
+                (1, 200_000, Some(200_000)),
+                (0, 0, None),
+                (500, MIN_SOFT_US - 1, None),
+                (MIN_SOFT_US, UNLIMITED, None),
+                (200_000, 200_000, None),
+                (UNLIMITED, UNLIMITED, None),
+            ] {
+                assert_eq!(raised_soft(Limit { soft, hard }), raised, "{soft} {hard}");
+            }
+        }
+
+        /// The limit counts only for realtime threads, and no test has one, so lowering it
+        /// for a moment is harmless.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_zero_soft_limit_is_raised_to_the_hard_limit() {
+            let before = limit().unwrap();
+            crate::linux::set_realtime_limit(Limit { soft: 0, ..before }).unwrap();
+            let found = protect();
+            let after = limit();
+            crate::linux::set_realtime_limit(before).unwrap();
+            let found = found.unwrap();
+            assert_eq!(found.inherited.soft, 0);
+            assert_eq!(after.unwrap(), found.current);
+            assert_eq!(found.too_low(), before.hard < MIN_SOFT_US);
+            assert_eq!(found.raised(), before.hard >= MIN_SOFT_US);
         }
     }
 }

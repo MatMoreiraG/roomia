@@ -2,7 +2,7 @@ use super::*;
 use gpui::relative;
 
 const OVERLAY_WIDTH: f32 = 900.0;
-const OVERLAY_HEIGHT: f32 = 700.0;
+
 // The share of the window the dialog may take on each axis.
 const OVERLAY_MAX_WIDTH: f32 = 0.92;
 const OVERLAY_MAX_HEIGHT: f32 = 0.9;
@@ -16,6 +16,7 @@ pub(super) struct SettingsEscapeState {
     pub editing: bool,
     pub room_filter_focused: bool,
     pub profile_switch_open: bool,
+    pub disclosure_open: bool,
 }
 
 /// What Escape dismisses inside Settings, strictly one topmost layer at a time.
@@ -27,6 +28,7 @@ pub(super) enum SettingsEscapeAction {
     CancelEditing,
     LeaveRoomFilter,
     DismissProfileSwitch,
+    CloseDisclosure,
     CloseSettings,
 }
 
@@ -43,6 +45,8 @@ pub(super) fn resolve_settings_escape(state: SettingsEscapeState) -> SettingsEsc
         SettingsEscapeAction::LeaveRoomFilter
     } else if state.profile_switch_open {
         SettingsEscapeAction::DismissProfileSwitch
+    } else if state.disclosure_open {
+        SettingsEscapeAction::CloseDisclosure
     } else {
         SettingsEscapeAction::CloseSettings
     }
@@ -155,12 +159,28 @@ pub(in crate::views) fn resolve_app_focus(
     }
 }
 
-/// One tab of either tab strip; the caller adds the label and the click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Disclosure {
+    Closed,
+    Pages,
+    File,
+}
+
+impl Disclosure {
+    fn toggle(self, target: Self) -> Self {
+        if self == target { Self::Closed } else { target }
+    }
+}
+
+/// One top-level tab or a choice in the current page selector.
 fn settings_tab(theme: &Theme, id: SharedString, active: bool) -> gpui::Stateful<gpui::Div> {
     let c = &theme.colors;
     div()
         .id(id)
-        .h(px(theme.sizes.row_height))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.bg(hsla(c.wash)))
+        .h(px(30.))
         .px(px(9.))
         .rounded(px(theme.radii.button))
         .flex()
@@ -216,6 +236,7 @@ impl SettingsWindow {
             editing: self.view.editing.is_some(),
             room_filter_focused: self.room_filter_visible()
                 && self.room_filter_focus.is_focused(window),
+            disclosure_open: self.disclosure != Disclosure::Closed,
             profile_switch_open: self.view.sub == SubTab::ProfileFile
                 && matches!(self.room_page, Some(Ok(_)))
                 && self.view.switch_to.is_some(),
@@ -303,10 +324,33 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.covered || event.keystroke.key != "escape" {
+        if self.covered {
             return;
         }
-        let action = resolve_settings_escape(self.escape_state(window));
+        let key = &event.keystroke;
+        let mods = &key.modifiers;
+        let state = self.escape_state(window);
+        if key.key == "tab"
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !state.untrust_confirm
+            && !state.senior_confirm
+            && !state.dropdown_open
+            && !state.editing
+        {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key.key != "escape" {
+            return;
+        }
+        let action = resolve_settings_escape(state);
         self.apply_escape_action(action, window, cx);
         cx.stop_propagation();
     }
@@ -360,6 +404,11 @@ impl SettingsWindow {
             }
             SettingsEscapeAction::DismissProfileSwitch => {
                 self.view.switch_to = None;
+                self.root_focus.focus(window, cx);
+                cx.notify();
+            }
+            SettingsEscapeAction::CloseDisclosure => {
+                self.disclosure = Disclosure::Closed;
                 self.root_focus.focus(window, cx);
                 cx.notify();
             }
@@ -436,6 +485,7 @@ impl SettingsWindow {
     fn open_sub(&mut self, sub: SubTab, cx: &mut Context<Self>) {
         let old_page = self.view.page;
         let old_misc = self.misc_tab;
+        self.disclosure = Disclosure::Closed;
         self.view.show_sub(sub);
         self.dropdown.close();
         self.untrust_confirm = None;
@@ -468,6 +518,7 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(s.small))
+            .h(px(53.))
             .px(px(17.))
             .py(px(12.))
             .border_b_1()
@@ -475,38 +526,75 @@ impl SettingsWindow {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(s.h2))
+                    .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.ink))
                     .child(words::window_title()),
             )
             .child(div().flex_1())
             .child(
-                button(&theme, "settings-accounts", words::accounts(), false)
+                quiet_button(&theme, "settings-accounts", words::accounts())
+                    .text_size(px(13.))
+                    .focusable()
+                    .tab_stop(true)
                     .on_click(cx.listener(|this, _, _, cx| this.open_accounts(cx))),
             )
             .child(
                 self.icon_button("close-settings", Icon::Close, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             );
-        let subs = self.view.tab.has_strip().then(|| {
+        let tab = self.view.tab;
+        let sub = self.view.sub;
+        let pages_open = self.disclosure == Disclosure::Pages;
+        let file_open = self.disclosure == Disclosure::File;
+        let selector = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.))
+            .px(px(FILE_PAGE_INSET))
+            .pt(px(10.))
+            .pb(px(4.))
+            .child(
+                settings_tab(&theme, "settings-selector".into(), pages_open)
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.ink))
+                    .child(sub.label())
+                    .when(tab.has_strip(), |el| {
+                        el.child(if pages_open { " ▴" } else { " ▾" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.disclosure = this.disclosure.toggle(Disclosure::Pages);
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .child(div().flex_1())
+            .when(sub.page() != Page::About, |el| {
+                el.child(
+                    settings_tab(&theme, "settings-file".into(), file_open)
+                        .child(roomia_i18n::t("settings_window.file", "File"))
+                        .child(if file_open { " ▴" } else { " ▾" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.disclosure = this.disclosure.toggle(Disclosure::File);
+                            cx.notify();
+                        })),
+                )
+            });
+        let choices = pages_open.then(|| {
             div()
                 .flex()
                 .flex_wrap()
-                .items_center()
                 .gap(px(3.))
-                .pl(px(s.pad_small))
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .children(self.view.tab.subs().iter().copied().map(|sub| {
-                    let id = SharedString::from(format!("settings-sub-{:?}", sub));
-                    settings_tab(&theme, id, sub == self.view.sub)
-                        .text_size(px(s.text_small))
-                        .child(sub.label())
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
+                .px(px(FILE_PAGE_INSET))
+                .pb(px(6.))
+                .children(tab.subs().iter().copied().map(|choice| {
+                    let id = SharedString::from(format!("settings-sub-{choice:?}"));
+                    settings_tab(&theme, id, choice == sub)
+                        .child(choice.label())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(choice, cx)))
                 }))
         });
-        // One row for both levels: the open tab's sub-tabs follow a divider and wrap with it.
         let navigation = div()
             .flex_none()
             .flex()
@@ -523,8 +611,7 @@ impl SettingsWindow {
                         let sub = this.view.remembered_sub(tab);
                         this.open_sub(sub, cx);
                     }))
-            }))
-            .children(subs);
+            }));
         let body = match self.view.sub.page() {
             Page::General | Page::Appearance => self.file_page(self.view.sub, cx),
             Page::Models => self.models_page(cx),
@@ -533,14 +620,23 @@ impl SettingsWindow {
             Page::Misc => self.misc_page(cx),
             Page::About => self.about_page(cx),
         };
+        // One scroll region includes long warnings and the profile controls too.
         div()
-            .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(header)
-            .child(navigation)
-            .child(body)
+            .child(
+                div()
+                    .id(SharedString::from(format!("settings-content-{sub:?}")))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb(px(FILE_PAGE_INSET))
+                    .child(navigation)
+                    .child(selector)
+                    .children(choices)
+                    .child(body),
+            )
             .into_any_element()
     }
 }
@@ -586,6 +682,7 @@ impl RoomiaApp {
             theme_path: self.theme_path.clone(),
             theme_overridden: self.theme_overridden,
             file_poll_wake: self.file_poll_wake.clone(),
+            presence: self.presence.clone(),
             settings_source: SettingsSource::new(self.settings_path.clone()),
             main: cx.entity().downgrade(),
         };
@@ -653,7 +750,6 @@ impl RoomiaApp {
             .id("settings-overlay-card")
             .w(px(OVERLAY_WIDTH))
             .max_w(relative(OVERLAY_MAX_WIDTH))
-            .h(px(OVERLAY_HEIGHT))
             .max_h(relative(OVERLAY_MAX_HEIGHT))
             .min_w_0()
             .min_h_0()
@@ -669,6 +765,8 @@ impl RoomiaApp {
             .child(settings.clone());
         Some(
             modal_backdrop(theme, "settings-overlay")
+                // As CSS `blur(3px)`: the radius is the Gaussian standard deviation.
+                .backdrop_blur(px(3.))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.on_settings_backdrop_click(window, cx)),
@@ -685,6 +783,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_and_file_disclosures_are_mutually_exclusive() {
+        use Disclosure::*;
+        assert_eq!(Closed.toggle(Pages), Pages);
+        assert_eq!(Pages.toggle(File), File);
+        assert_eq!(File.toggle(Pages), Pages);
+        assert_eq!(File.toggle(File), Closed);
+        assert_eq!(Pages.toggle(Pages), Closed);
+    }
+
+    #[test]
     fn escape_dismisses_only_the_topmost_settings_layer() {
         let mut state = SettingsEscapeState {
             untrust_confirm: true,
@@ -693,6 +801,7 @@ mod tests {
             editing: true,
             room_filter_focused: true,
             profile_switch_open: true,
+            disclosure_open: true,
         };
         assert_eq!(
             resolve_settings_escape(state),
@@ -730,6 +839,11 @@ mod tests {
         );
 
         state.profile_switch_open = false;
+        assert_eq!(
+            resolve_settings_escape(state),
+            SettingsEscapeAction::CloseDisclosure
+        );
+        state.disclosure_open = false;
         assert_eq!(
             resolve_settings_escape(state),
             SettingsEscapeAction::CloseSettings
