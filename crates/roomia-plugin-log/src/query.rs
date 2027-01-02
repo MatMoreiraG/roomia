@@ -1,15 +1,14 @@
 //! `roomia plugin log show` and `roomia plugin log export`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
-use crate::files::{
-    HeadState, LogError, check_id, io_err, read_head, segments, split_lines, write_atomic,
-};
+use crate::files::{LogError, check_id, io_err, read_segments, split_lines};
 use crate::record::Record;
-use crate::verify::{VerifyReport, verify};
+use crate::verify::{Status, VerifyReport, verify, verify_segments};
 
 /// `--since TIME` and `--call NAME`. `call` matches the exact name, or every function of an
 /// interface when it names only the interface (`net` matches `net.fetch`).
@@ -48,20 +47,21 @@ pub struct Shown {
 }
 
 /// Reads every segment of plugin `id` and returns the records the filter keeps. It does not
-/// verify: run [`verify`] for that.
+/// verify: run [`crate::verify`] for that.
 pub fn show(dir: &Path, id: &str, filter: &Filter) -> Result<Shown, LogError> {
     check_id(id)?;
-    let segs = segments(dir, id)?;
-    if segs.is_empty() && read_head(dir, id)? == HeadState::Missing {
-        return Err(LogError::NotFound(id.to_string()));
+    let segs = read_segments(dir, id)?;
+    if segs.is_empty()
+        && let Status::Broken { seq, reason } = verify(dir, id)?.status
+    {
+        return Err(LogError::Broken { seq, reason });
     }
     let mut shown = Shown {
         records: Vec::new(),
         unreadable_lines: 0,
     };
-    for seg in &segs {
-        let bytes = fs::read(seg).map_err(io_err(seg))?;
-        let (lines, torn) = split_lines(&bytes);
+    for (_, bytes) in &segs {
+        let (lines, torn) = split_lines(bytes);
         for line in lines {
             match serde_json::from_slice::<Record>(line) {
                 Ok(record) if filter.matches(&record) => shown.records.push(record),
@@ -122,22 +122,22 @@ pub struct Exported {
     pub report: VerifyReport,
 }
 
-/// Writes every complete line of every segment, in chain order, into one JSONL file at `dest`
-/// (replaced atomically). [`crate::verify_export`] checks such a file.
+/// Writes every complete line of every segment, in chain order, into the new file `dest`. Fails
+/// when `dest` exists. [`crate::verify_export`] checks such a file.
 pub fn export(dir: &Path, id: &str, dest: &Path) -> Result<Exported, LogError> {
-    let report = verify(dir, id)?;
+    let (report, segs) = verify_segments(dir, id)?;
     let mut out = Vec::new();
-    let mut lines_copied = 0u64;
-    for seg in segments(dir, id)? {
-        let bytes = fs::read(&seg).map_err(io_err(&seg))?;
-        let (lines, _) = split_lines(&bytes);
-        for line in lines {
-            out.extend_from_slice(line);
-            out.push(b'\n');
-            lines_copied += 1;
-        }
+    let mut lines_copied = 0;
+    for (_, bytes) in &segs {
+        let (lines, torn) = split_lines(bytes);
+        out.extend_from_slice(&bytes[..bytes.len() - torn.len()]);
+        lines_copied += lines.len() as u64;
     }
-    write_atomic(dest, &out)?;
+    let mut file = File::create_new(dest).map_err(io_err(dest))?;
+    if let Err(error) = file.write_all(&out).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(dest);
+        return Err(io_err(dest)(error));
+    }
     Ok(Exported {
         path: dest.to_path_buf(),
         lines: lines_copied,
