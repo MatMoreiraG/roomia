@@ -120,7 +120,9 @@ An archive comes over HTTPS from a public host. Links, special files, bad or rep
 files and too many bytes are refused, and only what the manifest names is kept. The module's hash is
 checked at install and before each start. An interrupted adoption is finished, and what an interrupted
 install left is swept. A plugin from another origin with the same id takes over only through an
-adoption that the user confirms.
+adoption that the user confirms. An update keeps the version before it. Going back to that one asks for
+its permissions again, and a revoked version is refused. A disabled plugin does not start, and one that
+runs is refused every call and stopped.
 
 Held by: `install/`. Tested there, and fuzzed (`archive`, `manifest`).
 
