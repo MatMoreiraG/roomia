@@ -234,16 +234,6 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn login_command(account: &Account, dir: PathBuf) -> Command {
-    cli_login(
-        &account.service,
-        Config {
-            config_dir: Some(dir),
-            ..Default::default()
-        },
-    )
-}
-
 /// The login of `service`'s own CLI, in the folder `config` names.
 fn cli_login(service: &str, mut config: Config) -> Command {
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
@@ -260,12 +250,90 @@ fn cli_login(service: &str, mut config: Config) -> Command {
     cmd
 }
 
+/// Both login stores need an empty private working folder. Only a file login can
+/// use a different config path: Claude on macOS names its Keychain entry after it.
+fn isolated_login(agent: Agent, dir: &Path, worker: bool, retry: &str) -> Result<()> {
+    let keychain = cfg!(target_os = "macos") && agent == Agent::Claude;
+    login_with_store(agent, dir, worker, retry, keychain)
+}
+
+fn login_with_store(
+    agent: Agent,
+    dir: &Path,
+    worker: bool,
+    retry: &str,
+    keychain: bool,
+) -> Result<()> {
+    let service = agent.name();
+    ensure!(
+        fs::symlink_metadata(dir)?.is_dir(),
+        "unsafe login directory"
+    );
+    // Keep simultaneous logins from setting aside each other's inputs or restoring
+    // them while another CLI is running.
+    let _lock = keychain.then(|| os::fs::lock_dir(dir)).transpose()?;
+    let destination = os::fs::path_key(dir, false)?;
+    let stage = worker_folders::stage_login()?;
+    // Publishing uses rename only. Refuse before the browser flow if this would need a copy.
+    ensure!(
+        destination.device() == os::fs::path_key(stage.path(), false)?.device(),
+        "the login directory and roomia's config folder must be on the same filesystem"
+    );
+    let cwd = stage.path().join("work");
+    let fresh = stage.path().join("config");
+    os::fs::create_private_dir(&cwd)?;
+    os::fs::create_private_dir(&fresh)?;
+    let run = |config_dir: &Path| -> Result<()> {
+        let config = Config {
+            worker: worker.then(|| WorkerCall::login_only(config_dir.to_owned())),
+            config_dir: (!worker).then(|| config_dir.to_owned()),
+            ..Default::default()
+        };
+        let mut command = cli_login(service, config);
+        command.current_dir(&cwd).env("PWD", &cwd);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("could not start the {service} CLI"))?;
+        if keychain {
+            os::process::forward_stop_to(child.id())?;
+        }
+        let status = child.wait();
+        if keychain {
+            os::process::forward_stop_to(0)?;
+        }
+        ensure!(
+            status?.success(),
+            "login did not finish; run `{retry}` to retry"
+        );
+        if worker {
+            ensure!(
+                agent.login_state_in(config_dir, &cwd, LoginCheck::Uncached)
+                    == LoginState::LoggedIn,
+                "the {service} CLI does not report a login in this folder; run `{retry}` to retry"
+            );
+        }
+        Ok(())
+    };
+    if keychain {
+        // The foreground CLI gets Ctrl-C. Keep roomia alive to restore the inputs.
+        os::process::install_forwarding()?;
+        worker_folders::with_claude_keychain(dir, &fresh, || run(dir))?;
+    } else {
+        run(&fresh)?;
+    }
+    ensure!(
+        os::fs::path_key(dir, false)? == destination,
+        "the account directory changed during login"
+    );
+    agent.install_login(&fresh, dir)
+}
+
 fn worker_state(account: &str, agent: Agent) -> Result<LoginState> {
     let dir = worker_folders::login_dir(account)?;
     Ok(agent.login_state_in(&dir, &env::current_dir()?, LoginCheck::ForceRefresh))
 }
 
-/// Run the CLI's own login in the folder that the called agents of account `name` use (#330).
+/// Sign in for the called agents of account `name` (#330).
 pub fn worker_login(name: &str) -> Result<()> {
     let (account, agent) = worker_folders::worker_account(name)?;
     let dir = worker_folders::login_dir(&account)?;
@@ -275,23 +343,7 @@ pub fn worker_login(name: &str) -> Result<()> {
         "Sign in with account {name}: its called agents will use this login. If the browser is \
          signed in to another account, copy the URL into a private window."
     );
-    let config = Config {
-        worker: Some(WorkerCall::login_only(dir)),
-        ..Default::default()
-    };
-    let status = cli_login(agent.name(), config)
-        .status()
-        .with_context(|| format!("could not start the {} CLI", agent.name()))?;
-    ensure!(
-        status.success(),
-        "login did not finish; run `roomia worker login {name}` to retry"
-    );
-    ensure!(
-        worker_state(&account, agent)? == LoginState::LoggedIn,
-        "the {} CLI does not report a login in this folder; run `roomia worker login {name}` to \
-         retry",
-        agent.name()
-    );
+    isolated_login(agent, &dir, true, &format!("roomia worker login {name}"))?;
     println!(
         "Called agents of {name} now use this login and the worker folder of their role in {}.",
         folders.display()
@@ -351,13 +403,22 @@ fn sign_in(account: &Account) -> Result<()> {
          is the wrong one, copy the URL printed below into a private window (or another browser \
          profile) and sign in with the account you want."
     );
-    let status = login_command(account, dir)
-        .status()
-        .with_context(|| format!("could not start the {} CLI", account.service))?;
-    ensure!(
-        status.success(),
-        "login did not finish; run `roomia account login {name}` to retry"
-    );
+    let retry = format!("roomia account login {name}");
+    if account.service == "opencode" {
+        let config = Config {
+            config_dir: Some(dir),
+            ..Default::default()
+        };
+        let status = cli_login("opencode", config)
+            .status()
+            .context("could not start the opencode CLI")?;
+        ensure!(
+            status.success(),
+            "login did not finish; run `{retry}` to retry"
+        );
+    } else {
+        isolated_login(Agent::parse(&account.service)?, &dir, false, &retry)?;
+    }
     if account.auth != "login" {
         // Read again: the registry may have changed while the login ran.
         let mut map = raw()?;
@@ -589,7 +650,7 @@ mod tests {
                 fs::write(
                     &fake,
                     r#"#!/bin/sh
-printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
+printf '%s\n%s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
 "#,
                 )
                 .unwrap();
@@ -605,8 +666,14 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                     0o700
                 );
                 let line = fs::read_to_string(out).unwrap();
-                assert!(line.starts_with(&account.dir.display().to_string()));
-                assert!(line.contains("auth login"));
+                let (config, args) = line.trim_end().split_once('\n').unwrap();
+                if cfg!(target_os = "macos") {
+                    assert_eq!(Path::new(config), account.dir.as_path());
+                } else {
+                    assert_ne!(Path::new(config), account.dir.as_path());
+                    assert!(!Path::new(config).exists());
+                }
+                assert_eq!(args, "auth login");
                 assert_eq!(env(&account).unwrap()[0].0, "CLAUDE_CONFIG_DIR");
                 assert_eq!(
                     add("claude", None, Some("login"), true, true, None).unwrap(),
@@ -615,6 +682,232 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 remove("claude2").unwrap();
                 assert!(resolve("claude2").is_none() && !account.dir.exists());
                 assert_eq!(env::var_os("CLAUDE_CONFIG_DIR"), inherited);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_file_logins_never_run_in_the_live_account_or_project() {
+        with_home(
+            "repeated_file_logins_never_run_in_the_live_account_or_project",
+            |home| {
+                fs::write(home.join(".env"), "project").unwrap();
+                for service in ["claude", "codex"] {
+                    if service == "claude" && cfg!(target_os = "macos") {
+                        continue; // Covered by the Keychain test below.
+                    }
+                    let fake = home.join(service);
+                    fs::write(
+                        &fake,
+                        r#"#!/bin/sh
+set -eu
+dir=${CLAUDE_CONFIG_DIR:-${CODEX_HOME:?}}
+test "$PWD" -ef .
+test ! "$dir" -ef .
+for file in .env settings.json config.toml hooks.json .mcp.json; do
+    test ! -e "./$file" && test ! -e "$dir/$file" || exit 2
+done
+case "$*" in
+    "auth login"|login)
+        test ! -e "$dir/signed-in"
+        test ! -e "$dir/.claude.json"
+        if [ "$1" = auth ]; then printf new-identity > "$dir/.claude.json"; fi
+        printf '%s\n' "$PWD" "$dir" > "$HOME/paths"
+        printf new > "$dir/signed-in"
+        test ! -e "$HOME/cancel" ;;
+    "auth status"|"login status")
+        test -f "$dir/signed-in" || exit 1
+        test ! -e "$HOME/fail-status" ;;
+    *) exit 3 ;;
+esac
+"#,
+                    )
+                    .unwrap();
+                    os::fs::set_mode(&fake, 0o755).unwrap();
+                    let name = add(service, None, None, true, true, None).unwrap();
+                    for worker in [false, true] {
+                        let dir = if worker {
+                            worker_folders::login_dir(&name).unwrap()
+                        } else {
+                            resolve(&name).unwrap().dir
+                        };
+                        let run = || {
+                            if worker {
+                                worker_login(&name)
+                            } else {
+                                login(&name)
+                            }
+                        };
+                        let agent = Agent::parse(service).unwrap();
+                        if worker {
+                            os::fs::create_private_dir(&dir).unwrap();
+                            assert_eq!(
+                                agent.login_state_in(&dir, home, LoginCheck::ForceRefresh),
+                                LoginState::LoggedOut
+                            );
+                        }
+                        run().unwrap();
+                        if worker {
+                            assert_ne!(
+                                agent.login_state_in(&dir, home, LoginCheck::CachedOnly),
+                                LoginState::LoggedOut
+                            );
+                        }
+                        let previous = fs::read_to_string(home.join("paths")).unwrap();
+                        for path in previous.lines() {
+                            assert!(!Path::new(path).exists(), "{path}");
+                        }
+                        let state = dir.join("signed-in");
+                        assert_eq!(fs::read_to_string(&state).unwrap(), "new");
+                        fs::write(&state, "old").unwrap();
+                        for file in [
+                            ".env",
+                            "settings.json",
+                            ".claude.json",
+                            "config.toml",
+                            "hooks.json",
+                            ".mcp.json",
+                        ] {
+                            fs::write(dir.join(file), "untrusted").unwrap();
+                        }
+                        fs::create_dir(dir.join("sessions")).unwrap();
+                        fs::write(dir.join("sessions/keep"), "session").unwrap();
+                        for fail in ["cancel", "fail-status"] {
+                            if !worker && fail == "fail-status" {
+                                continue;
+                            }
+                            fs::write(home.join(fail), "").unwrap();
+                            assert!(run().is_err());
+                            fs::remove_file(home.join(fail)).unwrap();
+                            assert_eq!(fs::read_to_string(&state).unwrap(), "old");
+                            assert_eq!(
+                                fs::read_to_string(dir.join(".claude.json")).unwrap(),
+                                "untrusted"
+                            );
+                        }
+                        run().unwrap();
+                        if service == "claude" {
+                            assert_eq!(
+                                fs::read_to_string(dir.join(".claude.json")).unwrap(),
+                                "new-identity"
+                            );
+                        }
+                        assert_ne!(fs::read_to_string(home.join("paths")).unwrap(), previous);
+                        assert_eq!(fs::read_to_string(&state).unwrap(), "new");
+                        assert_eq!(
+                            fs::read_to_string(dir.join("sessions/keep")).unwrap(),
+                            "session"
+                        );
+                        assert_eq!(
+                            fs::read_to_string(dir.join("settings.json")).unwrap(),
+                            "untrusted"
+                        );
+
+                        let outside = home.join("outside");
+                        fs::write(&outside, "keep").unwrap();
+                        fs::remove_file(&state).unwrap();
+                        std::os::unix::fs::symlink(&outside, &state).unwrap();
+                        assert!(run().is_err());
+                        assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
+                    }
+                }
+            },
+        );
+    }
+
+    // Exercise the path-bound login on every Unix runner, without using a real Keychain.
+    #[cfg(unix)]
+    #[test]
+    fn claude_keychain_login_uses_the_real_path_and_restores_inputs() {
+        with_home(
+            "claude_keychain_login_uses_the_real_path_and_restores_inputs",
+            |home| {
+                let fake = home.join("claude");
+                fs::write(
+                    &fake,
+                    r#"#!/bin/sh
+set -eu
+dir=$CLAUDE_CONFIG_DIR
+test "$dir" = "$HOME/account"
+test "$PWD" -ef .
+test ! "$PWD" -ef "$HOME"
+test ! "$PWD" -ef "$dir"
+test ! -e .env
+test ! -e "$dir/.env"
+test ! -e "$dir/.config.json"
+test ! -e "$dir/hooks"
+test ! -e "$dir/plugins"
+test ! -e "$dir/.mcp.json"
+case "$*" in
+    "auth login")
+        test ! -e "$dir/.claude.json"
+        test ! -e "$dir/settings.json"
+        printf new-identity > "$dir/.claude.json"
+        printf generated > "$dir/settings.json"
+        test ! -e "$HOME/cancel" ;;
+    "auth status")
+        test -f "$dir/.claude.json"
+        : > "$HOME/checked"
+        test ! -e "$HOME/fail-status" ;;
+    *) exit 2 ;;
+esac
+"#,
+                )
+                .unwrap();
+                os::fs::set_mode(&fake, 0o755).unwrap();
+                fs::write(home.join(".env"), "project").unwrap();
+                let dir = home.join("account");
+                fs::create_dir(&dir).unwrap();
+                for name in ["hooks", "plugins", "sessions"] {
+                    fs::create_dir(dir.join(name)).unwrap();
+                }
+                let inputs = [
+                    ".env",
+                    ".config.json",
+                    ".mcp.json",
+                    "settings.json",
+                    "hooks/keep",
+                    "plugins/keep",
+                    "sessions/keep",
+                ];
+                for name in inputs {
+                    fs::write(dir.join(name), "original").unwrap();
+                }
+                let identity = dir.join(".claude.json");
+                fs::write(&identity, "previous").unwrap();
+                for failure in [Some("cancel"), Some("fail-status"), None] {
+                    if let Some(marker) = failure {
+                        fs::write(home.join(marker), "").unwrap();
+                    }
+                    let result = login_with_store(Agent::Claude, &dir, true, "retry", true);
+                    if let Some(marker) = failure {
+                        assert!(result.is_err());
+                        fs::remove_file(home.join(marker)).unwrap();
+                        assert_eq!(fs::read_to_string(&identity).unwrap(), "previous");
+                    } else {
+                        result.unwrap();
+                        assert_eq!(fs::read_to_string(&identity).unwrap(), "new-identity");
+                    }
+                    assert_eq!(home.join("checked").exists(), failure != Some("cancel"));
+                    if failure != Some("cancel") {
+                        fs::remove_file(home.join("checked")).unwrap();
+                    }
+                    for name in inputs {
+                        assert_eq!(
+                            fs::read_to_string(dir.join(name)).unwrap(),
+                            "original",
+                            "{name}"
+                        );
+                    }
+                }
+                let outside = home.join("outside");
+                fs::rename(&identity, &outside).unwrap();
+                std::os::unix::fs::symlink(&outside, &identity).unwrap();
+                assert!(login_with_store(Agent::Claude, &dir, true, "retry", true).is_err());
+                assert!(!home.join("checked").exists());
+                assert!(identity.is_symlink());
+                assert_eq!(fs::read_to_string(outside).unwrap(), "new-identity");
             },
         );
     }

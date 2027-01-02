@@ -4,6 +4,18 @@ use crate::{
     views::widgets::{Effect, MenuCard, menu_card, pressable},
 };
 
+/// The mockup's collapsed queue strip. A taller themed `top_card_height` wins.
+const STRIP_HEIGHT: f32 = 44.0;
+/// Left padding of a queue row; its dot sits inside it.
+const ROW_INDENT: f32 = 26.0;
+/// The height of a queue row's first line, as in the mockup.
+const LEAD_LINE: f32 = 21.0;
+/// Columns of a queue row over the themed menu columns: 185 and 68 at the default sizes.
+const WHO_EXTRA: f32 = 15.0;
+const STATE_TRIM: f32 = 4.0;
+/// The state column when a label such as `landed outside` does not fit the usual one.
+const WIDE_STATE_WIDTH: f32 = 96.0;
+
 const PATH_DURATION_MS: f32 = 970.0;
 const COUNT_DURATION_MS: f32 = 460.0;
 const TURN_DURATION_MS: f32 = 640.0;
@@ -11,6 +23,48 @@ const SWEEP_DURATION_MS: f32 = 670.0;
 
 fn show_path(window: &Window) -> bool {
     window.viewport_size().width > px(980.0)
+}
+
+/// The strip's height, and how far it rises into the gap over its `slot` in the Leader tab.
+fn strip_geometry(slot: f32, gap: f32) -> (f32, f32) {
+    let height = slot.max(STRIP_HEIGHT);
+    (height, (height - slot).min(gap))
+}
+
+/// The mockup's `min(max(430px, 62vh), 100vh - top - 90px)`.
+fn queue_max_height(viewport: f32, top: f32) -> f32 {
+    (viewport * 0.62)
+        .max(430.0)
+        .min(viewport - top - 90.0)
+        .max(0.0)
+}
+
+/// The folder (with its `/`) and the file name, so that only the folder is cut.
+fn split_path(path: &str) -> (&str, &str) {
+    path.split_at(path.rfind('/').map_or(0, |slash| slash + 1))
+}
+
+/// The count columns of a changed file's line: `+N` and `-N`, or `binary` alone.
+fn file_counts<'a>(line: &'a str, path: &str) -> (&'a str, Option<&'a str>) {
+    let counts = line.strip_suffix(path).unwrap_or(line).trim();
+    match counts.split_once(' ') {
+        Some((added, removed)) => (added, Some(removed)),
+        None => (counts, None),
+    }
+}
+
+/// The queue's list, as tall as the window leaves room for under its top edge at `top`.
+#[derive(gpui::IntoElement)]
+struct QueuePopover {
+    list: MenuCard,
+    top: f32,
+}
+
+impl gpui::RenderOnce for QueuePopover {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        let viewport = f32::from(window.viewport_size().height);
+        self.list.max_h(px(queue_max_height(viewport, self.top)))
+    }
 }
 
 /// Only changes to the queued count or the work in progress move the queue.
@@ -96,11 +150,7 @@ fn queue_feedback(
 /// The count badge pops in Relay mode.
 fn count_badge(theme: &Theme, count: usize, at: Rc<Cell<Option<Instant>>>) -> Div {
     let (wash, highlight) = (theme.colors.wash, theme.colors.highlight);
-    let (pad, radius, text) = (
-        theme.sizes.small,
-        theme.radii.button,
-        theme.sizes.text_small,
-    );
+    let (pad, radius, text) = (theme.sizes.icon_gap, 5.0, theme.sizes.text_small);
     let badge = move |scale: f32| {
         div()
             .px(px(pad * scale))
@@ -440,15 +490,18 @@ impl RoomiaApp {
         let Some(Details::Ready(details)) = self.shell.details() else {
             return None;
         };
-        let inset = px(self.theme.sizes.pad + self.theme.sizes.small);
+        let s = &self.theme.sizes;
+        let inset = px(s.pad + s.small);
+        // Under the top bar and the History head, which is at least 50px tall.
+        let top = s.top_bar_height + 50.0;
+        let list = self
+            .queue_list(details, None, true, cx)
+            .left(inset)
+            .right(inset);
         Some(
-            deferred(
-                self.top_menu(TopCard::MergeQueue, details, None, cx)
-                    .left(inset)
-                    .right(inset),
-            )
-            .with_priority(1)
-            .into_any_element(),
+            deferred(QueuePopover { list, top })
+                .with_priority(1)
+                .into_any_element(),
         )
     }
 
@@ -503,6 +556,9 @@ impl RoomiaApp {
             ) => (details.name.clone(), c.muted, false),
         };
         let open = self.dropdown.open() == Some(which);
+        let (strip, lift) = strip_geometry(s.top_strip_height(), s.gap);
+        // The list's border lies on the strip's bottom line.
+        let list_top = s.top_bar_height + s.gap - lift + strip - s.card_border_width;
         // A flat bar over a bottom line, not a boxed card.
         let bar = div()
             .id(id)
@@ -512,14 +568,14 @@ impl RoomiaApp {
             })
             .flex_1()
             .min_w_0()
-            .h(px(s.top_strip_height()))
+            .h(px(strip))
             .flex()
             .items_center()
             .gap(px(s.pad_small))
-            .px(px(s.pad))
+            .px(px(s.tiny))
             .border_b(px(s.card_border_width))
             .border_color(hsla(c.line))
-            .text_size(px(s.text_label))
+            .text_size(px(s.text_label - 1.0))
             .whitespace_nowrap()
             .when(which == TopCard::MergeQueue, |el| {
                 el.child(branch_icon(c.highlight, Some(at.clone())))
@@ -539,7 +595,6 @@ impl RoomiaApp {
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .text_size(px(s.text_label))
                     .text_color(hsla(line_color))
                     .child(line),
             )
@@ -582,14 +637,26 @@ impl RoomiaApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_dropdown(which, has_items, window, cx)
             }));
+        let queue = details.filter(|_| open && which == TopCard::MergeQueue);
         div()
             .relative()
             .flex_1()
             .min_w_0()
+            .h(px(strip))
+            .mt(px(-lift))
+            // With the tab's own padding, the mockup's inset.
+            .mx(px(s.small + 1.0))
             .flex()
             .child(bar)
-            .when_some(details.filter(|_| open), |el, details| {
-                el.child(deferred(self.top_menu(which, details, Some(&at), cx)).with_priority(1))
+            .when_some(queue, |el, details| {
+                let list = self.queue_list(details, Some(&at), false, cx);
+                el.child(
+                    deferred(QueuePopover {
+                        list,
+                        top: list_top,
+                    })
+                    .with_priority(1),
+                )
             })
             .into_any_element()
     }
@@ -688,35 +755,27 @@ impl RoomiaApp {
         )
     }
 
-    /// The open dropdown, under its card and as wide as it.
-    fn top_menu(
+    /// The open queue's list, under its bar and as wide as it. `titled` repeats the summary line
+    /// over a bar that does not show it; a list without entries always has it.
+    fn queue_list(
         &self,
-        which: TopCard,
         details: &RoomDetails,
         at: Option<&Rc<Cell<Option<Instant>>>>,
+        titled: bool,
         cx: &mut Context<Self>,
     ) -> MenuCard {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let (head, rows, foot) = match which {
-            TopCard::MergeQueue => (
-                details.merge.line(),
-                merge_rows(&details.merge, &self.merge_diffs, &theme),
-                details.merge.other_rooms_line(),
-            ),
-            TopCard::SwitchLeader
-            | TopCard::Rooms
-            | TopCard::VaultActions
-            | TopCard::LeadModel(_)
-            | TopCard::LeadEffort(_)
-            | TopCard::JobsFilter(_)
-            | TopCard::Setting(_) => (words::switch_leader().to_owned(), Vec::new(), None),
-        };
+        let rows = merge_rows(&details.merge, &self.merge_diffs, &theme);
+        let head = (titled || rows.is_empty()).then(|| details.merge.line());
+        let foot = details.merge.other_rooms_line();
         let caption = |text: String| {
             div()
-                .px(px(s.pad))
-                .py(px(s.tiny))
+                .flex_none()
+                .pl(px(ROW_INDENT))
+                .pr(px(s.pad))
+                .py(px(s.icon_gap))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -724,17 +783,32 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
         };
+        // One width for the whole list keeps the columns aligned.
+        let state_width = if rows.iter().any(|row| row.label.chars().count() > 9) {
+            WIDE_STATE_WIDTH
+        } else {
+            s.top_menu_state_width - STATE_TRIM
+        };
+        let radius = px(theme.radii.card - s.card_border_width);
+        let first_is_row = head.is_none();
+        let last_is_row = foot.is_none() && self.open_error.is_none();
         menu_card(&theme, "top-menu")
-            // Each queue entry is several lines, so its list may grow taller than a menu.
-            .when(which == TopCard::MergeQueue, |el| {
-                el.max_h(px(s.top_menu_max_height * 1.2))
-            })
-            .child(caption(head))
-            .children(
-                rows.iter()
-                    .enumerate()
-                    .map(|(index, row)| self.menu_row(index, row, at, cx)),
-            )
+            .p_0()
+            .mt(px(-s.card_border_width))
+            .max_w_full()
+            .rounded(px(theme.radii.card))
+            .bg(hsla(c.sidebar))
+            .text_size(px(s.text_small + 0.5))
+            .line_height(px(s.text_small + 6.0))
+            .when_some(head, |el, head| el.child(caption(head)))
+            .children(rows.iter().enumerate().map(|(index, row)| {
+                self.menu_row(index, row, state_width, at, cx)
+                    // A hovered end row keeps the list's round corners.
+                    .when(first_is_row && index == 0, |el| el.rounded_t(radius))
+                    .when(last_is_row && index + 1 == rows.len(), |el| {
+                        el.rounded_b(radius)
+                    })
+            }))
             .when_some(self.open_error.clone(), |el, error| {
                 el.child(caption(error).text_color(hsla(c.bad)))
             })
@@ -759,9 +833,10 @@ impl RoomiaApp {
         &self,
         index: usize,
         row: &MenuRow,
+        state_width: f32,
         at: Option<&Rc<Cell<Option<Instant>>>>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<Div> {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -794,13 +869,6 @@ impl RoomiaApp {
         } else {
             dot
         };
-        let detail = |text: String| {
-            ellipsis()
-                .pl(px(s.status_dot + s.pad_small))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.faint))
-                .child(text)
-        };
         // A changes line with its `+N` green and its `-N` red.
         let detail_diff = |text: &str| {
             let spans = diff_spans(text).into_iter().map(|(run, kind)| {
@@ -811,7 +879,16 @@ impl RoomiaApp {
                     DiffKind::Plain => span,
                 }
             });
-            detail(String::new()).flex().children(spans)
+            ellipsis().flex().text_color(hsla(c.muted)).children(spans)
+        };
+        // Four characters of the monospace font, so that the counts and paths line up.
+        let count_width = px(s.text_small * 0.6 * 4.0);
+        let count = move |text: &str, color: Color| {
+            div()
+                .flex_none()
+                .min_w(count_width)
+                .text_color(hsla(color))
+                .child(text.to_owned())
         };
         let mark = (!row.agent.is_empty()).then(|| {
             let mark = icon_style::icon(theme, &row.agent, &row.program);
@@ -825,24 +902,31 @@ impl RoomiaApp {
         let id = row.lead.clone();
         div()
             .id(SharedString::from(format!("merge-row-{index}")))
+            .relative()
+            .flex_none()
             .flex()
             .flex_col()
-            .px(px(s.pad))
-            .pb(px(s.tiny))
+            .pl(px(ROW_INDENT))
+            .pr(px(s.pad))
+            .py(px(s.icon_gap))
             .cursor_pointer()
             .hover(|style| style.bg(hsla(c.hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.open_queued_job(&id, cx)))
-            .when(index > 0, |el| {
-                el.border_t_1().border_color(hsla(c.line_soft))
-            })
+            .when(index > 0, |el| el.border_t_1().border_color(hsla(c.line)))
+            // In the indent, level with the middle of the first line.
             .child(
                 div()
-                    .h(px(s.row_height))
+                    .absolute()
+                    .left(px(s.pad))
+                    .top(px(s.icon_gap + (LEAD_LINE - s.status_dot) * 0.5))
+                    .child(dot),
+            )
+            .child(
+                div()
+                    .h(px(LEAD_LINE))
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))
-                    .text_size(px(s.text_label))
-                    .child(dot)
                     .child(
                         div()
                             .flex_none()
@@ -851,15 +935,21 @@ impl RoomiaApp {
                             .text_color(hsla(c.faint))
                             .child(row.lead.clone()),
                     )
-                    .child(ellipsis().flex_1().min_w_0().child(row.title.clone()))
+                    .child(
+                        ellipsis()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(s.text_label - 0.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(row.title.clone()),
+                    )
                     .child(
                         div()
                             .flex_none()
-                            .w(px(s.top_menu_who_width))
+                            .w(px(s.top_menu_who_width + WHO_EXTRA))
                             .flex()
                             .items_center()
-                            .gap(px(s.small))
-                            .text_size(px(s.text_small))
+                            .gap(px(s.icon_gap))
                             .text_color(hsla(c.muted))
                             .children(mark)
                             .child(ellipsis().min_w_0().child(row.who.clone())),
@@ -867,20 +957,16 @@ impl RoomiaApp {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(s.top_menu_state_width))
-                            .text_size(px(s.text_small))
+                            .w(px(state_width))
+                            .flex()
+                            .justify_end()
+                            .whitespace_nowrap()
                             .text_color(hsla(row.color))
                             .child(row.label),
                     ),
             )
             // Wraps rather than being cut: it is the reason the entry has not landed.
-            .child(
-                div()
-                    .pl(px(s.status_dot + s.pad_small))
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .child(why),
-            )
+            .child(div().text_color(hsla(c.muted)).child(why))
             .when_some(row.changes.as_deref(), |el, changes| {
                 el.child(detail_diff(changes))
             })
@@ -890,18 +976,93 @@ impl RoomiaApp {
                     .zip(&row.paths)
                     .enumerate()
                     .map(|(n, (file, path))| {
-                        let path = path.clone();
-                        detail_diff(file)
-                            .font(self.fonts.mono.clone())
-                            .text_color(hsla(c.muted))
+                        let (added, removed) = file_counts(file, path);
+                        let (folder, name) = split_path(path);
+                        let open = path.clone();
+                        div()
                             .id(SharedString::from(format!("merge-file-{index}-{n}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(s.icon_gap))
+                            .whitespace_nowrap()
+                            .font(self.fonts.mono.clone())
+                            .text_size(px(s.text_small))
                             .cursor_pointer()
                             .hover(|style| style.bg(hsla(c.hover)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_in_editor(&path, cx);
+                                this.open_in_editor(&open, cx);
                             }))
+                            .map(|el| match removed {
+                                Some(removed) => el
+                                    .child(count(added, c.diff_added))
+                                    .child(count(removed, c.diff_removed)),
+                                // As wide as both count columns.
+                                None => el.child(
+                                    count(added, c.muted).min_w(count_width * 2.0 + px(s.icon_gap)),
+                                ),
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .child(
+                                        ellipsis()
+                                            .min_w_0()
+                                            .text_color(hsla(c.muted))
+                                            .child(folder.to_owned()),
+                                    )
+                                    .child(
+                                        ellipsis()
+                                            .flex_none()
+                                            .max_w_full()
+                                            .text_color(hsla(c.text))
+                                            .child(name.to_owned()),
+                                    ),
+                            )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_counts, queue_max_height, split_path, strip_geometry};
+
+    #[test]
+    fn the_strip_is_44px_and_rises_no_further_than_the_gap() {
+        assert_eq!(strip_geometry(26.0, 14.0), (44.0, 14.0));
+        assert_eq!(strip_geometry(40.0, 14.0), (44.0, 4.0));
+        assert_eq!(strip_geometry(52.0, 14.0), (52.0, 0.0));
+    }
+
+    #[test]
+    fn the_list_height_follows_the_mockup() {
+        // 62% of the window.
+        assert_eq!(queue_max_height(1000.0, 94.0), 620.0);
+        // Never under 430px while there is room for it.
+        assert_eq!(queue_max_height(640.0, 94.0), 430.0);
+        // 90px stay free under the list.
+        assert_eq!(queue_max_height(500.0, 94.0), 316.0);
+        assert_eq!(queue_max_height(100.0, 94.0), 0.0);
+    }
+
+    #[test]
+    fn a_path_keeps_its_file_name_apart() {
+        assert_eq!(split_path("src/views/a.rs"), ("src/views/", "a.rs"));
+        assert_eq!(split_path("Cargo.toml"), ("", "Cargo.toml"));
+    }
+
+    #[test]
+    fn a_file_line_splits_into_its_count_columns() {
+        assert_eq!(
+            file_counts("+12 -3  src/a b.rs", "src/a b.rs"),
+            ("+12", Some("-3"))
+        );
+        assert_eq!(
+            file_counts("binary  logo.png", "logo.png"),
+            ("binary", None)
+        );
     }
 }

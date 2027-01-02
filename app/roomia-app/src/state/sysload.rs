@@ -152,6 +152,44 @@ fn read_proc(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// A missing sample must not count as recovery.
+pub fn memory_pressure() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    return roomia_core::admission::pressure_avg10(&read_proc("/proc/pressure/memory")?);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Return free heap pages to the OS after cache eviction where glibc supports it.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's thread-safe trim accepts any amount of padding.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Evict once when stalls reach the admission threshold. Wait for a
+/// substantial recovery before allowing another eviction.
+#[derive(Default)]
+pub struct MemoryPressure {
+    high: bool,
+}
+
+impl MemoryPressure {
+    pub fn reclaim(&mut self, avg10: Option<f64>) -> bool {
+        let Some(stalls) = avg10 else { return false };
+        if self.high {
+            if stalls <= 3.0 {
+                self.high = false;
+            }
+            return false;
+        }
+        self.high = stalls >= 10.0;
+        self.high
+    }
+}
+
 /// The Linux sampler: reads `/proc/self/stat`, `/proc/self/status`,
 /// `/proc/loadavg` and `/proc/meminfo` on each sample.
 #[cfg(target_os = "linux")]
@@ -290,6 +328,17 @@ mod tests {
     const LOADAVG: &str = "0.52 0.58 0.59 1/234 5678\n";
     const MEMINFO: &str = "MemTotal: 16384 kB\nMemAvailable:   12288 kB\nMemFree: 4096 kB\n";
     const STATUS: &str = "Name:\troomia\nVmPeak:\t 99999 kB\nVmRSS:\t 20480 kB\nVmSize:\t 1 kB\n";
+
+    #[test]
+    fn pressure_rearms_only_after_recovery() {
+        let mut pressure = MemoryPressure::default();
+        assert!(!pressure.reclaim(Some(9.9)));
+        assert!(pressure.reclaim(Some(10.0)));
+        for sample in [None, Some(11.0), Some(3.1), Some(15.0), Some(3.0)] {
+            assert!(!pressure.reclaim(sample));
+        }
+        assert!(pressure.reclaim(Some(10.0)));
+    }
 
     #[test]
     fn loadavg_parses_the_one_minute_field() {

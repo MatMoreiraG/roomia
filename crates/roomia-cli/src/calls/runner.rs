@@ -103,9 +103,8 @@ fn check_conversation_turn(
     dispatch_quota(room, &cx.settings, instance, config, strict, false)
 }
 
-/// Whether an auto call reads this adapter's quota before it starts, for the same stale-reading
-/// and overrun warnings an explicit call gives. These readers only read local files; Copilot's
-/// and OpenCode's refresh their reading, so auto routing leaves them to the dispatch check.
+/// Auto fallbacks and unattended calls read local quota files here. Only a
+/// leader's primary attempt also reads the live Copilot and OpenCode meters.
 pub(super) fn reads_quota_ahead(adapter: Agent) -> bool {
     matches!(
         adapter,
@@ -148,14 +147,7 @@ fn refresh_unverified_quota(
     {
         return false;
     }
-    let workspace = room.workspace();
-    let selected = std::slice::from_ref(instance);
-    if let Err(error) = refresh_quotas(room.path(), &workspace, settings, selected) {
-        eprintln!("warning: quota refresh failed: {error:#}");
-    }
-    for line in refresh_accounts(room.path(), &workspace, settings, selected, false, false) {
-        eprintln!("quota refresh: {line}");
-    }
+    refresh_call_quotas(room, settings, std::slice::from_ref(instance));
     true
 }
 

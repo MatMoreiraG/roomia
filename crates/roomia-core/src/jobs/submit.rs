@@ -1,4 +1,5 @@
 use super::*;
+use crate::{instances::Agent, meeting::Meeting, roles::Policy};
 
 /// What a job records about the worker part of its call: nothing when there is nothing to say.
 pub(super) fn used_worker(config: &Config) -> Option<WorkerCall> {
@@ -263,9 +264,8 @@ pub(super) fn kick_auto_garden(room: &Path) {
         .stdin(Stdio::null())
         .stdout(log())
         .stderr(log());
-    if let Err(error) =
-        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
-    {
+    roomia_platform::process::detach_background(&mut command);
+    if let Err(error) = command.spawn() {
         eprintln!("Warning: could not start the auto garden after a landing: {error:#}");
     }
 }
@@ -292,14 +292,14 @@ pub(super) fn kick_auto_wiki(room: &Path) {
         .stdin(Stdio::null())
         .stdout(log())
         .stderr(log());
-    if let Err(error) =
-        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
-    {
+    roomia_platform::process::detach_background(&mut command);
+    if let Err(error) = command.spawn() {
         eprintln!("Warning: could not start the wiki refresh after a landing: {error:#}");
     }
 }
 
-/// `roomia job-run ID` in a session of its own, with its errors in the job log.
+/// `roomia job-run ID` in a session of its own, with its errors in the job log. The runner and
+/// what it starts run at low priority (issue 431).
 pub(super) fn runner_command(runner: &Path, room: &Room, id: &str, log: File) -> Result<Command> {
     let mut command = Command::new(runner);
     command
@@ -309,7 +309,7 @@ pub(super) fn runner_command(runner: &Path, room: &Room, id: &str, log: File) ->
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    detach(&mut command)?;
+    roomia_platform::process::detach_background(&mut command);
     Ok(command)
 }
 
@@ -426,6 +426,7 @@ impl Jobs {
             yielded_chair: None,
             wants_chair_since: None,
             uncapped: false,
+            memory_ceiling: BTreeMap::new(),
             stopping: false,
             stale: false,
             agent: "agy".into(),
@@ -469,6 +470,7 @@ impl Jobs {
             outside_ack: None,
             model_reason: None,
             above_default_reasons: BTreeMap::new(),
+            role_approval: None,
             parent_session: None,
             paths: Vec::new(),
             access: None,
@@ -488,6 +490,7 @@ impl Jobs {
             merge_started: None,
             merge_seconds: None,
             fix_rounds: None,
+            repair: None,
             stages: StageTimes::called(started),
             provisional: None,
             merge_retried: false,
@@ -508,6 +511,7 @@ impl Jobs {
             fix_head: None,
             review_reason: None,
             auto_review: None,
+            leader_asked: None,
             conversation: None,
             conversation_end: None,
             worker: None,
@@ -617,10 +621,13 @@ impl Jobs {
         selector: &str,
         message: &str,
         strict: bool,
-    ) -> Result<String> {
+    ) -> Result<Value> {
         let _lock = self.lock()?;
         let job = self.prepare_conversation_turn(selector, message, strict)?;
-        Ok(self.launch_turn(room, job)?.id)
+        let job = self.launch_turn(room, job)?;
+        let mut receipt = receipt(&job);
+        receipt["conversation"] = json!(job.conversation);
+        Ok(receipt)
     }
 
     /// Starts the runner of a prepared turn and saves `job` with it. Nothing is saved when the
@@ -650,6 +657,112 @@ impl Jobs {
         plan: Value,
         submission: Submission,
     ) -> Result<Value> {
+        self.launch(room, agent, config, task, plan, submission, |_| Ok(()))
+    }
+
+    /// Starts the only job of edit request `request` of `meeting`, with the task and the files
+    /// the request declared; those of `submission` are replaced. The request, its guest and the
+    /// call are checked before any job exists. The meeting names the job before its runner
+    /// starts, so a crash in between can leave it naming a job that never ran, but no request
+    /// gets two jobs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_meeting_edit(
+        &self,
+        room: &Room,
+        meeting: &str,
+        request: &str,
+        agent: &str,
+        config: &Config,
+        plan: Value,
+        mut submission: Submission,
+    ) -> Result<Value> {
+        let record = Meeting::load(room.path(), meeting)?;
+        let (edit, guest) = record.ready_edit(room, request)?;
+        let account = &guest.runs_on.account;
+        ensure!(
+            config.agent(agent) == account,
+            "guest {} runs on {account}, not {}",
+            guest.seat,
+            config.agent(agent)
+        );
+        let role = guest
+            .permissions(
+                Agent::parse(agent)?,
+                &Settings::load(room.path())?,
+                &Policy::load(room)?,
+            )?
+            .role;
+        ensure!(
+            config.role.as_deref() == Some(role.name()),
+            "a guest's edit runs as {role}"
+        );
+        ensure!(
+            config.meeting_guest && !config.read_only && submission.conversation.is_none(),
+            "a guest's edit needs a writing call with the meeting guest restrictions"
+        );
+        // The runner takes its calls from `plan`, not from `config`.
+        let same_call = |attempt: &Value| {
+            attempt["agent"].as_str() == Some(agent)
+                && attempt["instance"].as_str() == config.instance.as_deref()
+                && attempt["role"].as_str() == Some(role.name())
+                && attempt["meeting_guest"] == true
+                && attempt["read_only"] != true
+                && attempt["worktree"].as_bool() == config.worktree
+        };
+        ensure!(
+            plan["attempts"]
+                .as_array()
+                .is_some_and(|attempts| attempts.len() == 1 && attempts.iter().all(same_call)),
+            "the job plan of a guest's edit does not match its call"
+        );
+        ensure!(
+            starts_isolated(room, agent, config, Some(&edit.access)),
+            "guest {} needs an isolated checkout to edit files",
+            guest.seat
+        );
+        submission.access = Some(edit.access.clone());
+        submission.paths.clear();
+        submission.meeting_guest = true;
+
+        let mut claimed = None;
+        let started = self.launch(room, agent, config, &edit.task, plan, submission, |id| {
+            // Lock order: jobs, then meetings. No caller of `Meeting::update` takes the jobs lock.
+            Meeting::update(room.path(), meeting, Utc::now(), |meeting| {
+                meeting.claim_edit(room, request, id)
+            })?;
+            claimed = Some(id.to_owned());
+            Ok(())
+        });
+        let error = match started {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) => error,
+        };
+        if let Some(id) = claimed
+            && let Err(release) = Meeting::update(room.path(), meeting, Utc::now(), |meeting| {
+                meeting.release_edit(request, &id);
+                Ok(())
+            })
+        {
+            return Err(error.context(format!(
+                "edit request {request:?} still names job {id}, which did not start: {release:#}"
+            )));
+        }
+        Err(error)
+    }
+
+    /// `claim` gets the job's ID under the jobs lock, before its runner starts; an error from it
+    /// starts nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        room: &Room,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        plan: Value,
+        submission: Submission,
+        claim: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Value> {
         let capacity = RoomPolicy::load(room.path())?.chairs;
         let settings = Settings::load(room.path())?;
         let current = env::current_exe().ok();
@@ -666,6 +779,7 @@ impl Jobs {
             .transpose()?;
         let (id, log) = self.reserve_id(job_seed())?;
         let mut command = runner_command(&runner, room, &id, log)?;
+        claim(&id).map_err(|error| self.discard_start(&id, error))?;
         // The runner locks this file for its whole life, so any observer can tell a live runner
         // from a dead one even when it cannot see the runner's pid (another pid namespace).
         self.create_runner_lock(&id)
@@ -691,20 +805,141 @@ impl Jobs {
             }
         };
         reap(child, room.path().to_owned(), job.id.clone());
-        let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
-        if let Some(access) = &job.access {
-            receipt["access"] = json!(access);
-        }
-        if let Some(phase) = job.phase() {
-            receipt["phase"] = phase.into();
-        }
-        Ok(receipt)
+        Ok(receipt(&job))
     }
+}
+
+/// What a call that does not wait for its job returns.
+fn receipt(job: &Job) -> Value {
+    let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
+    if let Some(access) = &job.access {
+        receipt["access"] = json!(access);
+    }
+    if let Some(phase) = job.phase() {
+        receipt["phase"] = phase.into();
+    }
+    receipt
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_meeting_edit_creates_no_job() -> Result<()> {
+        use crate::meeting::{
+            Actor, Guest, NewTurn, Seat, Setup, Speaker, TurnKind, edits::NewEdit,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let work = dir.path().join("work");
+        fs::create_dir(&work)?;
+        let room = Room::init_with_workspace(work.join(".roomia"), Some(&work))?;
+        let now = Utc::now();
+        let id = Meeting::create(room.path(), "Atlas", "Lock order", now)?
+            .id()
+            .to_owned();
+        let seat = Seat {
+            account: "codex".into(),
+            model: None,
+            effort: None,
+        };
+        Meeting::update(room.path(), &id, now, |meeting| {
+            meeting.set_leader(seat.clone())?;
+            meeting.set_setup(Setup {
+                guests: vec![Guest {
+                    seat: 1,
+                    runs_on: seat,
+                    role: "Editor".into(),
+                    instructions: "Fix the typo.".into(),
+                    can_edit: true,
+                }],
+                ..Setup::default()
+            })?;
+            meeting.start(Actor::Person, now)?;
+            let turn = meeting.add_turn(
+                NewTurn {
+                    speaker: Speaker::Guest(1),
+                    kind: TurnKind::Message,
+                    text: "I can fix it.".into(),
+                    job: None,
+                    edited: false,
+                },
+                now,
+            )?;
+            let edit = NewEdit {
+                seat: 1,
+                turn,
+                files: vec!["a.rs".into()],
+                task: "Fix the typo.".into(),
+            };
+            meeting.request_edit(&room, "e", edit, now)
+        })?;
+
+        let jobs = Jobs::new(&room);
+        let refusal = |request: &str, agent: &str| -> Result<String> {
+            let error = jobs
+                .start_meeting_edit(
+                    &room,
+                    &id,
+                    request,
+                    agent,
+                    &Config::default(),
+                    json!({"attempts": []}),
+                    Submission::default(),
+                )
+                .unwrap_err();
+            let created = fs::read_dir(&jobs.0).map_or(0, Iterator::count);
+            assert_eq!(created, 0);
+            assert_eq!(
+                Meeting::load(room.path(), &id)?.edit_requests()[0].job,
+                None
+            );
+            Ok(format!("{error:#}"))
+        };
+        assert!(refusal("other", "codex")?.contains("no edit request"));
+        // Another account does not get the seat's permission to edit.
+        assert!(refusal("e", "claude")?.contains("runs on codex"));
+        // A call without the role and restrictions of a guest is refused too.
+        refusal("e", "codex")?;
+
+        // The runner must not get a shared checkout when the call asked for isolation.
+        let config = Config {
+            role: Some("junior".into()),
+            meeting_guest: true,
+            worktree: Some(true),
+            ..Config::default()
+        };
+        let plan = json!({"attempts": [{
+            "agent": "codex", "role": "junior", "meeting_guest": true, "worktree": false
+        }]});
+        let error = jobs
+            .start_meeting_edit(
+                &room,
+                &id,
+                "e",
+                "codex",
+                &config,
+                plan,
+                Submission::default(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its call"),
+            "{error}"
+        );
+        assert_eq!(
+            Meeting::load(room.path(), &id)?.edit_requests()[0].job,
+            None
+        );
+
+        let path = Meeting::path(room.path(), &id)?;
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        saved["setup"]["guests"][0]["can_edit"] = false.into();
+        fs::write(&path, serde_json::to_vec(&saved)?)?;
+        assert!(refusal("e", "codex")?.contains("not allowed to edit"));
+        Ok(())
+    }
 
     #[test]
     fn a_brief_adds_only_what_the_call_supplied() {

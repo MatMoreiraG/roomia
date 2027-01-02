@@ -138,7 +138,18 @@ fn has_acceptance_sign(lower: &str) -> bool {
 }
 
 fn has_several_goals(task: &str) -> bool {
-    task.chars().count() > 1_500 && task.lines().filter(|line| is_goal_line(line)).count() >= 3
+    task.chars().count() > 1_500 && count_goal_lines(task) >= 3
+}
+
+/// The bullets under `Decided:` in a composed prompt are settled choices, not goals.
+fn count_goal_lines(task: &str) -> usize {
+    let mut in_decided = false;
+    task.lines()
+        .filter(|line| {
+            in_decided = *line == "Decided:" || (in_decided && line.starts_with("- "));
+            !in_decided && is_goal_line(line)
+        })
+        .count()
 }
 
 fn is_goal_line(line: &str) -> bool {
@@ -172,6 +183,7 @@ fn points_at_whole_repo(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roomia_core::jobs::Brief;
 
     #[test]
     fn warns_when_no_file_path() {
@@ -220,6 +232,40 @@ mod tests {
         let read_only_warnings =
             prompt_warnings("Clean up the error handling so tests pass.", true);
         assert!(!read_only_warnings.contains(&NO_WRITE_LIMIT_WARNING.to_owned()));
+    }
+
+    #[test]
+    fn structured_fields_get_the_same_warnings() {
+        let weak = Brief {
+            goal: Some("Audit the entire repo.".to_owned()),
+            ..Brief::default()
+        };
+        assert_eq!(
+            prompt_warnings(&weak.prompt(""), true),
+            vec![NO_FILES_WARNING, NO_ACCEPTANCE_WARNING, WHOLE_REPO_WARNING]
+        );
+
+        let complete = Brief {
+            goal: Some("Add the warning.".to_owned()),
+            location: Some("crates/roomia-cli/src/calls.rs".to_owned()),
+            done: Some("it builds".to_owned()),
+            ..Brief::default()
+        };
+        let warnings = prompt_warnings(&complete.prompt(""), false);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn decided_entries_are_not_counted_as_goals() {
+        let brief = Brief {
+            decided: vec!["Keep the current parser. ".repeat(25); 3],
+            done: Some("tests pass".to_owned()),
+            ..Brief::default()
+        };
+        let task = brief.prompt("Edit crates/roomia-cli/src/calls.rs.");
+        assert!(task.chars().count() > 1_500);
+        let warnings = prompt_warnings(&task, false);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

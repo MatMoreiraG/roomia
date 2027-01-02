@@ -193,34 +193,38 @@ fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
 /// recognised by the same names.
 fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
     let name = name.strip_suffix(" (deleted)").unwrap_or(name);
-    let is_roomia = command_line
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|program| program.to_string_lossy().starts_with("roomia"));
     matches!(name, "roomia-app" | "cargo" | "rustc")
-        || (is_roomia
-            && command_line
-                .iter()
-                .skip(1)
-                .any(|argument| argument == "mcp"))
+        || (roomia_program(command_line).is_some_and(|name| name.starts_with("roomia"))
+            && subcommand(command_line) == Some("mcp"))
+}
+
+fn roomia_program(command_line: &[OsString]) -> Option<&str> {
+    Path::new(command_line.first()?).file_name()?.to_str()
+}
+
+/// As in the CLI's parse_cli, skip the global room option. A room, account or task
+/// named "mcp" or "job-run" must not exempt a live leader or call from confirmation.
+fn subcommand(command_line: &[OsString]) -> Option<&str> {
+    let mut args = command_line.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--room" {
+            args.next()?;
+        } else if !arg.as_encoded_bytes().starts_with(b"--room=") {
+            return arg.to_str();
+        }
+    }
+    None
 }
 
 /// A roomia whose binary an install replaced and that runs no agent. A replaced `call`, `worker`
 /// or `lead` can still write to the room, and so can any other replaced program.
 fn is_idle_replaced_roomia(name: &str, command_line: &[OsString]) -> bool {
     name == "roomia (deleted)"
-        && !command_line
-            .iter()
-            .skip(1)
-            .any(|argument| argument == "call" || argument == "worker" || argument == "lead")
+        && !matches!(subcommand(command_line), Some("call" | "worker" | "lead"))
 }
 
 fn is_job_runner(command_line: &[OsString]) -> bool {
-    let is_roomia = command_line
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|name| name == "roomia");
-    is_roomia && command_line.iter().any(|argument| argument == "job-run")
+    roomia_program(command_line) == Some("roomia") && subcommand(command_line) == Some("job-run")
 }
 
 /// `roots` and every descendant of them in `parents`.

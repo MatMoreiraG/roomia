@@ -27,6 +27,40 @@ mod approvals;
 use approvals::Approval;
 
 const POLL: Duration = Duration::from_secs(60);
+const JOB_WAIT_CAP: Duration = Duration::from_secs(3600);
+
+thread_local! {
+    // The sync submission path is shared with interactive callers. Only the worker's
+    // callback gets a deadline, including the time it spends preparing the call.
+    static JOB_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn job_deadline(
+    started: Instant,
+    max_duration: Option<Duration>,
+    job_wait_cap: Duration,
+) -> Instant {
+    let cap = Instant::now() + job_wait_cap;
+    max_duration
+        .and_then(|limit| started.checked_add(limit))
+        .map_or(cap, |end| end.min(cap))
+}
+
+struct RestoreDeadline(Option<Instant>);
+
+impl Drop for RestoreDeadline {
+    fn drop(&mut self) {
+        JOB_DEADLINE.set(self.0);
+    }
+}
+
+/// Remaining time for a detached job submitted by this thread's backlog callback.
+pub fn job_wait_timeout() -> Option<Duration> {
+    JOB_DEADLINE
+        .get()
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
 const TIMESTAMP: &str = "%Y%m%dT%H%M%S%9fZ";
 /// How long a task waits for the local machine (power, lid, heat) before it fails.
@@ -501,7 +535,15 @@ pub fn run(
     stop: impl Fn() -> bool,
     call: impl Fn(&str, &str, Option<JobAccess>) -> Result<(String, Result<Turn>)>,
 ) -> Result<()> {
-    run_capped(room, once, max_duration, stop, call, LOCAL_WAIT_CAP)
+    run_capped(
+        room,
+        once,
+        max_duration,
+        stop,
+        call,
+        LOCAL_WAIT_CAP,
+        JOB_WAIT_CAP,
+    )
 }
 
 fn run_capped(
@@ -511,6 +553,7 @@ fn run_capped(
     stop: impl Fn() -> bool,
     call: impl Fn(&str, &str, Option<JobAccess>) -> Result<(String, Result<Turn>)>,
     local_wait_cap: Duration,
+    job_wait_cap: Duration,
 ) -> Result<()> {
     let backlog = room.path().join("backlog");
     for dir in ["done", "failed", "log", "waiting"] {
@@ -523,7 +566,7 @@ fn run_capped(
         .open(backlog.join(".worker.lock"))?;
     let _worker_lock = lock_worker(lock)?;
     if !trust::is_trusted(room)? {
-        eprintln!("{}; ignoring backlog.verify", trust::notice(room));
+        eprintln!("{}; ignoring backlog.verify", trust::user_notice(room));
     }
     let started = Instant::now();
     let stopping = || stop() || max_duration.is_some_and(|limit| started.elapsed() >= limit);
@@ -550,6 +593,11 @@ fn run_capped(
         }
         match next {
             Some((path, content)) if !stopping() => {
+                let call = |agent: &str, prompt: &str, access| {
+                    let deadline = job_deadline(started, max_duration, job_wait_cap);
+                    let _restore = RestoreDeadline(JOB_DEADLINE.replace(Some(deadline)));
+                    call(agent, prompt, access)
+                };
                 let ran = run_task(
                     room,
                     &backlog,
@@ -909,6 +957,63 @@ mod tests {
     }
 
     #[test]
+    fn worker_wait_cannot_extend_max_hours() {
+        let started = Instant::now();
+        let limit = Duration::from_secs(10);
+        assert_eq!(
+            job_deadline(started, Some(limit), JOB_WAIT_CAP),
+            started + limit
+        );
+    }
+
+    #[test]
+    fn worker_leaves_a_timed_out_job_running_and_takes_the_next_task() -> Result<()> {
+        use crate::{adapter::Config, jobs::Jobs};
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let backlog = room.path().join("backlog");
+        fs::create_dir(&backlog)?;
+        fs::write(backlog.join("a.md"), "agent: fake\n\nfirst")?;
+        fs::write(backlog.join("b.md"), "agent: fake\n\nsecond")?;
+        approve(&room, "all", io::sink())?;
+        let jobs = Jobs::new(&room);
+        let limit = Duration::from_secs(10);
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "pending",
+            |id| {
+                let selector = format!("id {id}");
+                run_capped(
+                    &room,
+                    false,
+                    Some(limit),
+                    || backlog.join("done/b.md").exists(),
+                    |agent, prompt, _| {
+                        let timeout = job_wait_timeout().context("worker deadline")?;
+                        assert_eq!(timeout, Duration::ZERO);
+                        if prompt == "first" {
+                            let error = jobs.wait_finish(&selector, Some(timeout)).unwrap_err();
+                            return Ok((agent.into(), Err(error)));
+                        }
+                        Ok((agent.into(), Fake.call(&room, prompt)))
+                    },
+                    LOCAL_WAIT_CAP,
+                    Duration::ZERO,
+                )?;
+                assert_eq!(job_wait_timeout(), None);
+                assert!(fs::read_to_string(backlog.join("failed/a.md"))?.contains("still pending"));
+                assert!(backlog.join("done/b.md").exists());
+                let status = jobs.status(Some(&selector))?;
+                assert_eq!(status["status"], "running");
+                assert!(status["seen_at"].is_null());
+                Ok(())
+            },
+            |_| serde_json::json!({"text":"done"}),
+        )
+    }
+
+    #[test]
     fn runs_in_filename_order_and_records_done_and_failed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
@@ -1060,6 +1165,7 @@ mod tests {
                 ))
             },
             cap,
+            JOB_WAIT_CAP,
         )
     }
 

@@ -79,7 +79,8 @@ Build (`makedepends`):
 
 Optional (`optdepends`): the agent CLIs (`claude-code`, `codex`, `opencode`,
 `copilot`, `cursor-agent`, `devin`, `agy`), `github-cli` for the Copilot
-quota, and `wl-clipboard` or `xclip` for copying the handoff text.
+quota, `wl-clipboard` or `xclip` for copying the handoff text, and
+`cargo-nextest` for the merge gate of Rust projects.
 
 ## How to test it
 

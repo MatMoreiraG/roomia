@@ -127,7 +127,8 @@ pub(crate) fn lesson_command(agent: String, lesson: String, room_path: &Path) ->
 }
 
 pub(crate) fn trust_command(path: Option<PathBuf>, explicit_room: Option<&Path>) -> Result<()> {
-    human_command()?;
+    // Trust lets a folder's settings widen what agents may do, so it is the user's to give.
+    user_command()?;
     println!(
         "trusted {}",
         trust::set(&trust_path(path, explicit_room)?, true)?.display()
@@ -170,7 +171,7 @@ pub(crate) fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Pat
         ProfileAction::Check { name } => profiles::check(&name, cwd)?,
         ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
         ProfileAction::Reset => {
-            human_command()?;
+            user_command()?;
             profiles::reset(&Room::open(room_path)?)?;
         }
         ProfileAction::Keep { name } => {
@@ -184,18 +185,6 @@ pub(crate) fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Pat
         ProfileAction::SaveAs { name } => {
             user_command()?;
             profiles::save_as(&Room::open(room_path)?, &name)?;
-        }
-        ProfileAction::Set {
-            setting,
-            value,
-            reason,
-            by,
-        } => {
-            anyhow::ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "only the room's leader may change a room setting"
-            );
-            profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
         }
     }
     Ok(())
@@ -372,7 +361,10 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
         let proposal_file = dir.path().join("room.toml");
         fs::write(proposal_file, &proposal)?;
         let tests = RoomPolicy::load(dir.path())?.tests;
-        assert_eq!(tests.command, "cargo test --workspace");
+        assert_eq!(
+            tests.command,
+            "cargo check --workspace && cargo test --workspace"
+        );
         assert_eq!(tests.folders[Path::new("web.app")], "npm test");
         if !write {
             assert_eq!(fs::read_to_string(&path)?, original);
@@ -381,11 +373,17 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
     let written = fs::read_to_string(&path)?;
     assert!(written.contains("# Test settings"));
     let tests = RoomPolicy::load(room.path())?.tests;
-    assert_eq!(tests.command, "cargo test --workspace");
+    assert_eq!(
+        tests.command,
+        "cargo check --workspace && cargo test --workspace"
+    );
     assert_eq!(tests.folders[Path::new("web.app")], "npm test");
     assert_eq!(tests.env["CI"], "1");
 
-    let custom = written.replace("cargo test --workspace", "cargo test --locked");
+    let custom = written.replace(
+        "cargo check --workspace && cargo test --workspace",
+        "cargo test --locked",
+    );
     fs::write(&path, &custom)?;
     detect_config(&room, true)?;
     assert_eq!(fs::read_to_string(path)?, custom);

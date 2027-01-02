@@ -1,8 +1,9 @@
 //! "Let leader choose" on the Planning setup page (plan row M12).
 //!
 //! The draft is saved, `roomia meeting request-proposal` stores the request for the running
-//! leader (and sends it to a Codex one), the app types it into a Claude one, and the meeting file
-//! is watched until the leader's guests are on it. Nothing here starts a meeting.
+//! leader (and sends it to a Codex one), the app puts it in the mail of a Claude one (without a
+//! mail channel it types it in), and the meeting file is watched until the leader's guests are on
+//! it. Nothing here starts a meeting.
 
 use std::{
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ use gpui::{
 use roomia_core::{
     adapter::capture,
     leader_input::{self, Store},
+    leader_mail,
     meeting::{Meeting, Status, slots::Rooms},
 };
 
@@ -306,12 +308,27 @@ impl RoomiaApp {
                     run.request = Some(request.id.clone());
                     cx.notify();
                 }
-                if program == CHAT_PROGRAM && request.state == leader_input::State::Queued {
-                    app.deliver_to_claude(&room, &request.id, cx)
-                } else {
-                    Ok(())
+                if program != CHAT_PROGRAM || request.state != leader_input::State::Queued {
+                    return Ok(None);
+                }
+                match app.claude_mail_target(&room) {
+                    Some(target) => Ok(Some(target)),
+                    None => app.deliver_to_claude(&room, &request.id, cx).map(|()| None),
                 }
             });
+            let delivery = match delivery {
+                Ok(Ok(Some(target))) => {
+                    let (room, request) = (room.clone(), request.id.clone());
+                    let posted = cx
+                        .background_executor()
+                        .spawn(async move { leader_mail::post_meeting(&room, &request, &target) })
+                        .await;
+                    Ok(posted.map(drop).map_err(|error| error.to_string()))
+                }
+                Ok(Ok(None)) => Ok(Ok(())),
+                Ok(Err(reason)) => Ok(Err(reason.to_owned())),
+                Err(gone) => Err(gone),
+            };
             match delivery {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => {
@@ -322,7 +339,7 @@ impl RoomiaApp {
                         })
                         .await;
                     let _ = this.update(cx, |app, cx| {
-                        let state = ProposalState::Unavailable(reason.to_owned());
+                        let state = ProposalState::Unavailable(reason);
                         app.set_proposal_state(&key, state, cx);
                     });
                     return;
@@ -470,7 +487,7 @@ impl RoomiaApp {
             })
             .map(|el| {
                 if pending {
-                    el.child(spinner(theme))
+                    el.child(spinner(theme, self.motion_frame.clone()))
                 } else {
                     el.child(glyph(Glyph::Spark, 15.0, c.highlight))
                 }

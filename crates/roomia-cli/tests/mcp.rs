@@ -130,6 +130,72 @@ fn fixture_dir() -> std::io::Result<FixtureDir> {
         Path::new(env!("CARGO_MANIFEST_DIR")),
         Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
     )?;
+    // The fake agents run without a human. Give their fixture choices direct
+    // marks. Tests of the approval path supply their own settings instead.
+    let config = dir.path().join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    let mut accounts = json!({});
+    for account in [
+        "codex",
+        "codex2",
+        "codex3",
+        "claude",
+        "claude2",
+        "claude-alt",
+        "opencode",
+        "agy",
+        "cursor",
+        "devin",
+        "copilot",
+        "chair-a",
+        "chair-b",
+        "chair-reader",
+        "reviewer",
+    ] {
+        accounts[account] = json!({
+            "models": {"fixture": "direct", "opencode/iceman-free": "direct"},
+            "efforts": {"low":"direct", "medium":"direct", "high":"direct", "xhigh":"direct", "max":"direct"}
+        });
+    }
+    for (account, models) in [
+        (
+            "codex",
+            &[
+                "default-model",
+                "new-model",
+                "example/codex",
+                "example/cli",
+                "gpt-6-astra",
+                // Auto retries carry the primary's named model to Codex.
+                "auto",
+                "opencode/big-pickle",
+            ][..],
+        ),
+        ("codex2", &["second-model"]),
+        ("claude", &["haiku"]),
+        ("cursor", &["composer-2.5", "nope"]),
+        ("devin", &["swe-2-flash", "nope"]),
+        ("agy", &["gemini-4-hydrogen-low"]),
+        ("copilot", &["auto"]),
+        (
+            "opencode",
+            &[
+                "opencode/deepseek-v4.1-flash-free",
+                "opencode/big-pickle",
+                "nvidia/moonshotai/kimi-k3.1-pro",
+                "cheapllm/model-1#high",
+            ],
+        ),
+        ("reviewer", &["opencode/deepseek-v4.1-flash-free"]),
+    ] {
+        for model in models {
+            accounts[account]["models"][*model] = "direct".into();
+        }
+    }
+    fs::write(
+        config.join("settings.json"),
+        json!({"model_permissions":{"accounts": accounts}}).to_string(),
+    )?;
     // In-process Jobs calls and the fixture's Roomia subprocesses must see the same state.
     let state = TestStateHome::set(dir.path().join("state"));
     Ok(FixtureDir { _state: state, dir })
@@ -359,12 +425,9 @@ fn raise_to_senior(room: &Room, agent: &str) -> Result<()> {
 }
 
 fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
-    let output = cli(room, fixture).arg("trust").output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // `roomia trust` needs the user's own terminal, which a test does not have.
+    let _state = TestStateHome::set(fixture.join("state"));
+    roomia_core::trust::set(&room.workspace(), true)?;
     Ok(())
 }
 
@@ -575,7 +638,7 @@ impl WorktreeFixture {
             format!(
                 // MCP and CLI calls share this room; with `[calls] runner = "detached"` the CLI
                 // meets the unread lock too, which `leader_call_limit_*` tests on its own.
-                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
+                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[admission]\nenabled = false\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
                 serde_json::to_string(&project)?,
             ),
         )?;

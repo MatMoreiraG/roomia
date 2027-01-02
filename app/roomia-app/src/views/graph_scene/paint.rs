@@ -11,8 +11,9 @@ pub(in crate::views) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -
 fn paint_planes(layer: &flight::PlaneLayer, origin: Point<Pixels>, window: &mut Window) {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let moving;
-    let planes = if super::super::motion::moving() {
-        let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.;
+    let pace = f64::from(super::super::memory_graph::graph_pace());
+    let planes = if pace > 0.0 {
+        let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000. * pace;
         moving = layer.routes.planes(&layer.camera, Some(ms));
         &moving
     } else {
@@ -38,6 +39,75 @@ fn paint_planes(layer: &flight::PlaneLayer, origin: Point<Pixels>, window: &mut 
     }
 }
 
+/// A point for [`Window::paint_points`] from logical window pixels. GPUI does not snap it to the
+/// pixel grid, so a tiny dot keeps its size and moves by less than a pixel.
+pub(in crate::views) fn point_sprite(
+    [x, y]: Vec2,
+    radius: f32,
+    color: gpui::Hsla,
+    shape: PointShape,
+    scale: f32,
+) -> PointSprite {
+    PointSprite {
+        center: point(px(x).scale(scale), px(y).scale(scale)),
+        radius: px(radius).scale(scale),
+        color,
+        shape,
+    }
+}
+
+/// Paints a radial glow of `color`, strongest at the centre and gone at `radius`.
+pub(in crate::views) fn paint_glow(
+    color: Color,
+    origin: Point<Pixels>,
+    center: Vec2,
+    radius: f32,
+    window: &mut Window,
+) {
+    let fade = radial_gradient(
+        point(0.5, 0.5),
+        size(0.5, 0.5),
+        [
+            linear_color_stop(hsla(color), 0.),
+            linear_color_stop(hsla(color.alpha(0.)), 1.),
+        ],
+    );
+    // The rounded corners keep the gradient's dithering inside the disc.
+    window.paint_quad(fill(disc(origin, center, radius), fade).corner_radii(px(radius)));
+}
+
+/// CSS `radial-gradient(ellipse at center, transparent, edge)`, whose ellipse reaches the
+/// corners. Over the view's base colour it is the gradient from that colour to `edge`.
+fn sky_gradient(edge: Color) -> gpui::Background {
+    use std::f32::consts::FRAC_1_SQRT_2;
+    radial_gradient(
+        point(0.5, 0.5),
+        size(FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+        [
+            linear_color_stop(hsla(edge.alpha(0.)), 0.),
+            linear_color_stop(hsla(edge), 1.),
+        ],
+    )
+}
+
+fn paint_shape_dots(nodes: &[NodeDraw], origin: Point<Pixels>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let [left, top] = [f32::from(origin.x), f32::from(origin.y)];
+    let dots: Vec<PointSprite> = nodes
+        .iter()
+        .map(|node| {
+            point_sprite(
+                [left + node.at[0], top + node.at[1]],
+                node.radius,
+                hsla(node.fill),
+                PointShape::Circle,
+                scale,
+            )
+        })
+        .collect();
+    window.paint_points(&dots);
+}
+
 /// Paints a scene with GPUI's GPU primitives: shadows for halos, glows and depth, analytic
 /// anti-aliased fill paths for the links, rounded quads for the nodes, shaped text for labels.
 pub(in crate::views) fn paint_scene(
@@ -49,23 +119,32 @@ pub(in crate::views) fn paint_scene(
     cx: &mut gpui::App,
 ) {
     let origin = bounds.origin;
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+    window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
         if let Some(sky) = &scene.sky {
-            paint_radial(Radial::sky(sky.edge), bounds, window, cx);
+            window.paint_quad(fill(bounds, sky_gradient(sky.edge)));
             paint_stars(sky.star, bounds, window);
         }
         for glow in &scene.core_glows {
-            let area = disc(origin, glow.at, glow.radius);
-            paint_radial(Radial::glow(glow.color), area, window, cx);
+            paint_glow(glow.color, origin, glow.at, glow.radius, window);
         }
         // One layer, so the many overlapping glows stay one draw call.
         if !scene.arm_glows.is_empty() {
             window.paint_layer(|window| {
                 for glow in &scene.arm_glows {
-                    let area = disc(origin, glow.at, glow.radius);
-                    paint_radial(Radial::glow(glow.color), area, window, cx);
+                    paint_glow(glow.color, origin, glow.at, glow.radius, window);
                 }
             });
+        }
+        if scene.sky.is_some() {
+            paint_shape_dots(&scene.decorative, origin, window);
+            if !scene.halos.is_empty() {
+                window.paint_layer(|window| {
+                    for halo in &scene.halos {
+                        paint_glow(halo.color, origin, halo.at, halo.radius, window);
+                    }
+                });
+            }
+            paint_shape_dots(&scene.nodes, origin, window);
         }
         // Links first, so a continent fill fades them and its border, the dots and the
         // names stay readable on top.
@@ -100,51 +179,61 @@ pub(in crate::views) fn paint_scene(
                 window.paint_path(path.clone(), hsla(stroke));
             }
         }
-        for halo in &scene.halos {
-            let area = disc(origin, halo.at, halo.radius);
-            window.paint_drop_shadows(
-                area,
-                Corners::all(px(halo.radius)),
-                &[BoxShadow::new(px(0.0), px(0.0), hsla(halo.color))
-                    .blur_radius(px(halo.radius * 0.6))],
-            );
-        }
-        for label in &scene.folders {
-            paint_label(label, origin, window, cx);
-        }
-        for node in scene.decorative.iter().chain(&scene.nodes) {
-            let area = disc(origin, node.at, node.radius);
-            let round = Corners::all(px(node.radius));
-            if let Some(shadow) = node.shadow {
+        if scene.sky.is_none() {
+            for halo in &scene.halos {
+                let area = disc(origin, halo.at, halo.radius);
                 window.paint_drop_shadows(
                     area,
-                    round,
-                    &[
-                        BoxShadow::new(px(0.0), px(node.radius * 0.3 + 0.5), hsla(shadow))
-                            .blur_radius(px(node.radius * 0.7 + 1.0)),
-                    ],
+                    Corners::all(px(halo.radius)),
+                    &[BoxShadow::new(px(0.0), px(0.0), hsla(halo.color))
+                        .blur_radius(px(halo.radius * 0.6))],
                 );
             }
-            if let Some(glow) = node.glow {
-                window.paint_drop_shadows(
-                    area,
-                    round,
-                    &[BoxShadow::new(px(0.0), px(0.0), hsla(glow))
-                        .blur_radius(px(node.radius * 1.4 + 4.0))
-                        .spread_radius(px(node.radius * 0.25))],
+            for label in &scene.folders {
+                paint_label(label, origin, window, cx);
+            }
+            for node in &scene.nodes {
+                let area = disc(origin, node.at, node.radius);
+                let round = Corners::all(px(node.radius));
+                if let Some(shadow) = node.shadow {
+                    window.paint_drop_shadows(
+                        area,
+                        round,
+                        &[
+                            BoxShadow::new(px(0.0), px(node.radius * 0.3 + 0.5), hsla(shadow))
+                                .blur_radius(px(node.radius * 0.7 + 1.0)),
+                        ],
+                    );
+                }
+                if let Some(glow) = node.glow {
+                    window.paint_drop_shadows(
+                        area,
+                        round,
+                        &[BoxShadow::new(px(0.0), px(0.0), hsla(glow))
+                            .blur_radius(px(node.radius * 1.4 + 4.0))
+                            .spread_radius(px(node.radius * 0.25))],
+                    );
+                }
+                window.paint_quad(
+                    fill(area, hsla(node.fill))
+                        .corner_radii(px(node.radius))
+                        .border_widths(px(node.ring_width))
+                        .border_color(hsla(node.ring)),
                 );
             }
-            window.paint_quad(
-                fill(area, hsla(node.fill))
-                    .corner_radii(px(node.radius))
-                    .border_widths(px(node.ring_width))
-                    .border_color(hsla(node.ring)),
-            );
         }
         if let Some(calls) = callouts {
             let card = frost.card.get().map(|b| {
                 [
                     f32::from(b.origin.x - origin.x),
+                    f32::from(b.bottom() - origin.y),
+                ]
+            });
+            let info = frost.info.get().map(|b| {
+                [
+                    f32::from(b.origin.x - origin.x),
+                    f32::from(b.origin.y - origin.y),
+                    f32::from(b.right() - origin.x),
                     f32::from(b.bottom() - origin.y),
                 ]
             });
@@ -154,18 +243,13 @@ pub(in crate::views) fn paint_scene(
                 let line = label_line(label, true, window);
                 let width = f32::from(line.width()) + 16.;
                 let Some(rect @ [left, top, right, _]) =
-                    calls.place(label.at, label.bold, width, &hits, card)
+                    calls.place(label.at, label.bold, width, &hits, card, info)
                 else {
                     continue;
                 };
                 hits.push((rect, target));
                 let (glow, radius) = if label.bold { (25., 4.2) } else { (16., 3.) };
-                paint_radial(
-                    Radial::glow(tint.alpha(0.6)),
-                    disc(origin, label.at, glow),
-                    window,
-                    cx,
-                );
+                paint_glow(tint.alpha(0.6), origin, label.at, glow, window);
                 window.paint_quad(
                     fill(disc(origin, label.at, radius), hsla(tint)).corner_radii(px(radius)),
                 );
@@ -209,148 +293,10 @@ pub(in crate::views) fn paint_scene(
         }
     });
     LABEL_LINES.with_borrow_mut(LabelLines::end_frame);
-    for image in RADIALS.with_borrow_mut(RadialImages::end_frame) {
-        cx.drop_image(image, Some(&mut *window));
-    }
-}
-
-/// Texels across a radial image, without its border. The gradients are linear, so stretching a
-/// small image with the GPU's linear filter stays smooth at any zoom.
-const RADIAL_TEXELS: usize = 128;
-/// Radial images kept before the ones a frame did not use are dropped: the sky, the two core
-/// glows and up to 14 arms fit, with room for a theme change.
-const RADIAL_KEEP: usize = 32;
-
-/// A radial gradient of one colour, which GPUI has no fill for: its alpha runs linearly from
-/// `inner` at the centre to `outer` at `end` (`1.0` is the middle of a side) and stays there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Radial {
-    pub(super) color: Color,
-    pub(super) inner: f32,
-    pub(super) outer: f32,
-    pub(super) end: f32,
-}
-
-impl Radial {
-    /// CSS `radial-gradient(ellipse at center, transparent, edge)`, whose ellipse reaches the
-    /// corners. Over the view's base colour it is the gradient from that colour to `edge`.
-    pub(super) fn sky(edge: Color) -> Self {
-        Self {
-            color: edge,
-            inner: 0.0,
-            outer: edge.a,
-            end: std::f32::consts::SQRT_2,
-        }
-    }
-
-    /// A glow of `color`, strongest at the centre and gone at the rim.
-    pub(super) fn glow(color: Color) -> Self {
-        Self {
-            color,
-            inner: color.a,
-            outer: 0.0,
-            end: 1.0,
-        }
-    }
-
-    fn alpha_at(&self, distance: f32) -> f32 {
-        self.inner + (self.outer - self.inner) * (distance / self.end).min(1.0)
-    }
-
-    /// The gradient as a PAM file, the plainest format GPUI decodes with straight alpha. A
-    /// border of one texel continues the gradient (see [`paint_radial`]).
-    pub(super) fn pam(&self) -> Vec<u8> {
-        let side = RADIAL_TEXELS + 2;
-        let mut bytes = format!(
-            "P7\nWIDTH {side}\nHEIGHT {side}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
-        )
-        .into_bytes();
-        bytes.reserve(side * side * 4);
-        let from_centre = |texel: usize| (texel as f32 - 0.5) * 2.0 / RADIAL_TEXELS as f32 - 1.0;
-        for row in 0..side {
-            for column in 0..side {
-                let alpha = self.alpha_at(from_centre(column).hypot(from_centre(row)));
-                bytes.extend([
-                    self.color.r,
-                    self.color.g,
-                    self.color.b,
-                    (alpha * 255.0).round() as u8,
-                ]);
-            }
-        }
-        bytes
-    }
-}
-
-struct RadialImage {
-    radial: Radial,
-    /// `None` when it could not be made, so it is not tried again every frame.
-    image: Option<Arc<RenderImage>>,
-    used: bool,
-}
-
-/// The images of the gradients on screen, so a frame only paints sprites.
-#[derive(Default)]
-struct RadialImages(Vec<RadialImage>);
-
-impl RadialImages {
-    fn image(&mut self, radial: Radial, cx: &gpui::App) -> Option<Arc<RenderImage>> {
-        if let Some(kept) = self.0.iter_mut().find(|kept| kept.radial == radial) {
-            kept.used = true;
-            return kept.image.clone();
-        }
-        let image = Image::from_bytes(ImageFormat::Pnm, radial.pam())
-            .to_image_data(cx.svg_renderer())
-            .inspect_err(|problem| eprintln!("graph gradient: {problem:#}"))
-            .ok();
-        self.0.push(RadialImage {
-            radial,
-            image: image.clone(),
-            used: true,
-        });
-        image
-    }
-
-    /// Ends a frame and takes out the images to remove from the GPU: those it did not use, once
-    /// there are more than [`RADIAL_KEEP`].
-    fn end_frame(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut dropped = Vec::new();
-        if self.0.len() > RADIAL_KEEP {
-            self.0.retain(|kept| {
-                if !kept.used {
-                    dropped.extend(kept.image.clone());
-                }
-                kept.used
-            });
-        }
-        for kept in &mut self.0 {
-            kept.used = false;
-        }
-        dropped
-    }
-}
-
-/// Paints `radial` stretched over `area`. The image's border falls outside `area`, so the GPU's
-/// linear filter never reads a neighbour in the sprite atlas at the edges.
-fn paint_radial(radial: Radial, area: Bounds<Pixels>, window: &mut Window, cx: &gpui::App) {
-    let Some(image) = RADIALS.with_borrow_mut(|images| images.image(radial, cx)) else {
-        return;
-    };
-    let texel = size(
-        px(f32::from(area.size.width) / RADIAL_TEXELS as f32),
-        px(f32::from(area.size.height) / RADIAL_TEXELS as f32),
-    );
-    let image_bounds = Bounds {
-        origin: area.origin - point(texel.width, texel.height),
-        size: area.size + size(texel.width * 2.0, texel.height * 2.0),
-    };
-    let _ = window.paint_image(area, image_bounds, Corners::default(), image, 0, false);
 }
 
 /// Stars in the sky.
 const STARS: usize = 370;
-/// Coverage times alpha below which a star's edge pixel would not change the screen.
-const STAR_MIN_ALPHA: f32 = 0.002;
 
 /// A star: its place as a share of the view, its side in pixels and its alpha.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -379,72 +325,34 @@ pub(super) fn stars() -> &'static [Star] {
     })
 }
 
-/// The pixels `start..end` touches, as `(first, count, coverage)` runs: a part of a pixel, the
-/// whole ones, a part of a pixel.
-pub(super) fn pixel_runs(start: f32, end: f32) -> impl Iterator<Item = (f32, f32, f32)> {
-    let (first, last) = (start.floor(), end.floor());
-    let runs = if first == last {
-        [(first, 1.0, end - start), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
-    } else {
-        [
-            (first, 1.0, first + 1.0 - start),
-            (first + 1.0, last - first - 1.0, 1.0),
-            (last, 1.0, end - last),
-        ]
-    };
-    runs.into_iter()
-        .filter(|&(_, count, coverage)| count > 0.0 && coverage > 0.0)
-}
-
-/// Paints the stars anti-aliased, as a browser's canvas does. GPUI snaps quads to whole pixels,
-/// which would make a 1.6 pixel star one or two pixels wide by chance, so each star is split
-/// into the pixels it covers.
+/// Paints the stars as the mockup's canvas does: squares from their top left corner, which is
+/// measured from the view's origin on a whole device pixel.
 fn paint_stars(color: Color, bounds: Bounds<Pixels>, window: &mut Window) {
-    let scale = window.scale_factor();
-    type StarQuads = ((Bounds<Pixels>, f32, Color), Vec<gpui::PaintQuad>);
-    thread_local! {
-        static CACHE: RefCell<Option<StarQuads>> = const { RefCell::new(None) };
-    }
-    CACHE.with_borrow_mut(|cache| {
-        let key = (bounds, scale, color);
-        if cache.as_ref().is_none_or(|(old, _)| *old != key) {
-            *cache = Some((key, star_quads(color, bounds, scale)));
-        }
-        if let Some((_, quads)) = cache {
-            window.paint_layer(|window| {
-                for quad in quads.iter() {
-                    window.paint_quad(quad.clone());
-                }
-            });
-        }
-    });
+    window.paint_points(&star_sprites(color, bounds, window.scale_factor()));
 }
 
-fn star_quads(color: Color, bounds: Bounds<Pixels>, scale: f32) -> Vec<gpui::PaintQuad> {
-    let mut quads = Vec::new();
-    let left = (f32::from(bounds.origin.x) * scale).round();
-    let top = (f32::from(bounds.origin.y) * scale).round();
-    let width = f32::from(bounds.size.width) * scale;
-    let height = f32::from(bounds.size.height) * scale;
+pub(super) fn star_sprites(color: Color, bounds: Bounds<Pixels>, scale: f32) -> Vec<PointSprite> {
+    let left = (f32::from(bounds.origin.x) * scale).round() / scale;
+    let top = (f32::from(bounds.origin.y) * scale).round() / scale;
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
     let color = hsla(color);
-    for star in stars() {
-        let side = star.side * scale;
-        let (x, y) = (star.at[0] * width, star.at[1] * height);
-        for (row, rows, cover_y) in pixel_runs(y, y + side) {
-            for (column, columns, cover_x) in pixel_runs(x, x + side) {
-                let alpha = star.alpha * cover_x * cover_y;
-                if alpha < STAR_MIN_ALPHA {
-                    continue;
-                }
-                let area = Bounds {
-                    origin: point(px((left + column) / scale), px((top + row) / scale)),
-                    size: size(px(columns / scale), px(rows / scale)),
-                };
-                quads.push(fill(area, color.opacity(alpha)));
-            }
-        }
-    }
-    quads
+    stars()
+        .iter()
+        .map(|star| {
+            let half = star.side / 2.0;
+            point_sprite(
+                [
+                    left + star.at[0] * width + half,
+                    top + star.at[1] * height + half,
+                ],
+                half,
+                color.opacity(star.alpha),
+                PointShape::Square,
+                scale,
+            )
+        })
+        .collect()
 }
 
 /// What a shaped label line depends on.
@@ -518,7 +426,6 @@ impl LabelLines {
 thread_local! {
     /// The paint runs on the UI thread only; one cache serves every graph view.
     pub(super) static LABEL_LINES: std::cell::RefCell<LabelLines> = std::cell::RefCell::default();
-    static RADIALS: std::cell::RefCell<RadialImages> = std::cell::RefCell::default();
 }
 
 /// The shaped label lines kept now and the distinct font sizes among them (each size fills the
@@ -599,7 +506,18 @@ pub(in crate::views) struct Frost {
     pub cache: Rc<FrostCache>,
     pub card: std::cell::Cell<Option<Bounds<Pixels>>>,
     pub hint: std::cell::Cell<Option<Bounds<Pixels>>>,
+    /// The section information's measured bounds, which labels keep clear of. No glass.
+    pub info: std::cell::Cell<Option<Bounds<Pixels>>>,
     pub base: Color,
+}
+
+impl FrostCache {
+    pub(in crate::views) fn release_images(&self, cx: &mut gpui::App) {
+        LABEL_LINES.with_borrow_mut(|cache| cache.lines = Default::default());
+        for frost in self.0.take().into_iter().flatten() {
+            cx.drop_image(frost.image, None);
+        }
+    }
 }
 
 impl Frost {
@@ -657,7 +575,12 @@ impl Frost {
                 );
             }
         }
-        for halo in scene.core_glows.iter().chain(&scene.arm_glows) {
+        for halo in scene
+            .core_glows
+            .iter()
+            .chain(&scene.arm_glows)
+            .chain(scene.sky.iter().flat_map(|_| &scene.halos))
+        {
             let [x, y] = halo.at;
             let r = halo.radius;
             let cols = (((x - r - x0) / STEP) as usize)..w.min(((x + r - x0) / STEP) as usize + 1);
@@ -752,7 +675,7 @@ impl Frost {
             }
         }
         if let Ok(image) =
-            Image::from_bytes(ImageFormat::Pnm, bytes).to_image_data(cx.svg_renderer())
+            Image::from_bytes(ImageFormat::PNM, bytes).to_image_data(cx.svg_renderer())
         {
             let _ = window.paint_image(area, area, Corners::all(px(9.)), image.clone(), 0, false);
             *entry = Some(FrostImage {

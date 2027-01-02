@@ -12,7 +12,9 @@ use std::{
 use crate::{
     merge_queue::LOG_TAIL_LINES,
     test_output,
-    test_runner::{FAILURES_BYTES, TestCommandOutcome, TestState},
+    test_runner::{
+        CASE_TIMED_OUT, CUT_OUTPUT, FAILURES_BYTES, Probe, TestCommandOutcome, TestState,
+    },
 };
 
 /// An output this close to [`FAILURES_BYTES`] may have lost lines of the `failures:` block.
@@ -47,6 +49,10 @@ enum Failure {
     /// A compile error with every location its diagnostic shows.
     Error { title: String, places: Vec<String> },
     Test {
+        /// The test program, as cargo-nextest names it: the package, then `::` and the target
+        /// unless it is the library (`roomia-core`, `roomia-cli::mcp`, `roomia-cli::bin/roomia`).
+        /// `None` when cargo ran the test, which prints no program beside the name.
+        binary: Option<String>,
         name: String,
         /// Where its threads panicked.
         panics: Vec<String>,
@@ -74,6 +80,47 @@ pub(crate) fn find_culprit(
     }
 }
 
+/// The tests to run by themselves while looking for the job that broke a batch: those of the one
+/// failed command of `commands`. `None` when they cannot all be read from its output with their
+/// test program, as after a compile error, a time limit, a kill or a run without cargo-nextest.
+pub(crate) fn failing_cases(commands: &[TestCommandOutcome]) -> Option<Probe> {
+    let mut failed = commands.iter().filter(|command| {
+        !matches!(
+            command.state,
+            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+        )
+    });
+    let command = failed.next()?;
+    if failed.next().is_some()
+        || command.state != TestState::Failed
+        || command.timed_out
+        || command.killed
+        || command.low_memory
+    {
+        return None;
+    }
+    let mut probe = Probe {
+        folder: command.folder.clone(),
+        command: command.command.clone(),
+        cases: BTreeSet::new(),
+        doctests: Vec::new(),
+    };
+    for failure in read(&command.excerpt).ok()? {
+        match failure {
+            Failure::Test {
+                binary: Some(binary),
+                name,
+                ..
+            } => {
+                probe.cases.insert((binary, name));
+            }
+            Failure::Test { name, .. } if name.contains("(line ") => probe.doctests.push(name),
+            _ => return None,
+        }
+    }
+    Some(probe)
+}
+
 fn single_job(
     commands: &[TestCommandOutcome],
     checkout: &Path,
@@ -83,7 +130,10 @@ fn single_job(
     let mut found = None;
     let mut evidence: Vec<String> = Vec::new();
     for command in commands {
-        if matches!(command.state, TestState::Passed | TestState::PassedOnRetry) {
+        if matches!(
+            command.state,
+            TestState::Passed | TestState::PassedOnRetry | TestState::Skipped
+        ) {
             continue;
         }
         let shown = &command.command;
@@ -169,11 +219,16 @@ fn attribute(
             }
         }
         Failure::Test {
+            binary,
             name,
             panics,
             notes,
             listed,
         } => {
+            let shown = match binary {
+                Some(binary) => format!("{binary} {name}"),
+                None => name.clone(),
+            };
             let panicked: BTreeSet<Option<PathBuf>> = panics
                 .iter()
                 .map(|place| path_of(place).and_then(map))
@@ -185,7 +240,7 @@ fn attribute(
                     .any(|path| path.as_deref().is_none_or(|path| owners(path).is_empty()))
             {
                 return Err(format!(
-                    "test {name} panicked in several places, not all in files the jobs changed"
+                    "test {shown} panicked in several places, not all in files the jobs changed"
                 ));
             }
             let doctest = name
@@ -203,6 +258,9 @@ fn attribute(
             for (index, member) in members.iter().enumerate() {
                 if member.tests.iter().any(|added| {
                     names_test(name, added)
+                        && binary
+                            .as_deref()
+                            .is_none_or(|binary| in_binary(binary, &added.file, checkout))
                         && panicked
                             .iter()
                             .flatten()
@@ -221,8 +279,8 @@ fn attribute(
                 matched.extend(jobs);
             }
             match at.or_else(|| panics.first()) {
-                Some(place) => format!("test {name} failing at {place}"),
-                None => format!("the failing test {name}"),
+                Some(place) => format!("test {shown} failing at {place}"),
+                None => format!("the failing test {shown}"),
             }
         }
     };
@@ -257,6 +315,12 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
         if line.contains("process didn't exit successfully") {
             return Err("a test program or build step stopped without naming what failed");
         }
+        if line == CASE_TIMED_OUT {
+            return Err("a test hit its time limit");
+        }
+        if line == CUT_OUTPUT {
+            return Err("the output was cut");
+        }
         if line == "failures:" {
             failures.extend(current.take());
             after_failures = true;
@@ -280,7 +344,13 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
         }) {
             failures.extend(current.take());
             blocks.push(name.to_owned());
+            // Only a doctest's own name holds spaces, as in `src/add.rs - add (line 3)`.
+            let (binary, name) = match name.split_once(' ') {
+                Some((binary, test)) if !name.contains(" - ") => (Some(binary.to_owned()), test),
+                _ => (None, name),
+            };
             current = Some(Failure::Test {
+                binary,
                 name: name.to_owned(),
                 panics: Vec::new(),
                 notes: Vec::new(),
@@ -309,6 +379,7 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
             panics,
             notes,
             listed,
+            ..
         }) = &mut current
         {
             if let Some((_, place)) = line
@@ -460,6 +531,36 @@ fn names_test(test: &str, added: &AddedTest) -> bool {
         && parents
             .strip_prefix(modules.as_slice())
             .is_some_and(|rest| matches!(rest, [] | ["tests"] | ["test"]))
+}
+
+/// Whether the test program `binary` (see [`Failure::Test`]) holds the tests of `file`: the
+/// package of its crate folder, and for an integration test also its target. A package whose
+/// manifest cannot be read is taken to fit.
+fn in_binary(binary: &str, file: &Path, checkout: &Path) -> bool {
+    let Some((folder, integration, _)) = module_of(file) else {
+        return false;
+    };
+    let (package, target) = match binary.split_once("::") {
+        Some((package, target)) => (package, Some(target)),
+        None => (binary, None),
+    };
+    // `bin/NAME` and the like are programs under `src`, a bare name is a file in `tests`.
+    let fits = match target.filter(|target| !target.contains('/')) {
+        Some(target) => {
+            integration
+                && file
+                    .strip_prefix(folder.join("tests"))
+                    .ok()
+                    .and_then(|inside| inside.iter().next()?.to_str())
+                    .is_some_and(|first| first.strip_suffix(".rs").unwrap_or(first) == target)
+        }
+        None => !integration,
+    };
+    let own = std::fs::read_to_string(checkout.join(&folder).join("Cargo.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|manifest| Some(manifest.get("package")?.get("name")?.as_str()?.to_owned()));
+    fits && own.is_none_or(|own| own == package)
 }
 
 /// Whether a panic in `path` fits a test written in `file`: the same crate, and not another
@@ -765,10 +866,12 @@ error: test failed, to rerun pass `-p roomia-i18n --test catalog`
             timed_out: false,
             killed: false,
             low_memory: false,
+            ceiling_hit: None,
             retried: false,
             first_failure: None,
             excerpt: output.into(),
             counts: None,
+            skip_reason: None,
         }
     }
 
@@ -899,6 +1002,95 @@ Caused by:
         assert_none(unformatted, "names no compile error");
     }
 
+    /// As the runner writes what cargo-nextest reported.
+    const NEXTEST_PANIC: &str = r#"failures:
+
+---- calc::sums add::adds_a_list stdout ----
+thread 'add::adds_a_list' (717) panicked at crates/calc/tests/common/mod.rs:9:5:
+not equal
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+failures:
+    calc::sums add::adds_a_list
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; cargo-nextest, 14 at a time
+"#;
+
+    #[test]
+    fn a_nextest_case_is_matched_with_its_package_and_program() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (folder, package) in [("crates/calc", "calc"), ("crates/other", "other")] {
+            std::fs::create_dir_all(dir.path().join(folder))?;
+            std::fs::write(
+                dir.path().join(folder).join("Cargo.toml"),
+                format!("[package]\nname = \"{package}\"\n"),
+            )?;
+        }
+        let [add, mul] = jobs();
+        let named = |output: &str, file: &str, name: &str| {
+            let members = [adds(add.clone(), file, name), mul.clone()];
+            let commands = [failed("", "cargo test --workspace", output)];
+            find_culprit(&commands, dir.path(), Path::to_owned, &members)
+        };
+        // The panic is in a shared file, so only the added test points to a job.
+        let no_place =
+            NEXTEST_PANIC.replace(" panicked at crates/calc/tests/common/mod.rs:9:5", "");
+        let file = "crates/calc/tests/sums/add.rs";
+        assert_job(
+            named(&no_place, file, "adds_a_list"),
+            0,
+            "the failing test calc::sums add::adds_a_list",
+        );
+        // The same test name in another program or another package is another test.
+        for file in [
+            "crates/calc/tests/products/add.rs",
+            "crates/other/tests/sums/add.rs",
+            "crates/calc/src/add.rs",
+        ] {
+            assert_none(named(&no_place, file, "adds_a_list"), "nothing matches");
+        }
+        let unit = no_place.replace("calc::sums ", "calc ");
+        assert_job(
+            named(&unit, "crates/calc/src/add.rs", "adds_a_list"),
+            0,
+            "the failing test calc add::adds_a_list",
+        );
+        assert_none(
+            named(&unit, "crates/other/src/add.rs", "adds_a_list"),
+            "nothing matches",
+        );
+        // A place in a job's file names the job as it does for cargo.
+        let placed = NEXTEST_PANIC.replace("tests/common/mod.rs", "src/mul.rs");
+        assert_job(of(&placed, &jobs()), 1, "crates/calc/src/mul.rs:9:5");
+        Ok(())
+    }
+
+    #[test]
+    fn a_nextest_case_that_was_stopped_or_cut_names_none() {
+        let placed = NEXTEST_PANIC.replace("tests/common/mod.rs", "src/mul.rs");
+        for (line, why) in [
+            (
+                "process didn't exit successfully: the test program was stopped by signal 6 (SIGABRT)",
+                "stopped without naming",
+            ),
+            (CASE_TIMED_OUT, "time limit"),
+            (CUT_OUTPUT, "cut"),
+        ] {
+            let output = placed.replace("not equal", line);
+            assert_none(of(&output, &jobs()), why);
+        }
+    }
+
+    #[test]
+    fn the_unix_guard_is_known_under_nextest() {
+        let output = UNIX_GUARD_JOB0.replace(
+            "unix_guard::unix_code_is_guarded_outside_platform\n",
+            "roomia-platform::unix_guard unix_code_is_guarded_outside_platform\n",
+        );
+        let output = output.replace("---- unix_guard::", "---- roomia-platform::unix_guard ");
+        assert_job(of(&output, &jobs()), 0, "add.rs:42");
+    }
+
     #[test]
     fn a_doctest_names_the_job_that_changed_its_file() {
         let output = r#"failures:
@@ -969,6 +1161,38 @@ error: doctest failed, to rerun pass `-p calc --doc`
             failed("app", "cargo test", "error: no matching package\n"),
         ];
         assert_none(run(&commands, &jobs()), "nothing matches");
+        // Commands skipped after an earlier failure do not block attributing the failing one.
+        let skipped = TestCommandOutcome::skipped(
+            &crate::test_runner::TestCmd {
+                folder: PathBuf::from("app"),
+                command: "cargo test".into(),
+            },
+            "earlier command `cargo test` failed",
+        );
+        assert!(matches!(
+            run(&[failed("", "cargo test", ONE_ERROR), skipped], &jobs()),
+            Culprit::Member { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn only_failing_cases_that_can_be_named_are_probed() {
+        let cases = |output: &str| failing_cases(&[failed("", "cargo test", output)]);
+        let probe = cases(NEXTEST_PANIC).unwrap();
+        assert_eq!(
+            probe.cases,
+            BTreeSet::from([("calc::sums".to_owned(), "add::adds_a_list".to_owned())])
+        );
+        assert_eq!(probe.command, "cargo test");
+        assert!(probe.doctests.is_empty());
+        // A compile error, a test without its program, and a case that was stopped.
+        assert_eq!(cases(ONE_ERROR), None);
+        assert_eq!(cases(PANIC_IN_MUL), None);
+        let stopped = NEXTEST_PANIC.replace("not equal", CASE_TIMED_OUT);
+        assert_eq!(cases(&stopped), None);
+        let mut killed = failed("", "cargo test", NEXTEST_PANIC);
+        killed.killed = true;
+        assert_eq!(failing_cases(&[killed]), None);
     }
 
     #[test]

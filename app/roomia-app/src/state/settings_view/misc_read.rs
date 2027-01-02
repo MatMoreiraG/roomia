@@ -445,7 +445,15 @@ pub(super) fn read_routing_with(
         .map(Box::new);
 
     // Build a map from registered account name to adapter (service)
-    let registered_adapters: BTreeMap<String, String> = accounts::all()
+    let registered = accounts::all();
+    // A save for one of these writes its missing routing.toml table. A room-scoped account is
+    // only linked by `roomia account link`.
+    let linkable: BTreeSet<String> = registered
+        .iter()
+        .filter(|account| !account.scoped)
+        .map(|account| account.name.clone())
+        .collect();
+    let registered_adapters: BTreeMap<String, String> = registered
         .into_iter()
         .map(|account| (account.name, account.service))
         .collect();
@@ -470,19 +478,14 @@ pub(super) fn read_routing_with(
         let mut accounts: BTreeSet<_> = routing_settings.agents().map(str::to_owned).collect();
         let mut markers = BTreeMap::new();
         if let Some(difference) = difference {
-            for (changes, marker) in [
-                (difference.custom, words::marker_custom()),
-                (difference.leader, words::marker_custom()),
-            ] {
-                for setting in changes {
-                    if setting
-                        .path
-                        .first()
-                        .is_some_and(|section| section == "routing")
-                    {
-                        accounts.insert(setting.path[1].clone());
-                        markers.insert(setting.name(), marker);
-                    }
+            for setting in difference.custom {
+                if setting
+                    .path
+                    .first()
+                    .is_some_and(|section| section == "routing")
+                {
+                    accounts.insert(setting.path[1].clone());
+                    markers.insert(setting.name(), words::marker_custom());
                 }
             }
         }
@@ -540,6 +543,7 @@ pub(super) fn read_routing_with(
                 let ranking = settings
                     .ranking(&name)
                     .or_else(|| defaults.ranking(effective_adapter?));
+                let writable = adapter.is_some() || linkable.contains(&name);
                 let fields = table
                     .as_ref()
                     .and_then(|table| table.get(&name))
@@ -598,10 +602,7 @@ pub(super) fn read_routing_with(
                                     field,
                                     key,
                                     value,
-                                    // Without a table in routing.toml, a save would write
-                                    // one with no `adapter` and the file would not load.
-                                    adapter.is_some()
-                                        && !matches!(field.key, "adapter" | "config_dir"),
+                                    writable && !matches!(field.key, "adapter" | "config_dir"),
                                 )
                             }
                         })

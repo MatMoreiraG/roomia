@@ -93,22 +93,26 @@ exit 1
         }))?,
     )?;
 
+    let menu_page = |id, page: usize| {
+        tool(
+            id,
+            "call_agent",
+            json!({
+                "plan": "none",
+                "reason": OUTSIDE_REASON,
+                "agent": "opencode",
+                "model": null,
+                "task": "Format files",
+                "menu_page": page,
+            }),
+        )
+    };
     let replies = transcript(
         &room,
         home,
         &[
             tool(1, "agent_manual", json!({"agent": "opencode"})),
-            tool(
-                2,
-                "call_agent",
-                json!({
-                    "plan": "none",
-                    "reason": OUTSIDE_REASON,
-                    "agent": "opencode",
-                    "model": null,
-                    "task": "Format files",
-                }),
-            ),
+            menu_page(2, 1),
             tool(
                 3,
                 "call_agent",
@@ -135,6 +139,7 @@ exit 1
                     "task": "Format files",
                 }),
             ),
+            menu_page(5, 2),
         ],
         false,
     )?;
@@ -144,11 +149,24 @@ exit 1
     assert_eq!(manual["models_total"], json!(8), "{manual}");
 
     let menu = data(&replies[1]);
-    let more = menu["more"].as_str().unwrap_or_default();
-    assert!(
-        more.contains("8 more models of opencode need a reason"),
-        "{menu}"
-    );
+    assert_eq!(menu["more"], "4 more rows: menu_page 2", "{menu}");
+    let second = data(&replies[4]);
+    let mut asks = Vec::new();
+    let mut direct = Vec::new();
+    for page in [&menu, &second] {
+        for row in page["rows"].as_array().context("menu rows")? {
+            assert_eq!(row["agent"], "opencode", "{row}");
+            let model = row["model"].as_str().context("menu model")?;
+            if row["ask"] == true {
+                asks.push(model);
+            } else {
+                direct.push(model);
+            }
+        }
+    }
+    asks.sort_unstable();
+    assert_eq!(asks, expected);
+    assert_eq!(direct, ["cheapllm/model-1#high"]);
 
     let variant_preview = data(&replies[2]);
     assert_eq!(variant_preview["would_start"], true, "{variant_preview}");

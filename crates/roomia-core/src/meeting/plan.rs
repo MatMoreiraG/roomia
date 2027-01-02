@@ -2,10 +2,29 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Utc};
 
-use super::{Actor, Meeting, Step};
+use super::{Actor, Meeting, Speaker, Step};
+
+impl Meeting {
+    /// Every step says something, and its owner, if it has one, can take it on.
+    pub(super) fn check_steps(&self, steps: &[Step]) -> Result<()> {
+        for (index, step) in steps.iter().enumerate() {
+            let number = index + 1;
+            ensure!(!step.text.trim().is_empty(), "step {number} has no text");
+            match step.owner {
+                None | Some(Speaker::Person | Speaker::Leader) => {}
+                Some(Speaker::Guest(seat)) => ensure!(
+                    self.setup.guests.iter().any(|guest| guest.seat == seat),
+                    "step {number} belongs to guest {seat}, who is not in the meeting"
+                ),
+                Some(Speaker::Roomia) => bail!("step {number}: roomia owns no step"),
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Save a pending draft and return the version the person must review.
 pub fn save(
@@ -36,7 +55,7 @@ pub fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meeting::{Approval, Guest, Seat, Speaker, Status};
+    use crate::meeting::{Approval, Guest, Seat, Status};
 
     #[test]
     fn only_the_person_can_accept_the_saved_revision() -> Result<()> {
@@ -84,6 +103,45 @@ mod tests {
         assert_eq!(saved.status(), Status::Concluded);
         assert!(!room.join("jobs").exists());
         assert!(save(room, id, "Replace", vec![], now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_needs_text_and_an_owner_from_the_meeting() -> Result<()> {
+        let mut meeting = Meeting::draft("m".into(), "Release", "Ship?", Utc::now());
+        meeting.status = Status::Concluded;
+        meeting.setup.guests = vec![Guest {
+            seat: 1,
+            runs_on: Seat {
+                account: "codex".into(),
+                model: None,
+                effort: None,
+            },
+            role: "Reviewer".into(),
+            instructions: String::new(),
+            can_edit: false,
+        }];
+        let step = |text: &str, owner| Step {
+            text: text.into(),
+            owner,
+        };
+        for wrong in [
+            step("Review", Some(Speaker::Guest(2))),
+            step("Review", Some(Speaker::Roomia)),
+            step(" ", Some(Speaker::Leader)),
+        ] {
+            assert!(meeting.propose_plan("Ship", vec![wrong]).is_err());
+        }
+        assert!(meeting.plan().is_none());
+        let steps = [
+            Some(Speaker::Guest(1)),
+            Some(Speaker::Leader),
+            Some(Speaker::Person),
+            None,
+        ]
+        .map(|owner| step("Review", owner))
+        .to_vec();
+        assert_eq!(meeting.propose_plan("Ship", steps)?, 1);
         Ok(())
     }
 

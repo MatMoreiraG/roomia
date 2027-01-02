@@ -17,10 +17,15 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
+    jobs::{self, BulkReview, Conversation, Jobs, NextStep, ReviewState, Reviewer, Status},
+    meeting::{
+        Actor,
+        edits::{self, EditReview},
+    },
     registry::RoomPaths,
     room::Room,
     thread::{DeliveryState, Thread, ThreadId, TurnId},
+    vault::garden,
     view,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -28,12 +33,16 @@ use serde::{Deserialize, de::IgnoredAny};
 use super::{
     chair_reply,
     chat::{ChatSession, ChatTurn, SessionReadError},
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
+    jobs::{
+        BulkOutcome, Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save,
+        overdue_after,
+    },
+    memory_read::{review_done, run_cli},
     merge::Diff,
 };
 
 mod chat_tail;
-pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
+pub use chat_tail::{ChatTail, ReadOutcome, parse_page, retain_items, turn_of};
 pub(super) use chat_tail::{MAX_ITEMS, MAX_TEXT_BYTES, merge_items, text_bytes, trim_items};
 
 fn open(path: &Path) -> Result<Room, String> {
@@ -44,14 +53,13 @@ fn open(path: &Path) -> Result<Room, String> {
 /// included) with its prompt provenance, every saved durable thread named by those jobs,
 /// and explicit partial-read errors. Missing rooms, missing or unreadable selected jobs,
 /// and corrupt thread files fail explicitly.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn session_thread(path: &Path, job_id: &str) -> Result<ChatSession, String> {
     let room = open(path)?;
     session_thread_in(&room, job_id)
 }
 
-/// [`session_thread`] for an already opened [`Room`].
-#[allow(dead_code)]
+/// Like `session_thread`, for an already opened [`Room`].
 pub fn session_thread_in(room: &Room, job_id: &str) -> Result<ChatSession, String> {
     read_session_thread(room, job_id, |entry| entry.prompt_provenance(room))
 }
@@ -113,16 +121,15 @@ struct ReplyRecord {
     plan: Option<serde_json::Value>,
 }
 
-/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
-/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
-/// thread that cannot be read in full is an error, never an empty queue.
-#[allow(dead_code)] // Consumed when the chat view wires the chair composer.
+/// [`reply_target_in`] for the room at `path`.
+#[cfg(test)]
 pub fn reply_target(path: &Path, job_id: &str) -> Result<chair_reply::Target, String> {
     reply_target_in(&open(path)?, job_id)
 }
 
-/// [`reply_target`] for an already opened [`Room`].
-#[allow(dead_code)]
+/// Blocking, read-only: where a reply to job `job_id` goes and what it can do. The session
+/// preflight needs core's call configuration, so `resume_check` is left `None`. A record or
+/// thread that cannot be read in full is an error, never an empty queue.
 pub fn reply_target_in(room: &Room, job_id: &str) -> Result<chair_reply::Target, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     // The view projects the status: a job whose process is gone is no longer running.
@@ -385,6 +392,79 @@ pub fn answer_unanswered(binary: Result<PathBuf, String>, path: &Path) {
     }
 }
 
+/// Keep core's receipt with the complete lines shown in the meeting. DiffDoc::line
+/// shortens long lines, which would hide part of what the person is signing off on.
+pub struct GuestDiff {
+    pub shown: EditReview,
+    pub lines: Vec<String>,
+    pub longest: usize,
+}
+
+pub enum GuestCommand {
+    Recover,
+    Open,
+    Answer {
+        diff: Arc<GuestDiff>,
+        approve: bool,
+        binary: Result<PathBuf, String>,
+    },
+}
+
+/// Blocking. Only Open can issue a receipt. Recovery only reconciles an existing verdict.
+pub fn guest_edit(
+    path: &Path,
+    meeting: &str,
+    request: &str,
+    command: GuestCommand,
+) -> anyhow::Result<Option<GuestDiff>> {
+    let room = Room::open(path)?;
+    match command {
+        GuestCommand::Recover => {
+            edits::recover(&room, meeting, request)?;
+        }
+        GuestCommand::Open => {
+            let shown = edits::review(&room, meeting, request)?;
+            let lines: Vec<_> = shown.diff().lines().map(str::to_owned).collect();
+            let longest = lines
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, line)| line.chars().count())
+                .map(|(index, _)| index)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(roomia_i18n::t(
+                        "meeting.edit_empty",
+                        "The guest diff is empty."
+                    ))
+                })?;
+            return Ok(Some(GuestDiff {
+                shown,
+                lines,
+                longest,
+            }));
+        }
+        GuestCommand::Answer {
+            diff,
+            approve,
+            binary,
+        } => {
+            let program = if approve {
+                Some(std::path::absolute(binary.map_err(anyhow::Error::msg)?)?)
+            } else {
+                None
+            };
+            edits::answer(
+                &room,
+                meeting,
+                Actor::Person,
+                &diff.shown,
+                approve,
+                program.as_deref(),
+            )?;
+        }
+    }
+    Ok(None)
+}
+
 /// The diff of job `id`, waiting for review or landed, split into lines. Core records its
 /// receipt, so this is only for "Open diff".
 pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
@@ -400,15 +480,17 @@ pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
         _ => String::new(),
     };
     let (commit, receipt, text) = (take("commit"), take("receipt"), take("diff"));
-    // Only a waiting job's changes can be picked. A diff they cannot be read for is still shown,
-    // and is then approved or rejected whole.
-    let units = if waiting {
-        jobs.review_units(&room, &selector, &commit)
-            .unwrap_or_default()
+    // The changes an approval can leave out of a waiting job, or a revert can take back from a
+    // landed one. A diff they cannot be read for is still shown, and is then decided whole.
+    if waiting {
+        let units = jobs
+            .review_units(&room, &selector, &commit)
+            .unwrap_or_default();
+        Ok(DiffDoc::new(commit, receipt, text).with_units(units))
     } else {
-        Vec::new()
-    };
-    Ok(DiffDoc::new(commit, receipt, text).with_units(units))
+        let units = jobs.landed_units(&room, &selector).unwrap_or_default();
+        Ok(DiffDoc::new(commit, receipt, text).with_landed_units(units))
+    }
 }
 
 /// What the user does to a job from the Jobs tab.
@@ -435,7 +517,10 @@ pub enum ReviewCommand {
     Next {
         step: NextStep,
     },
-    Revert,
+    /// `only` names the changes of the landed job to revert; none reverts the whole job.
+    Revert {
+        only: Vec<usize>,
+    },
 }
 
 /// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
@@ -478,11 +563,84 @@ pub fn review(
         }
         ReviewCommand::AskLeader { reason } => jobs.ask_leader_review(&room, &selector, &reason),
         ReviewCommand::Next { step } => jobs.choose_next_step(&room, &selector, step),
-        ReviewCommand::Revert => {
-            jobs.hand_off_revert(&room, &selector, Reviewer::User, Some(&program()?))
-        }
+        ReviewCommand::Revert { only } => jobs.hand_off_revert_of(
+            &room,
+            &selector,
+            Reviewer::User,
+            (!only.is_empty()).then_some(only.as_slice()),
+            Some(&program()?),
+        ),
     };
     done.map(drop).map_err(|error| format!("{error:#}"))
+}
+
+/// The agents "Review all with AI" offers, and what it would read with `agent` (`None`: the
+/// automatic choice). No agent is called.
+pub fn bulk_plan(path: &Path, agent: Option<&str>) -> Result<(Vec<String>, BulkReview), String> {
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let room = Room::open(path).map_err(error)?;
+    let agents = garden::review_agents(&room)
+        .map_err(error)?
+        .into_iter()
+        .filter(|agent| agent.quota_left)
+        .map(|agent| agent.agent)
+        .collect();
+    let plan = Jobs::new(&room)
+        .bulk_review_plan(&room, agent.unwrap_or_default())
+        .map_err(error)?;
+    Ok((agents, plan))
+}
+
+/// `roomia --room ROOM merge ai-review [--agent A] --apply ID...`: only the jobs that were
+/// counted on screen.
+fn bulk_command(binary: &Path, room: &Path, agent: Option<&str>, ids: &[String]) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["merge", "ai-review", "--apply"]);
+    if let Some(agent) = agent {
+        command.args(["--agent", agent]);
+    }
+    command.args(ids).stdin(std::process::Stdio::null());
+    command
+}
+
+/// How many jobs were reviewed and failed, with why the first one failed. Blocking for the
+/// whole run: call it off the UI thread.
+pub fn bulk_review(
+    binary: Result<PathBuf, String>,
+    path: &Path,
+    agent: Option<&str>,
+    ids: &[String],
+) -> Result<BulkOutcome, String> {
+    let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let stdout = run_cli(
+        bulk_command(&binary, path, agent, ids),
+        "roomia merge ai-review",
+    )?;
+    bulk_outcome(&stdout).ok_or_else(|| "roomia merge ai-review reported no result".into())
+}
+
+fn bulk_outcome(stdout: &str) -> Option<BulkOutcome> {
+    let (reviewed, failed) = review_done(stdout)?;
+    Some(BulkOutcome {
+        reviewed,
+        failed,
+        why: (failed > 0)
+            .then(|| stdout.lines().next().map(str::to_owned))
+            .flatten(),
+    })
+}
+
+/// Sends the leader every job unreviewed for `after_minutes` or longer. Returns how many.
+pub fn ask_leader_overdue(path: &Path, after_minutes: u64) -> Result<usize, String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    Jobs::new(&room)
+        .ask_leader_overdue(&room, overdue_after(after_minutes), Utc::now())
+        .map(|sent| sent.len())
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// One job's record, its final reply when there is one, and its raw log's path. At most
@@ -630,6 +788,41 @@ mod tests {
                 ["--room", room, "job", word, "ab12c"].map(OsStr::new),
             );
         }
+    }
+
+    #[test]
+    fn a_bulk_review_names_the_counted_jobs_and_reads_its_result() {
+        let ids = ["a1".to_owned(), "b2".to_owned()];
+        let command = bulk_command(
+            Path::new("/bin/roomia"),
+            Path::new("/r"),
+            Some("claude"),
+            &ids,
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "--room",
+                "/r",
+                "merge",
+                "ai-review",
+                "--apply",
+                "--agent",
+                "claude",
+                "a1",
+                "b2"
+            ]
+            .map(OsStr::new),
+        );
+        assert_eq!(
+            bulk_outcome("b2: no quota\nReview done: 1 reviewed, 1 failed\n"),
+            Some(BulkOutcome {
+                reviewed: 1,
+                failed: 1,
+                why: Some("b2: no quota".into()),
+            })
+        );
+        assert_eq!(bulk_outcome("nothing"), None);
     }
 
     fn history_room(root: &Path) -> PathBuf {

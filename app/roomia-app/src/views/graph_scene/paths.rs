@@ -160,7 +160,7 @@ pub(super) fn land_path(land: &LandDraw, origin: Point<Pixels>) -> Option<gpui::
 /// A land's outline as straight segments grouped into one path.
 pub(super) fn land_outline(land: &LandDraw, color: Color) -> EdgeBatch {
     let mut edges = Vec::new();
-    for ring in &land.contours {
+    for ring in land.contours.iter() {
         for (i, &from) in ring.iter().enumerate() {
             edges.push(EdgeShape {
                 from,

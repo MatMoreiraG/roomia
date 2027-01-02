@@ -11,6 +11,8 @@ pub(super) struct ReplyTarget {
     pub(super) explicit_effort: bool,
     pub(super) allow_unknown_model: bool,
     pub(super) packet: bool,
+    #[serde(default)]
+    pub(super) model_card: bool,
     pub(super) role_card: bool,
     pub(super) caps_card: bool,
 }
@@ -44,6 +46,7 @@ impl Attempt {
             "role_approved": self.config.role_approved,
             "worktree": self.config.worktree,
             "read_only": self.config.read_only,
+            "meeting_guest": self.config.meeting_guest,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
             "hard_timeout": self.config.hard_timeout,
@@ -99,6 +102,7 @@ impl Attempt {
                 role_approved: value["role_approved"] == true,
                 worktree: value["worktree"].as_bool(),
                 read_only: value["read_only"] == true,
+                meeting_guest: value["meeting_guest"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
                 hard_timeout: value
                     .get("hard_timeout")
@@ -297,6 +301,7 @@ pub fn config(
         read_only: options.read_only
             || options.kind.as_deref() == Some("review")
             || options.conversation,
+        meeting_guest: options.meeting_guest,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
@@ -307,9 +312,18 @@ pub fn config(
     let mode = match options.background {
         Some(true) => Mode::Background,
         Some(false) => Mode::Sync,
-        // An MCP call returns once its job starts unless calls.mode or a routing mode was set;
-        // the plain CLI keeps the sync default. A reply to a job waits only when sync was asked
-        // for, so `auto` does not hold it.
+        // An MCP continuation waits only when the call passes `background: false`.
+        None if options.mcp
+            && matches!(
+                options.continuation,
+                Some(Continue::Job(_) | Continue::Latest(true))
+            ) =>
+        {
+            Mode::Background
+        }
+        // Another MCP call returns once its job starts unless calls.mode or a routing mode was
+        // set; the plain CLI keeps the sync default. A reply to a job waits only when sync was
+        // asked for, so `auto` does not hold it.
         None => match mode {
             Some(Mode::Auto) if matches!(options.continuation, Some(Continue::Job(_))) => {
                 Mode::Background
@@ -418,6 +432,34 @@ mod tests {
             model_warning: None,
         };
         assert!(!Attempt::from_json(&attempt.to_json())?.config.prompt.report);
+        Ok(())
+    }
+
+    #[test]
+    fn a_meeting_guests_restrictions_survive_the_job_plan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for meeting_guest in [true, false] {
+            let (config, _) = config(
+                "codex",
+                &Options {
+                    meeting_guest,
+                    ..Options::default()
+                },
+                &Settings::load(dir.path())?,
+                &RoomPolicy::default(),
+                &GeneralSettings::default(),
+            );
+            let attempt = Attempt {
+                reply: None,
+                account_dir: None,
+                agent: Agent::Codex,
+                config,
+                limit_only: false,
+                model_warning: None,
+            };
+            let restored = Attempt::from_json(&attempt.to_json())?;
+            assert_eq!(restored.config.meeting_guest, meeting_guest);
+        }
         Ok(())
     }
 
@@ -638,6 +680,28 @@ reply_lines = 6
             ..continued
         };
         assert_eq!(mode_for(&foreground)?, Mode::Sync);
+        // A sync mode does not hold an MCP continuation, by job or latest session.
+        fs::write(dir.path().join("routing.toml"), "[codex]\nmode = 'sync'\n")?;
+        assert_eq!(mode_for(&mcp)?, Mode::Sync);
+        for continuation in [Continue::Job("abc123".into()), Continue::Latest(true)] {
+            let omitted = Options {
+                mcp: true,
+                continuation: Some(continuation.clone()),
+                ..Options::default()
+            };
+            assert_eq!(mode_for(&omitted)?, Mode::Background);
+            let foreground = Options {
+                background: Some(false),
+                ..omitted
+            };
+            assert_eq!(mode_for(&foreground)?, Mode::Sync);
+            // The plain CLI still follows the routing mode.
+            let cli = Options {
+                continuation: Some(continuation),
+                ..Options::default()
+            };
+            assert_eq!(mode_for(&cli)?, Mode::Sync);
+        }
         Ok(())
     }
 

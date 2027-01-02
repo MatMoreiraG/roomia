@@ -7,9 +7,10 @@ use nix::{
 use std::{
     ffi::{CString, OsStr},
     fs, io,
+    ops::Deref,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -49,7 +50,7 @@ pub(crate) use command::sandbox_command;
 pub(crate) use login::{
     CLAUDE_TOKEN_HOSTS, CODEX_TOKEN_HOSTS, LoginProbe, bind_login, block_login_refresh,
 };
-pub(crate) use resources::{process_tree_rss_mb, read_resource_counters};
+pub(crate) use resources::{process_tree_rss_mb, read_resource_counters, separate_trees_rss_mb};
 
 pub(super) use git::piped_option;
 pub(super) use mounts::{hidden_paths, valid_mount};
@@ -96,17 +97,58 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
+/// Where bubblewrap is run from: one of two fixed root-owned paths, chosen once. It reads as a
+/// `str` and as a program path.
+#[derive(Debug)]
+pub(crate) struct Bwrap;
+
+pub(crate) const BWRAP: &Bwrap = &Bwrap;
+
+const USR_BWRAP: &str = "/usr/bin/bwrap";
+/// A standard NixOS has no `/usr/bin/bwrap`.
+const NIXOS_BWRAP: &str = "/run/current-system/sw/bin/bwrap";
+
+fn choose_bwrap(exists: impl Fn(&str) -> bool) -> &'static str {
+    if exists(USR_BWRAP) {
+        USR_BWRAP
+    } else {
+        NIXOS_BWRAP
+    }
+}
+
+impl Deref for Bwrap {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        static PATH: LazyLock<&str> =
+            LazyLock::new(|| choose_bwrap(|path| Path::new(path).exists()));
+        *PATH
+    }
+}
+
+impl AsRef<OsStr> for Bwrap {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(&**self)
+    }
+}
+
+impl PartialEq<Bwrap> for OsStr {
+    fn eq(&self, other: &Bwrap) -> bool {
+        self == other.as_ref()
+    }
+}
+
 const RUN: &str = "/run";
 const VAR_RUN: &str = "/var/run";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
-/// Bubblewrap from the system's program folders, never from `PATH`, where a folder an agent can
+/// Bubblewrap from [`BWRAP`]'s fixed paths, never from `PATH`, where a folder an agent can
 /// write could hold another one.
 pub fn find_bwrap() -> Option<PathBuf> {
-    let dirs = roomia_platform::programs::install_dirs();
-    roomia_platform::programs::find("bwrap", &dirs)
+    roomia_platform::fs::canonicalize(Path::new(BWRAP))
+        .ok()
+        .filter(|path| path.is_file())
 }
 
 pub fn worker_stop_requested() -> bool {
@@ -120,4 +162,23 @@ pub(crate) fn set_worker_stop(stop: bool) {
 
 pub fn install_worker_shutdown() -> Result<()> {
     Ok(roomia_platform::process::install_stop_flag()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bwrap_comes_from_usr_bin_else_from_the_nixos_system_profile() {
+        assert_eq!(choose_bwrap(|_| true), "/usr/bin/bwrap");
+        assert_eq!(
+            choose_bwrap(|path| path == "/usr/bin/bwrap"),
+            "/usr/bin/bwrap"
+        );
+        assert_eq!(
+            choose_bwrap(|path| path != "/usr/bin/bwrap"),
+            "/run/current-system/sw/bin/bwrap"
+        );
+        assert_eq!(choose_bwrap(|_| false), "/run/current-system/sw/bin/bwrap");
+    }
 }

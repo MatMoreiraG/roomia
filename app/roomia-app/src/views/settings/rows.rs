@@ -10,6 +10,9 @@ impl SettingsWindow {
         let theme = &self.theme;
         div()
             .id(id)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.bg(hsla(theme.colors.hover)))
             .size(px(theme.sizes.button))
             .rounded(px(theme.radii.button))
             .flex()
@@ -32,7 +35,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .py(px(16.0))
+            .py(px(11.0))
             .text_size(px(s.text_small))
             .text_color(hsla(c.muted))
             .child(label.into())
@@ -137,7 +140,7 @@ impl SettingsWindow {
             div()
                 .id(SharedString::from(format!("settings-help-{label}")))
                 .flex_none()
-                .size(px(s.icon))
+                .size(px(14.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -186,6 +189,9 @@ impl SettingsWindow {
         let c = &self.theme.colors;
         div()
             .id(id)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.underline())
             .flex_none()
             .cursor_pointer()
             .text_size(px(s.text_small))
@@ -211,7 +217,13 @@ impl SettingsWindow {
             .border_color(hsla(c.line))
             .child(text)
             .children(reset)
-            .child(div().flex_none().w(px(240.0)).child(control))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(240.0))
+                    .max_w(gpui::relative(0.55))
+                    .child(control),
+            )
             .into_any_element()
     }
 }

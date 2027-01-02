@@ -1190,6 +1190,33 @@ mod tests {
     }
 
     #[test]
+    fn the_leader_line_shows_the_sessions_tokens_and_observed_quota_use() {
+        use crate::leader_usage::{RoomUsage, SessionShare, TokenTotals};
+        let mut setup = leader_setup(vec![]);
+        let session = TokenTotals {
+            input_tokens: 12_000,
+            cache_read_input_tokens: 340_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 8_000,
+        };
+        let usage = RoomUsage {
+            session,
+            session_share: SessionShare {
+                five_hour: Some(7.0),
+                weekly: Some(1.0),
+            },
+            session_updated_at: now().timestamp(),
+            today: session,
+            week: session,
+        };
+        setup.leader_usage = Some(usage);
+        let text = estimate(&setup, &[], [], "task", Ask::default(), now());
+        let leader = text.lines().next().unwrap();
+        assert!(leader.ends_with(&usage.session_summary()), "{text}");
+        assert!(leader.contains("5 h 7.0% · weekly 1.0%"), "{text}");
+    }
+
+    #[test]
     fn delegating_to_an_agent_on_the_leaders_account_says_so_by_its_name() {
         let costs = vec![entry("claude2", "a", 100_000, 60.0, 10)];
         let setup = leader_setup(vec![]);

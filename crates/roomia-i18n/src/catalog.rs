@@ -391,6 +391,7 @@ pub fn scan_workspace() -> Result<ScanResult, String> {
     let mut files = Vec::new();
     collect_rs_files(&app_src_dir(), &mut files)?;
     files.push(manifest_dir().join("../roomia-core/src/leader_usage.rs"));
+    files.push(manifest_dir().join("../roomia-core/src/realtime.rs"));
     files.push(manifest_dir().join("../roomia-core/src/room_data.rs"));
     files.push(manifest_dir().join("../roomia-core/src/updates.rs"));
     files.sort();

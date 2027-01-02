@@ -1,21 +1,20 @@
 use super::*;
 
 /// Whether a gate about to start waits in the queue (issue 245): free memory is known and under
-/// `floor`, another gate holds a slot and the wait so far is under `max_wait`. The only running
-/// gate is never held, and an unknown amount of memory never holds.
-pub(super) fn hold_gate(
-    free: Option<u64>,
-    floor: u64,
-    held_slots: usize,
-    waited: Duration,
-    max_wait: Duration,
-) -> bool {
-    free.is_some_and(|free| free < floor) && held_slots > 0 && waited < max_wait
+/// `floor` and another gate holds a slot, however long that lasts (#431). The only running gate
+/// is never held, and an unknown amount of memory never holds.
+pub(super) fn hold_gate(free: Option<u64>, floor: u64, held_slots: usize) -> bool {
+    free.is_some_and(|free| free < floor) && held_slots > 0
 }
 
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
 /// under the floor, in plain words; `None` for any other failure (issue 245).
 pub(super) fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
+    if let Some(reason) = run.commands.iter().find_map(|cmd| cmd.ceiling_hit.as_ref()) {
+        return Some(format!(
+            "{reason}. Nothing landed. Retry with roomia merge retry {id}"
+        ));
+    }
     run.out_of_memory().then(|| {
         format!(
             "out of memory while the gate ran; retry with roomia merge retry {id}; nothing landed"
@@ -23,7 +22,29 @@ pub(super) fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String
     })
 }
 
-pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+pub(super) fn run_entry(step: Step<'_>) -> Result<MergeOutcome> {
+    run_entry_with(step, land_candidate)
+}
+
+fn land_candidate(
+    step: &Step<'_>,
+    candidate: &Candidate,
+    parent: &str,
+    deliverables: &[PathBuf],
+) -> Result<workspace::Landed, LandError> {
+    step.pending.worktree.land_with_deliverables(
+        step.room,
+        candidate,
+        Some(parent),
+        deliverables,
+        Some(&step.turn.lock.0),
+    )
+}
+
+fn run_entry_with(
+    mut step: Step<'_>,
+    land: impl Fn(&Step<'_>, &Candidate, &str, &[PathBuf]) -> Result<workspace::Landed, LandError>,
+) -> Result<MergeOutcome> {
     step.phase("merging");
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
@@ -192,6 +213,12 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         "the agent returned an empty reply and changed nothing".to_owned(),
                     ));
                 }
+                if deliverables.is_empty()
+                    && worktree.sealed_paths(&step.pending.head)?.is_empty()
+                    && let Some(outcome) = unfinished_without_changes(&reply)
+                {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) = only_wrote_deliverables(
                     step.room,
                     &jobs,
@@ -221,7 +248,13 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 }
             },
         };
-        let commit = candidate.commit().map(str::to_owned);
+        let commit = match &tested {
+            Tested::Ran {
+                reused_from: Some(original),
+                ..
+            } => Some(original.clone()),
+            _ => candidate.commit().map(str::to_owned),
+        };
         if landed_outside::branch_head(&step.room.workspace(), &worktree.merge_source().target)
             .is_some_and(|current| current != parent)
         {
@@ -258,13 +291,13 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         {
             return Ok(review_outcome(&jobs, &step.entry.id, step.pending));
         }
-        if let Tested::SandboxUnavailable(reason) = &tested {
+        if let Tested::Unavailable(reason) = &tested {
             let mut outcome = step.tested(MergeState::Parked, reason.clone(), &tested, &policy);
             outcome.tested = commit;
             outcome.retests = retests;
             return Ok(outcome);
         }
-        if let Tested::Ran { run, .. } = &tested
+        if let Tested::Ran { run, timeout, .. } = &tested
             && !run.is_passed()
         {
             let reason = if let Some(reason) = out_of_memory_reason(run, &step.entry.id) {
@@ -272,7 +305,7 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else if run.state == TestState::TimedOut {
                 format!(
                     "a test command timed out after {} s on the candidate; nothing landed",
-                    policy.merge.test_timeout.as_secs()
+                    timeout.as_secs_f64()
                 )
             } else if run.killed() {
                 "oom: a test command was killed by SIGKILL on the candidate, most likely because \
@@ -300,6 +333,13 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else {
                 step.tested(MergeState::TestsFailed, reason, &tested, &policy)
             };
+            if matches!(outcome.check, Some(CheckRun::Failed { .. }))
+                && step.entry.probe.is_none()
+                && let Some(sha) = &commit
+            {
+                step.pending.failed_gate =
+                    Some(Box::new(FailedGate::new(sha.clone(), &policy, run.clone())));
+            }
             outcome.batch_note = note;
             outcome.tested = commit;
             outcome.retests = retests;
@@ -344,14 +384,21 @@ pub(super) fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             outcome
         };
-        let turn = Some(&step.turn.lock.0);
-        match worktree.land_with_deliverables(
-            step.room,
-            &candidate,
-            Some(&parent),
-            &deliverables,
-            turn,
-        ) {
+        let mut result = land(&step, &candidate, &parent, &deliverables);
+        // Git can fail after moving the branch. As for a batch, check the exact candidate
+        // on the target ref before losing the queue entry and its test results (#413).
+        if let Err(LandError::Failed(error)) = &result
+            && let Some(sha) = candidate.commit()
+            && on_branch(step.room, step.entry.target(), sha)?
+        {
+            step.log
+                .line(format!("the job landed, but Git reported: {error:#}"));
+            result = Ok(workspace::Landed {
+                from: parent,
+                to: sha.to_owned(),
+            });
+        }
+        match result {
             Ok(landed) => {
                 let (state, reason) = landing_after(&tested);
                 step.log

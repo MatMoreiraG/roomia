@@ -8,7 +8,7 @@ use roomia_core::{
     call_approval,
     call_policy::{
         CallPreset, CallVerdict, CapsAbove, Continue, Mode, Notes, PresetOverrides, RoomPolicy,
-        Runner, direct_models, model_verdict, timeout_above_role_limit,
+        Runner, model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance, LoginCheck},
     jobs::{self, Brief, Conversation, Jobs, ReviewWork, Submission},
@@ -78,7 +78,36 @@ pub use submit::worker_call;
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
 const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
-pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Result<Value> {
+pub fn call(room: &Room, name: &str, task: &str, options: Options<'_>) -> Result<Value> {
+    dispatch(room, name, task, options, None)
+}
+
+pub(crate) fn call_meeting_edit(
+    room: &Room,
+    name: &str,
+    meeting: &str,
+    edit: &roomia_core::meeting::edits::EditRequest,
+    mut options: Options<'_>,
+) -> Result<Value> {
+    options.meeting_guest = true;
+    options.access = Some(edit.access.clone());
+    options.worktree = Some(true);
+    options.background = Some(true);
+    options.continuation = Some(Continue::Latest(false));
+    dispatch(room, name, &edit.task, options, Some((meeting, &edit.id)))
+}
+
+fn dispatch(
+    room: &Room,
+    name: &str,
+    task: &str,
+    mut options: Options<'_>,
+    edit: Option<(&str, &str)>,
+) -> Result<Value> {
+    ensure!(
+        !options.meeting_guest || options.read_only || edit.is_some(),
+        "a writing guest needs a meeting edit request"
+    );
     let settings = Settings::load(room.path())?;
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
@@ -101,6 +130,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
         options.expected_shell.is_empty() || options.shell_free.is_none(),
         "Pass expected_shell or shell_free, not both: shell_free means open investigation with no list."
     );
+    let mut started = false;
+    if edit.is_some() {
+        ensure!(
+            !options.conversation && !cx.auto,
+            "a meeting edit needs a separate call to its guest"
+        );
+        return run_call(&mut cx, name, &mut options, &mut started, edit);
+    }
     if options.conversation {
         // A conversation is read-only (#249): declared writes would make it a write job.
         ensure!(
@@ -137,13 +174,18 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
                 let by = cx.settings.conversation_round_trips(&limited.agent);
                 cx.jobs.raise_conversation_limit(&selector, by)?;
             }
-            return roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict);
+            // As any continuation: MCP waits only for `background: false`, the CLI waits
+            // unless `--background`.
+            return if options.background.unwrap_or(options.mcp) {
+                roomia_core::adapter::start_conversation_turn(room, &selector, task, cx.strict)
+            } else {
+                roomia_core::adapter::conversation_turn(room, &selector, task, cx.strict)
+            };
         }
     }
-    let mut started = false;
-    let (kind, row) = match menu_step(&cx, name, &options)? {
+    let (kind, row) = match menu_step(&cx, name, &mut options)? {
         MenuStep::Reply(menu) => return Ok(menu),
-        MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started),
+        MenuStep::Run => return run_call(&mut cx, name, &mut options, &mut started, None),
         MenuStep::Start(kind, row) => (kind, row),
     };
     // The pick goes the normal way, as a call that names the row's agent, model and effort.
@@ -152,12 +194,15 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     options.model = Some(row.model.clone());
     options.effort.clone_from(&row.effort);
     options.exact = true;
-    let error = match run_call(&mut cx, &row.agent, &mut options, &mut started) {
+    let error = match run_call(&mut cx, &row.agent, &mut options, &mut started, None) {
+        // A denial or timeout returns control immediately. The leader still has
+        // the menu and can pick another row without another quota refresh.
+        Err(error) if error.is::<call_approval::Refused>() => return Err(error),
         Err(error) if !started => error,
         result => return result,
     };
     // Nothing started. When the row itself is gone, the leader gets the rows there are now;
-    // any other refusal (a missing reason, a role) is the call's own.
+    // any other refusal (a denied approval, a role) is the call's own.
     cx.auto = auto;
     match new_menu(&cx, name, &options, kind) {
         Ok(Some(menu)) if !menu.still_offers(&row) => {
@@ -174,6 +219,7 @@ fn run_call(
     name: &str,
     options: &mut Options<'_>,
     started: &mut bool,
+    edit: Option<(&str, &str)>,
 ) -> Result<Value> {
     let room = cx.room;
     let mut dry = options.dry_run.then(DryRun::default);
@@ -229,7 +275,7 @@ fn run_call(
         quota_warnings,
         background,
         total,
-        primary_quota: _,
+        primary_quota,
         shell,
         above_reasons,
     } = planned;
@@ -273,6 +319,13 @@ fn run_call(
             });
         return Ok(dry.result(&attempts, preflight, contract, background, warnings));
     }
+    let usage = primary_quota
+        .filter(|_| options.leader.is_some())
+        .map(|quota| {
+            quota
+                .for_model(first.config.model.as_deref())
+                .call_usage(Utc::now())
+        });
     *started = true;
     let result = start_job(
         cx,
@@ -284,7 +337,14 @@ fn run_call(
         background,
         warnings,
         &displayed_warnings,
+        edit,
     );
+    let result = result.map(|mut reply| {
+        if let Some(usage) = usage {
+            reply["quota"] = usage.into();
+        }
+        reply
+    });
     match (result, read_cards) {
         (Ok(mut result), Some(cards)) => {
             if let Some(object) = result.as_object_mut() {

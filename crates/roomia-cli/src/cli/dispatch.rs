@@ -204,6 +204,7 @@ pub(crate) fn run(
             model,
             category,
             level,
+            score,
             menu_page,
             model_reason,
             role_reason,
@@ -243,6 +244,7 @@ pub(crate) fn run(
             menu::Ask {
                 category,
                 level,
+                score,
                 page: menu_page,
                 ..Default::default()
             },
@@ -279,7 +281,11 @@ pub(crate) fn run(
         Action::Estimates {
             action: Some(EstimatesAction::Backtest),
         } => estimates_backtest(room_path)?,
-        Action::Cost { since, by } => cost_command(since, by, room_path)?,
+        Action::Cost {
+            since,
+            by,
+            all_rooms,
+        } => cost_command(since, by, all_rooms, room_path)?,
         Action::Jobs { json, history, .. } if history.history => {
             jobs_history::run(&history, json, room_path)?
         }
@@ -314,8 +320,18 @@ pub(crate) fn run(
             until,
             recover,
             json,
+            follow,
+            raw,
             ..
-        } => job_command(id, target, more, timeout, until, (recover, json), room_path)?,
+        } => job_command(
+            id,
+            target,
+            more,
+            timeout,
+            until,
+            (recover, json, follow, raw),
+            room_path,
+        )?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
             action: TestsAction::Detect { write },
@@ -458,6 +474,27 @@ pub(crate) fn run(
             );
         }
         Action::Merge {
+            action: MergeAction::AiReview { agent, apply, ids },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            let jobs = Jobs::new(&room);
+            if apply {
+                let done = jobs.bulk_review(&room, &agent, &ids)?;
+                for failure in &done.failed {
+                    println!("{}", failure.replace('\n', " "));
+                }
+                println!(
+                    "Review done: {} reviewed, {} failed",
+                    done.reviewed.len(),
+                    done.failed.len()
+                );
+            } else {
+                let plan = jobs.bulk_review_plan(&room, &agent)?;
+                println!("{}", serde_json::to_string(&plan)?);
+            }
+        }
+        Action::Merge {
             action: MergeAction::NextStep { id, step },
         } => {
             user_command()?;
@@ -467,7 +504,12 @@ pub(crate) fn run(
         Action::Merge {
             action: MergeAction::Revert { id, only },
         } => {
-            human_command()?;
+            // Choosing the changes is the user's action; the whole job is also the leader's.
+            if only.is_some() {
+                user_command()?;
+            } else {
+                human_command()?;
+            }
             println!(
                 "{}",
                 calls::revert_job(&Room::open(room_path)?, reviewer(), &id, only.as_deref())?

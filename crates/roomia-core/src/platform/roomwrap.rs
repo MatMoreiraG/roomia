@@ -857,6 +857,52 @@ mod tests {
         Ok(())
     }
 
+    /// #292: written out, not read from [`os::SECRET_PATHS`], so dropping an entry there fails
+    /// here.
+    #[test]
+    fn every_secret_path_of_this_system_is_hidden() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        const EXPECTED: &[&str] = &[
+            "AppData/Roaming/GitHub CLI",
+            "_netrc",
+            "AppData/Roaming/gnupg",
+            "AppData/Roaming/gcloud",
+            "AppData/Roaming/Cursor",
+            "AppData/Roaming/Microsoft/Credentials",
+            "AppData/Roaming/Microsoft/Protect",
+            "AppData/Roaming/Microsoft/Vault",
+            "AppData/Local/Microsoft/Credentials",
+            "AppData/Local/Microsoft/Vault",
+        ];
+        #[cfg(target_os = "macos")]
+        const EXPECTED: &[&str] = &[
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Application Support/Cursor",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Firefox",
+            "Library/Application Support/gcloud",
+        ];
+        let home = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
+        for dir in ["code"].iter().chain(EXPECTED) {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        let mounts = test_sandbox_args(
+            &base.join("code"),
+            HomeMounts {
+                home: &base,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+        )?;
+        for secret in EXPECTED {
+            let path = roomia_platform::fs::canonicalize(base.join(secret))?;
+            assert_eq!(rule_at(&mounts.args, &path), Some("hidden"), "{secret}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_git_config_with_a_secret_is_hidden_whole() -> Result<()> {
         let home = tempfile::tempdir()?;

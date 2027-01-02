@@ -4,11 +4,10 @@
 //! [`compare`] renders the profile again and compares setting by setting, leaving out what the room owns:
 //! `profile` (link to its profile), `[tests]`, `[limits]`, the workspace path (also legacy top-level `workspace`),
 //! `[posture] leader`, an agent's `config_dir` and `limits`, and a linked account's `adapter` and `label`; [`reset`]
-//! and [`apply`] leave those. A difference in a setting the profile marks 'leader may change' keeps the room on its
-//! profile; any other makes it 'profile X (custom)'. [`record`] keeps those differences, and only those, in the
-//! room's [`FILE`] (naming the profile it differs from), removed once the room matches again. [`reset`] puts the
-//! profile's values into the room files, keeping comments and the link, logs each restored setting, removes
-//! [`FILE`]; the profile file is never rewritten.
+//! and [`apply`] leave those. Any other difference makes the room 'profile X (custom)'. [`record`] keeps those
+//! differences in the room's [`FILE`] (naming the profile it differs from), removed once the room matches again.
+//! [`reset`] puts the profile's values into the room files, keeping comments and the link, logs each restored
+//! setting, removes [`FILE`]; the profile file is never rewritten.
 //!
 //! The Settings window edits one setting at a time: [`set_one`] writes a value, [`reset_one`] restores one profile
 //! value, [`link`] points the room at another profile keeping its values, [`apply`] points it at a profile and
@@ -25,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 
 use super::{
-    AccountDir, LEADER_MAY_CHANGE, Profile, edit_item,
+    AccountDir, Profile, RETIRED_LEADER_MARKS, edit_item,
     leader::{
         self, Change, RoomFile, check_file, lock_log, lookup, read_file, remove_item, set_item,
         target,
@@ -65,10 +64,8 @@ pub fn shown(value: Option<&toml::Value>) -> String {
 #[derive(Debug)]
 pub struct Difference {
     pub profile: String,
-    /// Fixed settings that differ: these make the room custom.
+    /// The settings that differ: these make the room custom.
     pub custom: Vec<Setting>,
-    /// Settings the profile lets the leader change that differ: the room still follows it.
-    pub leader: Vec<Setting>,
 }
 
 impl Difference {
@@ -131,6 +128,7 @@ fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
     let keys: Vec<&str> = path.iter().map(String::as_str).collect();
     match keys.as_slice() {
         [table, ..] if super::NOT_IN_PROFILES.iter().any(|(name, _)| table == name) => true,
+        [key] if *key == RETIRED_LEADER_MARKS => true,
         ["tests", ..]
         | ["limits", ..]
         | ["workspace", "path"]
@@ -239,20 +237,12 @@ pub fn compare(
     let mut difference = Difference {
         profile: profile.name.clone(),
         custom: Vec::new(),
-        leader: Vec::new(),
-    };
-    let mut add = |setting: Setting| {
-        if profile.leader_may_change(&setting.name()) {
-            difference.leader.push(setting);
-        } else {
-            difference.custom.push(setting);
-        }
     };
 
     for (path, value) in actual {
         let profile = expected.remove(&path);
         if profile.as_ref() != Some(&value) {
-            add(Setting {
+            difference.custom.push(Setting {
                 path,
                 profile,
                 room: Some(value),
@@ -260,14 +250,13 @@ pub fn compare(
         }
     }
     for (path, value) in expected {
-        add(Setting {
+        difference.custom.push(Setting {
             path,
             profile: Some(value),
             room: None,
         });
     }
     difference.custom.sort_by(|a, b| a.path.cmp(&b.path));
-    difference.leader.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(difference)
 }
 
@@ -290,9 +279,8 @@ pub fn record(room: &Path, difference: &Difference) -> Result<bool> {
     Ok(true)
 }
 
-/// Puts the room back on `profile`: every differing setting, fixed or changed by the leader,
-/// gets the profile's value again (or is removed when the profile does not set it). Each one is
-/// logged; returns them.
+/// Puts the room back on `profile`: every differing setting gets the profile's value again (or
+/// is removed when the profile does not set it). Each one is logged; returns them.
 pub fn reset(
     room: &Path,
     profile: &Profile,
@@ -300,12 +288,7 @@ pub fn reset(
     by: &str,
 ) -> Result<Vec<Setting>> {
     let mut log = lock_log(room)?;
-    let difference = compare(room, profile, account)?;
-    let restored: Vec<Setting> = difference
-        .custom
-        .into_iter()
-        .chain(difference.leader)
-        .collect();
+    let restored = compare(room, profile, account)?.custom;
     write_profile_values(room, &restored)?;
     match fs::remove_file(room.join(FILE)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -406,8 +389,8 @@ fn drop_legacy_workspace(
 }
 
 /// The room files as a caller read them. The writes below first compare them with the disk and
-/// refuse with [`SaveError::ChangedOnDisk`] when either file changed since, so an edit made by
-/// hand or by the leader in between is never overwritten.
+/// refuse with [`SaveError::ChangedOnDisk`] when either file changed since, so an edit made in
+/// between is never overwritten.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     room: String,
@@ -498,6 +481,9 @@ fn edit_one(
     };
     let from = lookup(&current, &keys).cloned().or(legacy);
     if let Some(value) = &value {
+        if file == RoomFile::Routing {
+            crate::route::link_unlisted_account(&mut document, &keys[0])?;
+        }
         set_item(&mut document, &keys, edit_item(value)?)?;
         if file == RoomFile::Routing
             && keys.len() == 2
@@ -549,7 +535,6 @@ pub fn reset_one(
     let Some(found) = difference
         .custom
         .into_iter()
-        .chain(difference.leader)
         .find(|found| found.name() == setting)
     else {
         return Ok(None);
@@ -613,8 +598,7 @@ pub fn apply(
 
 /// The room's settings as a profile: `base` (the room's profile) with every difference the room
 /// has from it. An account's directory and legacy routing limits are left out, as a profile
-/// refuses them; a mark of a setting the room dropped goes with it. The text is checked as a
-/// profile.
+/// refuses them. The text is checked as a profile.
 pub fn profile_text(
     room: &Path,
     base: &Profile,
@@ -624,7 +608,7 @@ pub fn profile_text(
     let difference = compare(room, base, account)?;
     let mut tables = toml::to_string(base.room_table())?.parse()?;
     let mut routing = toml::to_string(base.routing_table())?.parse()?;
-    for setting in difference.custom.iter().chain(&difference.leader) {
+    for setting in &difference.custom {
         let (table, keys) = match setting.path.split_first() {
             Some((first, rest)) if first == "routing" => {
                 if rest.len() > 1 && matches!(rest[1].as_str(), "config_dir" | "limits") {
@@ -641,18 +625,6 @@ pub fn profile_text(
     }
     let tables: toml::Table = toml::from_str(&tables.to_string())?;
     let routing: toml::Table = toml::from_str(&routing.to_string())?;
-    let marks: Vec<toml::Value> = base
-        .leader_may_change
-        .iter()
-        .filter(|mark| {
-            let keys: Vec<&str> = mark.split('.').collect();
-            match keys.split_first() {
-                Some((&"routing", rest)) => lookup(&routing, rest).is_some(),
-                _ => lookup(&tables, &keys[..]).is_some(),
-            }
-        })
-        .map(|mark| toml::Value::String(mark.clone()))
-        .collect();
     let mut root = toml::Table::new();
     if let Some(description) = description.or(base.description.as_deref()) {
         root.insert("description".into(), description.into());
@@ -663,7 +635,6 @@ pub fn profile_text(
             toml::Value::Array(agents.iter().map(|agent| agent.as_str().into()).collect()),
         );
     }
-    root.insert(LEADER_MAY_CHANGE.into(), toml::Value::Array(marks));
     for (key, value) in tables {
         root.insert(key, value);
     }
@@ -671,8 +642,7 @@ pub fn profile_text(
         root.insert("routing".into(), toml::Value::Table(routing));
     }
     let text = format!(
-        "# Saved from a room on profile {} with the room's own settings. Every setting is fixed\n\
-         # unless leader_may_change names it.\n{}",
+        "# Saved from a room on profile {} with the room's own settings.\n{}",
         base.name,
         toml::to_string(&root)?
     );
@@ -706,15 +676,14 @@ mod tests {
         Ok(())
     }
 
-    const PROFILE: &str = "leader_may_change = [\"room.chairs\"]\n[room]\nchairs = 2\n\
-                           [calls]\ntimeout = \"5m\"\n[routing.codex]\nweight = 4\n";
+    const PROFILE: &str =
+        "[room]\nchairs = 2\n[calls]\ntimeout = \"5m\"\n[routing.codex]\nweight = 4\n";
 
     #[test]
     fn a_new_room_matches_its_profile() -> Result<()> {
         let (dir, profile) = room(PROFILE)?;
         let difference = compare(dir.path(), &profile, no_accounts)?;
         assert!(difference.custom.is_empty(), "{difference:?}");
-        assert!(difference.leader.is_empty(), "{difference:?}");
         assert_eq!(difference.label(), "profile mine");
         assert!(!record(dir.path(), &difference)?);
         assert!(!dir.path().join(FILE).exists());
@@ -846,7 +815,10 @@ mod tests {
         edit(&room_toml, "timeout = \"5m\"\n", "")?;
         edit(&room_toml, "chairs = 2", "chairs = 3\n# mine")?;
         let text = fs::read_to_string(&room_toml)?;
-        fs::write(&room_toml, format!("{text}[mcp]\nprogress_chars = 100\n"))?;
+        fs::write(
+            &room_toml,
+            format!("leader_may_change = [\"room.chairs\"]\n{text}[mcp]\nprogress_chars = 100\n"),
+        )?;
         edit(&routing, "weight = 4", "weight = 9")?;
 
         let difference = compare(dir.path(), &profile, no_accounts)?;
@@ -857,12 +829,10 @@ mod tests {
             [
                 "calls.timeout",
                 "mcp.progress_chars",
+                "room.chairs",
                 "routing.codex.weight"
             ]
         );
-        // room.chairs is marked, so it is the leader's to change.
-        assert_eq!(difference.leader.len(), 1);
-        assert_eq!(difference.leader[0].name(), "room.chairs");
 
         assert!(record(dir.path(), &difference)?);
         let file = fs::read_to_string(dir.path().join(FILE))?;
@@ -874,7 +844,8 @@ mod tests {
         );
         assert_eq!(stored["mcp"]["progress_chars"].as_integer(), Some(100));
         assert_eq!(stored["routing"]["codex"]["weight"].as_integer(), Some(9));
-        assert!(stored.get("room").is_none(), "{file}");
+        assert_eq!(stored["room"]["chairs"].as_integer(), Some(3));
+        assert!(stored.get("leader_may_change").is_none(), "{file}");
         assert!(
             !record(dir.path(), &difference)?,
             "unchanged is not rewritten"
@@ -884,9 +855,13 @@ mod tests {
         assert_eq!(restored.len(), 4);
         assert!(!dir.path().join(FILE).exists());
         let difference = compare(dir.path(), &profile, no_accounts)?;
-        assert!(difference.custom.is_empty() && difference.leader.is_empty());
+        assert!(difference.custom.is_empty());
         let after = fs::read_to_string(&room_toml)?;
         assert!(after.contains("# mine"), "comments are kept: {after}");
+        assert!(
+            after.contains("leader_may_change"),
+            "not rewritten: {after}"
+        );
         assert_eq!(fs::read_to_string(&routing)?, before.1);
         let log = leader::history(dir.path())?;
         assert_eq!(log.len(), 4);
@@ -1164,7 +1139,7 @@ rust = "cargo check"
         let text = fs::read_to_string(&path)?;
         let saved = Profile::parse("copy", Source::File(path.clone()), &text)?;
         assert_eq!(saved.description.as_deref(), Some("from a room"));
-        assert_eq!(saved.leader_may_change, ["room.chairs"]);
+        assert!(!text.contains("leader_may_change"), "{text}");
         assert_eq!(
             saved.room_value("room.chairs"),
             Some(&toml::Value::Integer(5))
@@ -1175,7 +1150,7 @@ rust = "cargo check"
         );
         // The room matches the saved profile.
         let difference = compare(dir.path(), &saved, no_accounts)?;
-        assert!(difference.custom.is_empty() && difference.leader.is_empty());
+        assert!(difference.custom.is_empty());
         // A profile is never replaced.
         let again = crate::profile::save_as_in(
             profiles.path(),

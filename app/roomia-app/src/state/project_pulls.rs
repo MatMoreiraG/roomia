@@ -12,6 +12,12 @@ use roomia_core::{
     project_git::{DEFAULT_MAX_DIFF_BYTES, DiffText},
 };
 
+use super::{
+    project_issues::{BoundTarget, RemoteSession, ResolveOutcome, ResolveToken},
+    project_remote::RemoteResult,
+    project_repo::ProjectRepoState,
+};
+
 /// Default number of pull requests revealed per page in the list.
 pub const DEFAULT_PAGE_SIZE: usize = 30;
 
@@ -358,6 +364,7 @@ pub enum DiffState {
 
 /// Pure state of the PRs sub-tab.
 pub struct ProjectPullsState {
+    remote: RemoteSession,
     filter: PullFilterState,
     page_size: usize,
     visible_count: usize,
@@ -383,6 +390,7 @@ impl Default for ProjectPullsState {
 impl ProjectPullsState {
     pub fn new(page_size: usize) -> Self {
         Self {
+            remote: RemoteSession::new(),
             filter: PullFilterState::default(),
             page_size: page_size.max(1),
             visible_count: 0,
@@ -400,8 +408,24 @@ impl ProjectPullsState {
         }
     }
 
-    /// Drops all loaded data and bumps every generation so in-flight replies are ignored.
+    /// Synchronizes with `repo`'s current repository identity and tracking remote.
+    /// Returns `true` when the binding changed, clearing all loaded PR state.
+    pub fn sync_repo(&mut self, repo: &ProjectRepoState) -> bool {
+        if !self.remote.sync(repo) {
+            return false;
+        }
+        self.reset_data();
+        true
+    }
+
+    /// Drops all loaded data and remote binding and bumps every generation so in-flight replies
+    /// are ignored.
     pub fn reset(&mut self) {
+        self.remote.reset();
+        self.reset_data();
+    }
+
+    fn reset_data(&mut self) {
         self.list_gen = self.list_gen.wrapping_add(1);
         self.detail_gen = self.detail_gen.wrapping_add(1);
         self.diff_gen = self.diff_gen.wrapping_add(1);
@@ -413,6 +437,145 @@ impl ProjectPullsState {
         self.detail = DetailState::Idle;
         self.selected_file = None;
         self.diff = DiffState::Idle;
+    }
+
+    /// Cancels in-flight remote, list, detail, and diff loads (e.g. when hiding the sub-tab)
+    /// without discarding already loaded data, so returning never stalls in `Loading`.
+    pub fn cancel_in_flight(&mut self) {
+        self.remote.cancel_resolve();
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.diff_gen = self.diff_gen.wrapping_add(1);
+        if matches!(self.list_status, ListStatus::Loading) {
+            self.list_status = if self.pulls.is_empty() {
+                ListStatus::Idle
+            } else {
+                ListStatus::Ready
+            };
+        }
+        if matches!(self.detail, DetailState::Loading { .. }) {
+            self.detail = DetailState::Idle;
+        }
+        if matches!(self.diff, DiffState::Loading { .. }) {
+            self.diff = DiffState::Idle;
+        }
+    }
+
+    /// Clears PR data and invalidates the resolved repository after detecting a remote change.
+    pub fn invalidate_for_remote_change(&mut self, error: String) {
+        self.remote.invalidate_repository(Some(error));
+        self.reset_data();
+    }
+
+    pub fn has_binding(&self) -> bool {
+        self.remote.has_binding()
+    }
+
+    pub fn repository(&self) -> Option<&str> {
+        self.remote.repository()
+    }
+
+    pub fn remote_error(&self) -> Option<&str> {
+        self.remote.remote_error()
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn set_remote_error(&mut self, error: Option<String>) {
+        self.remote.set_remote_error(error);
+    }
+
+    pub fn current_target(&self, repo: &ProjectRepoState) -> Option<BoundTarget> {
+        self.remote.current_target(repo)
+    }
+
+    pub fn is_current_target(&self, repo: &ProjectRepoState, target: &BoundTarget) -> bool {
+        self.remote.is_current_target(repo, target)
+    }
+
+    pub fn accept_result<T>(
+        &self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        result: RemoteResult<T>,
+    ) -> Option<Result<T, String>> {
+        self.remote.accept_result(repo, target, result)
+    }
+
+    pub fn begin_resolve(&mut self, repo: &ProjectRepoState) -> Option<ResolveToken> {
+        self.sync_repo(repo);
+        self.remote.begin_resolve(repo)
+    }
+
+    pub fn apply_resolve(
+        &mut self,
+        repo: &ProjectRepoState,
+        token: &ResolveToken,
+        resolved: Result<Option<String>, String>,
+        no_github_message: &str,
+    ) -> ResolveOutcome {
+        let outcome = self
+            .remote
+            .apply_resolve(repo, token, resolved, no_github_message);
+        if matches!(
+            outcome,
+            ResolveOutcome::Changed(_) | ResolveOutcome::Unavailable(_)
+        ) {
+            self.reset_data();
+        }
+        outcome
+    }
+
+    /// Applies a repository-bound list reply only when both `generation` and `target` are current.
+    pub fn apply_bound_list(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        generation: u64,
+        result: RemoteResult<Vec<github::Pull>>,
+    ) -> bool {
+        if generation != self.list_gen {
+            return false;
+        }
+        let Some(result) = self.remote.accept_result(repo, target, result) else {
+            return false;
+        };
+        self.apply_list(generation, result)
+    }
+
+    /// Applies a repository-bound detail reply only when `generation`, `number`, and `target` match.
+    pub fn apply_bound_detail(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        generation: u64,
+        number: u64,
+        result: RemoteResult<github::PullDetail>,
+    ) -> bool {
+        if generation != self.detail_gen || self.selected != Some(number) {
+            return false;
+        }
+        let Some(result) = self.remote.accept_result(repo, target, result) else {
+            return false;
+        };
+        self.apply_detail(generation, number, result)
+    }
+
+    /// Applies a repository-bound diff reply only when `generation`, `number`, and `target` match.
+    pub fn apply_bound_diff(
+        &mut self,
+        repo: &ProjectRepoState,
+        target: &BoundTarget,
+        generation: u64,
+        number: u64,
+        result: RemoteResult<String>,
+    ) -> bool {
+        if generation != self.diff_gen || self.selected != Some(number) {
+            return false;
+        }
+        let Some(result) = self.remote.accept_result(repo, target, result) else {
+            return false;
+        };
+        self.apply_diff(generation, number, result)
     }
 
     pub fn filter(&self) -> PullFilterState {
@@ -1202,5 +1365,193 @@ mod tests {
         let in_b = extract_file_diff(full, "b/bar.rs", 4096);
         assert!(in_b.text.contains("+in_b2"));
         assert!(!in_b.text.contains("+in_a2"));
+    }
+
+    fn refresh_repo(repo: &mut ProjectRepoState, root: &str, upstream: Option<&str>) {
+        let req = repo.begin_refresh().unwrap();
+        repo.apply_result(
+            &req,
+            Ok(roomia_core::project_git::RepoState {
+                root: root.into(),
+                head: roomia_core::project_git::HeadState::Branch {
+                    name: "main".into(),
+                },
+                head_oid: None,
+                upstream: upstream.map(|name| roomia_core::project_git::Upstream {
+                    name: name.to_owned(),
+                    ahead: 0,
+                    behind: 0,
+                    gone: false,
+                }),
+                empty: false,
+            }),
+        );
+    }
+
+    fn ready_repo(workspace: &str, root: &str, upstream: Option<&str>) -> ProjectRepoState {
+        let mut repo = ProjectRepoState::new();
+        repo.set_workspace(Some(workspace.into()));
+        refresh_repo(&mut repo, root, upstream);
+        repo
+    }
+
+    #[test]
+    fn bound_pulls_drop_stale_responses_across_room_and_remote_changes() {
+        let mut repo = ready_repo("/room-a", "/room-a", Some("origin/main"));
+        let mut state = ProjectPullsState::new(10);
+
+        let token = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_fork) = state.apply_resolve(
+            &repo,
+            &token,
+            Ok(Some("me/fork".to_owned())),
+            "no github remote",
+        ) else {
+            panic!("expected Changed");
+        };
+
+        let list_gen = state.begin_list_load();
+        let list_res = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_pull(
+                    12,
+                    "Fork PR",
+                    "OPEN",
+                    false,
+                    "2026-03-01T00:00:00Z",
+                )])
+            });
+        assert!(state.apply_bound_list(&repo, &target_fork, list_gen, list_res));
+        let (num, detail_gen) = state.ensure_detail_load().unwrap();
+        assert_eq!(num, 12);
+        let diff_gen = state.begin_diff_load(12);
+
+        // Prepare in-flight responses for me/fork before switching rooms and upstream remotes.
+        let stale_list = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_pull(
+                    99,
+                    "Stale PR",
+                    "OPEN",
+                    false,
+                    "2026-03-02T00:00:00Z",
+                )])
+            });
+        let stale_detail = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| Ok(raw_detail(12, &[("a.rs", 1, 0)], vec![])));
+        let stale_diff = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| Ok("diff --git a/a.rs b/a.rs\n+old\n".to_owned()));
+        let stale_write = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| Ok(()));
+
+        // Switch upstream remote from origin/main to team/main -> clears state and rejects stale replies.
+        refresh_repo(&mut repo, "/room-a", Some("team/main"));
+        assert!(state.sync_repo(&repo));
+        assert_eq!(state.total_count(), 0);
+        assert_eq!(state.selected_number(), None);
+        assert_eq!(state.repository(), None);
+        assert!(!state.apply_bound_list(&repo, &target_fork, list_gen, stale_list));
+        assert!(!state.apply_bound_detail(&repo, &target_fork, detail_gen, 12, stale_detail));
+        assert!(!state.apply_bound_diff(&repo, &target_fork, diff_gen, 12, stale_diff));
+        assert_eq!(state.accept_result(&repo, &target_fork, stale_write), None);
+
+        // Switching rooms and returning to /room-a still rejects an earlier target.
+        let token_team = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_team) = state.apply_resolve(
+            &repo,
+            &token_team,
+            Ok(Some("org/project".to_owned())),
+            "no github remote",
+        ) else {
+            panic!("expected Changed");
+        };
+        let late_room_a = super::super::project_remote::RemoteRequest::new(&repo, "org/project")
+            .unwrap()
+            .run(|_| Ok(()));
+        repo.set_workspace(Some("/room-b".into()));
+        refresh_repo(&mut repo, "/room-b", Some("team/main"));
+        assert!(state.sync_repo(&repo));
+        repo.set_workspace(Some("/room-a".into()));
+        refresh_repo(&mut repo, "/room-a", Some("team/main"));
+        assert!(state.sync_repo(&repo));
+        assert_eq!(state.accept_result(&repo, &target_team, late_room_a), None);
+    }
+
+    #[test]
+    fn remote_url_change_and_removal_clear_pulls_and_reject_old_target() {
+        let repo = ready_repo("/work", "/work", Some("origin/main"));
+        let mut state = ProjectPullsState::new(10);
+
+        let token1 = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_old) = state.apply_resolve(
+            &repo,
+            &token1,
+            Ok(Some("me/fork".to_owned())),
+            "no github remote",
+        ) else {
+            panic!("expected Changed");
+        };
+        let list_gen = state.begin_list_load();
+        let list_old = super::super::project_remote::RemoteRequest::new(&repo, "me/fork")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_pull(
+                    7,
+                    "Old PR",
+                    "OPEN",
+                    false,
+                    "2026-03-01T00:00:00Z",
+                )])
+            });
+        assert!(state.apply_bound_list(&repo, &target_old, list_gen, list_old));
+        assert_eq!(state.selected_number(), Some(7));
+
+        // Remote URL changes on disk to org/new -> old PRs cleared immediately.
+        let token2 = state.begin_resolve(&repo).unwrap();
+        let ResolveOutcome::Changed(target_new) = state.apply_resolve(
+            &repo,
+            &token2,
+            Ok(Some("org/new".to_owned())),
+            "no github remote",
+        ) else {
+            panic!("expected Changed on remote URL change");
+        };
+        assert_eq!(state.repository(), Some("org/new"));
+        assert_eq!(state.total_count(), 0);
+        assert_eq!(state.selected_number(), None);
+        assert!(!state.is_current_target(&repo, &target_old));
+        assert!(state.is_current_target(&repo, &target_new));
+
+        // Cancelling in-flight loads resets Loading states so reopening reloads cleanly.
+        let pending_list = state.begin_list_load();
+        let late_new = super::super::project_remote::RemoteRequest::new(&repo, "org/new")
+            .unwrap()
+            .run(|_| {
+                Ok(vec![raw_pull(
+                    3,
+                    "New PR",
+                    "OPEN",
+                    false,
+                    "2026-03-02T00:00:00Z",
+                )])
+            });
+        state.cancel_in_flight();
+        assert_eq!(state.list_status(), &ListStatus::Idle);
+        assert!(!state.apply_bound_list(&repo, &target_new, pending_list, late_new));
+
+        // Removing the GitHub remote clears data and sets remote_error.
+        let token3 = state.begin_resolve(&repo).unwrap();
+        assert_eq!(
+            state.apply_resolve(&repo, &token3, Ok(None), "no github remote"),
+            ResolveOutcome::Unavailable("no github remote".to_owned())
+        );
+        assert_eq!(state.repository(), None);
+        assert_eq!(state.remote_error(), Some("no github remote"));
+        assert_eq!(state.current_target(&repo), None);
     }
 }

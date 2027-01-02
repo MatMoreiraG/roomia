@@ -123,7 +123,8 @@ impl<'a> Event<'a> {
     }
 }
 
-pub(crate) fn directory() -> Result<PathBuf> {
+/// Directory containing the room records and their identity bindings.
+pub fn directory() -> Result<PathBuf> {
     Ok(state::base_path()?.join("rooms"))
 }
 

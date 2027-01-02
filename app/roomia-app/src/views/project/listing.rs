@@ -60,11 +60,12 @@ impl ProjectView {
         let s = &theme.sizes;
         let c = &theme.colors;
         let now = Utc::now();
-        let open = self
+        let file = self.listing.file().map(OpenFile::path);
+        let keys_in_file = file.is_some() && self.listing.keys_in_file();
+        let cursor_on_dir = self
             .listing
-            .file()
-            .filter(|_| self.listing.keys_in_file())
-            .map(OpenFile::path);
+            .selected_child()
+            .is_some_and(|child| child.is_dir);
         range
             .filter_map(|ix| self.listing.rows().get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
@@ -78,11 +79,13 @@ impl ProjectView {
                 } else {
                     read.index.change(&child.path).is_some()
                 };
-                // With the keys in an open file its row is highlighted; otherwise the tree's.
-                let highlighted = match open {
-                    Some(open) => child.path == open,
-                    None => ix == self.listing.selected(),
-                };
+                let mark = row_mark(
+                    child.is_dir,
+                    ix == self.listing.selected(),
+                    file == Some(child.path.as_str()),
+                    keys_in_file,
+                    cursor_on_dir,
+                );
                 let depth = row.depth;
                 let name_width = if depth > 0 {
                     99.
@@ -102,20 +105,20 @@ impl ProjectView {
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .h(px(if child.is_dir {
-                            s.project_row_height - s.tiny
-                        } else {
-                            s.project_row_height
-                        }))
+                        .h(px(s.project_row_height))
                         .px(px(10.))
                         .gap(px(9.))
                         .rounded(px(radius))
                         .text_size(px(s.project_list_text))
                         .text_color(hsla(c.text))
-                        .when(highlighted, |el| {
+                        .when(mark == RowMark::Selected, |el| {
                             el.bg(hsla(c.blue.alpha(0.18))).shadow(vec![
                                 gpui::BoxShadow::new(px(s.marker), px(0.), hsla(c.blue)).inset(),
                             ])
+                        })
+                        .when(mark == RowMark::Focused, |el| {
+                            el.bg(hsla(c.quiet))
+                                .shadow(vec![crate::views::widgets::focus_ring(theme)])
                         })
                         .when(child.is_dir, |el| {
                             el.child(disclosure(row.open, hsla(c.blue)))
@@ -139,7 +142,7 @@ impl ProjectView {
                             el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
                         })
                         .when_some(last, |el, last| {
-                            let mark = if let Some(agent) = &last.agent {
+                            let author_mark = if let Some(agent) = &last.agent {
                                 let program = blame::program(agent);
                                 agent_icon(
                                     icon_style::icon(theme, agent, &program),
@@ -187,7 +190,7 @@ impl ProjectView {
                                     .w(px(18.))
                                     .flex()
                                     .justify_center()
-                                    .child(mark),
+                                    .child(author_mark),
                             )
                             .tooltip(wrapped_tip(
                                 row_tooltip(last, now).into(),
@@ -208,12 +211,12 @@ impl ProjectView {
                             })
                         });
                 // Each ancestor contributes its margin, guide and padding outside the selection.
-                // The slot is taller than a file's row by the gap between rows; a folder's row
-                // is shorter, leaving its top margin in the same slot.
+                // The row sits at the bottom of its slot, under the space above it; the guides
+                // run through both.
                 div()
                     .flex()
                     .w_full()
-                    .h(px(self.list_row_height()))
+                    .h(px(self.row_height(depth > 0, child.is_dir)))
                     .overflow_hidden()
                     .children((0..depth).map(|_| {
                         div()
@@ -355,6 +358,40 @@ impl ProjectView {
     }
 }
 
+/// How a tree row is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowMark {
+    None,
+    /// The file being read or previewed: blue fill and edge.
+    Selected,
+    /// The tree's keys are on a folder: a focus ring, which selects no file.
+    Focused,
+}
+
+/// `at_cursor` is the tree's own selection. With the keys in an open file the tree's cursor
+/// is not shown. While it is on a folder, the open file stays selected.
+fn row_mark(
+    is_dir: bool,
+    at_cursor: bool,
+    open_file: bool,
+    keys_in_file: bool,
+    cursor_on_dir: bool,
+) -> RowMark {
+    if is_dir {
+        if at_cursor && !keys_in_file {
+            RowMark::Focused
+        } else {
+            RowMark::None
+        }
+    } else if (keys_in_file && open_file)
+        || (!keys_in_file && (at_cursor || (cursor_on_dir && open_file)))
+    {
+        RowMark::Selected
+    } else {
+        RowMark::None
+    }
+}
+
 fn row_tooltip(last: &LastCommit, now: DateTime<Utc>) -> String {
     let who = last
         .agent
@@ -391,6 +428,24 @@ mod tests {
             agent: agent.map(str::to_owned),
             time: DateTime::from_timestamp(1_000, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn row_mark_tells_a_focused_folder_from_a_selected_file() {
+        // Tree keys: the cursor marks a file as selected and a folder as focused.
+        assert_eq!(
+            row_mark(false, true, false, false, false),
+            RowMark::Selected
+        );
+        assert_eq!(row_mark(true, true, false, false, true), RowMark::Focused);
+        // With the cursor on a folder the open file stays selected.
+        assert_eq!(row_mark(false, false, true, false, true), RowMark::Selected);
+        // Keys in the file: only the open file is marked.
+        assert_eq!(row_mark(false, false, true, true, false), RowMark::Selected);
+        assert_eq!(row_mark(false, true, false, true, false), RowMark::None);
+        assert_eq!(row_mark(true, true, false, true, true), RowMark::None);
+        // While another file loads, only the cursor's file is marked.
+        assert_eq!(row_mark(false, false, true, false, false), RowMark::None);
     }
 
     #[test]

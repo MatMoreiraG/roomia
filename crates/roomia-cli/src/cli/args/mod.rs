@@ -126,8 +126,7 @@ pub(crate) enum Action {
         #[command(subcommand)]
         action: RoomSettingAction,
     },
-    /// List, show, compare and switch room profiles; change a setting the profile lets the
-    /// leader change.
+    /// List, show, compare and switch room profiles.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
@@ -196,7 +195,7 @@ pub(crate) enum Action {
         #[arg(long)]
         yes: bool,
     },
-    /// Trust a workspace or list trusted workspaces.
+    /// Trust a workspace (only from your own terminal) or list trusted workspaces.
     Trust {
         /// Workspace to trust; defaults to the room workspace or the current folder.
         #[arg(conflicts_with = "list")]
@@ -248,6 +247,7 @@ pub(crate) enum Action {
         brief: BriefArgs,
         /// Model to use. Without it nothing starts and the call prints the models to choose from;
         /// --continue with a job and --from-saved take that job's model.
+        /// The menu refreshes stale quota readings (Claude uses a small paid Haiku call).
         #[arg(long)]
         model: Option<String>,
         /// Kind of task the menu of models is for: build, analyze, document or plan.
@@ -257,12 +257,13 @@ pub(crate) enum Action {
         /// or 3 (four hours).
         #[arg(long, value_name = "1|2|3", value_parser = parse_level)]
         level: Option<roomia_core::scores::Level>,
+        /// Minimum score out of 10 for the category. Unrated models remain eligible.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=10))]
+        score: Option<u8>,
         /// Page of the menu to print.
         #[arg(long, value_name = "N", conflicts_with = "model")]
         menu_page: Option<usize>,
-        /// One or two lines explaining why this model and effort are needed. Required when the
-        /// call names a model or an effort (a preset's effort included) not marked direct for the
-        /// account; refused without it. Kept with the job.
+        /// Optional explanation for the user. An ask mark still needs approval.
         #[arg(long)]
         model_reason: Option<String>,
         /// One or two lines explaining why a role above the agent's highest role is needed.
@@ -379,14 +380,18 @@ pub(crate) enum Action {
         #[command(subcommand)]
         action: Option<EstimatesAction>,
     },
-    /// Show recorded model usage in this room.
+    /// Show recorded model usage in this room, or in all rooms.
     Cost {
         /// Only include entries from this long ago, such as 24h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         since: Option<Duration>,
-        /// Group the table by job or by agent.
-        #[arg(long, value_enum, default_value = "job")]
-        by: cost::By,
+        /// Group the table by job (default) or agent; with --all-rooms, by room (default) or
+        /// account.
+        #[arg(long, value_enum)]
+        by: Option<cost::CostBy>,
+        /// Total every registered room's jobs and ended leader sessions, 24h and all time.
+        #[arg(long, conflicts_with = "since")]
+        all_rooms: bool,
     },
     /// Show which agent routing would pick for a task.
     Route {
@@ -513,6 +518,12 @@ pub(crate) enum Action {
         /// Print a job as JSON, as when the output is not a terminal.
         #[arg(long)]
         json: bool,
+        /// With `log`: keep printing until the job ends.
+        #[arg(long, conflicts_with_all = ["all", "recover"])]
+        follow: bool,
+        /// With `log`: print the log file as it is, not as a conversation.
+        #[arg(long, conflicts_with_all = ["all", "recover"])]
+        raw: bool,
     },
     /// Run a job in this process (internal).
     #[command(hide = true)]

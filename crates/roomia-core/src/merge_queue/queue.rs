@@ -1,4 +1,5 @@
 use super::*;
+use crate::room_identity::{Binding, read_marker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,30 +44,80 @@ impl EntryRoom {
     }
 
     pub(super) fn path(&self, entry: &Path) -> Result<PathBuf> {
-        let id = match self {
-            Self::Id(id) => id.clone(),
-            Self::Legacy(path) => {
-                // Older entries carry the original room digest in the filename. Prefer its
-                // reserved owner even if the path now belongs to another room.
-                let owner = entry
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.split('-').nth(1))
-                    .filter(|key| {
-                        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .map(|key| registry::key_owner(&registry::directory()?, key))
-                    .transpose()?
-                    .flatten();
-                let Some(owner) = owner else {
-                    ensure!(path.is_absolute(), "invalid legacy merge queue room path");
-                    return Ok(path.clone());
-                };
-                RoomId::parse(&owner).context("invalid merge queue room owner")?
+        let id = match (self.legacy_owner(entry)?, self) {
+            (Some(owner), _) => owner,
+            (None, Self::Id(id)) => id.clone(),
+            (None, Self::Legacy(path)) => {
+                ensure!(path.is_absolute(), "invalid legacy merge queue room path");
+                return Ok(path.clone());
             }
         };
         Ok(room_locator::locate(&id, room_locator::Candidates::default())?.room)
     }
+
+    /// The registered room of an entry that names its room by path, if there is one.
+    fn legacy_owner(&self, entry: &Path) -> Result<Option<RoomId>> {
+        if matches!(self, Self::Id(_)) {
+            return Ok(None);
+        }
+        // Older entries carry the original room digest in the filename. Prefer its reserved
+        // owner even if the path now belongs to another room.
+        entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split('-').nth(1))
+            .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(|key| registry::key_owner(&registry::directory()?, key))
+            .transpose()?
+            .flatten()
+            .map(|owner| RoomId::parse(&owner).context("invalid merge queue room owner"))
+            .transpose()
+    }
+
+    /// Whether the room is known to be gone: nothing is registered under its identity, or the
+    /// place it was last seen at no longer holds it and [`EntryRoom::path`] finds it nowhere
+    /// else. False while that is not certain, as after an I/O error or during a rename.
+    pub(super) fn is_gone(&self, entry: &Path) -> bool {
+        if let Ok(location) = self.path(entry) {
+            return no_room_at(&location);
+        }
+        let id = match (self.legacy_owner(entry), self) {
+            (Ok(Some(owner)), _) => owner,
+            (Ok(None), Self::Id(id)) => id.clone(),
+            (Ok(None), Self::Legacy(path)) => return no_room_at(path),
+            (Err(_), _) => return false,
+        };
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
+        if room_locator::check_pending(&id).is_err() {
+            return false;
+        }
+        let Ok(directory) = registry::identity_directory() else {
+            return false;
+        };
+        match Binding::read(&directory, &id) {
+            Ok(Some(binding)) => match read_marker(&binding.room) {
+                Ok(Some(found)) => found != id,
+                Ok(None) => no_room_at(&binding.room),
+                Err(_) => false,
+            },
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+/// Whether the folder `location` is certainly no room. An error that does not say so is no answer.
+pub(super) fn no_room_at(location: &Path) -> bool {
+    fs::symlink_metadata(location.join("sessions.json")).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,10 +160,15 @@ pub(super) struct Entry {
     /// The failed batch the job was taken out of, because the failure pointed to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blamed: Option<Blamed>,
+    /// A failed batch must be followed by a verified gate before this job can move the branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) must_test: bool,
+    /// The tests that failed in the batch, which its next gate runs first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) probe: Option<test_runner::Probe>,
 }
 
-/// Why a job was taken out of a failed batch. Its own test run, after the other jobs', decides
-/// whether it failed.
+/// Why a job was taken out of a failed batch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Blamed {
     /// The other jobs of the batch.
@@ -160,6 +216,10 @@ impl Entry {
     }
 
     pub(super) fn holder_alive(&self, room: &Path) -> bool {
+        // An owner that gave up the entry may still hold the job's runner lock.
+        if self.pid == 0 {
+            return false;
+        }
         let birth = jobs::birth_here(self.birth, self.boot);
         valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, birth)
     }
@@ -207,11 +267,16 @@ impl Queue {
     /// The queue of the room's workspace, next to the workspace lock (same state directory
     /// and key as `Workspace::lock`).
     pub(super) fn open(room: &Room) -> Result<Self> {
-        let directory = state::directory("workspaces")?;
-        state::external(&directory, room)?;
-        let queue = Self::at(room, &directory)?;
+        let queue = Self::locate(room)?;
         fs::create_dir_all(&queue.dir)?;
         Ok(queue)
+    }
+
+    /// Locate the queue before a job is ready to take an entry, without creating it.
+    pub(super) fn locate(room: &Room) -> Result<Self> {
+        let directory = state::directory("workspaces")?;
+        state::external(&directory, room)?;
+        Self::at(room, &directory)
     }
 
     pub(super) fn at(room: &Room, directory: &Path) -> Result<Self> {
@@ -265,6 +330,7 @@ impl Queue {
     }
 
     pub(super) fn append(&self, room: &Room, entry: &Entry) -> Result<PathBuf> {
+        fs::create_dir_all(&self.dir)?;
         let _lock = self.lock()?;
         self.verify_room(room)?;
         let room_key = registry::storage_key(&registry::directory()?, room)?;
@@ -510,11 +576,14 @@ pub(crate) fn prepare_rename<'a>(
 pub(super) struct EntryGuard<'a> {
     pub(super) queue: &'a Queue,
     pub(super) path: PathBuf,
+    pub(super) keep: bool,
 }
 
 impl Drop for EntryGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.remove(&self.path);
+        if !self.keep {
+            let _ = self.queue.remove(&self.path);
+        }
     }
 }
 

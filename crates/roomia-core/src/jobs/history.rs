@@ -300,6 +300,18 @@ impl Jobs {
         })
     }
 
+    /// Pin the same job for the session lookup and the guest restrictions. If the exact
+    /// record exists but cannot be read, do not interpret its ID as another job's prefix.
+    pub(crate) fn inherit_guest_restrictions(&self, config: &mut Config) -> Result<()> {
+        if let Continue::Job(id) = &mut config.sessions.continuation {
+            if !self.path(id, "json")?.try_exists()? {
+                *id = self.resolve_id(id)?;
+            }
+            config.meeting_guest |= self.read(id)?.meeting_guest;
+        }
+        Ok(())
+    }
+
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
         let job = self.read(id)?;
         Ok((
@@ -308,12 +320,25 @@ impl Jobs {
                 role: job.role,
                 model: job.model,
                 effort: job.effort,
+                // The checkout's starting point does not lift the job's guest restrictions.
+                meeting_guest: job.meeting_guest,
                 // The session is in the folder the job ran with, also when the worker login was
                 // signed in since.
                 worker: Some(job.worker.unwrap_or_default()),
                 ..Config::default()
             },
         ))
+    }
+
+    /// Whether job `id` ran above its agent's highest role with an approval or a written reason
+    /// given for the role, model and account of `config`.
+    pub(crate) fn role_approval_covers(
+        &self,
+        id: &str,
+        adapter: &str,
+        config: &Config,
+    ) -> Result<bool> {
+        Ok(self.read(id)?.role_approval == Some(RoleApproval::of(adapter, config)))
     }
 
     /// The worker login folder the CLI saved `session` in, from the newest job that ran it.
@@ -441,6 +466,12 @@ impl Jobs {
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
         atomic_write_private(&self.path(id, "md")?, text.as_bytes())?;
+        // Best effort: what the agent used, for the memory its next job reserves.
+        let mut peak_mb = None;
+        update_cli(|cli| peak_mb = cli.peak_mb.take());
+        if let (Some(peak_mb), Some(room), Ok(job)) = (peak_mb, self.0.parent(), self.read(id)) {
+            let _ = crate::admission_costs::record_agent(room, &job.agent, peak_mb);
+        }
         let _lock = self.lock()?;
         if let Ok(mut job) = self.read(id)
             && job.stages.record_agent_finished(Utc::now())
@@ -644,10 +675,14 @@ impl Jobs {
         }
         job.agent = agent.into();
         job.phase = None;
+        job.meeting_guest |= config.meeting_guest;
         job.account = Some(account.to_owned());
         job.config_dir = config_dir;
         job.role = config.role.clone().map(crate::roles::canonical_owned);
         job.model = model;
+        if config.role_approved {
+            job.role_approval = Some(RoleApproval::of(adapter, config));
+        }
         job.effort = config.effort;
         job.worker = used_worker(config);
         job.estimate = config.estimate;
@@ -877,7 +912,17 @@ impl Jobs {
             Status::Queued | Status::Running | Status::Waiting | Status::Handoff => {
                 ParentState::Open("its agent is changing it")
             }
-            Status::Blocked if job.dismissed.is_none() => ParentState::Open("it is blocked"),
+            Status::Blocked if job.dismissed.is_none() => {
+                if job
+                    .merge
+                    .as_ref()
+                    .is_some_and(|merge| merge["state"] == "parked")
+                {
+                    ended(roomia_i18n::t("merge.parent_parked", "it was parked"))
+                } else {
+                    ParentState::Open("it is blocked")
+                }
+            }
             _ if job.error.as_deref() == Some(CANCELLED_ERROR) => ended("it was cancelled"),
             _ if job.dismissed.is_some() => ended("the leader dismissed it"),
             _ => ended("it ended without landing"),
@@ -924,6 +969,29 @@ impl Jobs {
 mod tests {
     use super::*;
     use crate::thread::{Author, DeliveryState, NewTurn, OperationId};
+
+    #[test]
+    fn only_parked_merges_end_an_undismissed_blocked_parent_wait() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "h0001", 1)?;
+        let parent = Parent {
+            job: "h0001".into(),
+            base: "base".into(),
+            commit: "head".into(),
+        };
+        assert!(matches!(jobs.parent_state(&parent), ParentState::Open(_)));
+        let mut job = jobs.read(&parent.job)?;
+        job.merge = Some(json!({"state":"parked"}));
+        jobs.save(&job)?;
+        assert!(matches!(
+            jobs.parent_state(&parent),
+            ParentState::Ended { landed: None, .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn session_thread_includes_later_jobs_and_only_their_threads() -> Result<()> {
@@ -1107,6 +1175,29 @@ mod tests {
         assert!(record.get("shell_deviations").is_none(), "{record}");
         assert!(jobs.view(&job, 0)?.get("shell_deviations").is_none());
         assert!(job.warnings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_continued_guest_session_keeps_the_new_job_in_guest_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(&jobs.0)?;
+        let guest = Config {
+            meeting_guest: true,
+            ..Config::default()
+        };
+        jobs.save(&Job::running("guest".into(), "codex", &guest, "edit", 1))?;
+        seated(&jobs, "next", 1)?;
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Job("gue".into());
+        jobs.inherit_guest_restrictions(&mut config)?;
+        assert_eq!(config.sessions.continuation, Continue::Job("guest".into()));
+        assert!(config.meeting_guest);
+        jobs.attempt_with("next", "codex", &config, &BTreeMap::new())?;
+        assert!(jobs.read("next")?.meeting_guest);
+        fs::write(jobs.path("guest", "json")?, "{")?;
+        assert!(jobs.inherit_guest_restrictions(&mut config).is_err());
         Ok(())
     }
 

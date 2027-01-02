@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use clap::ValueEnum;
 use roomia_core::{
@@ -14,12 +14,109 @@ use roomia_core::{
     leader_usage::{self, Entry},
     names::Names,
     room::{CostEntry, Room},
+    usage::{self, Owners, Report, Spans, Tally},
 };
 
+/// How one room's table is grouped.
 #[derive(Clone, Copy, ValueEnum)]
 pub enum By {
     Job,
     Agent,
+}
+
+/// `--by` as typed: `job` and `agent` for one room, `room` and `account` with `--all-rooms`.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CostBy {
+    Job,
+    Agent,
+    Room,
+    Account,
+}
+
+/// How the all-rooms table is grouped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupBy {
+    Room,
+    Account,
+}
+
+impl CostBy {
+    pub fn in_room(by: Option<Self>) -> Result<By> {
+        match by {
+            None | Some(Self::Job) => Ok(By::Job),
+            Some(Self::Agent) => Ok(By::Agent),
+            Some(Self::Room | Self::Account) => {
+                bail!("--by room and --by account need --all-rooms")
+            }
+        }
+    }
+
+    pub fn across_rooms(by: Option<Self>) -> Result<GroupBy> {
+        match by {
+            None | Some(Self::Room) => Ok(GroupBy::Room),
+            Some(Self::Account) => Ok(GroupBy::Account),
+            Some(Self::Job | Self::Agent) => bail!("--all-rooms groups --by room or account"),
+        }
+    }
+}
+
+/// The tokens of `rooms` (name and folder), jobs and ended leader sessions together, over the
+/// last 24 hours and all time.
+pub fn all_rooms_table(rooms: &[(String, PathBuf)], by: GroupBy) -> String {
+    let report = usage::read(rooms, Utc::now(), &Owners::load());
+    report_table(&report, by)
+}
+
+fn report_table(report: &Report, by: GroupBy) -> String {
+    let (label, rows): (_, Vec<(String, Spans)>) = match by {
+        GroupBy::Room => (
+            "Room",
+            report
+                .rooms
+                .iter()
+                .map(|room| (room.name.clone(), room.usage.total()))
+                .collect(),
+        ),
+        GroupBy::Account => (
+            "Account",
+            report
+                .accounts
+                .iter()
+                .map(|row| {
+                    let name = match &row.account {
+                        Some(account) if *account == row.agent => account.clone(),
+                        Some(account) => format!("{account} ({})", row.agent),
+                        None => format!("Unknown account ({})", row.agent),
+                    };
+                    (name, row.usage.total())
+                })
+                .collect(),
+        ),
+    };
+    let width = rows
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(18);
+    let text = |tally: Tally| {
+        tally.render("Unknown", "None recorded", |tokens| {
+            format!("{tokens} + unknown")
+        })
+    };
+    let line = |name: &str, day: &str, all: &str| format!("{name:<width$} {day:>16} {all:>16}\n");
+    let mut output = line(label, "24h", "All time");
+    let total = ("TOTAL".to_owned(), report.total.total());
+    for (name, spans) in rows.iter().chain([&total]) {
+        output.push_str(&line(name, &text(spans.day), &text(spans.all)));
+    }
+    if report.unread_rooms > 0 {
+        output.push_str(&format!(
+            "\nRooms not read in full: {}. Their tokens may be missing above.\n",
+            report.unread_rooms
+        ));
+    }
+    output
 }
 
 #[derive(Default)]
@@ -376,6 +473,78 @@ mod tests {
             },
             updated_at: DateTime::parse_from_rfc3339(at).unwrap().timestamp(),
         }
+    }
+
+    #[test]
+    fn all_rooms_table_groups_by_room_or_account_and_keeps_unknown() {
+        let recorded = Tally {
+            tokens: 1_500,
+            recorded: true,
+            unknown: false,
+        };
+        let lost = Tally {
+            unknown: true,
+            ..Tally::default()
+        };
+        let spans = |day, all| usage::Split {
+            leader: Spans::default(),
+            jobs: Spans {
+                day,
+                week: day,
+                all,
+            },
+        };
+        let report = Report {
+            total: spans(
+                lost,
+                Tally {
+                    unknown: true,
+                    ..recorded
+                },
+            ),
+            rooms: vec![usage::RoomFigures {
+                name: "project".into(),
+                path: PathBuf::new(),
+                usage: spans(lost, recorded),
+            }],
+            accounts: vec![usage::AccountFigures {
+                account: None,
+                agent: "codex".into(),
+                usage: spans(Tally::default(), recorded),
+            }],
+            unread_rooms: 1,
+        };
+
+        let rooms = report_table(&report, GroupBy::Room);
+        let row = |table: &str, start: &str| {
+            table
+                .lines()
+                .find(|line| line.starts_with(start))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(
+            row(&rooms, "project").as_deref(),
+            Some("project Unknown 1.5K")
+        );
+        assert_eq!(
+            row(&rooms, "TOTAL").as_deref(),
+            Some("TOTAL Unknown 1.5K + unknown")
+        );
+        assert!(rooms.contains("Rooms not read in full: 1."));
+
+        let accounts = report_table(&report, GroupBy::Account);
+        assert_eq!(
+            row(&accounts, "Unknown account").as_deref(),
+            Some("Unknown account (codex) None recorded 1.5K")
+        );
+    }
+
+    #[test]
+    fn by_is_checked_against_the_scope() {
+        assert!(matches!(CostBy::in_room(None), Ok(By::Job)));
+        assert!(CostBy::in_room(Some(CostBy::Room)).is_err());
+        assert_eq!(CostBy::across_rooms(None).unwrap(), GroupBy::Room);
+        assert!(CostBy::across_rooms(Some(CostBy::Agent)).is_err());
     }
 
     #[test]

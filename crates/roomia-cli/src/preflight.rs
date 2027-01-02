@@ -13,7 +13,7 @@ use roomia_core::{
     roles,
     room::Room,
     route::Settings,
-    workspace,
+    test_runner, workspace,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -217,6 +217,11 @@ pub fn linked_config_check(room: &Room, agent: Agent, config: &Config) -> Option
 
 /// `roomia doctor`: the preflight checks of every agent of the room, without a call.
 pub fn doctor(room_path: &Path) -> Result<()> {
+    // Before the room opens: the limit is the process's, not the room's.
+    if let Some(found) = roomia_core::realtime::status() {
+        println!("system");
+        println!("{}", roomia_core::realtime::doctor_line(found));
+    }
     let room = Room::open(room_path)?;
     let settings = Settings::load(room.path())?;
     for name in settings.agents() {
@@ -241,6 +246,13 @@ pub fn doctor(room_path: &Path) -> Result<()> {
             };
             println!("  {mark}  {}: {}", check.check, check.detail);
         }
+    }
+    if test_runner::nextest_hint_wanted(&room) {
+        println!(
+            "hint  cargo-nextest is missing or too old; it is optional and runs the merge \
+             gate's tests side by side. Install it with: {}",
+            test_runner::NEXTEST_INSTALL
+        );
     }
     Ok(())
 }

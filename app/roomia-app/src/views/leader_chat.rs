@@ -5,21 +5,22 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, ScrollHandle,
-    StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, div, point,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, Font,
+    InteractiveElement, IntoElement, LineCap, LineJoin, MouseButton, ParentElement, PathBuilder,
+    PathPromptOptions, PathStyle, Pixels, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, Task, Window, canvas, deferred, div, point,
     prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::transcript::Unsupported,
-    leader_input::{State, Store, Submitted},
+    leader_input::{Delivery, State, Store, Submitted, Target},
     models::display_name,
     settings::LeaderViewMode,
 };
@@ -29,26 +30,35 @@ use super::{
     terminal::words as terminal_words,
     widgets::{
         button,
-        chat::{
-            ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, load_earlier, report_scroll,
+        chat::{ChatCtx, ChatEvent, Emit, TaskRow, chat_body, report_scroll},
+        chat_links::{
+            AttachPathError, list_workspace_files, validate_workspace_file,
+            validate_workspace_files,
         },
-        composer::{Composer, ComposerEvent},
-        wrapped_tip,
+        composer::{AttachEvent, Composer, ComposerEvent, OpenModelTerminal},
+        menu_surface, tip, toggle as switch, wrapped_tip,
     },
 };
 use crate::state::{
     Details,
-    chat::{ChatRow, ChatState, TranscriptStatus, row_id},
+    chat::{ChatRow, ChatState, MASK, TranscriptStatus, row_id},
     chat_drafts::{ChatDrafts, DraftKey, SendId},
+    jobs::state_colors,
     leader_chat::{
-        CHAT_PROGRAM, Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, view_mode,
+        Earlier, LEADER_JOB, Progress, TailRead, TranscriptTail, capabilities, view_mode,
     },
     leader_status::{LeaderStatus, MessageStage},
+    room::JobState,
+    settings_view::Tab as SettingsTab,
 };
-use crate::theme::Color;
+use crate::theme::{Color, Theme};
 
 /// Base beat of the transcript read, before the hardware throttling of `poll_every`.
 const POLL_MS: u64 = 500;
+/// Maximum validated workspace files listed in the context attachment popover.
+pub(super) const ATTACH_FILE_CAP: usize = 80;
+/// The chair chat attaches context with the same words.
+pub(super) use words::{attach_error, attach_picker_failed, attach_prompt};
 
 /// The chat of one pane.
 struct Follow {
@@ -79,19 +89,29 @@ impl Follow {
     fn prepend(&mut self, page: Earlier) {
         self.loading = false;
         if page.items.is_empty() {
-            self.visible_mut().before = page.before;
+            let state = self.visible_mut();
+            state.before = page.before;
+            mark_earlier(state);
             return;
         }
         let old = self.visible();
         let (top, offset) = self.scroll.logical_scroll_top();
         let mut history = old.prepend(page);
         history.drop_thinking(false);
+        mark_earlier(&mut history);
         if let Some(index) = anchor_index(&old.rows(), top, &history.rows()) {
             self.scroll.scroll_to_top_of_item(index);
             self.anchor.set(Some((index, offset)));
         }
         self.history = Some(history);
     }
+}
+
+/// Puts the "Load earlier" row at the top of the column while the transcript has more before
+/// what is shown. Returns whether that changed.
+fn mark_earlier(state: &mut ChatState) -> bool {
+    let more = state.before > 0;
+    std::mem::replace(&mut state.earlier_history, more) != more
 }
 
 /// The first visible item can move into an activity fold when a page joins two runs.
@@ -121,9 +141,17 @@ enum Read {
 /// Why the last message of a pane was not confirmed.
 struct SendError {
     reason: String,
-    /// The `leader_input` request that may have reached the session. The same text is not sent
-    /// again until the person dismisses it.
-    ambiguous: Option<String>,
+    /// The `leader_input` request that may have reached the session, and that session. The same
+    /// text is not sent there again until the person dismisses it.
+    ambiguous: Option<(String, Target)>,
+}
+
+impl SendError {
+    /// The request to offer dismissing: only while its own session is the `live` one.
+    fn resendable(&self, live: Option<&Target>) -> Option<&str> {
+        let (id, sent_to) = self.ambiguous.as_ref()?;
+        live?.same_session(sent_to).then_some(id)
+    }
 }
 
 /// The chat views of the leader panes.
@@ -134,6 +162,18 @@ pub(super) struct LeaderChats {
     editors: HashMap<PathBuf, Entity<Composer>>,
     drafts: ChatDrafts,
     errors: HashMap<PathBuf, SendError>,
+    /// Context-attachment validation or picker errors, kept separate from send errors.
+    attach_errors: HashMap<PathBuf, String>,
+    /// Cached validated room-relative files for each room's context attachment menu.
+    attach_files: HashMap<PathBuf, Vec<String>>,
+    /// Rooms currently scanning workspace files for the attachment menu.
+    attach_loading: HashSet<PathBuf>,
+    /// Rooms with an open system file picker for context attachment.
+    attach_picking: HashSet<PathBuf>,
+    /// Per-room generation so stale background workspace scans are dropped.
+    attach_generation: HashMap<PathBuf, u64>,
+    /// The session each pane's latest delivery went to.
+    sent_to: HashMap<PathBuf, Target>,
     /// The header button's choice, by room. It lasts until the app closes.
     chosen: HashMap<PathBuf, LeaderViewMode>,
     /// The transcript each pane's session last reported.
@@ -160,6 +200,11 @@ impl LeaderChats {
         self.panes.remove(room);
         self.transcripts.remove(room);
         self.fallbacks.remove(room);
+        self.attach_errors.remove(room);
+        self.attach_files.remove(room);
+        self.attach_loading.remove(room);
+        self.attach_picking.remove(room);
+        self.attach_generation.remove(room);
     }
 
     fn sync_transcript(&mut self, room: &Path, status: &LeaderStatus) {
@@ -253,6 +298,16 @@ impl RoomiaApp {
         ) == LeaderViewMode::Chat
     }
 
+    /// The exact live session the composer of `room` can send to. Its only way to send is the
+    /// terminal of a leader whose conversation it shows.
+    fn leader_chat_target(&self, room: &Path) -> Option<Target> {
+        let program = &self.leaders.get(room)?.program;
+        match capabilities(program).delivery? {
+            Delivery::Terminal => self.claude_target(room),
+            Delivery::CodexQueue | Delivery::OpenCodeQueue => None,
+        }
+    }
+
     /// Matches the readers to the chat views on screen. Returns whether any remains.
     fn sync_leader_chats(&mut self) -> bool {
         for (room, pane) in &self.leaders {
@@ -326,12 +381,20 @@ impl RoomiaApp {
             let mut first = true;
             loop {
                 if !first {
-                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(POLL_MS)) else {
+                    let Ok((every, presence)) = this.read_with(cx, |app, _| app.poll_wait(POLL_MS))
+                    else {
                         return;
                     };
-                    cx.background_executor().timer(every).await;
+                    presence.pause(every, cx.background_executor()).await;
                 }
                 first = false;
+                // A hidden window's chats are read when it returns, which also ends the pause.
+                let Ok(visible) = this.read_with(cx, |app, _| app.presence.visible()) else {
+                    return;
+                };
+                if !visible {
+                    continue;
+                }
                 let jobs = this.update(cx, |app, _| {
                     let any = app.sync_leader_chats();
                     app.leader_chats.running = any;
@@ -371,10 +434,29 @@ impl RoomiaApp {
     }
 
     fn sync_leader_editors(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let sendable: Vec<PathBuf> = self
+            .leader_chats
+            .panes
+            .keys()
+            .filter(|room| self.leader_chat_target(room).is_some())
+            .cloned()
+            .collect();
         let chats = &mut self.leader_chats;
         chats
             .editors
             .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_errors
+            .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_files
+            .retain(|room, _| chats.panes.contains_key(room));
+        chats
+            .attach_loading
+            .retain(|room| chats.panes.contains_key(room));
+        chats
+            .attach_picking
+            .retain(|room| chats.panes.contains_key(room));
         for room in chats.panes.keys() {
             // The draft belongs to the room's leader tab across restarts. Only a submitted
             // request binds to a particular provider session and launch generation.
@@ -383,9 +465,7 @@ impl RoomiaApp {
             let status = pane.status.as_ref();
             let disabled = if !pane.live() {
                 Some(words::stopped().to_owned())
-            } else if pane.wake_generation.is_none()
-                || status.and_then(|s| s.session_id()).is_none()
-            {
+            } else if !sendable.contains(room) {
                 Some(
                     pane.wake_unavailable
                         .clone()
@@ -398,25 +478,75 @@ impl RoomiaApp {
                 .drafts
                 .has_in_flight(&key)
                 .then(|| words::queued().to_owned());
-            let editor = chats.editors.entry(room.clone()).or_insert_with(|| {
-                let editor = cx.new(|cx| {
-                    let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
-                    editor.set_placeholder(words::placeholder(), cx);
+            let attach_files = chats.attach_files.get(room).cloned().unwrap_or_default();
+            let attach_loading = chats.attach_loading.contains(room);
+            let editor =
+                chats.editors.entry(room.clone()).or_insert_with(|| {
+                    let editor = cx.new(|cx| {
+                        let mut editor = Composer::new(self.theme.clone(), self.fonts.clone(), cx);
+                        editor.set_placeholder(words::placeholder(), cx);
+                        editor.set_attach_enabled(true, cx);
+                        editor
+                    });
+                    let model_room = room.clone();
+                    cx.subscribe_in(
+                        &editor,
+                        window,
+                        move |app, _, _: &OpenModelTerminal, window, cx| {
+                            app.set_leader_view(&model_room, LeaderViewMode::Terminal, window, cx);
+                        },
+                    )
+                    .detach();
+                    let key_for_attach = key.clone();
+                    let key = key.clone();
+                    cx.subscribe(&editor, move |app, editor, event, cx| match event {
+                        ComposerEvent::Changed => {
+                            let state = editor.read(cx).state().clone();
+                            let slot = app.leader_chats.drafts.composer_mut(&key);
+                            if *slot != state {
+                                *slot = state;
+                                app.leader_chats.attach_errors.remove(key.room());
+                            }
+                        }
+                        ComposerEvent::Send(text) => {
+                            app.leader_chats.attach_errors.remove(key.room());
+                            app.send_leader_chat(key.clone(), text, cx);
+                        }
+                    })
+                    .detach();
+                    cx.subscribe_in(&editor, window, move |app, _editor, event, window, cx| {
+                        match event {
+                            AttachEvent::Open => {
+                                app.load_leader_attach_files(key_for_attach.room().to_owned(), cx);
+                            }
+                            AttachEvent::SelectFile(path) => {
+                                app.attach_leader_file(
+                                    key_for_attach.room().to_owned(),
+                                    path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            AttachEvent::Browse => {
+                                app.browse_leader_attach_files(
+                                    key_for_attach.room().to_owned(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    })
+                    .detach();
                     editor
                 });
-                let key = key.clone();
-                cx.subscribe(&editor, move |app, editor, event, cx| match event {
-                    ComposerEvent::Changed => {
-                        *app.leader_chats.drafts.composer_mut(&key) =
-                            editor.read(cx).state().clone();
-                    }
-                    ComposerEvent::Send(text) => app.send_leader_chat(key.clone(), text, cx),
-                })
-                .detach();
-                editor
-            });
+            let model_note =
+                (!capabilities(&pane.program).selects_model).then(words::model_in_terminal);
             editor.update(cx, |editor, cx| {
                 editor.set_theme(self.theme.clone(), self.fonts.clone(), cx);
+                editor.set_leader(&pane.launch.account, &pane.program, cx);
+                editor.set_model_note(model_note, cx);
+                editor.set_attach_enabled(true, cx);
+                editor.set_attach_files(attach_files, attach_loading, cx);
                 editor.set_status(
                     status.and_then(|s| s.model.as_deref()).map(display_name),
                     status.map(|s| s.context).unwrap_or_default(),
@@ -436,8 +566,226 @@ impl RoomiaApp {
         }
     }
 
+    fn leader_workspace(&self, room: &Path) -> Option<PathBuf> {
+        if let Some(Details::Ready(details)) = self.pane_details(room) {
+            return Some(details.workspace.clone());
+        }
+        self.leaders
+            .get(room)
+            .map(|pane| pane.launch.workspace.clone())
+    }
+
+    fn load_leader_attach_files(&mut self, room: PathBuf, cx: &mut Context<Self>) {
+        self.leader_chats.attach_errors.remove(&room);
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.leader_chats.attach_files.remove(&room);
+            self.leader_chats.attach_loading.remove(&room);
+            cx.notify();
+            return;
+        };
+        let hints: Vec<String> = self
+            .leader_chats
+            .panes
+            .get(&room)
+            .map(|follow| {
+                follow
+                    .visible()
+                    .timeline()
+                    .link_files()
+                    .iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_gen = self
+            .leader_chats
+            .attach_generation
+            .get(&room)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        self.leader_chats
+            .attach_generation
+            .insert(room.clone(), next_gen);
+        self.leader_chats.attach_loading.insert(room.clone());
+        if let Some(editor) = self.leader_chats.editors.get(&room) {
+            let cached = self
+                .leader_chats
+                .attach_files
+                .get(&room)
+                .cloned()
+                .unwrap_or_default();
+            editor.update(cx, |editor, cx| editor.set_attach_files(cached, true, cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { list_workspace_files(&workspace, &hints, ATTACH_FILE_CAP) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.leader_chats.attach_generation.get(&room) != Some(&next_gen)
+                    || !app.leader_chats.panes.contains_key(&room)
+                {
+                    return;
+                }
+                app.leader_chats.attach_loading.remove(&room);
+                app.leader_chats
+                    .attach_files
+                    .insert(room.clone(), files.clone());
+                if let Some(editor) = app.leader_chats.editors.get(&room) {
+                    editor.update(cx, |editor, cx| editor.set_attach_files(files, false, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn insert_validated_attachments(
+        &mut self,
+        room: &Path,
+        valid: &[String],
+        rejected: Option<AttachPathError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !valid.is_empty()
+            && let Some(editor) = self.leader_chats.editors.get(room).cloned()
+        {
+            let inserted = editor.update(cx, |editor, cx| {
+                editor.insert_context_files(valid, window, cx)
+            });
+            if inserted {
+                let key = DraftKey::new(room, LEADER_JOB);
+                *self.leader_chats.drafts.composer_mut(&key) = editor.read(cx).state().clone();
+            }
+        }
+        if let Some(err) = rejected {
+            self.leader_chats
+                .attach_errors
+                .insert(room.to_owned(), words::attach_error(err).to_owned());
+        } else {
+            self.leader_chats.attach_errors.remove(room);
+        }
+        self.focus_leader_composer(room, window, cx);
+        cx.notify();
+    }
+
+    fn attach_leader_file(
+        &mut self,
+        room: PathBuf,
+        relative: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.insert_validated_attachments(
+                &room,
+                &[],
+                Some(AttachPathError::WorkspaceUnavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let validated = cx
+                .background_executor()
+                .spawn(async move { validate_workspace_file(&workspace, Path::new(&relative)) })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if !app.leader_chats.panes.contains_key(&room) {
+                    return;
+                }
+                match validated {
+                    Ok(path) => {
+                        app.insert_validated_attachments(&room, &[path], None, window, cx);
+                    }
+                    Err(err) => {
+                        app.insert_validated_attachments(&room, &[], Some(err), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn browse_leader_attach_files(
+        &mut self,
+        room: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.leader_chats.attach_picking.contains(&room) {
+            return;
+        }
+        let Some(workspace) = self.leader_workspace(&room) else {
+            self.insert_validated_attachments(
+                &room,
+                &[],
+                Some(AttachPathError::WorkspaceUnavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        self.leader_chats.attach_picking.insert(room.clone());
+        self.leader_chats.attach_errors.remove(&room);
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            starting_directory: None,
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(words::attach_prompt().into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            enum PickOutcome {
+                Cancelled,
+                Picked {
+                    valid: Vec<String>,
+                    rejected: Option<AttachPathError>,
+                },
+                Failed,
+            }
+            let outcome = match picked.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let (valid, rejected) = cx
+                        .background_executor()
+                        .spawn(async move { validate_workspace_files(&workspace, &paths) })
+                        .await;
+                    PickOutcome::Picked { valid, rejected }
+                }
+                Ok(Ok(_)) => PickOutcome::Cancelled,
+                Ok(Err(_)) | Err(_) => PickOutcome::Failed,
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.leader_chats.attach_picking.remove(&room);
+                if !app.leader_chats.panes.contains_key(&room) {
+                    return;
+                }
+                match outcome {
+                    PickOutcome::Cancelled => {
+                        app.focus_leader_composer(&room, window, cx);
+                        cx.notify();
+                    }
+                    PickOutcome::Picked { valid, rejected } => {
+                        app.insert_validated_attachments(&room, &valid, rejected, window, cx);
+                    }
+                    PickOutcome::Failed => {
+                        app.leader_chats
+                            .attach_errors
+                            .insert(room.clone(), words::attach_picker_failed().to_owned());
+                        app.focus_leader_composer(&room, window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn send_leader_chat(&mut self, key: DraftKey, text: &str, cx: &mut Context<Self>) {
-        let target = self.claude_target(key.room());
+        let target = self.leader_chat_target(key.room());
         let chats = &mut self.leader_chats;
         let Some(send) = chats.drafts.enqueue(&key, text) else {
             return;
@@ -470,7 +818,7 @@ impl RoomiaApp {
                         State::Ambiguous { reason } => Err((
                             terminal_words::message_stage(&MessageStage::Unconfirmed)
                                 .unwrap_or(reason),
-                            Some(request.id),
+                            Some((request.id, target)),
                         )),
                         _ => Err((terminal_words::message_busy().to_owned(), None)),
                     }
@@ -478,7 +826,8 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let result = result.and_then(|(target, id, is_new)| {
-                    let delivered = if app.claude_target(key.room()).as_ref() == Some(&target) {
+                    let delivered = if app.leader_chat_target(key.room()).as_ref() == Some(&target)
+                    {
                         app.deliver_to_claude(key.room(), &id, cx)
                     } else {
                         Err(terminal_words::message_no_session())
@@ -495,6 +844,9 @@ impl RoomiaApp {
                         }
                         return Err((reason.to_owned(), None));
                     }
+                    app.leader_chats
+                        .sent_to
+                        .insert(key.room().to_owned(), target);
                     let drafts = &mut app.leader_chats.drafts;
                     drafts.set_operation_id(&key, send.id, id);
                     drafts.mark_sending(&key, send.id);
@@ -587,8 +939,12 @@ impl RoomiaApp {
             }
             MessageStage::NotSent(_) | MessageStage::Unconfirmed => {
                 if let Some(reason) = terminal_words::message_stage(stage) {
-                    let ambiguous =
-                        matches!(stage, MessageStage::Unconfirmed).then(|| operation.to_owned());
+                    let ambiguous = self
+                        .leader_chats
+                        .sent_to
+                        .get(room)
+                        .filter(|_| matches!(stage, MessageStage::Unconfirmed))
+                        .map(|sent_to| (operation.to_owned(), sent_to.clone()));
                     let error = SendError { reason, ambiguous };
                     self.restore_leader_message(&key, id, error, cx);
                 }
@@ -641,6 +997,7 @@ impl RoomiaApp {
                         changed = true;
                     }
                     changed |= follow.state.drop_thinking(live);
+                    changed |= mark_earlier(&mut follow.state);
                     return changed;
                 }
             }
@@ -653,6 +1010,41 @@ impl RoomiaApp {
             .fallbacks
             .insert(room.to_owned(), (path, fallback));
         true
+    }
+
+    /// What the task list of the leader's chat says about the jobs of `room`: those in a chair
+    /// and those not finished.
+    fn leader_tasks(&self, room: &Path, hide_content: bool) -> HashMap<String, TaskRow> {
+        let details = if self.shell.selected() == Some(room) {
+            self.shell.details()
+        } else {
+            self.center.last_details(room)
+        };
+        let Some(Details::Ready(details)) = details else {
+            return HashMap::new();
+        };
+        details
+            .chairs
+            .iter()
+            .filter_map(|chair| chair.job.as_ref())
+            .chain(&details.jobs)
+            .map(|job| {
+                let row = TaskRow {
+                    name: job.chair.map_or_else(|| job.agent.clone(), words::chair),
+                    account: job.agent.clone(),
+                    program: job.program.clone(),
+                    title: if hide_content {
+                        MASK.to_owned()
+                    } else {
+                        job.title.clone()
+                    },
+                    status: job.state.label(),
+                    color: state_colors(&self.theme, job.state).0,
+                    working: matches!(job.state, JobState::Working),
+                };
+                (job.id.clone(), row)
+            })
+            .collect()
     }
 
     /// The chat view of the pane of `room`, `None` while it shows the terminal.
@@ -684,12 +1076,20 @@ impl RoomiaApp {
         let emit: Emit = Rc::new(move |event, _, app| {
             let _ = this.update(app, |app, cx| app.leader_chat_event(&key, event, cx));
         });
+        let model = pane
+            .status
+            .as_ref()
+            .and_then(|status| status.model.as_deref())
+            .map(display_name);
+        let tasks = Rc::new(self.leader_tasks(room, follow.visible().hide_content));
         let ctx = ChatCtx {
             theme,
             fonts: &self.fonts,
             usable_width: width.max(0.0),
             agent_name: &pane.launch.account,
             prompt_name: Some(words::you()),
+            model: model.as_deref(),
+            tasks,
             frame: self.motion_frame.clone(),
             emit,
         };
@@ -703,27 +1103,20 @@ impl RoomiaApp {
                 .child(text)
         };
         let state = follow.visible();
-        let bar = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
-            .py(px(s.tiny))
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .when(follow.loading, |el| el.child(note(words::loading())))
-            .when(!follow.loading && state.before > 0, |el| {
-                el.child(load_earlier(&ctx))
-            })
-            .when(follow.history.is_some(), |el| {
-                el.child(
-                    button(theme, "leader-latest", words::latest(), false)
+        // Only an older window needs a way back; it floats over the bottom of the column.
+        let latest = follow.history.is_some().then(|| {
+            div()
+                .absolute()
+                .bottom(px(s.pad))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    button(theme, "leader-latest", words::latest(), true)
                         .on_click(ctx.click(ChatEvent::ScrollToBottom)),
                 )
-            })
-            .child(div().flex_1())
-            .child(hide_content_toggle(&ctx, state.hide_content));
+        });
         let status = match state.transcript_status(follow.progress) {
             TranscriptStatus::Waiting if follow.path.is_none() => Some(words::waiting()),
             TranscriptStatus::Waiting => Some(words::waiting_file()),
@@ -740,18 +1133,20 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(bar)
+                .when(follow.loading, |el| el.child(note(words::loading())))
                 .when_some(status, |el, text| el.child(note(text)))
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .when(!state.is_empty(), |el| {
+                        .when(!state.is_empty() || state.earlier_history, |el| {
                             el.child(chat_body(&ctx, state, &follow.scroll))
                         })
+                        .children(latest)
                         .when_some(follow.anchor.take(), |el, (index, offset)| {
                             let scroll = follow.scroll.clone();
                             el.on_children_prepainted(move |_, window, _| {
@@ -771,17 +1166,16 @@ impl RoomiaApp {
                         }),
                 )
                 .child(
-                    div()
+                    reading_column(div())
                         .flex_none()
                         .flex()
                         .flex_col()
-                        .mx_auto()
-                        .w(gpui::relative(0.96))
-                        .max_w(px((self.leader_chats.window_width * 0.62).clamp(660., 960.)))
                         .mt(px(8.))
-                        .mb(px(s.pad))
+                        .mb(px(21.))
                         .when_some(self.leader_chats.errors.get(room), |el, error| {
-                            let resend = error.ambiguous.clone().map(|id| {
+                            let live = self.leader_chat_target(room);
+                            let resend = error.resendable(live.as_ref()).map(|id| {
+                                let id = id.to_owned();
                                 let room = room.to_owned();
                                 button(theme, "leader-chat-resend", words::allow_resend(), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -803,6 +1197,15 @@ impl RoomiaApp {
                                             .child(error.reason.clone()),
                                     )
                                     .children(resend),
+                            )
+                        })
+                        .when_some(self.leader_chats.attach_errors.get(room), |el, error| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(error.clone()),
                             )
                         })
                         .child(self.leader_chats.editors.get(room)?.clone()),
@@ -857,6 +1260,47 @@ impl RoomiaApp {
         }
     }
 
+    /// The "more" button of the pane header and its menu, only while the chat view is on screen.
+    pub(super) fn leader_more_button(
+        &self,
+        room: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.shows_planning(room) || !self.shows_leader_chat(room) {
+            return None;
+        }
+        let hide_content = self.leader_chats.panes.get(room)?.visible().hide_content;
+        let menu = LeaderMenu {
+            editor: self.leader_chats.editors.get(room)?.clone(),
+            theme: self.theme.clone(),
+            font: self.fonts.ui.clone(),
+            room: room.to_owned(),
+            hide_content,
+            room_settings: Rc::new(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_room_settings(window, cx);
+            })),
+            toggle_hide: Rc::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_hide_content();
+                cx.notify();
+            })),
+        };
+        Some(menu.into_any_element())
+    }
+
+    /// Opens Settings on its Room tab.
+    fn open_room_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open() {
+            self.toggle_settings(window, cx);
+        }
+        if let Some(overlay) = self.settings_overlay.clone() {
+            overlay.update(cx, |settings, cx| {
+                settings.view.show_tab(SettingsTab::Room);
+                // Reads what the Room page shows.
+                settings.refresh_after_accounts(cx);
+            });
+        }
+    }
+
     /// The pane header's segmented switch: the chat and the terminal view when there is a
     /// `program` to show, a divider, and Planning. Sizes are those of `.seg` in the mockup.
     pub(super) fn leader_view_button(
@@ -873,7 +1317,7 @@ impl RoomiaApp {
             .items_center()
             .gap(px(2.))
             .p(px(3.))
-            .rounded(px(SEG_RADIUS))
+            .rounded(px(self.theme.radii.card))
             .bg(hsla(c.sidebar))
             .when_some(views, |el, views| {
                 el.children(views)
@@ -889,7 +1333,7 @@ impl RoomiaApp {
         program: &str,
         cx: &mut Context<Self>,
     ) -> [AnyElement; 2] {
-        let supported = program == CHAT_PROGRAM;
+        let supported = capabilities(program).reads_transcript;
         // Neither is selected while Planning is on screen.
         let shown = (!self.shows_planning(room)).then(|| {
             if supported && self.shows_leader_chat(room) {
@@ -974,7 +1418,7 @@ impl RoomiaApp {
             .h(px(SEG_ICON + 8.))
             .px(px(10.))
             .py(px(4.))
-            .rounded(px(SEG_RADIUS * 0.72))
+            .rounded(px(self.theme.radii.button))
             .text_color(hsla(if selected { ink } else { c.muted }))
             .when(selected, |el| el.bg(hsla(hover)))
             .when(!enabled, |el| el.opacity(0.65))
@@ -1018,8 +1462,131 @@ impl RoomiaApp {
     }
 }
 
-/// `--r` of the mockup: the corner of the segmented switch.
-const SEG_RADIUS: f32 = 9.0;
+type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The "more" button of the leader pane's header and its menu.
+#[derive(IntoElement)]
+struct LeaderMenu {
+    editor: Entity<Composer>,
+    theme: Arc<Theme>,
+    font: Font,
+    room: PathBuf,
+    hide_content: bool,
+    room_settings: Click,
+    toggle_hide: Click,
+}
+
+impl RenderOnce for LeaderMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!("leader-menu-{}", self.room.display()));
+        let state = window.use_keyed_state(key, cx, |_, _| false);
+        let open = *state.read(cx);
+        let theme = self.theme;
+        let c = &theme.colors;
+        let radius = theme.radii.button;
+        let hover = c.hover;
+        let muted = c.muted;
+
+        let toggle = state.clone();
+        let button = div()
+            .id("leader-options")
+            .flex_none()
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .rounded(px(radius))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hsla(hover)))
+            .tooltip(tip(words::options().into(), theme.clone(), self.font))
+            // On mouse down, like the menu's own outside click, so one press cannot reopen it.
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                toggle.update(cx, |value, cx| {
+                    *value = !open;
+                    cx.notify();
+                });
+            })
+            .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(hsla(muted))));
+
+        let anchor = div().relative().flex_none().child(button);
+        if !open {
+            return anchor;
+        }
+
+        let close = |state: &Entity<bool>, cx: &mut App| {
+            state.update(cx, |value, cx| {
+                *value = false;
+                cx.notify();
+            });
+        };
+        let outside = state.clone();
+        let context = state.clone();
+        let editor = self.editor;
+        let settings = state.clone();
+        let room_settings = self.room_settings;
+        let toggle_hide = self.toggle_hide;
+        let menu = menu_surface(&theme)
+            .id("leader-options-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .right_0()
+            .mt(px(theme.sizes.tiny))
+            .occlude()
+            .on_mouse_down_out(move |_, _, cx| close(&outside, cx))
+            .child(
+                div()
+                    .id("leader-context-window")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(radius))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(move |style| style.bg(hsla(hover)))
+                    .on_click(move |_, window, cx| {
+                        close(&context, cx);
+                        editor.update(cx, |editor, cx| editor.open_context(window, cx));
+                    })
+                    .child(words::context_window()),
+            )
+            .child(
+                div()
+                    .id("leader-room-settings")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(radius))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(move |style| style.bg(hsla(hover)))
+                    .on_click(move |event, window, cx| {
+                        close(&settings, cx);
+                        room_settings(event, window, cx);
+                    })
+                    .child(words::room_settings()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme.sizes.icon_gap))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .whitespace_nowrap()
+                    .child(words::hide_content())
+                    .child(
+                        switch(&theme, "leader-hide-content", self.hide_content)
+                            .on_click(move |event, window, cx| toggle_hide(event, window, cx)),
+                    ),
+            );
+        anchor.child(deferred(menu).with_priority(1))
+    }
+}
+
+/// Centres `el` on the transcript's reading column, so what is under a chat lines up with it.
+pub(super) fn reading_column(el: Div) -> Div {
+    el.mx_auto().w(gpui::relative(0.96)).max_w(px(810.))
+}
+
 /// Side of the switch's icons.
 const SEG_ICON: f32 = 15.0;
 
@@ -1094,6 +1661,10 @@ mod words {
     use roomia_core::chat::transcript::Unsupported;
     use roomia_i18n::t;
 
+    pub fn chair(n: usize) -> String {
+        t("chat.chair", "Chair {n}").replace("{n}", &n.to_string())
+    }
+
     pub fn fallback(reason: Unsupported) -> String {
         let reason = match reason {
             Unsupported::Unreadable => t(
@@ -1143,6 +1714,12 @@ mod words {
     pub fn allow_resend() -> &'static str {
         t("leader_chat.allow_resend", "Allow sending again")
     }
+    pub fn model_in_terminal() -> &'static str {
+        t(
+            "leader_chat.model_in_terminal",
+            "Change the model in the terminal",
+        )
+    }
     pub fn placeholder() -> &'static str {
         t("leader_chat.placeholder", "Message the leader…")
     }
@@ -1169,6 +1746,18 @@ mod words {
     }
     pub fn incomplete() -> &'static str {
         t("leader_chat.incomplete", "Transcript read incomplete")
+    }
+    pub fn context_window() -> &'static str {
+        t("composer.context", "Context window")
+    }
+    pub fn options() -> &'static str {
+        t("leader_chat.options", "Leader options")
+    }
+    pub fn room_settings() -> &'static str {
+        t("leader_chat.room_settings", "Room settings")
+    }
+    pub fn hide_content() -> &'static str {
+        t("widget_chat.hide_content", "Hide content")
     }
     pub fn latest() -> &'static str {
         t("leader_chat.latest", "Jump to latest")
@@ -1197,6 +1786,38 @@ mod words {
             "The chat view works only with Claude Code in this version",
         )
     }
+    pub fn attach_prompt() -> &'static str {
+        t(
+            "leader_chat.attach_prompt",
+            "Choose files from this room's workspace",
+        )
+    }
+    pub fn attach_picker_failed() -> &'static str {
+        t(
+            "leader_chat.attach_picker_failed",
+            "Could not open the file picker.",
+        )
+    }
+    pub fn attach_error(error: super::AttachPathError) -> &'static str {
+        match error {
+            super::AttachPathError::WorkspaceUnavailable => t(
+                "leader_chat.attach_workspace_unavailable",
+                "This room's workspace is unavailable.",
+            ),
+            super::AttachPathError::OutsideWorkspace => t(
+                "leader_chat.attach_outside",
+                "Only files inside this room's workspace can be attached.",
+            ),
+            super::AttachPathError::NotAFile => t(
+                "leader_chat.attach_not_a_file",
+                "Choose an existing file inside this room's workspace.",
+            ),
+            super::AttachPathError::InvalidReference => t(
+                "leader_chat.attach_invalid_ref",
+                "That file path cannot be attached as a context reference.",
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1204,6 +1825,16 @@ mod tests {
     use super::*;
     use crate::state::job_read::ReadOutcome;
     use roomia_core::chat::{ChatItem, ChatKind, CommandStatus};
+
+    #[test]
+    fn the_composer_column_matches_the_transcript_column() {
+        let mut column = reading_column(div());
+        let style = column.style();
+        assert_eq!(style.size.width, Some(gpui::relative(0.96).into()));
+        assert_eq!(style.max_size.width, Some(px(810.).into()));
+        assert_eq!(style.margin.left, Some(gpui::Length::Auto));
+        assert_eq!(style.margin.right, Some(gpui::Length::Auto));
+    }
 
     #[test]
     fn a_session_switch_expires_the_old_terminal_fallback_while_waiting_for_a_path() {
@@ -1220,6 +1851,23 @@ mod tests {
         chats.sync_transcript(room, &pending);
         assert!(!chats.transcripts.contains_key(room));
         assert!(!chats.fallbacks.contains_key(room));
+    }
+
+    #[test]
+    fn an_uncertain_message_is_resendable_only_in_its_own_session() {
+        let target = |session: &str, generation| Target {
+            program: "claude".into(),
+            session_id: session.into(),
+            generation,
+        };
+        let error = SendError {
+            reason: "unconfirmed".into(),
+            ambiguous: Some(("request".into(), target("a", 1))),
+        };
+        // A relaunch that resumes the session is still that session.
+        assert_eq!(error.resendable(Some(&target("a", 2))), Some("request"));
+        assert_eq!(error.resendable(Some(&target("b", 1))), None);
+        assert_eq!(error.resendable(None), None);
     }
 
     #[test]
@@ -1253,5 +1901,38 @@ mod tests {
             before: 0,
         });
         assert_eq!(anchor_index(&state.rows(), 0, &earlier.rows()), Some(1));
+    }
+
+    #[test]
+    fn attach_validation_errors_do_not_expose_unrelated_paths_and_forget_clears_attach_state() {
+        let mut chats = LeaderChats::default();
+        let room = Path::new("/rooms/a");
+        chats
+            .attach_files
+            .insert(room.to_owned(), vec!["src/main.rs".into()]);
+        chats.attach_loading.insert(room.to_owned());
+        chats.attach_picking.insert(room.to_owned());
+        chats.attach_generation.insert(room.to_owned(), 3);
+        chats.attach_errors.insert(
+            room.to_owned(),
+            words::attach_error(AttachPathError::OutsideWorkspace).to_owned(),
+        );
+        for err in [
+            AttachPathError::WorkspaceUnavailable,
+            AttachPathError::OutsideWorkspace,
+            AttachPathError::NotAFile,
+            AttachPathError::InvalidReference,
+        ] {
+            let msg = words::attach_error(err);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("/etc"));
+            assert!(!msg.contains(".."));
+        }
+        chats.forget(room);
+        assert!(!chats.attach_files.contains_key(room));
+        assert!(!chats.attach_loading.contains(room));
+        assert!(!chats.attach_picking.contains(room));
+        assert!(!chats.attach_generation.contains_key(room));
+        assert!(!chats.attach_errors.contains_key(room));
     }
 }

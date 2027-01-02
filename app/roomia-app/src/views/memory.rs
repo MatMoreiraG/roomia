@@ -136,7 +136,7 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex_1()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(words::title()),
             )
             .child(tabs)
@@ -173,10 +173,13 @@ impl RoomiaApp {
                     }))
             });
 
-        let finder_box = self.memory_finder_box(cx);
+        let search_modes = self.memory_search_modes(cx);
+        let search_box = match self.memory_search_mode() {
+            finder::SearchMode::Titles => self.memory_finder_box(cx),
+            finder::SearchMode::FullText => self.memory_search(search, cx),
+        };
         let finder_list =
             (self.memory_input == super::MemoryInput::Finder).then(|| self.memory_finder_list(cx));
-        let search_box = self.memory_search(search, cx);
         let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
@@ -186,7 +189,7 @@ impl RoomiaApp {
                 .min_w_0()
                 .min_h_0()
                 .flex()
-                .p(px(21.))
+                // The Wiki screen pads its own rows, as the mockup's one reader padding does.
                 .text_size(px(13.))
                 .child(self.wiki_parts_view(cx))
                 .into_any_element()
@@ -214,17 +217,18 @@ impl RoomiaApp {
                         .py(px(18.))
                         .gap(px(2.))
                         .bg(hsla(c.sidebar))
-                        .text_size(px(14.))
+                        .text_size(px(13.))
                         .flex_none()
                         .min_h_0()
                         .flex()
                         .flex_col()
                         .border_r_1()
                         .border_color(hsla(c.line))
-                        .child(finder_box)
+                        .child(search_modes)
+                        .child(search_box)
                         .map(|el| match finder_list {
                             Some(list) => el.child(list),
-                            None => el.child(search_box).child(tree_view),
+                            None => el.child(tree_view),
                         }),
                 )
             })
@@ -276,9 +280,10 @@ impl RoomiaApp {
                         .child(
                             button(&theme, "memory-obsidian-copy", words::copy_path(), false)
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy.clone(),
-                                    ))
+                                    cx.write_clipboard(
+                                        gpui::ClipboardKind::Standard,
+                                        gpui::ClipboardItem::new_string(copy.clone()),
+                                    )
                                 })),
                         )
                         .child(
@@ -309,6 +314,7 @@ impl RoomiaApp {
     fn animated_memory_graph(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use super::widgets::{Effect, effect};
         use memory::ShapeStyle;
+        self.memory.graph.motion_speed = Some(super::memory_graph::graph_pace());
         if std::env::var_os("ROOMIA_GRAPH_2D").is_some_and(|v| v == "1") {
             return self.memory_graph_view(cx);
         }
@@ -337,7 +343,10 @@ impl RoomiaApp {
                 .child(view)
                 .with_animation(
                     ("memory-shape-fade", buffer.shape as usize),
-                    Animation::new(std::time::Duration::from_millis(135)),
+                    // Calm implies motion is on, so the speed is above 0.
+                    Animation::new(
+                        std::time::Duration::from_millis(135).div_f32(super::motion::speed()),
+                    ),
                     |el, t| {
                         el.opacity(0.66 + 0.34 * super::motion::bezier(super::motion::EASE_OUT, t))
                     },
@@ -385,7 +394,7 @@ impl RoomiaApp {
                 let [cx, cy] = fx.center;
                 let purple = super::motion::purple(c);
                 let cyan = super::motion::cyan(c);
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                     let stroke =
                         |window: &mut Window, path: PathBuilder, color: Color, alpha: f32| {
                             if let Ok(path) = path.build() {
@@ -434,21 +443,18 @@ impl RoomiaApp {
                             );
                         }
                     }
-                    // Composite concentric disks to obtain a linear radial alpha ramp.
                     let color = if style == ShapeStyle::Orbit {
                         purple
                     } else {
                         cyan
                     };
-                    let step = 0.25 * energy / 112.;
-                    for i in (1..=112).rev() {
-                        let r = i as f32;
-                        let alpha = step / (1. - step * (112. - r));
-                        let rect = Bounds::new(at([cx - r, cy - r]), size(px(2. * r), px(2. * r)));
-                        window.paint_quad(
-                            gpui::fill(rect, hsla(color.alpha(alpha))).corner_radii(px(r)),
-                        );
-                    }
+                    super::graph_scene::paint_glow(
+                        color.alpha(0.25 * energy),
+                        bounds.origin,
+                        [cx, cy],
+                        112.,
+                        window,
+                    );
                 });
             },
         )

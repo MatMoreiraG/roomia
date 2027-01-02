@@ -271,6 +271,11 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn resize_due(&self) -> Option<Instant> {
+        self.resize_due
+    }
+
     /// Tell the PTY about a pending resize once its deadline has passed. Returns whether it did.
     pub fn apply_resize(&mut self, now: Instant) -> bool {
         if self.resize_due.is_none_or(|due| now < due) {

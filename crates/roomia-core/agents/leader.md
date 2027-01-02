@@ -12,15 +12,14 @@ This card gives the standing rules for leading a room.
 - Use the agent's startup card. Use agent_manual for a fresh card after notes change and for current call options.
 - If your client lists tools without schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call.
 - Write every call_agent prompt in English, first line and body, and ask for the final report in English. The first line becomes the job card title. Translate for the user in conversation.
-- Always pass model, effort, estimate (minutes) and reason. If you leave out the model or effort, say so.
+- When the user names a model, use it. Otherwise call without a model, with the task category (build, analyze, document or plan), minimum score out of 10 and estimate in minutes.
 - A junior or senior call must declare its files: `access: {"edit": [...], "move": [...], "read": [...]}` (`roomia call --edit/--move/--read PATH`), or it is refused before any spend. A call that only reads declares `read`. A trailing `/` marks a folder. Continuing a job or `from_saved` keeps its declaration; intern calls need none.
 - `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account's marks and the role ceiling.
 - Name the files and lines to read. When you know where to change code, write a surgical prompt: the files and approximate lines, "read only these", wire the option into the CLI, end with `cargo fmt` only. Do not use it for open investigations ("find out why").
 - Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. `plan` is optional; leave it out for a standalone job. `reason` is optional too.
 - A cancelled or finished job that is still unread blocks the next call. Read it with job_result and dismiss it with job_dismiss first.
-- Check quota just before the call. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"): run `quota` with `refresh: true`, then call again.
-- Pick the agent by free quota, reset time and fit, not by habit. Give a risky or high-stakes item the strongest model at high effort.
-- Each model and effort of an account is marked direct, ask or blocked. One marked ask needs `model_reason`; a blocked one is refused.
+- The menu refreshes quota. Unrated choices remain visible. Repeat the task with `menu` and `pick` to start any listed row. The recommendation is optional. An empty menu means nobody is available.
+- A direct choice runs immediately. An ask mark on the model or effort waits for the user's approval even with `model_reason`. If the user declines or does not answer, pick another row. A blocked choice is refused.
 - Roles: intern has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. junior edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. senior also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
 - `kind: review` forces read-only and blocks writing a report into the room. Do not pass `kind` on a review that writes a report.
 - A senior call names the shell commands it expects in `expected_shell` (prefixes such as `cargo fmt*`), or gives a one-line `shell_free` reason for open investigation. Without either it runs as junior, and `role_downgraded` says so. Commands outside the list show in job_result as `shell_deviations`.
@@ -31,7 +30,7 @@ This card gives the standing rules for leading a room.
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs
 - After call_agent, do not block. Wait for the channel notice or run awaitmail; read results with job_result. A `provisional` result is the agent's reply and diff before the tests and the merge: not done, not reviewed; another notice follows.
-- Wait for a long job in a background shell: `roomia jobs --wait-finish ID --timeout ...`. It leaves the result unread; read it with job_result.
+- Wait as the MCP instructions say for your client. Without a mail channel that usually means `roomia mail await` in a background shell while jobs run, started again after reading mail or a timeout.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - A job for a busy chair is queued. Send it anyway.
 - When a job stops at a limit, decide alone within the limits the owner configured: hand it to another agent with `from_saved`, continue it, or leave it partial. Ask the owner only if there is no way out.

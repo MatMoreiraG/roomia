@@ -816,6 +816,8 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
     let mut poll = InboxPoll::default();
     let mut unread = Vec::new();
     let mut sent = 0;
+    // The newest meeting question announced on this connection.
+    let mut meeting_sent = 0;
     let mut notified_switches = HashSet::new();
     let mut deadline = None;
     let mut reviews = ReviewScan::new(REVIEW_RESCAN);
@@ -831,6 +833,17 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 "method": "notifications/claude/channel",
                 "params": {"content": content},
             })));
+        }
+        // A meeting question is mail without a job event, so it has its own notice.
+        if let Some(mail) = leader_mail::meeting_mail(room.path())
+            && mail > meeting_sent
+            && write(Some(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": {"content": format!("mail {mail}")},
+            })))
+        {
+            meeting_sent = mail;
         }
         // `[merge] unanswered_review`; a failure leaves the reviews waiting for the next poll.
         let stamp = ReviewStamp::read(&jobs_dir, &room_toml);

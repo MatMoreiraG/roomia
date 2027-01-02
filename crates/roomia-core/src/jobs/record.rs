@@ -84,6 +84,25 @@ pub(super) const USER_ONLY: &str = "this room lets only the user approve a job b
     ([merge] approver = \"user\"). Ask the user to approve it in the Jobs tab of the Roomia app, \
     or with roomia merge review and roomia merge approve in their own terminal";
 
+/// What an approval or a written reason for a role above the agent's highest one was given for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct RoleApproval {
+    role: Option<String>,
+    model: Option<String>,
+    account: String,
+}
+
+impl RoleApproval {
+    /// The approval that `config` on `adapter` needs.
+    pub(super) fn of(adapter: &str, config: &Config) -> Self {
+        Self {
+            role: config.role.clone().map(crate::roles::canonical_owned),
+            model: config.effective_model(adapter),
+            account: config.account_name(adapter).to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct ReviewRequest {
     pub(super) base: String,
@@ -131,10 +150,61 @@ pub(crate) enum ParentState {
     },
 }
 
+/// A failed batch sent this job to its author. Kept until its own gate records an outcome.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Repair {
+    pub(crate) head: String,
+    pub(crate) run: CheckRun,
+    pub(crate) note: String,
+    /// The rounds to commit when the agent answers. An interrupted call can try again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rounds: Option<Rounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) started_boot: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer: Option<RepairAnswer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct RepairAnswer {
+    pub(crate) head: String,
+    pub(crate) unfinished: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) declined: bool,
+}
+
+impl RepairAnswer {
+    pub(crate) fn from_reply(head: String, reply: &str) -> Self {
+        let declined = reply.lines().any(|line| {
+            let line = line.trim().trim_end_matches('.');
+            line.eq_ignore_ascii_case("no fix needed")
+                || line.eq_ignore_ascii_case("nothing is wrong")
+        });
+        Self {
+            head,
+            unfinished: crate::vault::declared_unfinished(reply),
+            declined,
+        }
+    }
+}
+
+impl Repair {
+    pub(crate) fn new(head: &str, run: CheckRun, note: String) -> Self {
+        Self {
+            head: head.to_owned(),
+            run,
+            note,
+            rounds: None,
+            started_boot: None,
+            answer: None,
+        }
+    }
+}
+
 /// The review decision a detached `job-run` process was started to carry out (#326).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReviewWork {
-    /// Run the approved commit through the merge queue.
+    /// Run the approved commit through the merge queue, or go on with an interrupted fix round.
     Merge,
     /// Resume the author with this note.
     Revision(String),
