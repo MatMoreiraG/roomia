@@ -37,6 +37,10 @@ impl ExecutionLimits {
         })
     }
 
+    pub fn fuel(&self) -> u64 {
+        self.fuel
+    }
+
     pub fn begin(&self, store: &mut Store<Host>) -> Result<(), HostError> {
         let deadline = Instant::now()
             .checked_add(self.time_budget)
