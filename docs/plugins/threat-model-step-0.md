@@ -137,7 +137,8 @@ older than the last one accepted. A download that was signed more than 14 days a
 revoked plugin loses its grants, stops, and does not load again.
 
 The build service (`scripts/plugin-build`) rebuilds a verified plugin from its source in a container.
-Its dependencies are fetched first, with network, and the plugin's own command runs without. A match
+Its dependencies are fetched first, through a proxy that reaches public HTTPS hosts only, and the
+plugin's own command runs without network. A match
 proves that this command on this commit gives this module. It does not prove that the module holds
 nothing else, or that the source is harmless. That is a person's review.
 
